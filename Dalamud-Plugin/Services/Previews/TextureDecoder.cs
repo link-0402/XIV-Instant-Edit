@@ -26,6 +26,10 @@ public static class TextureDecoder
             throw new NotSupportedException("Only standard 2D textures can be previewed.");
         if (BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(12)) > 1 || bytes[15] > 1)
             throw new NotSupportedException("Texture arrays, cubes and volumes cannot be previewed.");
+        // Before Lumina decodes: a block-compressed file within the size limit can still decode to 4 GiB.
+        if (BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(8)) > TextureFiles.MaxDimension ||
+            BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(10)) > TextureFiles.MaxDimension)
+            throw new InvalidDataException("The texture dimensions are outside the supported range.");
         RequireFirstMip(bytes);
 
         TexFile tex;

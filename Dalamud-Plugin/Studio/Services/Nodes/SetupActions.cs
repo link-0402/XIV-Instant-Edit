@@ -113,7 +113,7 @@ internal enum SetupAction
     /// <summary><c>PackStructureView.AskRemove(group, option)</c> ("Remove option").</summary>
     RemoveOption,
 
-    /// <summary><c>PackStructureView.BeginNewOption(group)</c> ("Add option"); greyed at <c>PortSession.MaxMultiOptions</c> in a pick-any group.</summary>
+    /// <summary><c>PackStructureView.BeginNewOption(group)</c> ("Add option"); greyed while <c>PortSession.WhyNoNewOption(group)</c> says why.</summary>
     AddOption,
 
     /// <summary><c>PortSession.MoveGroup(group, -1)</c>.</summary>
@@ -152,9 +152,15 @@ internal enum SetupAction
     Unfold,
 }
 
-/// <summary>One entry of a set-up node's menu; <see cref="Place"/> is where a Go to goes; a greyed entry has <see cref="Enabled"/> false.</summary>
-internal readonly record struct SetupMenuItem(SetupAction Action, NodePlace? Place = null, bool Enabled = true)
+/// <summary>
+/// One entry of a set-up node's menu; <see cref="Place"/> is where a Go to goes; a greyed entry has <see cref="Enabled"/> false
+/// and says why in <see cref="Why"/>, for its tooltip.
+/// </summary>
+internal readonly record struct SetupMenuItem(SetupAction Action, NodePlace? Place = null, bool Enabled = true, string? Why = null)
 {
+    /// <summary>An entry greyed while there is a reason: <paramref name="why"/>, or null when it can be used.</summary>
+    public static SetupMenuItem Unless(SetupAction action, string? why) => new(action, Enabled: why == null, Why: why);
+
     /// <summary>Drawn in the colour of a destructive action.</summary>
     public bool Danger => Action is SetupAction.RemoveRace or SetupAction.RemoveMaterial or SetupAction.RemoveTextureSlot
         or SetupAction.RemoveEffect or SetupAction.RemoveOption or SetupAction.RemoveGroup;
@@ -168,6 +174,21 @@ internal readonly record struct SetupMenuItem(SetupAction Action, NodePlace? Pla
 /// </summary>
 internal static class SetupActions
 {
+    /// <summary>Why "Add race" is greyed: only the page knows the races left.</summary>
+    public const string NoRaceLeft = "There is no other race to add.";
+
+    private const string NothingCopied = "Copy a material first.";
+
+    private static SetupMenuItem Paste(SetupAction action, PortSession session)
+        => SetupMenuItem.Unless(action, session.CopiedMaterial == null ? NothingCopied : null);
+
+    /// <summary>The two moves of the <paramref name="what"/> at <paramref name="index"/> of <paramref name="count"/>, greyed at the ends.</summary>
+    private static List<SetupMenuItem> Moves(SetupAction up, SetupAction down, string what, int index, int count) =>
+    [
+        SetupMenuItem.Unless(up, index > 0 ? null : $"This is the first {what}."),
+        SetupMenuItem.Unless(down, index >= 0 && index < count - 1 ? null : $"This is the last {what}."),
+    ];
+
     /// <param name="source">What the scene was built from: with it a model whose meshes were set offers "Reset mesh materials".</param>
     public static List<SetupMenuItem> For(NodeCard card, NodeScene scene, PortSession session, NodeViewState? state = null, SetupSource? source = null)
     {
@@ -177,7 +198,7 @@ internal static class SetupActions
         if (scene.Viewed is { } viewed && card.Origin == NodeOrigin.Beneath && card.Tag is Target under)
         {
             // An option's view, a part from underneath: change it here, or see where it comes from.
-            sections.Add([new(SetupAction.ChangeInThisOption, Enabled: session.WhyNoChangeIn(under, viewed) == null)]);
+            sections.Add([SetupMenuItem.Unless(SetupAction.ChangeInThisOption, session.WhyNoChangeIn(under, viewed))]);
             sections.Add([new(SetupAction.CopyGamePath)]);
             if (card.From is { } from)
                 sections.Add([new(SetupAction.ShowIn, from)]);
@@ -255,15 +276,17 @@ internal static class SetupActions
     {
         if (scene.Kind == NodeSceneKind.Option && place != null && session.Find(place) is { } found)
         {
+            if (found.Group.Combining)
+                return [];
             int index = found.Group.Options.IndexOf(found.Option);
-            return Join([[new(SetupAction.MoveOptionUp, Enabled: index > 0), new(SetupAction.MoveOptionDown, Enabled: index < found.Group.Options.Count - 1)],
+            return Join([Moves(SetupAction.MoveOptionUp, SetupAction.MoveOptionDown, "option", index, found.Group.Options.Count),
                 [new(SetupAction.RemoveOption)]]);
         }
         if (scene.Kind == NodeSceneKind.Group && group != null)
         {
             int at = session.Groups.IndexOf(group);
-            return Join([[new(SetupAction.AddOption, Enabled: !group.Multi || group.Options.Count < PortSession.MaxMultiOptions)],
-                [new(SetupAction.MoveGroupUp, Enabled: at > 0), new(SetupAction.MoveGroupDown, Enabled: at >= 0 && at < session.Groups.Count - 1)],
+            return Join([[SetupMenuItem.Unless(SetupAction.AddOption, PortSession.WhyNoNewOption(group))],
+                Moves(SetupAction.MoveGroupUp, SetupAction.MoveGroupDown, "group", at, session.Groups.Count),
                 [new(SetupAction.RemoveGroup)]]);
         }
         return [];
@@ -276,9 +299,9 @@ internal static class SetupActions
     public static List<SetupMenuItem> ForBackground(NodeScene scene, PortSession session)
     {
         if (scene.Kind == NodeSceneKind.Item && scene.Find(SetupSceneBuilder.AddMaterialId) != null)
-            return Join([[new(SetupAction.PasteMaterialOnto, Enabled: session.CopiedMaterial != null)], [new(SetupAction.AddMaterial)]]);
+            return Join([[Paste(SetupAction.PasteMaterialOnto, session)], [new(SetupAction.AddMaterial)]]);
         if (scene.Kind == NodeSceneKind.Option && scene.Draft && scene.Viewed is { Length: > 0 } place)
-            return [new(SetupAction.PasteMaterialIntoOption, Enabled: session.WhyNoPasteInto(place) == null)];
+            return [SetupMenuItem.Unless(SetupAction.PasteMaterialIntoOption, session.WhyNoPasteInto(place))];
         return [];
     }
 
@@ -288,8 +311,8 @@ internal static class SetupActions
         if (index < 0 || index >= group.Options.Count)
             return [];
         var place = SetupSceneBuilder.PlaceOf(session, PackPlace.Of(group.Id, group.Options[index].Id));
-        return Join([[new(SetupAction.GoTo, place)],
-            [new(SetupAction.MoveOptionUp, Enabled: index > 0), new(SetupAction.MoveOptionDown, Enabled: index < group.Options.Count - 1)]]);
+        return group.Combining ? [new(SetupAction.GoTo, place)]
+             : Join([[new(SetupAction.GoTo, place)], Moves(SetupAction.MoveOptionUp, SetupAction.MoveOptionDown, "option", index, group.Options.Count)]);
     }
 
     /// <summary>
@@ -384,17 +407,16 @@ internal static class SetupActions
                 List<SetupMenuItem> file = [new(SetupAction.Handoff), new(SetupAction.ChooseModelFile)];
                 if (source != null && SetupWires.MeshLinksChanged(item, entry, source))
                     file.Add(new(SetupAction.ResetMeshMaterials));
-                return [[new(SetupAction.CopyGamePath)], file, [new(SetupAction.PasteMaterialOnto, Enabled: session.CopiedMaterial != null)],
+                return [[new(SetupAction.CopyGamePath)], file, [Paste(SetupAction.PasteMaterialOnto, session)],
                     remove ? [new(SetupAction.RemoveRace)] : []];
             }
             case Target { Kind: TargetKind.Material } material when session.FindItem(material.Item) is { } item:
             {
-                bool copied = session.CopiedMaterial != null;
                 return
                 [
                     [new(SetupAction.CopyGamePath)],
-                    [new(SetupAction.CopyMaterial), new(SetupAction.PasteMaterial, Enabled: copied)],
-                    [new(SetupAction.MoveMaterialUp, Enabled: material.Index > 0), new(SetupAction.MoveMaterialDown, Enabled: material.Index < item.Materials.Count - 1)],
+                    [new(SetupAction.CopyMaterial), Paste(SetupAction.PasteMaterial, session)],
+                    Moves(SetupAction.MoveMaterialUp, SetupAction.MoveMaterialDown, "material", material.Index, item.Materials.Count),
                     [new(SetupAction.Handoff), new(SetupAction.AddTextureSlot)],
                     [new(SetupAction.RemoveMaterial)],
                 ];

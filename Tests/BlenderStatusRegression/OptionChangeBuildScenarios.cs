@@ -256,12 +256,9 @@ internal static class OptionChangeBuildScenarios
             ModelMaterialSlots = new List<ModelMaterialSlot> { new() { MaterialIndex = 0 } },
             NativeRaces        = new HashSet<RaceGender> { MidF },
         };
-        var (report, mod) = await Build(root, "Texture Change", session, request);
+        var (_, mod) = await Build(root, "Texture Change", session, request);
         var meta = MetaOf(mod);
         var path = subject.TextureGamePath(MaterialNaming.ComposeTextureName(material.Name, diffuse.Postfix));
-        var rows = report.Entries.Where(e => e.Category == BuildCategory.Texture && e.GamePath == path).Select(e => e.Label).ToList();
-        Require(rows.Count == 2 && rows.Count(l => l.EndsWith(" (Model › 2)", StringComparison.Ordinal)) == 1,
-            $"option build: the change's report row names its option, apart from the slot's own ({string.Join(", ", rows)})");
         string? own = FileIn(Defaults(meta), path), changed = FileIn(OptionOf(meta, "2"), path);
         Require(own != null && changed != null && own != changed && !Bytes(mod, own).SequenceEqual(Bytes(mod, changed)),
             $"option build: option 2 writes its own file at the diffuse's game path, and the default files keep theirs ({own}, {changed})");

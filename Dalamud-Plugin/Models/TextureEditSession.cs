@@ -78,7 +78,7 @@ public sealed record TextureEditSession
     /// <summary>Dimensions of the texture currently committed to the destination.</summary>
     public int Width { get; set; }
     public int Height { get; set; }
-    public bool MipMaps { get; init; }
+    public bool MipMaps { get; set; }
     public string LastCommittedHash { get; set; } = "";
     public string PixelHash { get; set; } = "";
     public string WorkingHash { get; set; } = "";
@@ -141,6 +141,8 @@ public sealed record TextureVariant
     public uint SavedFormat { get; set; }
     public string Status { get; set; } = "";
     public DateTimeOffset? LastSaved { get; set; }
+    /// <summary>The file holds what the plugin's own tools or a reconnect left, not a save of this session.</summary>
+    public bool ExternalBaseline { get; set; }
 }
 
 /// <summary>

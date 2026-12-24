@@ -40,6 +40,29 @@ internal static class PhysicsFitClearance
         return held;
     }
 
+    /// <summary>
+    /// <paramref name="fit"/> with every row that starts ticked but is held at what the file already has turned into one that fits: a fit
+    /// measures the size you see each time, so a size held back once would count as a change again. Other rows stay the same instance.
+    /// </summary>
+    public static PhysicsFitResult Settle(PhybFile file, PhysicsFitResult fit, PhysicsSkeleton skeleton)
+    {
+        var ticked = Enumerable.Range(0, fit.Items.Count).Where(i => fit.Items[i].Changes && !fit.Items[i].Optional).ToHashSet();
+        var held = Hold(file, fit.Items, ticked, skeleton);
+        var chosen = ticked.Select(i => held[i]).ToList();
+        return fit with
+        {
+            Items = fit.Items.Select((item, i) =>
+                !ReferenceEquals(held[i], item) && Written(held[i], PhysicsFit.MovesPlace(chosen, item)) is { Changes: false } same ? same : item).ToList(),
+        };
+    }
+
+    /// <summary> A row with only the sizes <c>Apply</c> writes, given whether its chain's tip moves too. </summary>
+    private static PhysicsFitItem Written(PhysicsFitItem item, bool place)
+    {
+        var size = item.FittedWith(place);
+        return item with { Fitted = size, FittedAtPlace = null, Points = item.Points is { } points ? [.. points.SkipLast(1), size] : null };
+    }
+
     /// <summary> One round: every pair closer than the margin lowers what the chosen rows set. False when nothing was lowered. </summary>
     private static bool Lower(PhybFile applied, PhysicsFitItem[] held, List<int> picked, IReadOnlyDictionary<string, PhysicsFrame> rest, PhysicsSkeleton skeleton)
     {
@@ -117,13 +140,14 @@ internal static class PhysicsFitClearance
                 case PhysicsFitTarget.Chain:
                     held[row] = WithTip(item, Math.Max(PhysicsFit.Smallest, tipNow * scales.GetValueOrDefault(row, 1)), place) with { Detail = detail };
                     break;
-                case PhysicsFitTarget.Points when item.Points is { } sizes:
+                case PhysicsFitTarget.Points when item is { Points: { } sizes, PointsNow: { } now }:
                     var count = sizes.Count;
                     var lowered = sizes.Select((value, n) => n < count - 1 ? points.GetValueOrDefault((row, n + 1), value) : value).ToList();
                     var tipSize = points.GetValueOrDefault((row, count), tipNow);
                     var changed = WithTip(item, tipSize, place);
                     lowered[^1] = changed.Fitted;
-                    held[row] = changed with { Points = lowered, Detail = detail };
+                    var kept = detail[detail.IndexOf(" Kept 1 cm off ", StringComparison.Ordinal)..];
+                    held[row] = changed with { Points = lowered, Detail = PhysicsFit.PointsDetail(now, lowered, changed.FittedWith(place)) + kept };
                     break;
             }
         }

@@ -1,6 +1,7 @@
 """Ports, from the config.json Instant Edit writes when it installs this plugin.
 
-The version is PLUGIN_VERSION; config.json files from older installs may still carry one."""
+The version is PLUGIN_VERSION. A config.json from an older install may still carry the version it was written for,
+which is ignored: copying a newer plugin over it keeps the file."""
 
 import json
 import os
@@ -33,9 +34,7 @@ def load(path: str = CONFIG_FILE) -> Settings:
         return Settings()
     if not isinstance(data, dict):
         return Settings()
-    version = data.get("version")
     return Settings(
         painter_port=_port(data.get("painterPort"), DEFAULT_PAINTER_PORT),
         plugin_port=_port(data.get("pluginPort"), DEFAULT_PLUGIN_PORT),
-        version=version if isinstance(version, str) and 0 < len(version) <= 32 else PLUGIN_VERSION,
     )

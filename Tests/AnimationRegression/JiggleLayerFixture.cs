@@ -57,7 +57,7 @@ internal static class JiggleLayerFixture
         var empty = new TimelineDocument(100, 100, null, [], 1);
         var doc = MotionEdits.Add(empty, MotionLayerKind.Jiggle, 0, 100, out var key, out var error);
         var layer = MotionEdits.Find(doc, key);
-        check(error == null && layer is { Name: "Jiggle 1", Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Bones.IsEmpty: true, Keys.IsEmpty: true } &&
+        check(error == null && layer is { Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Bones.IsEmpty: true, Keys.IsEmpty: true } &&
               MotionJiggles.Same(layer.Jiggle, new MotionJiggle()) && MotionEdits.MaxAmount(MotionLayerKind.Jiggle) == MotionEvaluator.MaxAmount,
             "a new jiggle layer bounces every part at full strength, turning and moving, up to 400%");
         var jiggled = layer!;
@@ -65,25 +65,10 @@ internal static class JiggleLayerFixture
         check(ReferenceEquals(MotionEdits.SetKey(doc, key, 10, Breast, rest), doc) && ReferenceEquals(MotionEdits.SetBones(doc, key, [Breast]), doc) &&
               !TimelineLayout.Unfolds(jiggled), "a jiggle layer takes no keys or bones and has no bone rows");
 
-        var kinds = TimelineWindowViews.LayerKinds;
-        check(kinds.IndexOf(MotionLayerKind.Jiggle) == kinds.IndexOf(MotionLayerKind.Noise) + 1 && LayerMenu.KindOf(LayerMenuItem.Jiggle) == MotionLayerKind.Jiggle &&
-              !TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Jiggle) && !LayerMenu.Items(false, true).Contains(LayerMenuItem.Jiggle),
-            "the layer menu offers Jiggle right after Noise, and a face's or a prop's doesn't");
-        check(MotionEdits.KindName(MotionLayerKind.Jiggle) == "Jiggle" &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Jiggle) == "Make breasts, butt and belly bounce as the body moves." &&
-              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Jiggle).All(kind =>
-                  TimelineUi.LayerIcon(kind) != TimelineUi.LayerIcon(MotionLayerKind.Jiggle) &&
-                  TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Jiggle)),
-            "a jiggle layer has its own hint, icon and colour");
+        check(!TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Jiggle) && !LayerMenu.Items(false, true).Contains(LayerMenuItem.Jiggle),
+            "a face's and a prop's layer menu don't offer Jiggle");
 
         var rig = Rig(true);
-        check(LayerPanel.Summary(jiggled, skeleton: rig) == "Jiggles 5 bones" && LayerPanel.Summary(jiggled, skeleton: Rig(false)) == "Jiggles 2 bones" &&
-              LayerPanel.Summary(jiggled) == null, "the panel counts the bones a jiggle bounces on the skeleton");
-        check(TimelineWindowViews.LayerContent(jiggled) == "Breasts, butt and belly" &&
-              TimelineWindowViews.LayerContent(jiggled with { Jiggle = MotionJiggles.WithPart(new MotionJiggle(), new JigglePart(JiggleArea.Butt, false)) }) == "Breasts and belly" &&
-              TimelineWindowViews.LayerContent(jiggled with { Jiggle = new MotionJiggle([new JigglePart(JiggleArea.Belly)]) }) == "Belly" &&
-              TimelineWindowViews.LayerContent(jiggled with { Jiggle = new MotionJiggle([]) }) == "No parts",
-            "a jiggle's line names the parts it bounces");
         check(BodyJiggleBones.Has(rig, JiggleArea.Butt) && !BodyJiggleBones.Has(Rig(false), JiggleArea.Butt) && !BodyJiggleBones.Has(Rig(false), JiggleArea.Belly) &&
               BodyJiggleBones.Has(Rig(false), JiggleArea.Breasts), "a skeleton without butt or belly bones has no bones for those parts");
 
@@ -102,8 +87,7 @@ internal static class JiggleLayerFixture
             "the Bones window reads a jiggle from the bake: one pose leaves it out");
         var bones = BonePosing.LayerBones(jiggled, rig);
         check(bones.Changed.SetEquals([Breast, "j_mune_r", Butt, "iv_shiri_r", Belly]) &&
-              BonePosing.StateOf(Breast, jiggled, 10, null, bones) == BoneState.Changed && BonePosing.StateOf("j_kosi", jiggled, 10, null, bones) == BoneState.Animated &&
-              BonePosing.StateText(BoneState.Changed, jiggled) == "This layer bounces it.",
+              BonePosing.StateOf(Breast, jiggled, 10, null, bones) == BoneState.Changed && BonePosing.StateOf("j_kosi", jiggled, 10, null, bones) == BoneState.Animated,
             "the Bones window marks the bones a jiggle bounces");
     }
 

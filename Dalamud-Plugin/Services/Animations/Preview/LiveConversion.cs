@@ -30,7 +30,9 @@ internal static class LiveConversion
     /// <c>n_hara</c>'s comes out divided by <see cref="HipsRatio"/>. Bones <paramref name="rebuilt"/> lacks sit at the source's
     /// rest. A clip repaired onto a standard of its own race isn't converted by the game (<paramref name="sameRace"/>): every
     /// translation is copied too. The layers' moves of the hips are on <c>n_hara</c> already (<see cref="MotionClip.HipsOnHara"/>),
-    /// so they come through.
+    /// so they come through. An additive clip's tracks hold moves off the reference, so it's those that are copied (<see cref="Rebased"/>):
+    /// Live then writes the turns the saved copy has. How the game converts such a clip for another race isn't measured; this takes
+    /// it to copy the track's rotations as it does a normal clip's.
     /// </summary>
     public static MotionClip ToSource(MotionClip rebuilt, SkeletonDescription source, ImmutableArray<short> playedTracks, bool sameRace = false)
     {
@@ -42,7 +44,7 @@ internal static class LiveConversion
             var bone = source.Bones[b];
             var rest = MotionTransform.From(bone.Reference);
             var from = index.TryGetValue(bone.Name, out var found) ? found : -1;
-            var actorRest = from < 0 ? Vector3.Zero : rebuilt.Skeleton.Bones[from].Reference.Position;
+            var actorRest = from < 0 ? MotionTransform.Identity : MotionTransform.From(rebuilt.Skeleton.Bones[from].Reference);
             for (var s = 0; s < rebuilt.Samples; s++)
             {
                 if (from < 0)
@@ -51,10 +53,29 @@ internal static class LiveConversion
                     continue;
                 }
                 var value = rebuilt.Get(s, from);
-                back.Set(s, b, sameRace ? value : value with { Position = Unmapped(value.Position, actorRest, rest.Position) });
+                if (!sameRace)
+                    value = Rebased(value, actorRest, rest, rebuilt.BlendHint) with { Position = Unmapped(value.Position, actorRest.Position, rest.Position) };
+                back.Set(s, b, value);
             }
         }
         return back;
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> with the rotation and scale that encode off <paramref name="clipRest"/> to the move they encode to off
+    /// <paramref name="actorRest"/> under blend hint <paramref name="hint"/> (<see cref="AnimationRetarget.Encode(MotionTransform, MotionTransform, sbyte)"/>);
+    /// a normal clip's as they are.
+    /// </summary>
+    private static MotionTransform Rebased(MotionTransform value, MotionTransform actorRest, MotionTransform clipRest, sbyte hint)
+    {
+        if (hint == 0)
+            return value;
+        var inverse = Quaternion.Inverse(actorRest.Rotation);
+        return value with
+        {
+            Rotation = Quaternion.Normalize(hint == 1 ? value.Rotation * inverse * clipRest.Rotation : clipRest.Rotation * inverse * value.Rotation),
+            Scale = value.Scale / actorRest.Scale * clipRest.Scale,
+        };
     }
 
     /// <summary>

@@ -16,6 +16,9 @@ internal static class RaceConversionFixture
     {
         Conversion(check);
         Feet(check);
+        UntrackedLegs(check);
+        Additive(check);
+        OtherParent(check);
         Turn(check);
     }
 
@@ -49,7 +52,7 @@ internal static class RaceConversionFixture
     }
 
     /// <summary>A leg rig built from model-space rests: the source's, or the other race's (shorter, its hips, thigh, ankle and toe tilted).</summary>
-    private static SkeletonDescription Rig(bool other)
+    internal static SkeletonDescription Rig(bool other)
     {
         (string Name, int Parent, Vector3 Position, Quaternion Rotation)[] bones =
         [
@@ -80,7 +83,7 @@ internal static class RaceConversionFixture
     /// A pose on <paramref name="rig"/>: the hips <paramref name="drop"/> lower and turned <paramref name="yaw"/> degrees on n_hara, each
     /// foot brought back to its rest spot turned with the body and held flat, the left one lifted by <paramref name="lift"/>.
     /// </summary>
-    private static BoneTransform[] Pose(SkeletonDescription rig, float drop, float yaw, float lift = 0, float tip = 0)
+    internal static BoneTransform[] Pose(SkeletonDescription rig, float drop, float yaw, float lift = 0, float tip = 0)
     {
         var index = MotionEvaluator.Index(rig);
         var local = rig.Bones.Select(b => MotionTransform.From(b.Reference)).ToArray();
@@ -91,7 +94,7 @@ internal static class RaceConversionFixture
         foreach (var side in new[] { "l", "r" })
         {
             var foot = "j_asi_d_" + side;
-            var chain = PinChains.Chain(rig, index, new MotionPin(foot));
+            var chain = PinLayers.Chain(rig, index, new MotionPin(foot));
             var spot = Vector3.Transform(rest[index[foot]].Position, turn) + (side == "l" ? new Vector3(0, lift, 0) : Vector3.Zero);
             PinSolver.Reach(rig, local, model, chain, spot, PinSolver.Rest(rig, index, chain));
             var tipped = side == "l" ? Quaternion.CreateFromAxisAngle(Vector3.UnitX, tip * MathF.PI / 180) : Quaternion.Identity;
@@ -142,6 +145,150 @@ internal static class RaceConversionFixture
         var kept = convert.Map(kneeling);
         check(new[] { "j_asi_a_l", "j_asi_b_l", "j_asi_d_l" }.Max(bone => Degrees(kept[index[bone]].Rotation, kneeling[MotionEvaluator.Index(source)[bone]].Rotation)) < .01f,
             "a foot tipped well off flat on the floor (kneeling, sitting on the heels) keeps the copied rotations");
+    }
+
+    /// <summary>
+    /// An upper-body emote tracks no leg bone: planted, its resting legs would become tracks over whatever the legs are doing. A layer
+    /// that moves one, applied after the rebuild, still does, from the target's rest.
+    /// </summary>
+    private static void UntrackedLegs(Action<bool, string> check)
+    {
+        var (source, other) = (Rig(false), Rig(true));
+        AnimationRetarget Retarget(params short[] bones) =>
+            new(source, other, new AnimationChannels("rig", [.. bones], [], [], null, null), dropMissing: true, convertsRace: true);
+        bool AtRest(BoneTransform[] pose, params int[] bones) => bones.All(b => pose[b] == other.Bones[b].Reference);
+        BoneTransform[] rest = [.. source.Bones.Select(b => b.Reference)];
+        var upper = Retarget(2);
+        check(AtRest(upper.Map(rest), 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), "a clip without leg tracks rebuilt for another race leaves the legs at rest");
+
+        var standing = Pose(source, .04f, 0);
+        var both = Retarget(1, 2, 3, 4, 6, 7, 8, 9, 11, 12).Map(standing);
+        var left = Retarget(1, 2, 3, 4, 6, 7).Map([.. standing.Select((value, b) => b < 8 ? value : rest[b])]);
+        check(AtRest(left, 5, 8, 9, 10, 11, 12) && left.Take(8).SequenceEqual(both.Take(8)) && !AtRest(left, 3),
+            "with one leg tracked, that foot is planted as with both and the other leg stays at rest");
+
+        var clip = AnimationBakeRules.LayerClip(other, 1f / 30, 2, false, upper.MapTracks([2]), hipsOnHara: true);
+        var mapped = upper.Map(rest);
+        for (var s = 0; s < clip.Samples; s++)
+            for (var b = 0; b < clip.Bones; b++)
+                clip.Set(s, b, MotionTransform.From(mapped[b]));
+        var before = clip.Clone();
+        var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, .5f);
+        AnimationBakeRules.ApplyLayers(clip, [new("m1", MotionLayerKind.Offset, "Offset 1", 0, 30, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth, [],
+            [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_asi_a_l", new BoneTransform(Vector3.Zero, turn, Vector3.One)))])], default, null);
+        var moved = Enumerable.Range(0, clip.Bones).Where(b => AnimationBakeRules.Changed(before.Get(1, b), clip.Get(1, b))).ToArray();
+        check(moved.SequenceEqual([3]) && Math.Abs(Degrees(clip.Get(1, 3).Rotation, other.Bones[3].Reference.Rotation) - .5f * 180 / MathF.PI) < .05f,
+            "a layer on an untracked leg of a race copy turns that bone from the target's rest and no other");
+    }
+
+    /// <summary>
+    /// An additive clip stores moves off the reference, not poses: with the source's rotations copied, a frame without motion
+    /// turned the hips and legs by what the two races' rests differ. Live hands back the turns the save writes.
+    /// </summary>
+    private static void Additive(Action<bool, string> check)
+    {
+        var (source, other) = (Rig(false), Rig(true));
+        var channels = new AnimationChannels("rig", [], [], [], null, null);
+        var turn = Quaternion.CreateFromYawPitchRoll(.2f, .1f, 0);
+        foreach (var hint in new sbyte[] { 1, 2 })
+        {
+            var retarget = new AnimationRetarget(source, other, channels, dropMissing: true, convertsRace: true, blendHint: hint);
+            BoneTransform[] pose = [.. source.Bones.Select(b => b.Reference)];
+            var still = Moves(retarget.Map(pose), hint);
+            check(still.Saved.All(move => Off(move) < .05f), $"an additive clip (hint {hint}) without motion moves no bone on another race");
+            check(still.Live.All(move => Off(move) < .05f), $"Live shows an additive clip (hint {hint}) without motion as no move too");
+
+            var thigh = pose[3];
+            pose[3] = hint == 1 ? thigh with { Position = Vector3.Transform(thigh.Position, turn), Rotation = turn * thigh.Rotation }
+                : thigh with { Rotation = thigh.Rotation * turn };
+            var (saved, live) = Moves(retarget.Map(pose), hint);
+            check(Math.Abs(Degrees(saved[3].Rotation, Quaternion.Identity) - Degrees(turn, Quaternion.Identity)) < .05f &&
+                  saved.Where((_, b) => b != 3).All(move => Off(move) < .05f),
+                $"an additive clip's (hint {hint}) own turn keeps its size on another race, and no foot is planted");
+            check(saved.Zip(live).All(pair => Degrees(pair.First.Rotation, pair.Second.Rotation) < .05f),
+                $"Live hands back the turns a save of an additive clip (hint {hint}) writes");
+        }
+
+        // The moves a save writes for the pose, and the ones Live writes on the clip's own skeleton.
+        (MotionTransform[] Saved, MotionTransform[] Live) Moves(BoneTransform[] pose, sbyte hint)
+        {
+            var rebuilt = new MotionClip(other, 1f / 30, 2) { BlendHint = hint };
+            for (var s = 0; s < rebuilt.Samples; s++)
+                for (var b = 0; b < pose.Length; b++)
+                    rebuilt.Set(s, b, MotionTransform.From(pose[b]));
+            MotionTransform[] Encoded(MotionClip clip) =>
+                [.. clip.Skeleton.Bones.Select((bone, b) => AnimationRetarget.Encode(clip.Get(1, b), MotionTransform.From(bone.Reference), hint))];
+            return (Encoded(rebuilt), Encoded(LiveConversion.ToSource(rebuilt, source, [])));
+        }
+        // How far a move is from none: the larger of its turn in degrees and its shift and scale in thousandths.
+        static float Off(MotionTransform move) =>
+            Math.Max(Degrees(move.Rotation, Quaternion.Identity), Math.Max(move.Position.Length(), Vector3.Distance(move.Scale, Vector3.One)) * 1000);
+    }
+
+    /// <summary>
+    /// The IVCS pec bones hang from j_sebo_b on some races and j_sebo_c on the others, resting about 83 degrees apart. A tracked one took
+    /// the whole body's travel turned by that: 50 cm off the chest with the hips 40 cm down (measured offline 2026-12-23).
+    /// </summary>
+    private static void OtherParent(Action<bool, string> check)
+    {
+        static SkeletonDescription Chest(bool other)
+        {
+            var ratio = other ? Ratio : 1;
+            (string Name, int Parent, Vector3 Position, Quaternion Rotation)[] bones =
+            [
+                ("n_root", -1, Vector3.Zero, Quaternion.Identity),
+                ("n_hara", 0, new(0, 1, 0), Quaternion.Identity),
+                ("j_sebo_b", 1, new(0, 1.2f, 0), Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 2)),
+                ("j_sebo_c", 2, new(0, 1.35f, -.02f), Quaternion.CreateFromYawPitchRoll(0, .3f, MathF.PI / 2)),
+                ("iv_kyokin_phys_l", other ? 3 : 2, new(.08f, 1.33f, .1f), other ? Quaternion.CreateFromYawPitchRoll(1.4f, .2f, .3f) : Quaternion.Identity),
+            ];
+            var name = other ? "other" : "source";
+            var description = new SkeletonDescription(name, name,
+                [.. bones.Select(b => new SkeletonBone(b.Name, (short)b.Parent, 0, new(Vector3.Zero, Quaternion.Identity, Vector3.One)))], [], [], []);
+            var local = MotionEvaluator.LocalSpace(description, [.. bones.Select(b => new MotionTransform(b.Position * ratio, b.Rotation, Vector3.One))]);
+            return description with { Bones = [.. description.Bones.Select((b, i) => b with { Reference = local[i].ToBone() })] };
+        }
+        static MotionTransform[] Model(SkeletonDescription rig, IEnumerable<BoneTransform> pose) =>
+            MotionEvaluator.ModelSpace(rig, [.. pose.Select(MotionTransform.From)]);
+        const int Hips = 1, Upper = 3, Pec = 4;
+        var channels = new AnimationChannels("rig", [], [], [], null, null);
+        var swing = Quaternion.CreateFromAxisAngle(Vector3.Normalize(new(1, .5f, 0)), .25f);
+        var shift = new Vector3(.01f, -.02f, .015f);
+        foreach (var reverse in new[] { false, true })
+        {
+            var (source, other) = (Chest(reverse), Chest(!reverse));
+            var (rest, otherRest) = (Model(source, source.Bones.Select(b => b.Reference)), Model(other, other.Bones.Select(b => b.Reference)));
+            var size = reverse ? 1 / Ratio : Ratio;
+            BoneTransform[] pose = [.. source.Bones.Select(b => b.Reference)];
+            // The pec's own move, in the body's axes, with the rest of the body at rest.
+            var moved = rest.ToArray();
+            moved[Pec] = moved[Pec] with { Position = rest[Pec].Position + shift, Rotation = Quaternion.Normalize(swing * rest[Pec].Rotation) };
+            var own = MotionEvaluator.LocalSpace(source, moved)[Pec].ToBone();
+            bool Kept(BoneTransform pec)
+            {
+                var chest = other.Bones.Select(b => b.Reference).ToArray();
+                chest[Pec] = pec;
+                var got = Model(other, chest)[Pec];
+                return Vector3.Distance(got.Position, otherRest[Pec].Position + shift * size) < 1e-4f &&
+                    Degrees(got.Rotation, swing * otherRest[Pec].Rotation) < .05f;
+            }
+            foreach (var hint in new sbyte[] { 0, 1 })
+            {
+                var retarget = new AnimationRetarget(source, other, channels, dropMissing: true, convertsRace: true, blendHint: hint);
+                var what = $"{(hint == 0 ? "a clip" : "an additive clip")} rebuilt for a race whose chest bone {(reverse ? "hangs lower" : "hangs higher")}";
+                var lowered = pose.ToArray();
+                lowered[Hips] = lowered[Hips] with { Position = lowered[Hips].Position - new Vector3(0, .4f, 0) };
+                lowered[Upper] = lowered[Upper] with { Rotation = Quaternion.Normalize(lowered[Upper].Rotation * Quaternion.CreateFromAxisAngle(Vector3.UnitZ, .35f)) };
+                var still = retarget.Map(lowered)[Pec];
+                check(Vector3.Distance(still.Position, other.Bones[Pec].Reference.Position) < 1e-4f && Degrees(still.Rotation, other.Bones[Pec].Reference.Rotation) < .05f,
+                    $"{what} leaves a resting chest bone on the body, with the hips down and the spine bent");
+                lowered[Pec] = own;
+                check(Kept(retarget.Map(lowered)[Pec]), $"{what} keeps the chest bone's own move, in the body's axes and at its size");
+                var layer = new MotionLayer("m1", MotionLayerKind.Pose, "Pose 1", 0, 30, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth, [],
+                    [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("iv_kyokin_phys_l", own)) { Moved = ["iv_kyokin_phys_l"] }]);
+                check(Kept(RaceCopies.LayersFor([layer], other, source, hint)[0].Keys[0].Bones["iv_kyokin_phys_l"]), $"{what} puts a posed chest bone where the clip's own goes");
+            }
+        }
     }
 
     private static void Turn(Action<bool, string> check)

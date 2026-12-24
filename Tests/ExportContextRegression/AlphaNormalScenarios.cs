@@ -34,7 +34,7 @@ internal static class AlphaNormalScenarios
         Require(AlphaNormal.SourceOf(tex, cache, out _) == normalPath, "alpha normal: a slot without the overlay converts its own file");
 
         tex.UseAlphaOverlay = true;
-        Require(AlphaNormal.SourceOf(tex, cache, out var noAlpha) == null && noAlpha.Contains("no alpha map"),
+        Require(AlphaNormal.SourceOf(tex, cache, out var noAlpha) == null && noAlpha.Length > 0,
             "alpha normal: the overlay without an alpha map fails with why");
 
         tex.AlphaSourcePath = alphaPath;

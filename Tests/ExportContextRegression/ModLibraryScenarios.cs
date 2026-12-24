@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using InstantEdit.Studio.Services.Project;
 using Newtonsoft.Json.Linq;
 using static InstantEdit.TestSupport.Assertions;
@@ -17,6 +19,41 @@ internal static class ModLibraryScenarios
         LegacyGroupsKeepEveryKey(root);
         PenumbraEventsMatchTheFullPath(root);       // glue-3
         ImportsOpenOnlyTheModTheyAskedFor(root);    // glue-7
+        AWrittenModIsReadAgain(root);
+        APendingImportCanBeDismissed();
+    }
+
+    /// <summary>A mod its window wrote into: its tile follows, what only Penumbra knows of it stays, and the other mods aren't touched.</summary>
+    private static void AWrittenModIsReadAgain(string root)
+    {
+        var mods = Path.Combine(root, "Listed");
+        InstalledMod Listed(string folder, string name)
+        {
+            var full = Path.Combine(mods, folder);
+            Directory.CreateDirectory(full);
+            return new InstalledMod(folder, full, name, "Someone", [], string.Empty, default, new DateTime(2020, 1, 2), "Gear", new DateTime(2020, 1, 3));
+        }
+        IReadOnlyList<InstalledMod> was = [Listed("Hat Mod", "Hat Mod"), Listed("Ring Mod", "Ring Mod")];
+        var ring = was[1].FullPath;
+        Require(ReferenceEquals(ModLibrary.WithReread(was, ring), was), "a mod without a meta.json stays listed as it was");
+        File.WriteAllText(Path.Combine(ring, "meta.json"),
+            new JObject { ["FileVersion"] = 3, ["Identifier"] = "5b0e7a34-91c2-4d6f-8a17-c3f2609be4d1", ["Name"] = "A Ring", ["Author"] = "Someone else", ["Version"] = "1.2", ["ModTags"] = new JArray("gold") }.ToString());
+
+        var now = ModLibrary.WithReread(was, ring + Path.DirectorySeparatorChar);
+        Require(now.Count == 2 && now[0] is { FolderName: "Ring Mod", Name: "A Ring", Author: "Someone else", Folder: "Gear" } read
+                && read.Added == was[1].Added && read.Configured == was[1].Configured && read.Version == "1.2" && read.Id == new Guid("5b0e7a34-91c2-4d6f-8a17-c3f2609be4d1") && read.Tags.SequenceEqual(["gold"]) && now[1] == was[0],
+            $"a mod written since is listed with its new name and author ({string.Join(", ", now.Select(m => m.Name))})");
+        Require(ReferenceEquals(ModLibrary.WithReread(was, Path.Combine(root, "Ring Mod")), was), "a folder of the same name elsewhere is not the listed mod");
+    }
+
+    private static void APendingImportCanBeDismissed()
+    {
+        var library = (ModLibrary)RuntimeHelpers.GetUninitializedObject(typeof(ModLibrary));
+        typeof(ModLibrary).GetField("_imports", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(library, new List<ModLibrary.PendingImport> { new("ring_mod", "Ring Mod", DateTime.UtcNow) });
+        Require(library.IsInstalling, "a package handed to Penumbra is waited for");
+        library.ForgetImports();
+        Require(!library.IsInstalling, "until it is dismissed");
     }
 
     private static void TileImagesStayInsideTheModFolder(string root)

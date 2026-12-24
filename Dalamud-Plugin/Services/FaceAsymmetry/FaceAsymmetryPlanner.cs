@@ -366,7 +366,7 @@ internal static class FaceAsymmetryPlanner
             var requested = PathRules.Dx11TexturePath(material.Textures[index], material.TextureFlags[index]);
             if (!seen.Add(requested))
                 continue;
-            if (!input.Textures.TryGetValue(requested, out var original) || original.Length < 10)
+            if (!input.Textures.TryGetValue(requested, out var original) || original.Length < 12)
                 return (null, MissingTextureReason);
             var width = BinaryPrimitives.ReadUInt16LittleEndian(original.AsSpan(8));
             var height = BinaryPrimitives.ReadUInt16LittleEndian(original.AsSpan(10));

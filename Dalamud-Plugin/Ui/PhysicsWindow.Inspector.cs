@@ -172,7 +172,7 @@ internal sealed partial class PhysicsWindow
             using var row = ImRaii.PushId($"bump-{name}");
             var on = links.Shapes.Contains(name);
             var display = displayNames[name];
-            if (ImGui.Checkbox($"{display}##tick", ref on))
+            if (Lu.Checkbox($"{display}##tick", ref on))
             {
                 var twin = bothSides ? links.Twin : null;
                 var twinName = PhysicsNavigation.MirrorShape(file.Collision, name) is { } mirror && names.Contains(mirror) ? mirror : name;
@@ -232,6 +232,7 @@ internal sealed partial class PhysicsWindow
         ImGui.Spacing();
         SectionDot("Add tie", Theme.Link, PhysicsOverlayPart.Link, "Tie this point to another point in the same area");
         var chainLabels = PhysicsNavigation.ChainLabels(simulator);
+        Tours.TourTargets.MarkNext(Tours.TourTargetIds.PhysicsAddTie, Theme.Scaled(280));
         ImGui.SetNextItemWidth(Theme.Scaled(280));
         using var combo = ImRaii.Combo("##add-tie", "Pick a point to tie to");
         Tip("Ties this point to another so they move together.");
@@ -467,8 +468,10 @@ internal sealed partial class PhysicsWindow
 
         ImGui.Spacing();
         var bumping = PhysicsLinks.Bumping(file, name);
+        var section = ImGui.GetCursorScreenPos();
         SectionDot("Points that bump into it", Theme.Accent, null,
             bumping.Count == 0 ? "None" : $"{bumping.Count} chain{(bumping.Count == 1 ? "" : "s")}");
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.PhysicsBumping, section, new Vector2(section.X + ImGui.GetContentRegionAvail().X, ImGui.GetCursorScreenPos().Y));
         if (bumping.Count == 0)
         {
             Lu.HintWrapped("No active points collide with this shape. Select an area or point and tick this shape under Collisions.");
@@ -513,6 +516,8 @@ internal sealed partial class PhysicsWindow
         ImGui.SameLine(LabelWidth);
         ImGui.SetNextItemWidth(Theme.Scaled(150));
         var changed = ImGui.DragFloat($"##{label}", ref value, speed, min, max, format);
+        if (label == "Radius")
+            Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsRadius);
         if (ImGui.IsItemActivated())
             current.Checkpoint();
         if (changed)

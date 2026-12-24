@@ -89,7 +89,7 @@ internal static class LiveReconciler
 
         foreach (var (key, recipe) in edited.Files)
         {
-            if (!baseline.Files.TryGetValue(key, out var read) || !Same(read, recipe))
+            if (!baseline.Files.TryGetValue(key, out var read) || !SameAsRead(read, recipe))
                 plan.Set.Add(recipe);
             else if (applied.ContainsKey(key))
                 Restore(key, OptionRef.Parse(recipe.Option), recipe.GamePath);
@@ -186,11 +186,32 @@ internal static class LiveReconciler
     /// <summary>Two recipes make the same file: equal but for when they were made, whether the option had the path, and a material's id.</summary>
     internal static bool Same(ResourceReplacement a, ResourceReplacement b) => JToken.DeepEquals(Comparable(a), Comparable(b));
 
+    /// <summary>
+    /// Whether an item's recipe is the one it was read with. How a .tex's material reads it doesn't count: the mod's own
+    /// files stay as they are when only their material changes.
+    /// </summary>
+    internal static bool SameAsRead(ResourceReplacement read, ResourceReplacement recipe)
+    {
+        var (a, b) = (Comparable(read), Comparable(recipe));
+        if (!LiveCompiler.FromImage(read) && !LiveCompiler.FromImage(recipe))
+        {
+            a.Remove(nameof(ResourceReplacement.Reading));
+            b.Remove(nameof(ResourceReplacement.Reading));
+        }
+        return JToken.DeepEquals(a, b);
+    }
+
     private static JObject Comparable(ResourceReplacement recipe)
     {
         var json = JObject.FromObject(recipe, Serializer);
         json.Remove(nameof(ResourceReplacement.AddedAt));
         json.Remove(nameof(ResourceReplacement.IsNew));
+        // Only a normal carries opacity, so nothing else is made again when that is read another way.
+        if (recipe.Reading is { Type: not TextureType.Normal } && json[nameof(ResourceReplacement.Reading)] is JObject reading)
+        {
+            reading.Remove(nameof(TextureReading.AlphaThreshold));
+            reading.Remove(nameof(TextureReading.Translucent));
+        }
         (json[nameof(ResourceReplacement.Authored)] as JObject)?.Remove(nameof(MaterialSetup.Id));
         return json;
     }

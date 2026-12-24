@@ -5,6 +5,7 @@ using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.TextureEditor;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui.TextureEditing;
 
@@ -286,6 +287,7 @@ internal sealed partial class TextureEditorWindow
     {
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Label, "View");
+        var viewsMin = ImGui.GetItemRectMin();
         foreach (var (shown, label) in Views)
         {
             ImGui.SameLine(0, Theme.Scaled(4));
@@ -297,9 +299,11 @@ internal sealed partial class TextureEditorWindow
                 cropUploadStale = true;
             }
         }
+        TourTargets.MarkRect(TourTargetIds.TexViewRow, viewsMin, ImGui.GetItemRectMax());
         ImGui.SameLine(0, Theme.Gap * 2);
         if (Lu.ToggleButton("Before", ref before))
             canvasStale = true;
+        TourTargets.Mark(TourTargetIds.TexViewBefore);
         ImGui.SameLine(0, Theme.Scaled(4));
         var lines = uvLinesOn && UvMaskAvailable;
         if (Lu.ToggleButton("UV lines", ref lines, UvMaskAvailable))
@@ -314,6 +318,7 @@ internal sealed partial class TextureEditorWindow
     {
         var origin = ImGui.GetCursorScreenPos();
         ImGui.InvisibleButton("##canvas", area, ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonMiddle);
+        TourTargets.Mark(TourTargetIds.TexCanvas);
         var hovered = ImGui.IsItemHovered();
         var active = ImGui.IsItemActive();
         var pressed = ImGui.IsItemActivated() && ImGui.IsMouseClicked(ImGuiMouseButton.Left);

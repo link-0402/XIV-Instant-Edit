@@ -14,8 +14,11 @@ internal enum ChangeKind { Item, Emote, Face, Hair, StandingIdle, GroundSit, Cha
 /// <summary>One thing a mod changes: an item, a face, an idle pose. <see cref="Search"/> is the text a search is matched against.</summary>
 internal sealed record ChangeTag(ChangeKind Kind, string Label, string Search);
 
-/// <summary>What the library's search box searches: a field of the listing (up to Folder), or what mods change.</summary>
-internal enum SearchIn { Name, Author, Tag, Folder, Anything, Item, Emote, Face, Hair, StandingIdle, GroundSit, ChairSit }
+/// <summary>A thing mods of the library change, by its label, and how many of them do.</summary>
+internal sealed record ChangeChoice(string Label, int Mods);
+
+/// <summary>What the library's search box searches: the listing (all of its fields, or one, up to Folder), or what mods change.</summary>
+internal enum SearchIn { Listing, Name, Author, Tag, Folder, Anything, Item, Emote, Face, Hair, StandingIdle, GroundSit, ChairSit }
 
 /// <summary>
 /// What a mod changes, for the library's "Search in" filter. Faces, hair, idles and sit poses are
@@ -36,6 +39,10 @@ internal static partial class ChangesIndex
     [GeneratedRegex(@"^chara/(?<type>equipment|accessory|weapon)/(?<id>[eaw][0-9]{4})/", RegexOptions.IgnoreCase)]
     private static partial Regex GearRegex();
 
+    /// <summary>Penumbra's name for a face or hairstyle ("Customization: Midlander Female Face 5"); it calls the NPC codes children.</summary>
+    [GeneratedRegex(@"^Customization: (?<race>[^()]+) (?<gender>Male|Female)(?<npc> \((?:Child|NPC)\))? (?<slot>Face|Hair)(?: \([^()]*\))? (?<id>[0-9]{1,4})$", RegexOptions.IgnoreCase)]
+    private static partial Regex CustomizationRegex();
+
     /// <summary>The tags of a mod's redirected game paths and Penumbra's changed items, without repeats, sorted by kind and label.</summary>
     public static IReadOnlyList<ChangeTag> Classify(IEnumerable<string> gamePaths, IEnumerable<(string Name, ChangeKind Kind)> changedItems)
     {
@@ -45,7 +52,7 @@ internal static partial class ChangesIndex
                 tags.Add(tag);
         foreach (var (name, kind) in changedItems)
             if (!string.IsNullOrWhiteSpace(name))
-                tags.Add(Tag(kind, name.Trim()));
+                tags.Add(kind is ChangeKind.Face or ChangeKind.Hair && FromCustomization(name.Trim()) is { } same ? same : Tag(kind, name.Trim()));
         return tags.OrderBy(tag => tag.Kind).ThenBy(tag => tag.Label, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
@@ -61,12 +68,39 @@ internal static partial class ChangesIndex
         if (!IsChangesSearch(kind))
             return false;
         var terms = Normalize(query).Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        return tags.Any(tag => Covers(kind, tag.Kind) && terms.All(term => tag.Search.Contains(term, StringComparison.Ordinal)));
+        return tags.Any(tag => Covers(kind, tag.Kind) && terms.All(term => Holds(tag.Search, term)));
     }
 
+    /// <summary>Whether a normalized text holds a search word, anywhere in it; "male" only as a whole word, or it would find every female.</summary>
+    private static bool Holds(string text, string term)
+        => term == "male" ? $" {text} ".Contains(" male ", StringComparison.Ordinal) : text.Contains(term, StringComparison.Ordinal);
+
+    /// <summary>Whether a kind has a list of what the library's mods change to pick from: the kinds with few enough, regular names.</summary>
+    public static bool HasChoices(SearchIn kind) => kind > SearchIn.Item;
+
+    /// <summary>Everything of a kind the mods change, by label, with the number of mods that change it.</summary>
+    public static IReadOnlyList<ChangeChoice> Choices(IEnumerable<IReadOnlyList<ChangeTag>> mods, SearchIn kind)
+        => mods.SelectMany(tags => tags.Where(tag => Covers(kind, tag.Kind)).Select(tag => tag.Label).Distinct(StringComparer.OrdinalIgnoreCase))
+            .GroupBy(label => label, StringComparer.OrdinalIgnoreCase)
+            .Select(same => new ChangeChoice(same.Key, same.Count()))
+            .OrderBy(choice => choice.Label, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+    /// <summary>The choices whose label holds every word of the query.</summary>
+    public static IReadOnlyList<ChangeChoice> FindChoices(IReadOnlyList<ChangeChoice> choices, string query)
+    {
+        var terms = Normalize(query).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return terms.Length == 0 ? choices : choices.Where(choice => terms.All(term => Holds(Normalize(choice.Label), term))).ToArray();
+    }
+
+    /// <summary>Whether any tag of the kind is exactly the one picked from <see cref="Choices"/>.</summary>
+    public static bool MatchesChoice(IReadOnlyList<ChangeTag> tags, SearchIn kind, string label)
+        => tags.Any(tag => Covers(kind, tag.Kind) && string.Equals(tag.Label, label, StringComparison.OrdinalIgnoreCase));
+
     /// <summary>
-    /// Whether one field of a mod's listing holds the query: its name, author, one of its tags, or the
-    /// folder Penumbra files it under. An empty query matches; a changes search matches nothing here.
+    /// Whether a mod's listing holds the query in the field searched: its name, author, one of its tags, or the
+    /// folder Penumbra files it under. <see cref="SearchIn.Listing"/> searches all of them, and the folder name on
+    /// disk. An empty query matches; a changes search matches nothing here.
     /// </summary>
     public static bool MatchesListing(InstalledMod mod, SearchIn kind, string query)
     {
@@ -74,6 +108,9 @@ internal static partial class ChangesIndex
             return !IsChangesSearch(kind);
         return kind switch
         {
+            SearchIn.Listing => MatchesListing(mod, SearchIn.Name, query) || MatchesListing(mod, SearchIn.Author, query)
+                             || MatchesListing(mod, SearchIn.Tag, query) || MatchesListing(mod, SearchIn.Folder, query)
+                             || mod.FolderName.Contains(query, StringComparison.OrdinalIgnoreCase),
             SearchIn.Name   => mod.Name.Contains(query, StringComparison.OrdinalIgnoreCase),
             SearchIn.Author => mod.Author.Contains(query, StringComparison.OrdinalIgnoreCase),
             SearchIn.Tag    => mod.Tags.Any(tag => tag.Contains(query, StringComparison.OrdinalIgnoreCase)),
@@ -151,19 +188,11 @@ internal static partial class ChangesIndex
         gamePath = gamePath.Replace('\\', '/').TrimStart('/');
         var face = FaceRegex().Match(gamePath);
         if (face.Success)
-        {
-            var race = face.Groups["race"].Value;
-            var id = face.Groups["face"].Value;
-            return Tag(ChangeKind.Face, $"{RaceName(race)} face {int.Parse(id)} (f{id})", $"c{race}");
-        }
+            return HeadTag(ChangeKind.Face, face.Groups["race"].Value, int.Parse(face.Groups["face"].Value));
 
         var hair = HairRegex().Match(gamePath);
         if (hair.Success)
-        {
-            var race = hair.Groups["race"].Value;
-            var id = hair.Groups["hair"].Value;
-            return Tag(ChangeKind.Hair, $"{RaceName(race)} hair {int.Parse(id)} (h{id})", $"c{race}");
-        }
+            return HeadTag(ChangeKind.Hair, hair.Groups["race"].Value, int.Parse(hair.Groups["hair"].Value));
 
         var animation = AnimationRegex().Match(gamePath);
         if (animation.Success)
@@ -192,8 +221,31 @@ internal static partial class ChangesIndex
             : null;
     }
 
-    /// <summary>"Au Ra (Female)" for c1401, "c0104" for NPC and unknown codes.</summary>
-    private static string RaceName(string code) => ushort.TryParse(code, out var race) ? RaceInfo.NameOf(race) : $"c{code}";
+    private static ChangeTag HeadTag(ChangeKind kind, string race, int id)
+        => kind == ChangeKind.Face ? Tag(kind, $"{RaceName(race)} face {id} (f{id:D4})", $"c{race}") : Tag(kind, $"{RaceName(race)} hair {id} (h{id:D4})", $"c{race}");
+
+    /// <summary>The tag a face or hairstyle gets from its paths, for Penumbra's name of it; null for any other name.</summary>
+    private static ChangeTag? FromCustomization(string name)
+    {
+        var match = CustomizationRegex().Match(name);
+        if (!match.Success)
+            return null;
+        var gender = match.Groups["gender"].Value.Equals("Male", StringComparison.OrdinalIgnoreCase) ? PlayerGender.Male : PlayerGender.Female;
+        foreach (var race in RaceInfo.AllRaces)
+            if (race.Gender == gender && RaceInfo.RaceDisplayName[race.Race].Equals(match.Groups["race"].Value, StringComparison.OrdinalIgnoreCase))
+                return HeadTag(match.Groups["slot"].Value.Equals("Face", StringComparison.OrdinalIgnoreCase) ? ChangeKind.Face : ChangeKind.Hair,
+                    $"{RaceInfo.Code(race) + (match.Groups["npc"].Success ? 3 : 0):D4}", int.Parse(match.Groups["id"].Value));
+        return null;
+    }
+
+    /// <summary>"Au Ra (Female)" for c1401, "Au Ra (Female) (NPC) c1404" for an NPC's code, "c9104" for unknown ones.</summary>
+    private static string RaceName(string code)
+    {
+        if (!ushort.TryParse(code, out var race))
+            return $"c{code}";
+        // An NPC's code is its race's, ending in 04 instead of 01.
+        return race % 100 == 4 && RaceInfo.FromCode((ushort)(race - 3)) is { } npc ? $"{npc.DisplayName} (NPC) c{code}" : RaceInfo.NameOf(race);
+    }
 
     private static ChangeTag Tag(ChangeKind kind, string label, string extra = "")
         => new(kind, label, Normalize(extra.Length > 0 ? $"{label} {extra}" : label));

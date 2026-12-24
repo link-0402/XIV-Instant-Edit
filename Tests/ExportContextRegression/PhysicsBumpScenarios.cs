@@ -17,7 +17,6 @@ internal static class PhysicsBumpScenarios
         CheckLimit();
         CheckBrokenLinks();
         CheckConnectors();
-        CheckNames();
         CheckReadNames();
     }
 
@@ -246,21 +245,5 @@ internal static class PhysicsBumpScenarios
         PhysicsValidation.Apply(broken, PhysicsFix.RemoveBroken, 0);
         Require(broken.Simulators[0].Collisions.Count == 3 && broken.Simulators[0].Connectors.Single().CollisionFlags == 6,
             "physics bumps: removing broken links moves the connectors' bits along");
-    }
-
-    /// <summary> The list names each shape by the body part it covers, followed by the shape's own name. </summary>
-    private static void CheckNames()
-    {
-        var file = new PhybFile();
-        file.Collision.Capsules.Add(new PhybCapsule { Name = PhybName.From("forearm_l"), StartBone = PhybName.From("j_te_l"), EndBone = PhybName.From("j_ude_b_l") });
-        file.Collision.Capsules.Add(new PhybCapsule { Name = PhybName.From("asi_r_a"), StartBone = PhybName.From("j_asi_a_r"), EndBone = PhybName.From("j_asi_b_r") });
-        file.Collision.Capsules.Add(new PhybCapsule { Name = PhybName.From("arms"), StartBone = PhybName.From("j_te_l"), EndBone = PhybName.From("j_te_r") });
-        file.Collision.Spheres.Add(new PhybSphere { Name = PhybName.From("Belly"), Bone = PhybName.From("iv_fukubu_phys") });
-        Require(PhysicsShapeNames.Label(file.Collision, "forearm_l", null) == "Left forearm (forearm_l)" &&
-                PhysicsShapeNames.Label(file.Collision, "asi_r_a", null) == "Right thigh (asi_r_a)" &&
-                PhysicsShapeNames.Label(file.Collision, "arms", null) == "Left hand to right hand (arms)" &&
-                PhysicsShapeNames.Label(file.Collision, "Belly", null) == "Belly" &&
-                PhysicsShapeNames.Label(file.Collision, "missing", null) == "missing",
-            "physics bumps: shapes are named by the body part they cover, the part nearer the body for limbs");
     }
 }

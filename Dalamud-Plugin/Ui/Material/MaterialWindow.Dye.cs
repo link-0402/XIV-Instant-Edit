@@ -68,7 +68,7 @@ internal sealed partial class MaterialWindow
     {
         EnsureDyeData();
         var dyeable = table.Dye != null;
-        if (ImGui.Checkbox("Dyeable##rows-dyeable", ref dyeable))
+        if (Lu.Checkbox("Dyeable##rows-dyeable", ref dyeable))
             _ = current.Apply(d => d.WithTable(d.Table!.WithDyeTable(dyeable)), dyeable ? "Make dyeable" : "Remove dye rows");
         Tip(dyeable ? "Rows can take dyes. Untick to remove the dye rows." : "Adds dye rows so the material can be dyed.");
         if (!dyeable)
@@ -182,7 +182,7 @@ internal sealed partial class MaterialWindow
             ImGui.TableNextColumn();
             var on = (dye.Flags & (1 << bit)) != 0;
             var flag = bit;
-            if (ImGui.Checkbox($"{fields[bit]}##dye-{bit}", ref on))
+            if (Lu.Checkbox($"{fields[bit]}##dye-{bit}", ref on))
                 _ = current.Apply(d => EditDye(d, row, r => r.WithFlags((ushort)(on ? r.Flags | (1 << flag) : r.Flags & ~(1 << flag)))), $"{name} dye {fields[flag].ToLowerInvariant()}");
             if (pack != null && ImGui.IsItemHovered())
                 ImGui.SetTooltip($"The preview dye gives {DyeValue(pack, bit)}.");

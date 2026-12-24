@@ -7,7 +7,7 @@ using InstantEdit.Studio.Services;
 namespace InstantEdit.Studio.Models;
 
 /// <summary>What one option (or the default files) of the modpack's mod gets: an item, or one of an item's files put there on its own.</summary>
-internal enum PlacedKind { Item, Model, Material, Texture, Variant }
+internal enum PlacedKind { Item, Model, Material, Texture, Variant, Animation }
 
 /// <summary>One thing placed in an option, for the views that list an option's contents.</summary>
 internal sealed record Placed(PlacedKind Kind, PortItem Item, string Label, string Detail, Target Target, string? File = null);
@@ -70,6 +70,7 @@ internal sealed partial class PortSession
         if (Refused(WhyNotPlace(item, place)))
             return false;
         item.Meta.Option = string.IsNullOrEmpty(place) ? null : place;
+        JoinOwnAnimations(item);
         MarkDirty();
         return true;
     }
@@ -158,6 +159,14 @@ internal sealed partial class PortSession
                     parts.Add(new(key, label, Valid(set(change, change.Place))));
             }
         }
+        foreach (var timeline in item.Animation?.Timelines ?? [])
+        {
+            var label = $"{timeline.Label} animations";
+            if (timeline.PapSource.Length > 0 || timeline.TmbSource.Length > 0)
+                parts.Add(new($"animation {timeline.Key}", label, Valid(itemPlace)));
+            foreach (var change in timeline.Changes)
+                parts.Add(new($"animation {timeline.Key}", label, Valid(set(change, change.Place))));
+        }
         // The item's metadata where it goes, and the rows a place sets itself: one set per place.
         var metaLabel = item.Subject.Kind == SubjectKind.Hair ? "skeleton entries" : "metadata entries";
         parts.Add(new("meta", metaLabel, Valid(itemPlace)));
@@ -201,10 +210,10 @@ internal sealed partial class PortSession
         return group;
     }
 
-    /// <summary>Adds an option to a group, or null when a multi-select group is full.</summary>
+    /// <summary>Adds an option to a group, or null when a multi-select group is full or players pick from the group's choices (see <see cref="AddChoice"/>).</summary>
     public PackOption? AddOption(PackGroup group, string name, string key = "")
     {
-        if (group.Multi && group.Options.Count >= MaxMultiOptions)
+        if (group.HasChoices || group.Multi && group.Options.Count >= MaxMultiOptions)
             return null;
         var option = new PackOption { Name = name.Trim(), Key = key };
         group.Options.Add(option);
@@ -217,32 +226,56 @@ internal sealed partial class PortSession
         => group.Options.Count > MaxMultiOptions ? $"A multi-select group can have at most {MaxMultiOptions} options. This one has {group.Options.Count}." : null;
 
     public void Rename(PackGroup group, string name)   { group.Name = name.Trim(); MarkDirty(); }
-    public void Rename(PackOption option, string name) { option.Name = name.Trim(); MarkDirty(); }
+
+    public void Rename(PackOption option, string name)
+    {
+        if (IsCombination(option))
+            return;
+        option.Name = name.Trim();
+        MarkDirty();
+    }
 
     public void SetMulti(PackGroup group, bool multi)
     {
-        if (multi && WhyNotMulti(group) != null)
+        if (multi && WhyNotMulti(group) != null || group.Multi == multi || group.HasChoices)
             return;
+        // Penumbra keeps the pick over a switch: a Single group's option stays on, of a Multi group's the first.
+        var first = group.Multi ? group.Options.FirstOrDefault(o => o.OnByDefault) : group.Options.FirstOrDefault(group.StartsOn);
         group.Multi = multi;
+        foreach (var option in group.Options)
+            option.OnByDefault = ReferenceEquals(option, first);
         MarkDirty();
     }
 
-    /// <summary>Moves an option within its group (the order players see).</summary>
+    /// <summary>Sets whether an option is on before the player picks; a Single group always has exactly one, so turning its option off does nothing.</summary>
+    public void SetOnByDefault(PackGroup group, PackOption option, bool on)
+    {
+        if (group.StartsOn(option) == on || !group.Multi && !on || group.HasChoices)
+            return;
+        if (!group.Multi)
+            foreach (var other in group.Options)
+                other.OnByDefault = false;
+        option.OnByDefault = on;
+        MarkDirty();
+    }
+
+    /// <summary>Moves an option any number of places within its group (the order players see).</summary>
     public void MoveOption(PackGroup group, int index, int delta)
     {
-        int to = index + delta;
-        if (index < 0 || index >= group.Options.Count || to < 0 || to >= group.Options.Count)
-            return;
-        (group.Options[index], group.Options[to]) = (group.Options[to], group.Options[index]);
-        MarkDirty();
+        if (!group.Combining)
+            MoveIn(group.Options, index, delta);
     }
 
-    public void MoveGroup(PackGroup group, int delta)
+    public void MoveGroup(PackGroup group, int delta) => MoveIn(Groups, Groups.IndexOf(group), delta);
+
+    private void MoveIn<T>(List<T> list, int index, int delta)
     {
-        int index = Groups.IndexOf(group), to = index + delta;
-        if (index < 0 || to < 0 || to >= Groups.Count)
+        int to = index + delta;
+        if (delta == 0 || index < 0 || index >= list.Count || to < 0 || to >= list.Count)
             return;
-        (Groups[index], Groups[to]) = (Groups[to], Groups[index]);
+        var entry = list[index];
+        list.RemoveAt(index);
+        list.Insert(to, entry);
         MarkDirty();
     }
 
@@ -258,24 +291,33 @@ internal sealed partial class PortSession
         {
             mine.Group.Options.Remove(mine.Option);
             mine.Group.Options.Insert(mine.Group.Options.IndexOf(theirs.Option), mine.Option);
+            mine.Option.Priority = Math.Max(mine.Option.Priority, theirs.Option.Priority);
         }
         else
         {
             Groups.Remove(mine.Group);
             Groups.Insert(Groups.IndexOf(theirs.Group) + 1, mine.Group);
+            mine.Group.Priority = Math.Max(mine.Group.Priority, theirs.Group.Priority);
         }
         MarkDirty();
     }
 
     /// <summary>
     /// Takes an option out; whatever was put into it goes back with what it belongs to (an item to the
-    /// default files). An option made for variant files leaves those files out of the mod.
+    /// default files). An option made for variant files leaves those files out of the mod. Its loose files,
+    /// swaps and metadata entries belong to nothing else, so they go with it.
     /// </summary>
     public void RemoveOption(PackGroup group, PackOption option)
     {
+        if (group.Combining)
+            return;
+        // An option made by hand takes variant files by its own name.
+        RefreshVariantFiles();
+        var filled = VariantSlots().Where(s => s.Group == group.Id).SelectMany(s => FilesIn(group, option, s.Slot).Select(f => VariantKeysOf(s.Slot)[f])).ToList();
         group.Options.Remove(option);
-        foreach (var key in option.AlsoKeys.Prepend(option.Key).Where(k => k.Length > 0 && !group.IsLeftOut(k)).ToList())
-            group.LeftOut.Add(key);
+        foreach (var key in option.AlsoKeys.Prepend(option.Key).Concat(filled).Where(k => k.Length > 0))
+            if (!group.IsLeftOut(key))
+                group.LeftOut.Add(key);
         Forget(p => PackPlace.TryParse(p, out var g, out var o) && g == group.Id && o == option.Id);
         if (Selection is { Kind: TargetKind.Option } s && s.Option == PackPlace.Of(group.Id, option.Id))
             Selection = Target.ForPackGroup(group.Id);
@@ -365,17 +407,47 @@ internal sealed partial class PortSession
                 tex.Changes.RemoveAll(c => gone(c.Place) || same(c.Place, own) && spared?.Contains(c) != true);
             }
         }
+        foreach (var timeline in item.Animation?.Timelines ?? [])
+            timeline.Changes.RemoveAll(c => gone(c.Place));
+        JoinOwnAnimations(item);
         PromoteLoneCopies(item);
         return item.Models.Count != models || item.Materials.Count != materials;
     }
 
     // ── Variants ─────────────────────────────────────────────────────────────
 
+    /// <summary>A slot's variant files and the name each gives its option (<see cref="VariantKeys"/>).</summary>
+    private sealed record SlotVariants(List<string> Files, Dictionary<string, string> Keys)
+    {
+        /// <summary>The name of each of <see cref="Files"/>, in the same order.</summary>
+        public List<string> InOrder { get; } = Files.Select(f => Keys[f]).ToList();
+    }
+
     /// <summary>The variant files a slot was last seen to have, by the slot (refreshed by <see cref="RefreshVariantFiles"/>).</summary>
-    private readonly Dictionary<object, List<string>> _variantFiles = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<object, SlotVariants> _variantFiles = new(ReferenceEqualityComparer.Instance);
+
+    private static readonly IReadOnlyDictionary<string, string> NoKeys = new Dictionary<string, string>();
 
     /// <summary>The variant files of a slot as last read (images of a texture's folder, or a model's picked files).</summary>
-    public IReadOnlyList<string> VariantFiles(object slot) => _variantFiles.TryGetValue(slot, out var files) ? files : Array.Empty<string>();
+    public IReadOnlyList<string> VariantFiles(object slot) => _variantFiles.TryGetValue(slot, out var variants) ? variants.Files : Array.Empty<string>();
+
+    /// <summary>The name each of a slot's <see cref="VariantFiles"/> gives its option.</summary>
+    public IReadOnlyDictionary<string, string> VariantKeysOf(object slot) => _variantFiles.TryGetValue(slot, out var variants) ? variants.Keys : NoKeys;
+
+    /// <summary>The variant files of a slot that go into <paramref name="option"/>.</summary>
+    private IEnumerable<string> FilesIn(PackGroup group, PackOption option, object slot)
+    {
+        if (!_variantFiles.TryGetValue(slot, out var variants))
+            yield break;
+        for (int i = 0; i < variants.Files.Count; i++)
+            if (GoesInto(group, option, variants.InOrder[i]))
+                yield return variants.Files[i];
+    }
+
+    /// <summary>Whether <see cref="OptionFor"/> gives <paramref name="option"/>. Asked for every option each frame, so the group is only searched for a name the option can take.</summary>
+    private static bool GoesInto(PackGroup group, PackOption option, string key)
+        => (option.Takes(key) || option.Key.Length == 0 && (key.Length == 0 || string.Equals(option.Name, key, StringComparison.OrdinalIgnoreCase)))
+           && OptionFor(group, key) == option;
 
     /// <summary>A variant file's file name without extension, the name its option takes unless another file of its slot has it too.</summary>
     public static string VariantKey(string file) => Path.GetFileNameWithoutExtension(file);
@@ -384,9 +456,23 @@ internal sealed partial class PortSession
     /// The name each variant file of a slot gives its option: its file name without extension. A file named like
     /// one before it but in another folder (a colour variant in a folder of its own, as Substance Painter exports
     /// them) takes the name of the folders that tell it apart instead ("Red"), so adding a file never renames another.
+    /// A file among <paramref name="given"/> (the slot's names) keeps that name, so taking one away doesn't either.
     /// </summary>
-    public static Dictionary<string, string> VariantKeys(IReadOnlyList<string> files)
+    public static Dictionary<string, string> VariantKeys(IReadOnlyList<string> files, IReadOnlyList<VariantName>? given = null)
     {
+        if (given is { Count: > 0 })
+        {
+            var kept = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var name in given)
+                kept.TryAdd(name.File, name.Key);
+            // Named files first: a new one is told apart from them.
+            var named = VariantKeys(files.OrderBy(f => kept.ContainsKey(f) ? 0 : 1).ToList());
+            foreach (var file in files)
+                if (kept.TryGetValue(file, out var key))
+                    named[file] = key;
+            return named;
+        }
+
         var keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var named in files.GroupBy(VariantKey, StringComparer.OrdinalIgnoreCase))
         {
@@ -408,9 +494,9 @@ internal sealed partial class PortSession
     }
 
     /// <summary>A slot's variant files as listed: each file name, with the name of its option where that isn't the file's own.</summary>
-    public static List<string> VariantNames(IReadOnlyList<string> files)
+    public static List<string> VariantNames(IReadOnlyList<string> files, IReadOnlyList<VariantName>? given = null)
     {
-        var keys = VariantKeys(files);
+        var keys = VariantKeys(files, given);
         return files.Select(f => keys.TryGetValue(f, out var key) && !string.Equals(key, VariantKey(f), StringComparison.OrdinalIgnoreCase)
             ? $"{Path.GetFileName(f)} ({key})" : Path.GetFileName(f)).ToList();
     }
@@ -437,24 +523,26 @@ internal sealed partial class PortSession
         {
             foreach (var model in item.Models.Where(m => m.UseVariants && !m.UseDummy))
             {
-                var files = _variantFiles[model];
-                if (files.Count < FilesForGroup(VariantGroupOf(model)))
+                var variants = _variantFiles[model];
+                if (variants.Files.Count < FilesForGroup(VariantGroupOf(model)))
                     continue;
                 var group = EnsureGroup(model.VariantGroup, $"{item.Subject.DisplayName} · {model.RaceGender.DisplayName} model", g => model.VariantGroup = g);
-                if (Fill(group, files))
+                if (Fill(group, variants))
                     changed = true;
+                KeepNames(model.VariantNames, variants);
             }
 
             foreach (var material in item.Materials)
             {
                 foreach (var tex in material.Textures.Where(t => t.UseVariants && !t.UseWhiteDummy && !t.IsShared))
                 {
-                    var files = _variantFiles[tex];
-                    if (files.Count < FilesForGroup(VariantGroupOf(tex)))
+                    var variants = _variantFiles[tex];
+                    if (variants.Files.Count < FilesForGroup(VariantGroupOf(tex)))
                         continue;
                     var group = EnsureGroup(tex.VariantGroup, $"{material.Name} · {TextureTypeInfo.DisplayName(tex.Type)}", g => tex.VariantGroup = g);
-                    if (Fill(group, files))
+                    if (Fill(group, variants))
                         changed = true;
+                    KeepNames(tex.VariantNames, variants);
                 }
             }
         }
@@ -464,7 +552,7 @@ internal sealed partial class PortSession
 
         PackGroup EnsureGroup(Guid? id, string name, Action<Guid> link)
         {
-            if (id is { } existing && FindGroup(existing) is { } found)
+            if (id is { } existing && FindGroup(existing) is { HasChoices: false } found)
                 return found;
             var made = new PackGroup { Name = name };
             Groups.Add(made);
@@ -473,16 +561,26 @@ internal sealed partial class PortSession
             return made;
         }
 
-        bool Fill(PackGroup group, List<string> files)
+        // A file an open mod already has in an option stays there: it needs none made for it, and no name kept.
+        bool Placed(string file) => _mod?.Read.VariantOptions.ContainsKey(file) == true;
+
+        // Only a name worked out from the files beside it can change. A file that goes leaves its name, so it finds its option
+        // when it is back; names are saved with the next edit.
+        void KeepNames(List<VariantName> names, SlotVariants variants)
+        {
+            foreach (var file in variants.Files.GroupBy(VariantKey, StringComparer.OrdinalIgnoreCase).Where(same => same.Skip(1).Any()).SelectMany(same => same))
+                if (!Placed(file) && !names.Exists(n => string.Equals(n.File, file, StringComparison.OrdinalIgnoreCase)))
+                    names.Add(new VariantName { File = file, Key = variants.Keys[file] });
+        }
+
+        bool Fill(PackGroup group, SlotVariants variants)
         {
             bool added = false;
-            var keys = VariantKeys(files);
-            // A file an open mod already has in an option stays there: it needs none made for it.
-            foreach (var file in files.Where(f => _mod?.Read.VariantOptions.ContainsKey(f) != true))
+            foreach (var file in variants.Files.Where(f => !Placed(f)))
             {
                 // A file added later named like an option already there (its folders tell it apart) takes its folder's name;
                 // its option keeps the file's key, which is what the saves and checks look it up by.
-                var key = keys[file];
+                var key = variants.Keys[file];
                 if (OptionFor(group, key) != null || group.IsLeftOut(key))
                     continue;
                 var name = group.Options.Exists(o => string.Equals(o.Name, key, StringComparison.OrdinalIgnoreCase))
@@ -519,10 +617,12 @@ internal sealed partial class PortSession
         foreach (var item in Items)
         {
             foreach (var model in item.Models.Where(m => m.UseVariants && !m.UseDummy))
-                _variantFiles[model] = model.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+                Read(model, model.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList(), model.VariantNames);
             foreach (var tex in item.Materials.SelectMany(m => m.Textures).Where(t => t.UseVariants && !t.UseWhiteDummy && !t.IsShared))
-                _variantFiles[tex] = TextureSources.VariantImages(tex);
+                Read(tex, TextureSources.VariantImages(tex), tex.VariantNames);
         }
+
+        void Read(object slot, List<string> files, List<VariantName> names) => _variantFiles[slot] = new(files, VariantKeys(files, names));
     }
 
     /// <summary>Lets a variant file left out of a group back in: it gets its option again.</summary>
@@ -556,6 +656,11 @@ internal sealed partial class PortSession
             if (itemPlace == place)
                 result.Add(new Placed(PlacedKind.Item, item, item.Subject.DisplayName, $"{item.Subject.KindLabel} · {item.Subject.IdDisplay}",
                     new Target(TargetKind.Item, item.Key)));
+
+            foreach (var timeline in item.Animation?.Timelines ?? [])
+                foreach (var change in timeline.Changes.Where(c => c.HasFiles && Valid(c.Place) == place && place != itemPlace))
+                    result.Add(new Placed(PlacedKind.Animation, item, timeline.Label, item.Subject.DisplayName,
+                        new Target(TargetKind.Item, item.Key), change.PapSource.Length > 0 ? change.PapSource : change.TmbSource));
 
             for (int i = 0; i < item.Models.Count; i++)
             {
@@ -600,8 +705,8 @@ internal sealed partial class PortSession
                 for (int i = 0; i < item.Models.Count; i++)
                 {
                     var model = item.Models[i];
-                    if (model.UseVariants && model.VariantGroup == found.Group.Id && VariantFiles(model) is var files && VariantKeys(files) is var keys)
-                        foreach (var file in files.Where(f => OptionFor(found.Group, keys[f]) == found.Option))
+                    if (model.UseVariants && model.VariantGroup == found.Group.Id)
+                        foreach (var file in FilesIn(found.Group, found.Option, model))
                             result.Add(new Placed(PlacedKind.Variant, item, $"{model.RaceGender.DisplayName} model", Path.GetFileName(file),
                                 new Target(TargetKind.Model, item.Key, i), file));
                 }
@@ -611,8 +716,8 @@ internal sealed partial class PortSession
                     for (int t = 0; t < material.Textures.Count; t++)
                     {
                         var tex = material.Textures[t];
-                        if (tex.UseVariants && tex.VariantGroup == found.Group.Id && VariantFiles(tex) is var files && VariantKeys(files) is var keys)
-                            foreach (var file in files.Where(f => OptionFor(found.Group, keys[f]) == found.Option))
+                        if (tex.UseVariants && tex.VariantGroup == found.Group.Id)
+                            foreach (var file in FilesIn(found.Group, found.Option, tex))
                                 result.Add(new Placed(PlacedKind.Variant, item, $"{material.Name} · {TextureTypeInfo.DisplayName(tex.Type)}", Path.GetFileName(file),
                                     new Target(TargetKind.Texture, item.Key, m, t), file));
                     }

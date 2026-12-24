@@ -14,6 +14,31 @@ internal static class SaveStateSteps
 
     public static readonly TimeSpan SpawnedCheckTimeout = TimeSpan.FromSeconds(30);
 
+    /// <summary>What a load does at <paramref name="stage"/>, for its progress line; null while none runs or it waits for an answer.</summary>
+    public static string? Progress(SaveStateLoad.Stage stage) => stage switch
+    {
+        SaveStateLoad.Stage.Checking => "Checking the save state",
+        SaveStateLoad.Stage.Spawning => "Spawning Partners",
+        SaveStateLoad.Stage.CheckingSpawned => "Checking the Partners' clips",
+        SaveStateLoad.Stage.Restoring => "Opening the clips",
+        _ => null,
+    };
+
+    /// <summary>
+    /// What Cancel at <paramref name="stage"/> says; null when the load can't be cancelled there: its clips are being replaced already. The
+    /// first check changes nothing, after it Partners came or went and stay so.
+    /// </summary>
+    public static string? Cancelled(SaveStateLoad.Stage stage) => stage switch
+    {
+        SaveStateLoad.Stage.Checking => "The load was cancelled.",
+        SaveStateLoad.Stage.Spawning or SaveStateLoad.Stage.CheckingSpawned => "The load was cancelled. Partners stay as they are.",
+        _ => null,
+    };
+
+    /// <summary>Why the load stops waiting for its first check, or null while it may still finish; nothing changed yet.</summary>
+    public static string? CheckWait(bool inGPose, TimeSpan waited) =>
+        !inGPose ? "Left GPose" : waited > SpawnedCheckTimeout ? "Timed out checking the save state" : null;
+
     /// <summary>
     /// Why the load stops waiting for the check of the spawned Partners' clips, or null while it may still finish. The Partners stay
     /// as the load left them.

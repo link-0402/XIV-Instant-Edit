@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -12,19 +13,41 @@ using Newtonsoft.Json.Linq;
 namespace InstantEdit.Studio.Services.Library;
 
 /// <summary>
-/// What makes two installs of a mod the same: its name, every payload file by relative path, size
-/// and SHA-256, and its option structure with ids and write times removed.
+/// What makes two installs of a mod the same: every payload file by relative path, size and SHA-256,
+/// and its option structure with ids and write times removed. Not its name: a copy may be renamed.
 /// </summary>
-internal sealed record ModFingerprint(string Name, IReadOnlyList<(string Rel, long Size, string Sha256)> Files, string Structure)
+internal sealed record ModFingerprint(IReadOnlyList<(string Rel, long Size, string Sha256)> Files, string Structure)
 {
     /// <summary>One string that is equal exactly when two fingerprints are.</summary>
-    public string Key { get; } = string.Join('\n', new[] { Name, Structure }.Concat(Files.Select(f => $"{f.Rel}\0{f.Size}\0{f.Sha256}")));
+    public string Key { get; } = string.Join('\n', Files.Select(f => $"{f.Rel}\0{f.Size}\0{f.Sha256}").Prepend(Structure));
+}
+
+/// <summary>The SHA-256 of files read before, each kept while the file's size and write time stay the same.</summary>
+internal sealed class FileHashes
+{
+    private readonly ConcurrentDictionary<string, (long Size, DateTime Written, string Sha256)> _known = new(StringComparer.OrdinalIgnoreCase);
+    private int _read;
+
+    /// <summary>How many files had to be read.</summary>
+    public int Read => Volatile.Read(ref _read);
+
+    public string Of(string path, Stream stream)
+    {
+        var (size, written) = (stream.Length, File.GetLastWriteTimeUtc(path));
+        if (_known.TryGetValue(path, out var known) && known.Size == size && known.Written == written)
+            return known.Sha256;
+        var sha = Convert.ToHexString(SHA256.HashData(stream));
+        Interlocked.Increment(ref _read);
+        _known[path] = (size, written, sha);
+        return sha;
+    }
 }
 
 /// <summary>
-/// Mods installed more than once: the same name (ignoring case and surrounding spaces) and the same
-/// fingerprint, though Penumbra gave each install its own ids. Only mods that share a name with
-/// another are read. Mod Optimizer's duplicate mod finder, rebuilt here. Dalamud-free.
+/// Mods installed more than once: the same fingerprint, among the mods that share a name (ignoring case and
+/// surrounding spaces) or a mod id with another; no others are read. Neither is enough alone: Penumbra gives
+/// a TexTools import a new id each time, a copy can be renamed, and mods made from one another share an id
+/// with other files. Mod Optimizer's duplicate mod finder, rebuilt here. Dalamud-free.
 /// </summary>
 internal static class DuplicateModScan
 {
@@ -33,7 +56,10 @@ internal static class DuplicateModScan
     /// <summary>The fingerprint of the mod in a folder, or null when its meta.json can't be read.</summary>
     public static ModFingerprint? Fingerprint(string folder) => Fingerprint(folder, CancellationToken.None);
 
-    public static ModFingerprint? Fingerprint(string folder, CancellationToken token)
+    public static ModFingerprint? Fingerprint(string folder, CancellationToken token) => Fingerprint(folder, token, null);
+
+    /// <param name="hashes">Files it knows aren't read again; null reads every file.</param>
+    public static ModFingerprint? Fingerprint(string folder, CancellationToken token, FileHashes? hashes)
     {
         PenumbraModMeta meta;
         try
@@ -66,7 +92,7 @@ internal static class DuplicateModScan
                     continue;
                 token.ThrowIfCancellationRequested();
                 using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                files.Add((rel, stream.Length, Convert.ToHexString(SHA256.HashData(stream))));
+                files.Add((rel, stream.Length, hashes?.Of(path, stream) ?? Convert.ToHexString(SHA256.HashData(stream))));
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -74,20 +100,22 @@ internal static class DuplicateModScan
             return null;
         }
         files.Sort((a, b) => string.CompareOrdinal(a.Rel, b.Rel));
-        return new ModFingerprint(NameKey(meta.Name), files, structure.ToString(Formatting.None));
+        return new ModFingerprint(files, structure.ToString(Formatting.None));
     }
 
     /// <summary>
     /// Sets of folder names of identical installs, each set sorted by folder name. Mods that share a
-    /// name are first compared by their file list (paths and sizes, no reading); only those whose
-    /// lists match are hashed.
+    /// name or an id are first compared by their file list (paths and sizes, no reading); only those
+    /// whose lists match are hashed.
     /// </summary>
     /// <param name="fingerprint">Reads a mod by its full path; null leaves the mod out.</param>
     public static IReadOnlyList<IReadOnlyList<string>> Find(IReadOnlyList<InstalledMod> mods, Func<string, ModFingerprint?> fingerprint,
         IProgress<CheckProgress>? progress = null, CancellationToken token = default)
     {
-        var candidates = mods.GroupBy(mod => NameKey(mod.Name)).Where(group => group.Count() > 1)
-            .SelectMany(group => group.GroupBy(mod => Listing(mod.FullPath) ?? $"\0unreadable\0{mod.FolderName}", StringComparer.Ordinal))
+        var names = mods.CountBy(mod => NameKey(mod.Name)).ToDictionary();
+        var ids = mods.CountBy(mod => mod.Id).ToDictionary();
+        var candidates = mods.Where(mod => names[NameKey(mod.Name)] > 1 || mod.Id != Guid.Empty && ids[mod.Id] > 1)
+            .GroupBy(mod => Listing(mod.FullPath) ?? $"\0unreadable\0{mod.FolderName}", StringComparer.Ordinal)
             .Where(group => group.Count() > 1)
             .SelectMany(group => group)
             .ToArray();
@@ -95,9 +123,9 @@ internal static class DuplicateModScan
         for (int i = 0; i < candidates.Length; i++)
         {
             token.ThrowIfCancellationRequested();
-            progress?.Report(new CheckProgress("Comparing mods with the same name", i + 1, candidates.Length));
+            progress?.Report(new CheckProgress("Comparing similar mods", i + 1, candidates.Length));
             if (fingerprint(candidates[i].FullPath) is { } print)
-                prints.Add((candidates[i], $"{NameKey(candidates[i].Name)}\n{print.Key}"));
+                prints.Add((candidates[i], print.Key));
         }
         return prints.GroupBy(item => item.Key, StringComparer.Ordinal)
             .Where(group => group.Count() > 1)
@@ -105,7 +133,7 @@ internal static class DuplicateModScan
             .ToArray();
     }
 
-    private static string NameKey(string name) => name.Trim().ToLowerInvariant();
+    internal static string NameKey(string name) => name.Trim().ToLowerInvariant();
 
     /// <summary>The mod's payload files by relative path and size, without reading them; null when the folder can't be listed.</summary>
     internal static string? Listing(string folder)

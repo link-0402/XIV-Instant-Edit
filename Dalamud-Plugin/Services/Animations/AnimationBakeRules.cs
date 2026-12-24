@@ -243,7 +243,7 @@ internal static class AnimationBakeRules
         RaceFit.Code(request.RepairModel ?? SourceModel(clip));
 
     /// <summary>The race of the skeleton <paramref name="clip"/> was matched to, such as "c0101"; null when it names none.</summary>
-    private static string? SourceModel(AnimationClip clip) => clip.Resolution?.Selected?.Source is { } source
+    internal static string? SourceModel(AnimationClip clip) => clip.Resolution?.Selected?.Source is { } source
         ? source.CanonicalModel ?? AnimationSkeletonIndex.ModelFromPath(source.Resource.GamePath) : null;
 
     /// <summary>

@@ -5,7 +5,8 @@ namespace InstantEdit.Services.PenumbraMods;
 /// <summary> Writes files into a mod folder and removes staging folders, refusing paths that leave the folder. </summary>
 internal static class ModFiles
 {
-    internal static void WriteBytesAtomic(string root, string relativePath, byte[] bytes)
+    /// <summary> Writes a file into the mod. One that is there already is refused, unless <paramref name="overwrite"/> says nothing uses it. </summary>
+    internal static void WriteBytesAtomic(string root, string relativePath, byte[] bytes, bool overwrite = false)
     {
         if (!IsSafeRelativeResourcePath(relativePath))
             throw new InvalidDataException("A generated mashup path is unsafe.");
@@ -15,16 +16,47 @@ internal static class ModFiles
             (File.Exists(target) && (File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0))
             throw new InvalidDataException("A generated mashup destination is unsafe.");
         Directory.CreateDirectory(parent);
-        var temporary = Path.Combine(parent, $".instant-edit-{Guid.NewGuid():N}.tmp");
+        ModFileWrite.Replace(target, bytes, overwrite);
+    }
+
+    /// <summary>
+    /// Deletes a file a save created in the mod at <paramref name="root"/>, and the folders between it and the mod's folder
+    /// that are empty then. The mod's folder itself stays.
+    /// </summary>
+    internal static void DeleteCreated(string root, string path)
+    {
         try
         {
-            File.WriteAllBytes(temporary, bytes);
-            File.Move(temporary, target, false);
+            if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
+                ModFileWrite.Delete(path);
         }
-        finally
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            if (File.Exists(temporary))
-                File.Delete(temporary);
+            // The game may still read it; nothing maps it, so it only takes space.
+            return;
+        }
+        RemoveEmptyFolders(root, Path.GetDirectoryName(path));
+    }
+
+    /// <summary> Deletes <paramref name="folder"/> and then its parents, below <paramref name="root"/>, while they are empty and no links. </summary>
+    internal static void RemoveEmptyFolders(string root, string? folder)
+    {
+        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        try
+        {
+            for (var current = folder; current != null && IsPathWithin(current, root) &&
+                 !string.Equals(Path.TrimEndingDirectorySeparator(current), root, StringComparison.OrdinalIgnoreCase);
+                 current = Path.GetDirectoryName(current))
+            {
+                if (!Directory.Exists(current) || (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0 ||
+                    Directory.EnumerateFileSystemEntries(current).Any())
+                    break;
+                Directory.Delete(current);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // An empty folder left behind holds nothing.
         }
     }
 

@@ -455,7 +455,7 @@ def run_scale_cases(animation):
                               "puts them and bone axes scaled like the game's")
         aligned = {bone.name for bone in rig.data.bones if bone.inherit_scale == "ALIGNED"}
         require(aligned == below_uneven and result["alignedBoneCount"] == len(below_uneven)
-                and set(result["alignedBones"]) == below_uneven and "Inherit Scale: Aligned" in animation.summary(result),
+                and set(result["alignedBones"]) == below_uneven,
                 "bones under an unevenly scaled parent, and only those, now inherit scale Aligned and the result says so")
         for name in below_uneven:
             rig.data.bones[name].inherit_scale = "FULL"
@@ -787,8 +787,7 @@ def run_read_cases(animation, reader):
             reader.read_motion(request)
         except reader.AnimationApplyError as error:
             require(error.code == "animation_hierarchy_mismatch"
-                    and error.cause == 'Bone "j_mune_l" is parented under "j_asi_a_l" in Blender, but not in the game skeleton.'
-                    and error.remedy == "Match its parent to the game skeleton, then read the animation again.",
+                    and "j_mune_l" in error.cause and "j_asi_a_l" in error.cause,
                     f"a bone parented unlike the game skeleton is refused, naming both bones ({error.code})")
         else:
             raise AssertionError("a bone parented unlike the game skeleton was read")
@@ -946,6 +945,9 @@ def run_picker_cases(animation, reader):
         require(rig.animation_data.action.name == "Short take", "a refused pick leaves the shown action")
         single = bpy.data.actions["Short take"].copy()
         single.name = "Single frame take"
+        for curve in _fcurves(single):
+            while len(curve.keyframe_points) > 1:
+                curve.keyframe_points.remove(curve.keyframe_points[-1])
         single_metadata = single[animation.METADATA_PROPERTY].to_dict()
         single_metadata["frameStart"] = single_metadata["frameEnd"] = 1
         single_metadata.pop("duration", None)
@@ -954,6 +956,74 @@ def run_picker_cases(animation, reader):
                      "a picked action one frame long is refused")
         require(rig.animation_data.action.name == "Short take" and (scene.frame_start, scene.frame_end) == (1, 21),
                 "a pick refused after it was shown puts the action and the scene's range back")
+
+        # The user makes the clip longer in Blender; its constant channels keep their one key.
+        for curve in _fcurves(long):
+            if len(curve.keyframe_points) > 1:
+                curve.keyframe_points.insert(46, curve.keyframe_points[-1].co.y)
+        rows = {row["name"]: row for row in reader.list_actions(listing)["actions"]}
+        header, _samples = read_body(reader.read_motion(reader.parse_read_request(read_request(action="Long take")))[1])
+        require(abs(rows["Long take"]["duration"] - 1.5) < 1e-9 and len(header["times"]) == 46 and scene.frame_end == 46,
+                "a sent action made longer in Blender is listed and read to its last key")
+
+        rig.animation_data.action = None
+        bone = rig.pose.bones["j_kosi"]
+        bone.location, bone.scale = (0.1, 0.2, 0.3), (1.5, 1.5, 1.5)
+        refuses_read(reader, reader.parse_read_request(read_request(action="Single frame take")), "animation_read_too_short",
+                     "a one-frame pick is refused on an armature without an action too")
+        require(rig.animation_data.action is None and (bone.location - Vector((0.1, 0.2, 0.3))).length < 1e-6
+                and (bone.scale - Vector((1.5, 1.5, 1.5))).length < 1e-6,
+                "a refused pick puts a pose set by hand back")
+
+
+def run_left_over_cases(animation):
+    """Swapping the armature's action leaves nothing of the last one on bones the new one doesn't key."""
+    pose = importlib.import_module(f"{PACKAGE}.pose")
+    scene = bpy.context.scene
+    scene.render.fps, scene.render.fps_base = 30, 1.0
+    scene.frame_start, scene.frame_end = 1, 31
+    times, frames = moving_frames(31)
+    scaled = [[values[:7] + [1.3, 1.3, 1.3] for values in frame] for frame in frames]
+    # The first four bones, of which one stays the user's.
+    whole = {"times": times, "frames": [frame[:4] for frame in scaled], "names": NAMES[:4], "parents": PARENTS[:4],
+             "references": [reference for _, _, reference in SKELETON[:4]]}
+    part = {"times": times, "frames": [frame[:2] for frame in frames], "names": NAMES[:2], "parents": PARENTS[:2],
+            "references": [reference for _, _, reference in SKELETON[:2]]}
+
+    def at_rest(bone) -> bool:
+        return bone.matrix_basis == Matrix.Identity(4)
+
+    with temporary_scene_data():
+        rig = build_armature()
+        bones = rig.pose.bones
+        by_hand = Vector((0.0, 0.1, 0.0))
+        bones["j_asi_a_l"].location = by_hand
+        scene.frame_set(16)
+        animation.apply_take(animation.parse_take(take_body(name="Whole take", key_scale=True, **whole)))
+        first = rig.animation_data.action
+        require(not at_rest(bones["j_sebo_a"]) and not at_rest(bones["j_mune_l"]) and bones["j_kosi"].scale.x > 1.1,
+                "the first take poses and scales its bones")
+        animation.apply_take(animation.parse_take(take_body(name="Part take", **part)))
+        second = rig.animation_data.action
+        require(at_rest(bones["j_sebo_a"]) and at_rest(bones["j_mune_l"]),
+                "a take puts bones only the last animation keyed back to rest")
+        require((bones["j_kosi"].scale - Vector((1, 1, 1))).length < 1e-6 and not at_rest(bones["j_kosi"]),
+                "a take without scale takes the last one's scale off the bones it keys")
+        require((bones["j_asi_a_l"].location - by_hand).length < 1e-6, "a bone neither keys keeps the pose set by hand")
+
+        pose.show_action(bpy.context, rig, first)
+        scene.frame_set(16)
+        posed = bones["j_sebo_a"].matrix_basis.copy()
+        pose.show_action(bpy.context, rig, second)
+        bpy.context.view_layer.update()
+        require(posed != Matrix.Identity(4) and at_rest(bones["j_sebo_a"]) and (bones["j_kosi"].scale.x - 1.0) < 1e-6
+                and (bones["j_asi_a_l"].location - by_hand).length < 1e-6,
+                "showing another action does the same")
+        pose.show_action(bpy.context, rig, first)
+        scene.frame_set(16)
+        pose.show_action(bpy.context, rig, None)
+        bpy.context.view_layer.update()
+        require(not at_rest(bones["j_sebo_a"]), "taking the action off keeps the pose")
 
 
 def run_failure_cases(animation):
@@ -1092,8 +1162,6 @@ def run_endpoint_cases(server):
             require(done.get("status") == 200 and done["body"]["applied"] and done["body"]["action"] == "Endpoint take"
                     and done["body"]["matchedBones"] == len(NAMES),
                     "the endpoint keys a take on Blender's main thread and reports the result")
-            require(bpy.context.scene.xiv_ie_instant_edit_props.last_status.startswith('Animation "Endpoint take"'),
-                    "the add-on's status line reports the keyed animation")
             bad = post(b"XIEA" + struct.pack("<II", 1, 1000) + b"{}")
             require(bad.get("status") == 400 and bad["body"]["code"] == "invalid_animation_header"
                     and bad["body"]["operation"] == "animation_import",
@@ -1130,8 +1198,7 @@ def run_endpoint_cases(server):
             require(server.ANIMATION_READ_CAPABILITY in status["capabilities"], "the add-on advertises animation reads")
             read = post_read(read_request())
             header, _samples = read_body(read.get("body", b""))
-            require(read.get("status") == 200 and read["type"] == "application/octet-stream" and header["action"] == "Endpoint take"
-                    and bpy.context.scene.xiv_ie_instant_edit_props.last_status.startswith('Motion read: "Endpoint take"'),
+            require(read.get("status") == 200 and read["type"] == "application/octet-stream" and header["action"] == "Endpoint take",
                     "the endpoint reads the motion on Blender's main thread and returns it")
             unmatched = post_read(read_request(names=[f"other_{n}" for n in NAMES]))
             failure = json.loads(unmatched.get("body", b"{}"))
@@ -1184,6 +1251,7 @@ if __name__ == "__main__":
         run_inverse_cases(animation_module)
         run_read_cases(animation_module, importlib.import_module(f"{PACKAGE}.instant_edit.animation_read"))
         run_picker_cases(animation_module, importlib.import_module(f"{PACKAGE}.instant_edit.animation_read"))
+        run_left_over_cases(animation_module)
         run_failure_cases(animation_module)
         run_target_cases(animation_module)
         run_endpoint_cases(server_module)

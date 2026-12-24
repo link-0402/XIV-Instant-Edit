@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -142,7 +143,9 @@ public sealed class PainterDraft
 }
 
 /// <summary> What a written job folder sends back, and where its job.json is. </summary>
-internal sealed record PainterProjectFiles(List<PainterTarget> Targets, string ManifestPath, List<string> Warnings);
+/// <param name="Coverage">The drawn triangles' UV corners (three each) by texture set, for the sets with targets.</param>
+internal sealed record PainterProjectFiles(List<PainterTarget> Targets, string ManifestPath, List<string> Warnings,
+    IReadOnlyDictionary<string, Vector2[]> Coverage);
 
 /// <summary>
 /// Turns an On Screen model into a Painter job folder: the texture plan and sibling models for the
@@ -414,6 +417,10 @@ internal sealed class PainterProjectBuilder
             var skip = PainterRules.SkippedShaderReason(material.ShaderPackage);
             var shown = materials.Any(drawn);
             var name = PainterRules.UniqueName(Path.GetFileNameWithoutExtension(material.GamePath.Length > 0 ? material.GamePath : material.ModelMaterial), names, "material");
+            // The set's size with the textures ticked at first, for the note of those too small to paint on.
+            var layout = PainterChannelMap.Layout(new PainterTextureSetInput(name, material.ShaderPackage, material.Textures
+                .Where(t => t.Problem.Length == 0 && PainterRules.OfferedUsages.Contains(t.Usage) && t.UvSet == 0)
+                .Select(t => new PainterTextureInput(t.Usage == "index" ? "" : t.Usage, t.Usage, t.Format, t.Width, t.Height, "")).ToList()));
             var draftTextures = new List<PainterDraftTexture>();
             foreach (var texture in material.Textures)
             {
@@ -432,8 +439,11 @@ internal sealed class PainterProjectBuilder
                     Texture = texture,
                     Editable = reason.Length == 0,
                     Reason = reason,
-                    Note = reason.Length == 0 && (width != texture.Width || height != texture.Height)
-                        ? $"Painter works in powers of two, so it comes back as {width}×{height}."
+                    Note = reason.Length > 0 ? ""
+                        : PainterChannelMap.TooSmallToPaint(texture.Width, texture.Height)
+                            ? $"Too small to paint on, so it comes back as {layout.Width}×{layout.Height}."
+                        : width != texture.Width || height != texture.Height
+                            ? $"Painter works in powers of two, so it comes back as {width}×{height}."
                         : "",
                     Selected = reason.Length == 0 && texture.Usage != "index",
                 });
@@ -510,6 +520,7 @@ internal sealed class PainterProjectBuilder
         var skipped = draft.Sets.Where(set => set.SkipReason.Length > 0).Select(set => set.Name).ToHashSet(StringComparer.Ordinal);
         var groups = new List<ObjGroup>();
         var coverage = new Dictionary<string, List<PainterCoverageModel>>(StringComparer.Ordinal);
+        var corners = new Dictionary<string, List<Vector2>>(StringComparer.Ordinal);
         foreach (var model in new[] { draft.Main }.Concat(draft.Siblings.Where(s => s.Selected)))
         {
             var stem = Path.GetFileNameWithoutExtension(model.Model.GamePath);
@@ -535,6 +546,10 @@ internal sealed class PainterProjectBuilder
                     if (!model.Draws(submesh))
                         continue;
                     groups.Add(new ObjGroup(ObjWriter.GroupName(stem, part, submesh, model.Mesh.Attributes), part, submesh, setName));
+                    if (!corners.TryGetValue(setName, out var uvs))
+                        corners[setName] = uvs = [];
+                    for (var i = 0; i + 2 < submesh.Indices.Length; i += 3)
+                        uvs.AddRange([part.Uvs[submesh.Indices[i]], part.Uvs[submesh.Indices[i + 1]], part.Uvs[submesh.Indices[i + 2]]]);
                     drawn = true;
                 }
                 if (!drawn)
@@ -624,8 +639,8 @@ internal sealed class PainterProjectBuilder
             foreach (var texture in layout.Textures.Where(t => t.Exported))
             {
                 var draftTexture = sources[texture.Texture];
-                var width = PainterChannelMap.NextPowerOfTwo(texture.Texture.Width);
-                var height = PainterChannelMap.NextPowerOfTwo(texture.Texture.Height);
+                var (width, height) = PainterChannelMap.SizeInPainter(texture.Texture, layout);
+                var grows = PainterChannelMap.TooSmallToPaint(texture.Texture.Width, texture.Texture.Height);
                 targets.Add(new PainterTarget
                 {
                     Key = texture.Texture.Key,
@@ -636,6 +651,9 @@ internal sealed class PainterProjectBuilder
                     Height = height,
                     ExportWidth = width * layout.ScaleU,
                     ExportHeight = height * layout.ScaleV,
+                    SourceWidth = grows ? texture.Texture.Width : 0,
+                    SourceHeight = grows ? texture.Texture.Height : 0,
+                    Sent = false,
                     Protect = true,
                     Coverage = coverage.GetValueOrDefault(set.Name) ?? [],
                 });
@@ -700,7 +718,9 @@ internal sealed class PainterProjectBuilder
         if (targets.Count > 0)
             await File.WriteAllTextAsync(manifestPath, manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
                 new UTF8Encoding(false), token).ConfigureAwait(false);
-        return new PainterProjectFiles(targets, manifestPath, warnings);
+        return new PainterProjectFiles(targets, manifestPath, warnings,
+            targets.Select(target => target.TextureSet).Distinct(StringComparer.Ordinal).Where(corners.ContainsKey)
+                .ToDictionary(name => name, name => corners[name].ToArray(), StringComparer.Ordinal));
     }
 
     /// <summary>

@@ -22,6 +22,9 @@ MAX_MATERIALS = 256
 MAX_TEXTURES = 1024
 MAX_DIMENSION = 8192
 MAX_DECODED_BYTES = 512 * 1024 * 1024
+# On the materials and images a preview creates: the name each got. One the user renames is theirs.
+PREVIEW_NAME_PROPERTY = "instant_edit_preview_name"
+PREVIEW_SIZE_PROPERTY = "instant_edit_preview_size"
 
 
 class PreviewValidationError(ValueError):
@@ -299,6 +302,7 @@ def _create_pixels_image(name: str, pixels, color_space: str, package: PreviewPa
         float_buffer=False,
     )
     package.created_images.append(image)
+    image[PREVIEW_NAME_PROPERTY] = image.name
     image.colorspace_settings.name = color_space
     # FFXIV textures pack unrelated data into alpha (opacity, colorset index,
     # hair highlights). Straight alpha would black out RGB wherever it is 0.
@@ -307,6 +311,7 @@ def _create_pixels_image(name: str, pixels, color_space: str, package: PreviewPa
     image.update()
     try:
         image.pack()
+        image[PREVIEW_SIZE_PROPERTY] = image.packed_file.size
     except RuntimeError:
         # Generated images are already stored in the blend; this marker lets the
         # regression distinguish them from an unresolved external image.
@@ -793,6 +798,7 @@ def create_preview_material(
     created_image_start = len(package.created_images)
     material = bpy.data.materials.new(f"{label} [{suffix}]")
     package.created_materials.append(material)
+    material[PREVIEW_NAME_PROPERTY] = material.name
     material.use_nodes = True
     material.surface_render_method = "DITHERED"
     material["xiv_mtrl_game_path"] = preview.game_path
@@ -941,6 +947,40 @@ def discard_preview_data(package: PreviewPackage | None) -> None:
     for image in reversed(package.created_images):
         if image.name in bpy.data.images and image.users == 0:
             bpy.data.images.remove(image)
+
+
+def _shown_images(material) -> set:
+    return {node.image for node in material.node_tree.nodes
+            if node.type == "TEX_IMAGE" and node.image is not None}
+
+
+def preview_painted(material) -> bool:
+    """Whether the user painted on an image a preview material shows."""
+    def painted(image) -> bool:
+        packed = image.packed_file.size if image.packed_file is not None else None
+        return image.is_dirty or packed != image.get(PREVIEW_SIZE_PROPERTY, packed)
+
+    return PREVIEW_NAME_PROPERTY in material and any(painted(image) for image in _shown_images(material))
+
+
+def discard_unused_previews(materials) -> None:
+    """Remove the preview materials among ``materials`` that nothing uses any more, and their images.
+    One the user renamed, copied, painted on or gave a fake user stays; a painted one gets a fake
+    user, or Blender would drop it with its images when the file is saved."""
+    def unused(datablock) -> bool:
+        return datablock.users == 0 and datablock.get(PREVIEW_NAME_PROPERTY) == datablock.name
+
+    for material in materials:
+        if not unused(material):
+            continue
+        if preview_painted(material):
+            material.use_fake_user = True
+            continue
+        images = _shown_images(material)
+        bpy.data.materials.remove(material)
+        for image in images:
+            if unused(image):
+                bpy.data.images.remove(image)
 
 
 def cleanup_preview_bundle(package: PreviewPackage | None) -> None:

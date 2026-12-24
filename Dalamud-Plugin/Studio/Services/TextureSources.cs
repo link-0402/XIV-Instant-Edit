@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using InstantEdit.Services.TextureCompression;
+using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Services.Resources;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
 
@@ -9,7 +12,8 @@ namespace InstantEdit.Studio.Services;
 
 /// <summary>
 /// The local files a texture can be made from, for builds and updates alike: images, which are
-/// converted, and the game's own format (.tex, .atex), which is taken as it is.
+/// converted, and the game's own format (.tex, .atex), which is taken as it is unless its slot asks
+/// for another format (see <see cref="Recompresses"/>).
 /// </summary>
 internal static class TextureSources
 {
@@ -24,6 +28,23 @@ internal static class TextureSources
     }
 
     /// <summary>
+    /// Whether a .tex is written at another format than it has: its slot asks for one (not Auto) that
+    /// differs from the file's. Otherwise it is copied as it is.
+    /// </summary>
+    public static bool Recompresses(string texPath, TextureCompression compression)
+        => compression != TextureCompression.Auto && TexHeader.TryRead(texPath, out var head) && CompressionOf(head.Format) != compression;
+
+    /// <summary>The compression a .tex format is, as the slots name them; null for a format no slot writes.</summary>
+    private static TextureCompression? CompressionOf(uint format) => format switch
+    {
+        0x1450 or 0x1451 => TextureCompression.None,
+        0x3431           => TextureCompression.Bc3,
+        0x6230           => TextureCompression.Bc5,
+        0x6432           => TextureCompression.Bc7,
+        _                => null,
+    };
+
+    /// <summary>
     /// Why a source can't become a texture at its size (<see cref="InstantEdit.Services.TextureFiles.SizeProblem"/>),
     /// or empty when it can. A size that can't be read is left to the conversion, which says why.
     /// </summary>
@@ -33,6 +54,44 @@ internal static class TextureSources
     /// <summary>Whether neither converter reads the file itself, so it is decoded to a PNG first (see <see cref="DecodeToPng"/>).</summary>
     public static bool NeedsDecoding(string path)
         => Path.GetExtension(path).Equals(".tga", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether an image brings a complete mip chain of its own, which Penumbra keeps when it has as many levels as Penumbra would make: only a DDS can.</summary>
+    public static bool HasFullChain(string path)
+    {
+        if (!IsDds(path))
+            return false;
+        using var stream = File.OpenRead(path);
+        Span<byte> head = stackalloc byte[32];   // height, width and mip count at 12, 16 and 28
+        return stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false) == head.Length
+            && BitConverter.ToInt32(head[28..]) == InstantEdit.Services.TextureFiles.FullMipCount(BitConverter.ToInt32(head[16..]), BitConverter.ToInt32(head[12..]));
+    }
+
+    /// <summary>
+    /// The image as an uncompressed temporary .tex with mipmaps made for how it is read (<see cref="MipChain"/>), for
+    /// Penumbra to encode; null when its own do, and for a DDS, which can bring its own. Null too when the image can't be read or
+    /// the file written: converting the image itself then says why. The caller deletes the file.
+    /// </summary>
+    public static string? WithOwnMipMaps(string imagePath, IReadOnlyList<TextureUse> uses)
+    {
+        if (!MipChain.HasOwnFilter(uses) || IsDds(imagePath))
+            return null;
+        var path = Path.Combine(Path.GetTempPath(), $"instant-edit-{Guid.NewGuid():N}.tex");
+        try
+        {
+            using var image = Image.Load<Bgra32>(StudioImages.Decoder, imagePath);
+            var bgra = new byte[image.Width * image.Height * 4];
+            image.CopyPixelDataTo(bgra);
+            File.WriteAllBytes(path, InstantEdit.Services.TextureFiles.BgraTexWithMips(bgra, image.Width, image.Height, uses));
+            return path;
+        }
+        catch (Exception)
+        {
+            try { File.Delete(path); } catch (Exception) { /* harmless */ }
+            return null;
+        }
+    }
+
+    private static bool IsDds(string path) => Path.GetExtension(path).Equals(".dds", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The images in a variant folder, in name order.</summary>
     public static IEnumerable<string> EnumerateImages(string folder)
@@ -116,6 +175,32 @@ internal static class TextureSources
         catch (Exception ex)
         {
             error = $"Could not load image: {ex.Message}";
+            return null;
+        }
+    }
+
+    /// <summary>Decodes a .tex at full size into a temporary PNG, to be converted to another format, or null with why. The caller deletes the file.</summary>
+    public static string? DecodeTexToPng(string texPath, out string error)
+    {
+        var png = Path.Combine(Path.GetTempPath(), $"instant-edit-{Guid.NewGuid():N}.png");
+        try
+        {
+            var bytes = File.ReadAllBytes(texPath);
+            if (!TexHeader.TryRead(bytes, out var head))
+            {
+                error = "not a valid .tex file";
+                return null;
+            }
+            var decoded = InstantEdit.Services.Previews.TextureDecoder.Decode(bytes, Math.Max(head.Width, head.Height));
+            using (var image = Image.LoadPixelData<Bgra32>(decoded.Bgra, decoded.Width, decoded.Height))
+                image.SaveAsPng(png);
+            error = string.Empty;
+            return png;
+        }
+        catch (Exception ex)
+        {
+            try { File.Delete(png); } catch (Exception) { /* harmless */ }
+            error = $"could not decode texture to change format ({ex.Message})";
             return null;
         }
     }

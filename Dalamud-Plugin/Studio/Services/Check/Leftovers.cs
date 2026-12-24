@@ -81,6 +81,11 @@ internal sealed partial class ModCheck
     /// <summary>The files no option uses, by the rule the whole-mod node view lists them with (<see cref="UnusedFiles"/>).</summary>
     private void FindOrphans()
     {
+        if (_input.Meta.UnreadableFiles is { Count: > 0 } unreadable)
+        {
+            _notes.Add($"Unused files weren't checked, because {string.Join(", ", unreadable.Select(file => file.Name))} may use them.");
+            return;
+        }
         List<Models.Resources.UnusedFile> unused;
         try
         {

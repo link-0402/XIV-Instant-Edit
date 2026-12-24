@@ -19,6 +19,7 @@ internal sealed class SizesExportService
     private readonly IFramework _framework;
     private readonly IPluginLog _log;
     private readonly SemaphoreSlim _exportGate;
+    private readonly ModelBackupStore _backups;
     private readonly SourceMods _sources;
     private readonly ModActivation _activation;
     private readonly ModelFileWriter _writer;
@@ -27,7 +28,7 @@ internal sealed class SizesExportService
     private readonly RaceExportService _race;
     private readonly HistoryLog? _history;
 
-    public SizesExportService(IFramework framework, IPluginLog log, SemaphoreSlim exportGate, SourceMods sources,
+    public SizesExportService(IFramework framework, IPluginLog log, SemaphoreSlim exportGate, ModelBackupStore backups, SourceMods sources,
         ModActivation activation, ModelFileWriter writer, AttributeGroupService attributes, EstEntryService est,
         RaceExportService race, HistoryLog? history = null)
     {
@@ -35,6 +36,7 @@ internal sealed class SizesExportService
         _framework = framework;
         _log = log;
         _exportGate = exportGate;
+        _backups = backups;
         _sources = sources;
         _activation = activation;
         _writer = writer;
@@ -252,6 +254,8 @@ internal sealed class SizesExportService
             var estStates = targets.Select(target => File.Exists(target.Path)
                 ? _est.CaptureEstState(resolved.Target.Folder, resolved.Target.Directory, target.RelativePath)
                 : null).ToArray();
+            // The files this export makes are deleted again when the group can't take them: they'd keep their names from the next try.
+            var isNew = targets.Select(target => !File.Exists(target.Path)).ToArray();
             // One entry for every size that replaced a file, also when a later size fails: those files did change.
             var changed = new List<HistoryFile>();
             void AddHistory() => ModelFileWriter.AddToHistory(_history, HistorySource.SizesExport, "Sizes export", changed,
@@ -267,14 +271,18 @@ internal sealed class SizesExportService
                 if (writeError is null)
                     continue;
                 AddHistory();
+                ModelFileWriter.DeleteCreated(order.Take(step).Where(done => isNew[done]).Select(done => targets[done].Path));
                 var replacedSizes = order.Take(step).Where(done => plan.Replaced.Contains(targets[done].RelativePath))
                     .Select(done => sizes[done].Name).ToArray();
                 return new ExportResult(false, ResultCode.WriteFailed, step == 0
                     ? writeError
                     : replacedSizes.Length == 0
-                        ? $"{writeError} {step} of {sizes.Count} sizes were written as new files; the group wasn't changed."
+                        ? $"{writeError} No size was exported."
                         : $"{writeError} Models for {string.Join(", ", replacedSizes)} were already replaced; the group wasn't changed.");
             }
+            var names = ModelBackupStore.NamesOf(sourceModDirectory, resolved.Target.Directory, resolved.Target.Folder);
+            foreach (var (relative, _) in targets)
+                _backups.Share(names, relative);
             var defaultIndex = Math.Max(0, sizes.ToList().FindIndex(size =>
                 string.Equals(size.Name, defaultSize, StringComparison.OrdinalIgnoreCase)));
             committedTarget = targets[defaultIndex].Path;
@@ -283,17 +291,26 @@ internal sealed class SizesExportService
             var warnings = new List<string>();
             var groupError = CommitVariantGroup(plan.Group);
             if (groupError is not null)
+            {
+                var deleted = ModelFileWriter.DeleteCreated(targets.Where((_, index) => isNew[index]).Select(target => target.Path));
+                if (deleted && isNew.All(made => made))
+                {
+                    committedTarget = null;
+                    return new ExportResult(false, ResultCode.WriteFailed, $"Penumbra size group setup failed: {groupError}");
+                }
+                // The sizes that replaced a model of the group are in: the rest goes on for them.
+                targets = targets.Where(target => File.Exists(target.Path)).ToArray();
+                if (!File.Exists(committedTarget) && targets.Length > 0)
+                    committedTarget = targets[0].Path;
                 warnings.Add($"Penumbra size group setup failed: {groupError}");
+            }
 
             // Without tags, this only takes the model's share out of the item's groups.
+            IReadOnlyList<(string Group, string Option)> turnOn = [];
             if (createAttributeGroups && attributeTags is not null)
-            {
-                var attributeError = _attributes.WriteAttributeGroups(
+                turnOn = _attributes.WriteExportGroups(
                     resolved.Target.Folder, resolvedGamePath, attributeTags, attributeMasks,
-                    sourceManipulations);
-                if (attributeError is not null)
-                    warnings.Add($"Penumbra attribute group setup failed: {AttributeGroupErrorMessage(attributeError)}");
-            }
+                    sourceManipulations, warnings);
 
             foreach (var (relative, _) in targets)
                 foreach (var warning in _est.TryUpdateEstEntries(
@@ -307,7 +324,7 @@ internal sealed class SizesExportService
                         warnings.Add(warning);
 
             var reloadError = await _framework.RunOnFrameworkThread(
-                () => _activation.ReloadModOnFramework(resolved.Target.Directory)).ConfigureAwait(false);
+                () => _activation.ReloadModOnFramework(resolved.Target.Directory, turnOn)).ConfigureAwait(false);
             if (reloadError is not null)
                 warnings.Add(reloadError.Message);
             else
@@ -321,7 +338,7 @@ internal sealed class SizesExportService
             var code = warnings.Count == 0 ? ResultCode.SizesExported : ResultCode.SizesExportedWithWarnings;
             var message = warnings.Count == 0
                 ? $"Exported {sizes.Count} sizes to {plan.GroupName} and reloaded {resolved.Target.Directory}."
-                : $"Exported {sizes.Count} sizes to {plan.GroupName} with {warnings.Count} warning(s).";
+                : $"Exported {targets.Length} sizes to {plan.GroupName} with {warnings.Count} warning(s).";
             return new ExportResult(true, code, message, warnings, committedTarget, plan.GroupName);
         }
         catch (Exception e)

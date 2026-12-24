@@ -21,6 +21,7 @@ internal static class MeshMaterialScenarios
         KeptMeshStaysOnItsSlot();
         AutomaticMatchFollowsDistinctNames();
         UnalignedStringBlockStillRewrites();
+        EveryGeometryOffsetMoves();
         SavedSlotLinksBecomeMeshLinks();
         EditModeReadsMaterialsPerMesh();
         EditModeSlotNamesBecomeMeshNames();
@@ -128,6 +129,42 @@ internal static class MeshMaterialScenarios
             "the data after the material table still moves by a multiple of 16");
         Require(result.AsSpan((int)newVertex).SequenceEqual(source.AsSpan((int)oldVertex)),
             "vertex and index data come through unchanged");
+    }
+
+    /// <summary>
+    /// The 15 places a model keeps geometry offsets in (three LODs' vertex and index offsets in the header, the same and the edge geometry's in
+    /// the LOD table) all move with the data, by a longer name and by a shorter one, the LODs the model doesn't use included. 0 is none and stays.
+    /// </summary>
+    private static void EveryGeometryOffsetMoves()
+    {
+        var (longer, grown) = MovedOffsets(TwoMeshModel(), $"/{new string('l', 60)}.mtrl", "a longer name");
+        var (_, shrunk) = MovedOffsets(longer, "/s.mtrl", "a shorter name");
+        Require(grown > 0 && shrunk < 0, $"the longer name grew the file and the shorter one shrank it ({grown}, {shrunk})");
+    }
+
+    private static (byte[] Result, int Delta) MovedOffsets(byte[] model, string name, string what)
+    {
+        static uint At(byte[] bytes, long at) => BitConverter.ToUInt32(bytes, (int)at);
+        int[] header = [16, 20, 24, 28, 32, 36];
+        int[] table = [32, 52, 56, 60 + 32, 60 + 52, 60 + 56, 120 + 32, 120 + 52, 120 + 56];
+        // A value of its own in every place the first LOD doesn't use, but none in the first and the last edge geometry offset.
+        var source = (byte[])model.Clone();
+        long lods = LodPos(source);
+        var unused = header.Where(at => at is not (16 or 28)).Select(at => (long)at).Concat(table.Where(at => at is not (32 or 52 or 56 or 120 + 32)).Select(at => lods + at));
+        uint value = (uint)source.Length;
+        foreach (long at in unused.ToArray())
+            BitConverter.TryWriteBytes(source.AsSpan((int)at, 4), value++);
+        // One smaller than the file shrinks by wraps around, as it always did.
+        BitConverter.TryWriteBytes(source.AsSpan(24, 4), 4u);
+
+        var result = ModelMaterialRewriter.RewriteMeshes(source, new[] { name, name });
+        int delta = result.Length - source.Length;
+        long after = LodPos(result);
+        Require(delta % 16 == 0 && header.All(at => At(result, at) == unchecked((uint)(At(source, at) + delta)))
+                && table.All(at => At(result, after + at) == (At(source, lods + at) == 0 ? 0 : (uint)(At(source, lods + at) + delta)))
+                && At(result, after + 32) == 0 && At(result, after + 120 + 32) == 0,
+            $"{what} moves all 15 geometry offsets by what the file grew by ({delta})");
+        return (result, delta);
     }
 
     private static void SameMaterialRenamesInPlace()

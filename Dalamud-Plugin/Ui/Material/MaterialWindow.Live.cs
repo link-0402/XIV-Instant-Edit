@@ -37,9 +37,13 @@ internal sealed partial class MaterialWindow
         everBound = true;
         if (added > 0 && loadedDoc != null)
         {
-            if (!WriteDiff(loadedDoc, current.Current))
+            // Unsaved texture and shader edits aren't live writes; closing the window took their preview down.
+            if (!WriteDiff(loadedDoc, current.Current) || MaterialSession.Classify(loadedDoc, current.Current) == EditClass.Structural)
                 previewDue = Environment.TickCount64 + PreviewDelayMs;
             shownDoc = current.Current;
+            // The preview dyes aren't part of the document, so a redraw drops them.
+            if (current.Current.Table is { Kind: ColorTableKind.Dawntrail } table && ShownTable(table) is var dyed && !ReferenceEquals(dyed, table))
+                liveTable.Set(dyed, null);
         }
         return live.IsValid();
     }

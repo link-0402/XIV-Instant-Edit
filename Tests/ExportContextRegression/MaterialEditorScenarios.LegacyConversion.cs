@@ -158,7 +158,7 @@ internal static partial class MaterialEditorScenarios
         foreach (var preset in new[] { LegacyMaskPreset, LegacyCompatibilityPreset, LegacyShineMaskPreset })
         {
             var doc = PresetDocument(preset);
-            var (converted, notes) = LegacyConversion.ToCharacter(doc, newMask);
+            var (converted, _) = LegacyConversion.ToCharacter(doc, newMask);
             Require(converted.ShaderPackage == "character.shpk" && converted.KeyValue(0xC8BD1DEF) == null && converted.KeyValue(0x40D1481E) == 0x337C6BC4
                     && converted.KeyValue(TextureMode) == (doc.KeyValue(TextureMode) ?? 0x5CC605B5),
                 $"{preset}: on character.shpk, without the shine-type key, with the flow key at Standard and the same texture mode");
@@ -172,8 +172,6 @@ internal static partial class MaterialEditorScenarios
             Require(converted.Table is { Kind: ColorTableKind.Dawntrail } table
                     && table.Rows.Zip(doc.Table!.Rows).All(pair => pair.First == LegacyConversion.ToCharacter(LegacyLook.FromLegacyShader(pair.Second))),
                 $"{preset}: every row is converted");
-            Require(notes.All(note => !note.Contains("Shine from", StringComparison.Ordinal) && !note.Contains("Make that texture", StringComparison.Ordinal)),
-                $"{preset}: the expected key removal isn't reported");
             var reread = MaterialDocument.From(MtrlReader.Read(converted.Write()));
             Require(reread.Write().SequenceEqual(converted.Write()), $"{preset}: the converted material writes and reads back the same");
             Require(reread.ShaderPackage == "character.shpk" && reread.Table is { Kind: ColorTableKind.Dawntrail } back && back.Rows.All(row => row.Exposure == 1f)

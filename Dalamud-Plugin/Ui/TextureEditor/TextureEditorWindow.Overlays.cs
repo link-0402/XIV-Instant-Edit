@@ -59,11 +59,11 @@ internal sealed partial class TextureEditorWindow
         if (overlayPicked is { } pick)
         {
             overlayPicked = null;
-            // A file for a card that left the stack (deleted, undone, Revert or Save) is dropped.
+            // A file for a card that left the stack (deleted, undone or Revert) is dropped.
             if (pick.Generation == generation && overlayReading == null && session is { } id && request is { } open && Holds(doc, pick.Replaces))
                 ReadOverlay(doc, id, open.GamePath, pick.File, pick.Replaces);
         }
-        // A stroke, a fill or a save under way finishes first: a fill reads the canvas's images on a worker, and a save clears the stack.
+        // A stroke, a fill or a save under way finishes first: a fill reads the canvas's images on a worker, and a save the stack.
         if (overlayReading is { IsCompleted: true } done && stroke == null && filling == null && saving == null)
         {
             overlayReading = null;

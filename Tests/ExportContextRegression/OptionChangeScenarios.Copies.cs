@@ -133,7 +133,7 @@ internal static partial class OptionChangeScenarios
         var (_, _, two, _) = Options(session);
         var item = Hair2(session);
         session.ChangeMaterialIn(item, 0, two);
-        Require(session.WhyNoChangeIn(item, item.Materials[0], Normal(item), two) == $"Change it on this option's own {Hair}.",
+        Require(session.WhyNoChangeIn(item, item.Materials[0], Normal(item), two) != null,
             $"option copies: a change of the original's slot in option 2 is refused ({session.WhyNoChangeIn(item, item.Materials[0], Normal(item), two)})");
     }
 

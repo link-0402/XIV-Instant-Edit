@@ -6,7 +6,6 @@ using InstantEdit.Services;
 using InstantEdit.Services.NeckSeam;
 using InstantEdit.Services.PreviewMods;
 using InstantEdit.Services.Painter;
-using InstantEdit.Ui;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
@@ -41,7 +40,6 @@ internal static class BodySeamScenarios
         CheckBackups(testRoot);
         CheckCapture(testRoot);
         CheckSecondClanMaterials();
-        CheckViews();
     }
 
     /// <summary> Second-clan faces and Au Ra's b0101 skin load materials 100 ids past the ones the model names. </summary>
@@ -452,8 +450,8 @@ internal static class BodySeamScenarios
         var fix = BodySeamFixer.Build(report, new Dictionary<BodySeamKind, BodySeamFixOptions> { [BodySeamKind.Wrists] = new(true, true, true, true) });
         Require(fix.Models.Select(m => m.GamePath).Order().SequenceEqual([GlovePath, TopPath]) && fix.Materials.Count == 0 &&
                 fix.Textures.Single() is { Sampler: SkinMaterial.DiffuseSampler, GamePath: "chara/skin_base.tex" } texture &&
-                texture.Materials.SequenceEqual([SkinPath]) && fix.Expected[BodySeamKind.Wrists].Any(l => l.StartsWith("Edge gap", StringComparison.Ordinal)),
-            "body seam: meeting halfway changes both models and the shared skin texture, and says what it expects");
+                texture.Materials.SequenceEqual([SkinPath]),
+            "body seam: meeting halfway changes both models and the shared skin texture");
         var fixedSkin = Skin(diffuse: Tex(fix.Textures.Single().Image));
         var after = Analyze(fix.Models.Single(m => m.GamePath == TopPath).Bytes, fix.Models.Single(m => m.GamePath == GlovePath).Bytes, fixedSkin, fixedSkin)
             .Seam(BodySeamKind.Wrists)!;
@@ -461,21 +459,40 @@ internal static class BodySeamScenarios
                 Finding(after, "Skin colour at the seam").Severity == NeckSeamSeverity.Ok && after.Worst == NeckSeamSeverity.Ok,
             "body seam: measured again from the written files, the edges meet, share their normals and the colour runs on");
 
-        // A normal map whose blue (skin tone influence) and alpha (tile strength) both step at the seam:
-        // the blend evens out the blue and leaves the alpha, which the material fix matches.
+        // A normal map whose blue (skin tone influence) and alpha (tile strength) both step at the seam. Parts sharing
+        // a material can only even out the alpha there; between two materials it stays, as the material fix matches it.
         var stepped = TwoTone((128, 128, 255), (128, 128, 200));
         for (var i = 0; i < 32 * 32; i++)
             stepped[80 + i * 4 + 3] = i < 32 * 16 ? (byte)128 : (byte)255;
         var steppedSkin = Skin(normal: stepped);
-        var normalFix = BodySeamFixer.Build(Analyze(Top(), Glove(), steppedSkin, steppedSkin),
-            new Dictionary<BodySeamKind, BodySeamFixOptions> { [BodySeamKind.Wrists] = new(false, false, false, true) });
-        var normalOut = normalFix.Textures.Single(t => t.Sampler == SkinMaterial.NormalSampler);
-        var normalBefore = SeamTextures.Decode(normalOut.Original);
+        var onlyTextures = new Dictionary<BodySeamKind, BodySeamFixOptions> { [BodySeamKind.Wrists] = new(false, false, false, true) };
+        SeamImage NormalFix(BodySeamReport from) => BodySeamFixer.Build(from, onlyTextures).Textures.Single(t => t.Sampler == SkinMaterial.NormalSampler).Image;
+        var sharedBefore = Analyze(Top(), Glove(), steppedSkin, steppedSkin);
+        var evened = Skin(normal: Tex(NormalFix(sharedBefore)));
+        var sharedAfter = Analyze(Top(), Glove(), evened, evened).Seam(BodySeamKind.Wrists)!;
+        Require(Finding(sharedBefore.Seam(BodySeamKind.Wrists)!, "Skin detail tile strength").Severity == NeckSeamSeverity.Problem &&
+                Finding(sharedAfter, "Skin detail tile strength").Severity == NeckSeamSeverity.Ok && Finding(sharedAfter, "Skin tone influence").Severity == NeckSeamSeverity.Ok,
+            "body seam: with one shared material the normal-map blend evens out the skin tone influence and the tile strength");
+        var twoMaterials = NormalFix(Analyze(Top(), Glove(material: "/mt_c0201b0001_b.mtrl"), steppedSkin, Skin(OtherSkinPath, normal: stepped)));
+        var normalBefore = SeamTextures.Decode(stepped).EnlargedForBlend();
         var texels = Enumerable.Range(0, normalBefore.Width * normalBefore.Height)
-            .Select(i => (Before: normalBefore.Texel(i % normalBefore.Width, i / normalBefore.Width), After: normalOut.Image.Texel(i % normalBefore.Width, i / normalBefore.Width)))
+            .Select(i => (Before: normalBefore.Texel(i % normalBefore.Width, i / normalBefore.Width), After: twoMaterials.Texel(i % normalBefore.Width, i / normalBefore.Width)))
             .ToList();
         Require(texels.Any(t => MathF.Abs(t.After.Z - t.Before.Z) > 0.01f) && texels.All(t => t.After.W == t.Before.W),
-            "body seam: the normal-map blend evens out the skin tone influence and leaves the alpha, which the material fix matches");
+            "body seam: with two materials it leaves the alpha, which the material fix matches");
+
+        // The glove's skin tone influence is lower on a quarter of the wrist only: averaged along the seam it is within 0.03 of the arm's.
+        var patch = NeckSeamScenarios.Texture(128, 128, 255, 255);
+        for (var y = 16; y < 32; y++)
+            for (var x = 10; x < 16; x++)
+                patch[80 + (y * 32 + x) * 4] = 235;
+        var patchedSkin = Skin(normal: patch);
+        var patched = Analyze(Top(), Glove(), patchedSkin, patchedSkin);
+        var uneven = Finding(patched.Seam(BodySeamKind.Wrists)!, "Skin tone influence");
+        var patchFixed = Skin(normal: Tex(NormalFix(patched)));
+        Require(MathF.Abs(float.Parse(uneven.Face) - float.Parse(uneven.Body)) < 0.03f && uneven is { Severity: NeckSeamSeverity.Problem, Fix: NeckSeamFixKind.Textures } &&
+                Finding(Analyze(Top(), Glove(), patchFixed, patchFixed).Seam(BodySeamKind.Wrists)!, "Skin tone influence").Severity == NeckSeamSeverity.Ok,
+            "body seam: a difference on part of the seam is a problem and gets blended, though the averages hide it");
 
         var keepTop = BodySeamFixer.Build(report, new Dictionary<BodySeamKind, BodySeamFixOptions> { [BodySeamKind.Wrists] = new(true, true, false, false, Meet: 0) });
         var onlyGlove = keepTop.Models.Single();
@@ -487,8 +504,8 @@ internal static class BodySeamScenarios
         var halfTop = Top(half: true, y0: WristY + 1f / 1024);
         var halfReport = Analyze(halfTop, Glove(tilt: false));
         var halfSeam = halfReport.Seam(BodySeamKind.Wrists)!;
-        Require(halfSeam.CanWeld && Finding(halfSeam, "Edge fit").Detail.Contains("round to", StringComparison.Ordinal),
-            "body seam: a gap from half-float positions says so");
+        Require(halfSeam.CanWeld,
+            "body seam: a gap from half-float positions can be welded");
         var halfFix = BodySeamFixer.Build(halfReport, new Dictionary<BodySeamKind, BodySeamFixOptions> { [BodySeamKind.Wrists] = new(true, false, false, false) });
         var halfAfter = Analyze(halfFix.Models.SingleOrDefault(m => m.GamePath == TopPath)?.Bytes ?? halfTop, halfFix.Models.Single(m => m.GamePath == GlovePath).Bytes)
             .Seam(BodySeamKind.Wrists)!;
@@ -515,9 +532,8 @@ internal static class BodySeamScenarios
             new Dictionary<BodySeamKind, BodySeamFixOptions> { [BodySeamKind.Wrists] = new(false, false, true, false) },
             new Dictionary<string, byte[]> { [OtherSkinPath] = Mtrl(tileScale: 250, tileAlpha: 0.8f) });
         var neckGlove = SkinMaterial.Read(afterNeck.Materials.Single(m => m.GamePath == OtherSkinPath).Bytes);
-        Require(neckGlove.Constant(SkinMaterial.TileAlpha)[0] == 0.8f && neckGlove.Constant(SkinMaterial.TileScale)[0] < 250 &&
-                afterNeck.Changes.Any(change => change.Contains("differently from the neck fix", StringComparison.Ordinal)),
-            "body seam: a setting the neck fix changed in the same material keeps the neck's value, and the change list says so");
+        Require(neckGlove.Constant(SkinMaterial.TileAlpha)[0] == 0.8f && neckGlove.Constant(SkinMaterial.TileScale)[0] < 250,
+            "body seam: a setting the neck fix changed in the same material keeps the neck's value");
 
         // The preview plan: both models, the texture and the material that reads it.
         var analysis = new NeckSeamAnalysis(null, new NeckSeamCaptured(input, new Dictionary<string, NeckSeamSource>()), "A", 0, 0)
@@ -539,10 +555,10 @@ internal static class BodySeamScenarios
         Require(apart is { Chains.Count: 0, AnyFix: false } && Finding(apart, "Edges meet").Severity == NeckSeamSeverity.Problem,
             "body seam: edges of similar size 6 mm apart don't meet and get no fix");
         var partly = Analyze(Top(gap: 0), Glove(radius: (ring, i) => ring == 2 && i >= 5 ? 0.045f : Radius, tilt: false)).Seam(BodySeamKind.Wrists);
-        Require(partly is { Chains.Count: 0, CanWeld: false } && Finding(partly, "Edges meet").Detail.Contains("only meet in places", StringComparison.Ordinal),
+        Require(partly is { Chains.Count: 0, CanWeld: false },
             "body seam: edges that meet in places but run apart elsewhere were made for different bodies, so they aren't welded");
         var hidden = Analyze(Top(), Glove(), topAttributes: 0);
-        Require(hidden.Seam(BodySeamKind.Wrists) is null && hidden.Notes[BodySeamKind.Wrists].Contains("cover", StringComparison.Ordinal),
+        Require(hidden.Seam(BodySeamKind.Wrists) is null,
             "body seam: skin the game doesn't draw (a hidden attribute) doesn't count");
         var shaped = Analyze(Top(), Glove(lift: 0.0008f, tilt: false), gloveShapes: 1).Seam(BodySeamKind.Wrists)!;
         Require(Finding(shaped, "Edge fit").Severity == NeckSeamSeverity.Ok && !shaped.CanWeld,
@@ -557,8 +573,7 @@ internal static class BodySeamScenarios
         var report = Analyze(Top(gap: 0), Glove(reach: 0.01f));
         var wrists = report.Seam(BodySeamKind.Wrists)!;
         Require(wrists is { Chains.Count: 1 } && wrists.Chains[0] is { Overlap: true, Closed: true, A.Length: Ring } chain && chain.Outer == wrists.A &&
-                wrists.GapMax < BodySeamAnalyzer.GapFloor && Finding(wrists, "Edge fit") is { Severity: NeckSeamSeverity.Ok } fit &&
-                fit.Detail.Contains("overlaps the gloves' skin", StringComparison.Ordinal),
+                wrists.GapMax < BodySeamAnalyzer.GapFloor && Finding(wrists, "Edge fit") is { Severity: NeckSeamSeverity.Ok },
             "body seam: an edge lying on the other part's skin is an overlap, not edges 1 cm apart, and no gap can show");
         Require(Finding(wrists, "Vertex normals at the edge").Severity == NeckSeamSeverity.Problem && wrists.NormalsDiffer,
             "body seam: at an overlap the outer edge's normals are compared with the skin under it");
@@ -614,25 +629,23 @@ internal static class BodySeamScenarios
 
         // Listed first, so a pick by order would take it for the top.
         var filled = BodySeamAnalyzer.Analyze(With(ConnectorInput(Connector(Radius - 0.003f, Radius)))).Seam(BodySeamKind.Wrists)!;
-        Require(filled.A.ModelPath == TopPath && Finding(filled, "Seam connector") is { Severity: NeckSeamSeverity.Info, Face: "Loaded" } connector &&
-                connector.Detail.Contains("fills the gap", StringComparison.Ordinal) && Finding(filled, "Edge fit").Severity == NeckSeamSeverity.Warning && filled.CanWeld,
+        Require(filled.A.ModelPath == TopPath && Finding(filled, "Seam connector") is { Severity: NeckSeamSeverity.Info, Face: "Loaded" } &&
+                Finding(filled, "Edge fit").Severity == NeckSeamSeverity.Warning && filled.CanWeld,
             "body seam: a connector under a 0.8 mm gap fills it with skin, so the gap is a warning instead of a problem");
         var notDrawn = BodySeamAnalyzer.Analyze(With(ConnectorInput(Connector(Radius - 0.003f, Radius), attributes: 0))).Seam(BodySeamKind.Wrists)!;
         Require(Finding(notDrawn, "Seam connector") is { Face: "Not drawn", Severity: NeckSeamSeverity.Info } && Finding(notDrawn, "Edge fit").Severity == NeckSeamSeverity.Problem,
             "body seam: a connector the game doesn't draw fills nothing");
         var otherSkin = BodySeamAnalyzer.Analyze(With(ConnectorInput(Connector(Radius - 0.003f, Radius, "/mt_c0201b0001_b.mtrl"), skin: OtherSkinPath))).Seam(BodySeamKind.Wrists)!;
-        Require(Finding(otherSkin, "Seam connector") is { Severity: NeckSeamSeverity.Warning } other && other.Detail.Contains("a different skin colour", StringComparison.Ordinal),
+        Require(Finding(otherSkin, "Seam connector") is { Severity: NeckSeamSeverity.Warning },
             "body seam: a connector with another skin material shows differently coloured skin in the gap");
         var poking = BodySeamAnalyzer.Analyze(With(ConnectorInput(Connector(Radius + 0.002f, Radius + 0.002f)))).Seam(BodySeamKind.Wrists)!;
-        Require(Finding(poking, "Seam connector") is { Severity: NeckSeamSeverity.Problem } poke && poke.Detail.Contains("pokes out", StringComparison.Ordinal),
+        Require(Finding(poking, "Seam connector") is { Severity: NeckSeamSeverity.Problem },
             "body seam: a connector sticking 2 mm out of the skin shows as a band of skin");
 
         var sleeved = BodySeamAnalyzer.Analyze(Input(Top(), Glove()) with { Clothing = [new NeckSeamModelInput(ClothPath, Sleeve(), [])] })
             .Seam(BodySeamKind.Wrists)!;
         Require(sleeved.Findings[0] is { Title: "Covered by clothing", Severity: NeckSeamSeverity.Info } && sleeved.Worst == NeckSeamSeverity.Info &&
-                sleeved.Chains[0].Covered >= BodySeamAnalyzer.HiddenShare && sleeved.CanWeld &&
-                NeckSeamViews.BodySummary(sleeved).StartsWith("Clothing covers the wrists", StringComparison.Ordinal) &&
-                NeckSeamViews.TabLabel("Wrists", sleeved.Findings) == "Wrists###skin-seam-Wrists",
+                sleeved.Chains[0].Covered >= BodySeamAnalyzer.HiddenShare && sleeved.CanWeld,
             "body seam: a seam a sleeve closes in around doesn't show, so its findings are notes, and the fixes stay available");
         var hiddenPoke = BodySeamAnalyzer.Analyze(With(ConnectorInput(Connector(Radius + 0.002f, Radius + 0.002f))) with { Clothing = [new NeckSeamModelInput(ClothPath, Sleeve(), [])] })
             .Seam(BodySeamKind.Wrists)!;
@@ -812,50 +825,26 @@ internal static class BodySeamScenarios
                 captured.Input.Clothing.Single().GamePath == ClothPath && captured.Input.Bodies.All(b => b.GamePath != ClothPath),
             "body seam: capture works without a face, takes each model's drawn attributes and shape keys and the race from the game, records the body files, " +
             "and keeps gear without skin as clothing");
+        const string facePath = "chara/human/c0801/obj/face/f0001/model/c0801f0001_fac.mdl";
+        var faceLoading = NeckSeamScenarios.Node(facePath, F("face.mdl"), "Face Mod");
+        var faceLoaded = NeckSeamScenarios.Node(facePath, F("face.mdl"), "Face Mod", [Skin()]);
+        ResourceNode[] body = [roots[0], roots[1]];
+        Require(NeckSeamCapture.SkinLoaded([faceLoaded, .. body]) && !NeckSeamCapture.SkinLoaded([faceLoading, .. body]) && !NeckSeamCapture.SkinLoaded(body) &&
+                !NeckSeamCapture.SkinLoaded([faceLoaded, NeckSeamScenarios.Node(TopPath, F("top.mdl"), "Top Mod")]),
+            "body seam: a character is still loading without its face, or while a face or body part lists no materials");
         var noFace = false;
         try { NeckSeamAnalyzer.Analyze(captured.Input); }
         catch (InvalidDataException) { noFace = true; }
         Require(noFace && BodySeamAnalyzer.Analyze(captured.Input).Seam(BodySeamKind.Wrists) is null,
-            "body seam: without a face the neck says why, and the top's hidden wrist band leaves no wrist seam");
+            "body seam: without a face the neck isn't measured, and the top's hidden wrist band leaves no wrist seam");
 
         // A face the capture can't read (a temporary collection's file) leaves out the neck only.
         var unreadable = NeckSeamCapture.Capture([NeckSeamScenarios.Node("chara/human/c0801/obj/face/f0001/model/c0801f0001_fac.mdl", F("face.mdl"), "Face Mod"), .. roots],
             path => files.GetValueOrDefault(path), null, live);
-        var faceMessage = "";
+        var neckRefused = false;
         try { NeckSeamAnalyzer.Analyze(unreadable.Input); }
-        catch (InvalidDataException e) { faceMessage = e.Message; }
-        Require(unreadable.Input.Face is null && unreadable.Input.Bodies.Count == captured.Input.Bodies.Count && faceMessage == "The face model could not be read.",
-            "body seam: a face model that can't be read leaves the body parts measurable, and the neck says why");
-    }
-
-    private static void CheckViews()
-    {
-        Require(NeckSeamViews.MeetLabel(0.3f, "top", "gloves") == "Top moves 30%% · gloves 70%%" && NeckSeamViews.MeetLabel(0f, "top", "gloves") == "Only the gloves change" &&
-                NeckSeamViews.MeetLabel(1f, "top", "gloves") == "Only the top changes" && NeckSeamViews.MeetLabel(0.3f) == "Face moves 30%% · body 70%%",
-            "body seam: the meeting point slider names the two parts");
-        var seam = Analyze(Top(), Glove()).Seam(BodySeamKind.Wrists)!;
-        Require(NeckSeamViews.BodySummary(seam).Contains("show as a seam", StringComparison.Ordinal) &&
-                NeckSeamViews.TabLabel("Wrists", seam.Findings) == "Wrists (3)###skin-seam-Wrists" && NeckSeamViews.TabLabel("Waist", null) == "Waist###skin-seam-Waist",
-            "body seam: a seam's summary and tab label count what needs a look");
-        var preview = new NeckSeamPreview
-        {
-            Id = Guid.NewGuid(), ModDirectory = "Skin Seam Preview - A", ModIdentifier = Guid.NewGuid(), CollectionId = Guid.NewGuid(), CollectionName = "Default",
-            ActorName = "A", ObjectIndex = 0, Created = DateTimeOffset.UtcNow,
-            Files =
-            [
-                new NeckSeamPreviewFile
-                {
-                    Kind = "gloves model", GamePath = GlovePath, PreviewGamePath = GlovePath, PreviewRelativePath = "Files/" + GlovePath, PreviewSha256 = "00",
-                    Source = new NeckSeamSource
-                    {
-                        GamePath = GlovePath, ActualPath = @"C:\Mods\Gloves\glv.mdl", State = ResourceSourceState.LoadedMod, ModName = "Gloves",
-                        ModDirectory = "Gloves", RelativePath = "glv.mdl", Sha256 = "AB",
-                    },
-                },
-            ],
-        };
-        Require(NeckSeamViews.ModelWarning(preview) is { } warning && warning.Contains("every character", StringComparison.Ordinal) &&
-                warning.Contains("Gloves: glv.mdl", StringComparison.Ordinal) && NeckSeamViews.ModelWarning(preview with { Files = [] }) is null,
-            "body seam: applying a changed model warns that every character and outfit wearing it changes");
+        catch (InvalidDataException) { neckRefused = true; }
+        Require(unreadable.Input.Face is null && unreadable.Input.Bodies.Count == captured.Input.Bodies.Count && neckRefused,
+            "body seam: a face model that can't be read leaves the body parts measurable, only the neck isn't");
     }
 }

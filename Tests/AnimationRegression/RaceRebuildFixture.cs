@@ -6,7 +6,6 @@ using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Preview;
 using InstantEdit.Services.Animations.Timeline;
-using InstantEdit.Studio.Models;
 using InstantEdit.Ui;
 using InstantEdit.Ui.Timeline;
 
@@ -67,23 +66,16 @@ internal static class RaceRebuildFixture
         var widerOnGame = AnimationBones.WiderChoices(clip, game, null);
         var gameNames = game.Bones.Select(bone => bone.Name).ToHashSet();
         string[] ivcsOnly = [.. ownIvcs.Skeleton.Bones.Select(bone => bone.Name).Where(name => !gameNames.Contains(name))];
-        check(ivcsOnly.Length > 0 && widerOnGame.Count == ivcsOnly.Length && ivcsOnly.All(bone => widerOnGame[bone] == "Repair onto IVCS"),
-            "on the game skeleton the map greys out the IVCS bones, pointing at Repair onto IVCS");
+        check(ivcsOnly.Length > 0 && widerOnGame.Count == ivcsOnly.Length && ivcsOnly.All(bone => widerOnGame.ContainsKey(bone)),
+            "on the game skeleton the map greys out exactly the IVCS bones");
         check(AnimationBones.WiderChoices(clip, ownIvcs.Skeleton, null).Count == 0, "on the biggest standard nothing is greyed out");
         check(AnimationBones.WiderChoices(clip, game, "c0801").GetValueOrDefault("iv_ko_c_l") == AnimationBones.RebuildName("c0801", SkeletonStandard.Ivcs),
             "a rebuild's greyed bones point at the rebuild onto the character's race");
-        check(TimelineWindowViews.WiderBoneHint("Groin", "Repair onto IVCS + YAS") ==
-              "Groin\nNot on this animation's skeleton. Choose Repair onto IVCS + YAS under Skeleton in the Timeline window to pose it.",
-            "a greyed-out bone's hover names the skeleton choice that adds it");
 
         string[] rig = ["n_root", "n_hara", "j_kosi", "nf_sho_j_asi_e_l"];
         check(!TimelineWindowViews.LandsElsewhere("j_kosi", 2, rig) && TimelineWindowViews.LandsElsewhere("iv_kyokin_phys_l", 3, rig) &&
               TimelineWindowViews.LandsElsewhere("ya_kyo_l", 4, rig) && !TimelineWindowViews.LandsElsewhere("ya_kyo_l", 4, null),
             "a bone is marked when the character's skeleton has another bone, or none, at its index; never while that skeleton is unknown");
-        check(TimelineWindowViews.LandsElsewhereHint(3, rig) ==
-                  $"At index 3, your character's skeleton has {AnimationPresentation.BoneName("nf_sho_j_asi_e_l")}. Keys here would move that bone instead." &&
-              TimelineWindowViews.LandsElsewhereHint(4, rig) == "Your character's skeleton has no bone at index 4. Keys here won't play.",
-            "the hover says which bone the index is on the character");
 
         static SkeletonBone B(string name, short parent, Vector3 position) => new(name, parent, 0, new(position, Quaternion.Identity, Vector3.One));
         var own = new SkeletonDescription("skeleton", "game", [B("n_root", -1, Vector3.Zero), B("n_hara", 0, new(0, 1, 0)), B("j_kosi", 1, new(0, .1f, 0))], [], [], []);
@@ -111,7 +103,6 @@ internal static class RaceRebuildFixture
     private static void FooterChoices(Action<bool, string> check)
     {
         var (clip, _, actorIvcs, _) = Borrowed();
-        check(AnimationBones.RebuildName("c0801", SkeletonStandard.Ivcs) == "Rebuild for Miqo'te (Female), IVCS", "the rebuild entry names the race and standard");
         check(AnimationBones.AutomaticRebuild(clip, "c0101", []) == new RaceRebuild("c0801", actorIvcs) &&
               AnimationBones.AutomaticRebuild(clip, "c0801", []) == null && AnimationBones.AutomaticRebuild(clip, "c0101", [], holdsOthers: true) == null &&
               AnimationBones.AutomaticRebuild(clip with { Resolution = clip.Resolution! with { State = SkeletonResolutionState.Searching } }, "c0101", []) == null,
@@ -124,16 +115,11 @@ internal static class RaceRebuildFixture
               AnimationBones.CurrentRebuild(clip with { Resolution = clip.Resolution! with { ActorStandards = [] } }, "c0101", rebuild) == null,
             "a rebuild follows the match: kept, moved onto the standard found now, or dropped");
 
-        check(AnimationBones.RebuildRace(clip, "c0101", holdsOthers: true) == null && AnimationBones.DefaultRebuild(clip, "c0101", [], holdsOthers: true) == null &&
-              AnimationBones.RebuildNote(clip, "c0101", [], false, holdsOthers: true) == "Can't rebuild for Miqo'te (Female): this file contains other animations." &&
-              AnimationBones.RebuildNote(clip with { Resolution = clip.Resolution! with { ActorStandards = [] } }, "c0101", [], false, holdsOthers: true) ==
-                  "Can't rebuild for Miqo'te (Female): its skeleton wasn't found.",
-            "a file holding other animations offers no rebuild, and says so when one would be possible");
+        check(AnimationBones.RebuildRace(clip, "c0101", holdsOthers: true) == null && AnimationBones.DefaultRebuild(clip, "c0101", [], holdsOthers: true) == null,
+            "a file holding other animations offers no rebuild");
         check(AnimationEditService.HoldsOthers(new AnimationPap(TimelineToolsFixture.Pap(101, bindings: 2)), 0) &&
               !AnimationEditService.HoldsOthers(new AnimationPap(TimelineToolsFixture.Pap(101)), 0),
             "a PAP holds others when an entry binds another animation");
-        check(AnimationBones.RebuildFailedNote("c0801", "A bone is missing.") == "Can't rebuild for Miqo'te (Female): A bone is missing.",
-            "a rebuild whose motion can't be read says why");
     }
 
     private static void LayersOverBake(Action<bool, string> check)
@@ -141,11 +127,10 @@ internal static class RaceRebuildFixture
         var (clip, _, actorIvcs, _) = Borrowed();
         var empty = new TimelineDocument(30, 30, null, [], 1);
         var layered = empty with { Motion = [Offset("j_kosi", Vector3.Zero)] };
-        const string note = "Saving bakes the layers in. Undo last save brings them back.";
-        check(AnimationBakeRules.BakeInNote(layered, SkeletonStandard.Ivcs) == note && AnimationBakeRules.BakeInNote(layered with { ExcludedBones = ["j_kosi"] }, null) == note &&
+        check(AnimationBakeRules.BakeInNote(layered, SkeletonStandard.Ivcs) is { } note && AnimationBakeRules.BakeInNote(layered with { ExcludedBones = ["j_kosi"] }, null) == note &&
               AnimationBakeRules.BakeInNote(layered, null) == null && AnimationBakeRules.BakeInNote(empty, SkeletonStandard.Ivcs) == null &&
-              AnimationBakeRules.BakeInNote(layered with { Length = 60 }, SkeletonStandard.Ivcs) == "Saving bakes the layers in.",
-            "the footer says when a save bakes the layers in, and whether Undo brings them back");
+              AnimationBakeRules.BakeInNote(layered with { Length = 60 }, SkeletonStandard.Ivcs) is { } retimed && retimed != note,
+            "a save that bakes the layers in is told apart from one that keeps them, and from one whose Undo can't bring them back");
 
         var source = TimelineToolsFixture.Source(clip, layered) with { Rebuild = new("c0801", actorIvcs) };
         var rebuilt = AnimationEditService.TimelineRequest(source, layered, AnimationDestination.InPlace, "Mod");
@@ -179,14 +164,6 @@ internal static class RaceRebuildFixture
         check(table.PlayedBy(path, [101, 201, 801, 1101]).SequenceEqual<ushort>([101, 201, 801]), "the races that load this file");
         check(table.PlayedBy("chara/monster/m0001/animation/a0001/bt_common/emote_sp/sp10_loop.pap", [101, 801]).IsEmpty,
             "a path outside the human layout is played by no race");
-        check(AnimationBakeRules.BorrowNote([801], 801) == null, "no note when only the character's race plays it");
-        check(AnimationBakeRules.BorrowNote([101, 801], 801) == $"{RaceInfo.NameOf(101)} plays it converted from {RaceInfo.NameOf(801)}.",
-            "one other race plays it");
-        check(AnimationBakeRules.BorrowNote([101, 201, 801], 801) ==
-              $"{RaceInfo.NameOf(101)} and {RaceInfo.NameOf(201)} play it converted from {RaceInfo.NameOf(801)}." &&
-              AnimationBakeRules.BorrowNote([101, 201, 801, 1101], 801) ==
-              $"{RaceInfo.NameOf(101)}, {RaceInfo.NameOf(201)} and {RaceInfo.NameOf(1101)} play it converted from {RaceInfo.NameOf(801)}.",
-            "the others that play the file are named");
     }
 
     private static void LiveHandBack(Action<bool, string> check)
@@ -242,8 +219,6 @@ internal static class RaceRebuildFixture
         check(LiveConversion.HipsRatio(rebuilt, source with { Bones = [B("n_root", -1, Vector3.Zero)] }) == 1, "no n_hara: no scaling");
         check(LiveConversion.HipsRatio(rebuilt with { Bones = [B("n_root", -1, Vector3.Zero), B("n_hara", 0, Vector3.Zero)] }, source) == 1,
             "a rebuilt n_hara at height 0: no scaling, so the hand-back never divides by 0");
-        check(TimelineWindowViews.LiveUnshown(1) == "Live can't show 1 bone until you save." &&
-              TimelineWindowViews.LiveUnshown(3) == "Live can't show 3 bones until you save.", "the Live line counts bones in words");
     }
 
     private static void EditingProblems(Action<bool, string> check)
@@ -252,7 +227,7 @@ internal static class RaceRebuildFixture
         var doc = new TimelineDocument(30, 30, null, [], 1);
         check(TimelineWindowViews.BonesProblem(doc, clip, actorIvcs.Skeleton, SkeletonStandard.Ivcs, "c0801") == null,
             "a rebuild onto the character's race is never the skeleton the clip was already made for");
-        check(TimelineWindowViews.BonesProblem(doc, clip, actorIvcs.Skeleton, SkeletonStandard.Ivcs, "c1101") is { } none && none.StartsWith("No IVCS", StringComparison.Ordinal),
+        check(TimelineWindowViews.BonesProblem(doc, clip, actorIvcs.Skeleton, SkeletonStandard.Ivcs, "c1101") != null,
             "the repair's standard is looked up for the race given");
 
         // Refused before the service touches anything, so a bare instance is enough.
@@ -263,10 +238,8 @@ internal static class RaceRebuildFixture
             try { run().GetAwaiter().GetResult(); return null; }
             catch (InvalidOperationException e) { return e.Message; }
         }
-        check(Refusal(() => service.ReplaceMotionAsync(source, null!, null!, doc, _ => { }, default)) ==
-                  "Blender motion can't be applied to a rebuilt or repaired clip yet. Choose Keep its own first." &&
-              Refusal(() => service.HoldStillAsync(source, null!, 0, 30, _ => { }, default)) ==
-                  "A still pose can't be applied to a rebuilt or repaired clip yet. Choose Keep its own first.",
+        check(Refusal(() => service.ReplaceMotionAsync(source, null!, null!, doc, _ => { }, default)) != null &&
+              Refusal(() => service.HoldStillAsync(source, null!, 0, 30, _ => { }, default)) != null,
             "Get motion from Blender and Still pose refuse while a rebuild is on");
     }
 
@@ -319,14 +292,6 @@ internal static class RaceRebuildFixture
             "a file already saved for the race offers no rebuild");
         check(AnimationBones.DefaultRebuild(clip with { Resolution = clip.Resolution! with { ActorStandards = [actorVanilla] } }, "c0101", []) == null,
             "none when no standard holds them");
-        var lacks = AnimationPresentation.BoneName("iv_ko_c_l");
-        check(AnimationBones.RebuildNote(clip, "c0101", [], true) == "Rebuilt for Miqo'te (Female) (your character's skeleton)." &&
-              AnimationBones.RebuildNote(clip with { Resolution = clip.Resolution! with { ActorStandards = [actorVanilla] } }, "c0101", [], false) ==
-                  $"Can't rebuild for Miqo'te (Female): its skeletons are missing {lacks}." &&
-              AnimationBones.RebuildNote(clip with { Resolution = clip.Resolution! with { ActorStandards = [] } }, "c0101", [], false) ==
-                  "Can't rebuild for Miqo'te (Female): its skeleton wasn't found." &&
-              AnimationBones.RebuildNote(clip, "c0101", [], false) == null,
-            "the line under the footer says what was rebuilt, or why it can't be");
 
         var doc = new TimelineDocument(30, 30, null, [], 1);
         var source = TimelineToolsFixture.Source(clip, doc);

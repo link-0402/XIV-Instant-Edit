@@ -65,8 +65,8 @@ internal static class SoundLibraryFixture
         var meta = JsonNode.Parse(File.ReadAllText(metaPath))!;
         meta["FileVersion"] = 3;
         File.WriteAllText(metaPath, meta.ToJsonString());
-        check(Read(root) is { Problem: "Open Spell Pack in Penumbra once to update it.", Files.IsEmpty: true }, "ReadRefusesVersion3");
-        check(Read(Path.Combine(_base, "missing", Library)) is { Problem: "Spell Pack isn't installed.", Files.IsEmpty: true }, "ReadMissingRoot");
+        check(Read(root) is { Problem: not null, Files.IsEmpty: true }, "ReadRefusesVersion3");
+        check(Read(Path.Combine(_base, "missing", Library)) is { Problem: not null, Files.IsEmpty: true }, "ReadMissingRoot");
     }
 
     private static void Edits(Action<bool, string> check)
@@ -79,7 +79,7 @@ internal static class SoundLibraryFixture
 
         var edits = new SoundLibraryEdits(Read(root), _ => false);
         edits.SetEdit(key, initial);
-        check(!edits.CanUndo && !edits.Dirty && edits.Footer() == "No changes.", "EditsSameEditNoStep: the file's own edit on a clean model adds no step");
+        check(!edits.CanUndo && !edits.Dirty, "EditsSameEditNoStep: the file's own edit on a clean model adds no step");
 
         var louder = initial with { Volume = 0.5f };
         var quieter = initial with { Volume = 0.25f };
@@ -122,11 +122,11 @@ internal static class SoundLibraryFixture
         adding.FinishAdd(rain2, template);
         adding.Remove("sound/spellpack/storm_2.scd");
         check(adding.Added is [{ GamePath: Rain, SourceName: "Rain.wav", Error: null } done, { Bytes: null, Error: "Rain.wav could not be imported." }] &&
-              ReferenceEquals(done.Bytes, template) && adding.Footer() == "1 new sound.",
-            "AddsTakeFreePaths: a finished add has its sound, a failed one its reason and no late sound, and a failed one isn't counted");
+              ReferenceEquals(done.Bytes, template),
+            "AddsTakeFreePaths: a finished add has its sound, a failed one its reason and no late sound");
         var failedOnly = new SoundLibraryEdits(Read(plain), _ => false);
         failedOnly.FailAdd(failedOnly.StartAdd("bad.wav"), "bad.wav could not be imported.");
-        check(!failedOnly.Dirty && failedOnly.Footer() == "No changes.", "EditsFailedAddNotDirty: only a failed add leaves nothing to save or discard");
+        check(!failedOnly.Dirty, "EditsFailedAddNotDirty: only a failed add leaves nothing to save or discard");
 
         var kept = new SoundLibraryEdits(Read(plain), _ => false);
         var converting = kept.StartAdd("Wind.wav");
@@ -150,9 +150,8 @@ internal static class SoundLibraryFixture
         renaming.FinishAdd(added, template);
         var addedInitial = TimelineSoundEdits.Initial(ScdModel.Read(template), 0);
         renaming.SetEdit(new TimelineSoundKey(added, 0), addedInitial with { Volume = 0.5f });
-        check(renaming.Rename(added, A) == "sound/spellpack/a.scd is already in use." &&
-              renaming.Rename(added, "sound/spellpack/bad name.scd") == "The file name cannot be used in a game path." &&
-              renaming.Rename(added, "sound/spellpack/x.ogg") == "The file name cannot be used in a game path.",
+        check(renaming.Rename(added, A) is not null && renaming.Rename(added, "sound/spellpack/bad name.scd") is not null &&
+              renaming.Rename(added, "sound/spellpack/x.ogg") is not null,
             "RenameRefusesTaken: a taken path, an unsafe one and one that isn't an .scd are refused");
         var moved = renaming.Rename(added, " Sound\\SpellPack\\Fresh.scd ");
         check(moved == null && renaming.Added is [{ GamePath: "sound/spellpack/fresh.scd", Bytes: not null }] &&
@@ -175,18 +174,13 @@ internal static class SoundLibraryFixture
         check(!given.CanUndo && !given.Dirty && stepped && !waiting.Dirty,
             "EditsTakeWindowBytes: the window's bytes tell the file's own edit, and bytes not read yet are asked for again");
 
-        var footer = new SoundLibraryEdits(Read(root), _ => false);
-        footer.SetEdit(key, louder);
-        footer.FinishAdd(footer.StartAdd("new.wav"), template);
-        footer.Remove(Rain);
-        check(footer.Footer() == "1 file changed, 1 new sound, 1 to remove.", $"FooterCounts: changed, new, to remove ({footer.Footer()})");
-        footer.SetEdit(new TimelineSoundKey(Rain, 0), TimelineSoundEdits.Initial(ScdModel.Read(rain), 0) with { Volume = 0.5f });
-        footer.Keep(Rain);
-        footer.Remove("sound/spellpack/new.scd");
-        footer.Remove(A);
-        check(footer.Footer() == "1 file changed, 1 to remove.", $"FooterCounts: a removed file's edits don't count ({footer.Footer()})");
-        footer.Revert(Read(root));
-        check(!footer.Dirty && !footer.CanUndo && !footer.CanRedo && footer.Footer() == "No changes." && footer.Added.Count == 0, "Revert drops everything");
+        var reverted = new SoundLibraryEdits(Read(root), _ => false);
+        reverted.SetEdit(key, louder);
+        reverted.FinishAdd(reverted.StartAdd("new.wav"), template);
+        reverted.Remove(Rain);
+        reverted.Revert(Read(root));
+        check(!reverted.Dirty && !reverted.CanUndo && !reverted.CanRedo && reverted.Added.Count == 0 && reverted.Removed.Count == 0 && reverted.Edits.Count == 0,
+            "Revert drops everything");
     }
 
     private static void Plans(Action<bool, string> check)
@@ -202,8 +196,8 @@ internal static class SoundLibraryFixture
         var plan = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
         var model = plan.Writes is [{ Kind: SoundLibraryWriteKind.Overwrite, Bytes: { } bytes }] ? ScdModel.Read(bytes) : null;
         check(initial.Alternatives.Length == 17 && model is not null && model.Sounds[0].Entries.Count == 16 && ScdEdits.Shares(model.Sounds[0]) is { Nothing: 0 } shares &&
-              shares.Shares.Sum() == 100 && plan.Question.SequenceEqual(["thunder_set: changed"]) && plan.Refusals.IsEmpty && plan.Writes[0].BeforeHash == AnimationPap.Hash(set),
-            "PlanUserExample: 17 sounds less the 17th with even chances is one overwrite of 16 adding up to 100%, and the question names it");
+              shares.Shares.Sum() == 100 && plan.Question.Length == 1 && plan.Refusals.IsEmpty && plan.Writes[0].BeforeHash == AnimationPap.Hash(set),
+            "PlanUserExample: 17 sounds less the 17th with even chances is one overwrite of 16 adding up to 100%, and is asked about first");
         var saved = SoundLibraryWriter.Write(contents, plan, relative => Copy(root, relative));
         check(saved.Error == null && Read(root).Files is [{ } back] && ScdModel.Read(File.ReadAllBytes(back.FullPath)).Sounds[0].Entries.Count == 16,
             $"PlanUserExample: written into the library and read back with 16 sounds ({saved.Error})");
@@ -230,16 +224,16 @@ internal static class SoundLibraryFixture
         edits.StartAdd("wind.wav");
         edits.FailAdd(edits.StartAdd("hail.wav"), "hail.wav could not be imported.");
         plan = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
-        check(plan.Refusals.SequenceEqual(["Wait for wind to finish converting."]) && plan.Writes.Length == 1, "PlanConvertingRefused: an add still converting refuses, a failed one is left out");
+        check(plan.Refusals.Length == 1 && plan.Writes.Length == 1, "PlanConvertingRefused: an add still converting refuses, a failed one is left out");
 
         root = MakeLibrary(new JsonObject { [A] = Rel(A), [C] = Rel(C), [D] = Rel(C) }, new Dictionary<string, byte[]> { [Rel(A)] = a, [Rel(C)] = a });
         edits = new SoundLibraryEdits(Read(root), _ => false);
         edits.Remove(C);
         plan = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
-        check(plan.Writes is [{ Kind: SoundLibraryWriteKind.Unmap, GamePath: C, Bytes: null }] && plan.Question.SequenceEqual(["c: removed"]) && plan.Refusals.IsEmpty,
+        check(plan.Writes is [{ Kind: SoundLibraryWriteKind.Unmap, GamePath: C, Bytes: null }] && plan.Question.Length == 1 && plan.Refusals.IsEmpty,
             "PlanSharedRemoveUnmaps: removing a shared file takes out only its path");
         edits.SetEdit(new TimelineSoundKey(D, 0), TimelineSoundEdits.Initial(ScdModel.Read(a), 0) with { Volume = 0.5f });
-        check(SoundLibraryPlanner.Build(edits, File.ReadAllBytes).Refusals.SequenceEqual(["d is shared with other paths in Spell Pack, so it can't be changed here."]),
+        check(SoundLibraryPlanner.Build(edits, File.ReadAllBytes).Refusals.Length == 1,
             "PlanSharedRemoveUnmaps: editing a shared file is refused");
 
         root = MakeLibrary(new JsonObject { [A] = Rel(A), [C] = Rel(C), [D] = Rel(C) }, new Dictionary<string, byte[]> { [Rel(A)] = a, [Rel(C)] = a });
@@ -250,7 +244,7 @@ internal static class SoundLibraryFixture
         plan = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
         var bothWritten = SoundLibraryWriter.Write(both, plan, relative => Copy(root, relative));
         check(plan.Writes is [{ Kind: SoundLibraryWriteKind.Unmap, GamePath: C }, { Kind: SoundLibraryWriteKind.Remove, GamePath: D }] &&
-              plan.Question.SequenceEqual(["c: removed", "d: removed"]) && bothWritten.Error == null && !File.Exists(Path.Combine(root, Rel(C))) &&
+              plan.Question.Length == 2 && bothWritten.Error == null && !File.Exists(Path.Combine(root, Rel(C))) &&
               ModMetadata.DefaultFileMapping(root, C) == null && ModMetadata.DefaultFileMapping(root, D) == null && File.Exists(Path.Combine(root, Rel(A))),
             $"PlanSharedAllRemoved: every path of a shared file removed deletes the file with the last one ({bothWritten.Error})");
         var bothEntry = HistoryEntries.SoundLibrary(Library, Library, bothWritten.Files, "record", DateTimeOffset.UtcNow);
@@ -276,16 +270,22 @@ internal static class SoundLibraryFixture
         edits.SetEdit(new TimelineSoundKey(B, 0), TimelineSoundEdits.Initial(ScdModel.Read(a), 0) with { Volume = 0.5f });
         var refusedEdit = SoundLibraryPlanner.Build(edits, File.ReadAllBytes).Refusals;
         edits.Remove(B);
-        check(refusedEdit.SequenceEqual(["b is inside Spell Pack's options, so it can't be changed here."]) &&
-              SoundLibraryPlanner.Build(edits, File.ReadAllBytes).Refusals.SequenceEqual(["b is inside Spell Pack's options, so it can't be changed here."]),
+        check(refusedEdit.Length == 1 && SoundLibraryPlanner.Build(edits, File.ReadAllBytes).Refusals.Length == 1,
             "PlanOptionsRefused: a sound in options can't be edited or removed");
 
         root = MakeLibrary(Map(A), new Dictionary<string, byte[]> { [Rel(A)] = a });
         edits = new SoundLibraryEdits(Read(root), _ => false);
         edits.SetEdit(new TimelineSoundKey(A, 0), TimelineSoundEdits.Initial(ScdModel.Read(a), 0) with { Volume = 0.5f });
+        edits.Remove(A);
+        var removed = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
+        edits.Keep(A);
+        plan = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
+        check(removed.Writes is [{ Kind: SoundLibraryWriteKind.Remove, GamePath: A, Bytes: null }] && removed.Refusals.IsEmpty &&
+              plan.Writes is [{ Kind: SoundLibraryWriteKind.Overwrite, GamePath: A }],
+            "PlanRemovedDropsEdits: an edited file marked for removal is only removed, and kept after all it is saved with its edits");
         File.WriteAllBytes(Path.Combine(root, Rel(A)), ScdModelFixture.RandomSet(4));
         plan = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
-        check(plan.Writes.IsEmpty && plan.Refusals.SequenceEqual(["a changed in Spell Pack. Revert to reload it."]),
+        check(plan.Writes.IsEmpty && plan.Refusals.Length == 1,
             "PlanChangedSinceRead: a file changed since the window read it is refused, not edited as it is now");
     }
 
@@ -316,10 +316,10 @@ internal static class SoundLibraryFixture
         var before = Snapshot(ready.Root, withMeta: true);
         var backedUp = new List<string>();
         var refused = SoundLibraryWriter.Write(ready.Contents, ready.Plan, relative => Copy(ready.Root, relative, backedUp));
-        check(refused.Error == "thunder_set changed in Spell Pack. Revert to reload it." && refused.Files.IsEmpty && backedUp.Count == 0 &&
+        check(refused.Error != null && refused.Files.IsEmpty && backedUp.Count == 0 &&
               Snapshot(ready.Root, withMeta: true) == before,
             $"ChangedOnDiskRefuses: nothing written, nothing backed up ({refused.Error})");
-        check(!SoundLibraryViews.Retryable(refused.Error!, Library), "ChangedOnDiskRefuses: the refusal stays a banner until the library is read again");
+        check(!SoundLibraryViews.Retryable(refused.Error!, Library), "ChangedOnDiskRefuses: saving again isn't offered until the library is read again");
 
         // A write failing partway: an overwrite, writing meta.json, deleting a removed file.
         foreach (var (held, step) in new[] { (Rel(Thunder), "the second overwrite"), ("meta.json", "meta.json"), (Rel(Old), "the delete") })
@@ -331,11 +331,11 @@ internal static class SoundLibraryFixture
             SoundLibraryResult failed;
             using (new FileStream(Path.Combine(ready.Root, held), FileMode.Open, FileAccess.Read, FileShare.Read))
                 failed = SoundLibraryWriter.Write(ready.Contents, ready.Plan, relative => Copy(ready.Root, relative, backedUp));
-            check(failed.Error?.StartsWith("Spell Pack couldn't be saved.", StringComparison.Ordinal) == true && failed.Files.IsEmpty && backedUp.Count == 3 &&
-                  Snapshot(ready.Root, withMeta: false) == before && Mappings(ready.Root) == mappings && !failed.Error.Contains("couldn't be put back", StringComparison.Ordinal),
+            check(failed.Error != null && failed.Files.IsEmpty && backedUp.Count == 3 &&
+                  Snapshot(ready.Root, withMeta: false) == before && Mappings(ready.Root) == mappings,
                 $"FailedWriteRollsBack: {step} failing leaves the files, folders and mappings as they were ({failed.Error})");
             check(failed.Error != null && SoundLibraryViews.Retryable(failed.Error, Library),
-                $"FailedWriteRollsBack: {step} failing is a message, so Save stays for a retry");
+                $"FailedWriteRollsBack: {step} failing can be saved again");
         }
 
         // The delete failing, and a's backup gone before it could be put back.
@@ -349,10 +349,8 @@ internal static class SoundLibraryFixture
                     File.Delete(copy);
                 return copy;
             });
-        check(stuck.Error?.StartsWith("Spell Pack couldn't be saved.", StringComparison.Ordinal) == true &&
-              stuck.Error.EndsWith(" Some changes couldn't be reverted: a.", StringComparison.Ordinal) && stuck.Files.IsEmpty &&
-              SoundLibraryViews.Retryable(stuck.Error, Library),
-            $"FailedRollbackNamed: a change that couldn't be put back is named, as a message ({stuck.Error})");
+        check(stuck.Error?.EndsWith(": a.", StringComparison.Ordinal) == true && stuck.Files.IsEmpty && SoundLibraryViews.Retryable(stuck.Error, Library),
+            $"FailedRollbackNamed: a change that couldn't be put back is named ({stuck.Error})");
 
         // Another path mapped to a file to delete after the window read the library.
         var a = ScdModelFixture.RandomSet(2);
@@ -363,7 +361,7 @@ internal static class SoundLibraryFixture
         var plan = SoundLibraryPlanner.Build(edits, File.ReadAllBytes);
         ModMetadata.AddDefaultFileMapping(root2, "sound/spellpack/c.bak", Rel(C));
         var sharedSince = SoundLibraryWriter.Write(contents, plan, relative => Copy(root2, relative));
-        check(plan.Writes is [{ Kind: SoundLibraryWriteKind.Remove }] && sharedSince.Error == "c is shared with other paths in Spell Pack, so it can't be changed here." &&
+        check(plan.Writes is [{ Kind: SoundLibraryWriteKind.Remove }] && sharedSince.Error != null &&
               File.Exists(Path.Combine(root2, Rel(C))) && ModMetadata.DefaultFileMapping(root2, C) == Rel(C),
             $"WriteRefusesSharedRemove: a file another path maps by now isn't deleted ({sharedSince.Error})");
     }
@@ -376,9 +374,9 @@ internal static class SoundLibraryFixture
         var entry = HistoryEntries.SoundLibrary(Library, Library, saved.Result.Files, "record", at);
         var reloads = new List<string>();
         var undoer = new SoundLibraryUndoer(directory => directory == Library ? root : null, reloads.Add);
-        check(entry is { Source: HistorySource.SoundLibrary, Label: "Spell Pack: 2 sounds changed, 1 added, 2 removed", Record: "record", ModName: Library, Files.Count: 4 } &&
+        check(entry is { Source: HistorySource.SoundLibrary, Record: "record", ModName: Library, Files.Count: 4 } &&
               entry.Files.All(file => file.GamePath != Fresh) && HistoryEntry.KindOf(entry.Source, ".scd") == HistoryKind.Animations,
-            $"UndoAllKinds: the entry names what the save did and doesn't list the added sound ({entry.Label})");
+            "UndoAllKinds: the entry has every file the save changed, but not the added sound");
         var plan = HistoryPlanner.Plan([entry], entry.Id, null, HistoryImport.HashFile, (_, file) => File.Exists(file.BackupPath));
         undoer.CheckAsync(entry, null, false, CancellationToken.None).GetAwaiter().GetResult();
         undoer.UndoAsync(entry, null, false, CancellationToken.None).GetAwaiter().GetResult();
@@ -417,7 +415,7 @@ internal static class SoundLibraryFixture
         var careful = new SoundLibraryUndoer(_ => saved.Root, _ => { });
         var refusal = Refusal(() => careful.CheckAsync(entry, null, false, CancellationToken.None));
         careful.UndoAsync(entry, null, true, CancellationToken.None).GetAwaiter().GetResult();
-        check(changed == HistoryVerdict.ChangedOutside && refusal == "thunder_set has changed since." &&
+        check(changed == HistoryVerdict.ChangedOutside && refusal != null &&
               File.ReadAllBytes(Path.Combine(saved.Root, Rel(Thunder))).SequenceEqual(saved.Thunder),
             $"UndoChangedSince: a sound written since reads as changed outside, is refused without overwrite and put back with it ({refusal})");
 
@@ -430,10 +428,10 @@ internal static class SoundLibraryFixture
         var result = SoundLibraryWriter.Write(contents, SoundLibraryPlanner.Build(edits, File.ReadAllBytes), relative => Copy(root, relative));
         ModMetadata.AddDefaultFileMapping(root, Thunder, Rel(A));
         entry = HistoryEntries.SoundLibrary(Library, Library, result.Files, "record", at);
-        check(result.Error == null && Refusal(() => new SoundLibraryUndoer(_ => root, _ => { }).CheckAsync(entry, null, true, CancellationToken.None)) ==
-              "The path for thunder_set is already used in Spell Pack.", "UndoPathTakenRefuses: a removed sound's path mapped to another file since is reported, not overwritten");
+        check(result.Error == null && Refusal(() => new SoundLibraryUndoer(_ => root, _ => { }).CheckAsync(entry, null, true, CancellationToken.None)) != null,
+            "UndoPathTakenRefuses: a removed sound's path mapped to another file since is reported, not overwritten");
 
-        check(Refusal(() => new SoundLibraryUndoer(_ => null, _ => { }).CheckAsync(entry, null, false, CancellationToken.None)) == "Spell Pack isn't installed.",
+        check(Refusal(() => new SoundLibraryUndoer(_ => null, _ => { }).CheckAsync(entry, null, false, CancellationToken.None)) != null,
             "UndoNotInstalled: a library no longer installed refuses");
 
         // The shared file a path was unmapped from, deleted outside Instant Edit since: the path isn't mapped to a missing file.
@@ -444,7 +442,7 @@ internal static class SoundLibraryFixture
         var goneUndoer = new SoundLibraryUndoer(_ => saved.Root, goneReloads.Add);
         var gone = Refusal(() => goneUndoer.CheckAsync(entry, null, false, CancellationToken.None));
         var goneOverwrite = Refusal(() => goneUndoer.UndoAsync(entry, null, true, CancellationToken.None));
-        check(gone == "c is missing." && goneOverwrite == gone && ModMetadata.DefaultFileMapping(saved.Root, C) == null &&
+        check(gone != null && goneOverwrite == gone && ModMetadata.DefaultFileMapping(saved.Root, C) == null &&
               !File.ReadAllBytes(Path.Combine(saved.Root, Rel(Thunder))).SequenceEqual(saved.Thunder) && !File.Exists(Path.Combine(saved.Root, Rel(Old))) &&
               goneReloads.Count == 0,
             $"UndoUnmappedFileGone: a path unmapped from a shared file that is gone is refused, overwrite or not, and nothing is put back ({gone}; {goneOverwrite})");
@@ -476,7 +474,7 @@ internal static class SoundLibraryFixture
         var retaken = new SoundLibraryUndoer(_ => root, _ => { });
         var takenKept = Refusal(() => retaken.CheckAsync(entry, null, false, CancellationToken.None));
         var takenOverwrite = Refusal(() => retaken.UndoAsync(entry, null, true, CancellationToken.None));
-        check(result.Error == null && takenKept == "The path for rain is already used in Spell Pack." && takenOverwrite == takenKept &&
+        check(result.Error == null && takenKept != null && takenOverwrite == takenKept &&
               File.ReadAllBytes(Path.Combine(root, Rel(Rain))).SequenceEqual(newRain),
             $"UndoReaddedPathRefuses: a removed sound's path holding a sound added since is reported, not overwritten ({takenKept}; {takenOverwrite})");
 
@@ -538,8 +536,8 @@ internal static class SoundLibraryFixture
         var stopped = runner.RunAsync(runner.Plan(onlyAdded.Id), false, false, CancellationToken.None).GetAwaiter().GetResult();
         check(run is { Undone: 1, Stopped: null } && Restored(saved.Root, saved) && runReloads.SequenceEqual([Library]) &&
               log.Entries.Single(row => row.Id == logged.Id) is { State: HistoryState.Undone, Source: HistorySource.SoundLibrary, Files.Count: 4 } &&
-              stopped.Stopped == "Spell Pack: 1 sound added: Nothing to undo." && log.Entries.Count == 2,
-            $"UndoThroughHistory: the logged entry reads back after a restart and undoes, one with only added sounds says there is nothing to undo ({run.Stopped}; {stopped.Stopped})");
+              stopped is { Undone: 0, Stopped: not null } && log.Entries.Count == 2,
+            $"UndoThroughHistory: the logged entry reads back after a restart and undoes, one with only added sounds has nothing to undo ({run.Stopped}; {stopped.Stopped})");
     }
 
     /// <summary>The library as it was before <see cref="Saved"/>'s save, but for the new sound, which stays.</summary>

@@ -96,7 +96,7 @@ internal sealed partial class MaterialWindow
     {
         if (usage == null)
             return;
-        ImGui.Checkbox("Show where##rows-where", ref showWhere);
+        Lu.Checkbox("Show where##rows-where", ref showWhere);
         Tip("Shows which part of the index texture uses this pair: top row yellow, bottom row blue.");
         if (!showWhere)
             return;

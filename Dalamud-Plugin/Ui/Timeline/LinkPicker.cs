@@ -82,7 +82,7 @@ internal sealed class LinkPicker(TimelineSession session, BonePosing posing, ITi
         var name = skeleton.Bones[bone].Name;
         if (skeleton.Bones[bone].Parent < 0 || name == PinChains.Body || index.TryGetValue(PinChains.Body, out var body) && PinChains.IsBelow(skeleton, body, bone))
             return false;
-        return name == PinChains.Hips || PinChains.Chain(skeleton, index, new MotionPin(name)).Shape != PinChainShape.None;
+        return name == PinChains.Hips || PinChains.Chain(skeleton, index, new PinSpec(name)).Shape != PinChainShape.None;
     }
 
     /// <summary><see cref="Linkable(SkeletonDescription, Dictionary{string, int}, int)"/> for each bone, by index; kept for the last skeleton asked.</summary>
@@ -257,7 +257,7 @@ internal sealed class LinkPicker(TimelineSession session, BonePosing posing, ITi
         using (ImRaii.Disabled(backRefused != null))
         {
             var back = linkBack && backRefused == null;
-            if (ImGui.Checkbox("Link back##link-pick-back", ref back))
+            if (Lu.Checkbox("Link back##link-pick-back", ref back))
                 linkBack = back;
         }
         if (backRefused != null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))

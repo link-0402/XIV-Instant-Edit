@@ -52,7 +52,7 @@ internal static class ImpactFields
                 Commit(current, layer, impact with { Areas = areas });
             TimelineUi.Fact("Hit by");
             var hands = impact.OwnHands;
-            if (ImGui.Checkbox("Own hands##impact-hands", ref hands))
+            if (Lu.Checkbox("Own hands##impact-hands", ref hands))
                 Commit(current, layer, impact with { OwnHands = hands });
             var partnered = MotionImpacts.HasPartner(impact);
             var shown = partnered ? session.PartnerName(impact.Partner) ?? TimelineWindowViews.ImpactPartnerGone : TimelineWindowViews.ImpactNoPartner;
@@ -152,7 +152,7 @@ internal static class ImpactFields
             var on = refused == null && (areas & flag) != 0;
             using (ImRaii.Disabled(refused != null))
             {
-                if (ImGui.Checkbox($"{TimelineWindowViews.ImpactAreaName(area)}{id}-{(int)area}", ref on))
+                if (Lu.Checkbox($"{TimelineWindowViews.ImpactAreaName(area)}{id}-{(int)area}", ref on))
                     areas = on ? areas | flag : areas & ~flag;
             }
             if (refused != null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
@@ -215,7 +215,7 @@ internal static class ImpactFields
                 ImGui.SameLine(0, Theme.Scaled(10));
             first = false;
             var on = (hits & part) != 0;
-            if (ImGui.Checkbox($"{TimelineWindowViews.ImpactHitterName(part)}{id}-{(int)part}", ref on))
+            if (Lu.Checkbox($"{TimelineWindowViews.ImpactHitterName(part)}{id}-{(int)part}", ref on))
                 hits = on ? hits | part : hits & ~part;
         }
         return hits;

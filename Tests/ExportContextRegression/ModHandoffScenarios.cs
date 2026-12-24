@@ -243,6 +243,13 @@ internal static class ModHandoffScenarios
         Require(failed && !File.Exists(Path.Combine(root, "Style", "Green", material.Replace('/', Path.DirectorySeparatorChar)))
                 && !before.TryGetFile(green, material, out _) && !Directory.EnumerateFiles(Path.Combine(root, "Style", "Green"), "*", SearchOption.AllDirectories).Any(),
             "when one file can't be written, the ones written are deleted again and the option is left as it was");
+        // A temporary file that can't be written to the end (a full disk) goes again too. Here another handle stops the writing, not the deleting.
+        var greenMaterial = Path.Combine(root, "Style", "Green", material.Replace('/', Path.DirectorySeparatorChar));
+        bool stopped;
+        using (new FileStream(greenMaterial + PenumbraModMeta.TempSuffix, FileMode.Create, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete))
+            stopped = Throws<IOException>(() => ModHandoffCopies.Write(root, before, green, [(material, "x"u8.ToArray())], new HashSet<string>()));
+        Require(stopped && !File.Exists(greenMaterial) && !File.Exists(greenMaterial + PenumbraModMeta.TempSuffix),
+            "a copy whose temporary file can't be written leaves no temporary file");
         Require(Throws<InvalidOperationException>(() => ModHandoffCopies.Write(root, before, new OptionRef(styleId.ToString(), Guid.NewGuid().ToString()),
                 [(material, "x"u8.ToArray())], new HashSet<string>())),
             "an option that is gone takes no copy");

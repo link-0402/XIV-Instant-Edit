@@ -220,10 +220,11 @@ internal static class PainterChannelMap
     /// <summary>
     /// The export map for one texture: a TGA named after its key, each channel read from its Painter
     /// home. In a square set laid out for a non-square texture, the whole set is exported at the
-    /// size that makes its top-left corner the texture's own size; Instant Edit crops that corner.
+    /// size that makes its top-left corner the texture's <see cref="SizeInPainter"/>; Instant Edit crops that corner.
     /// </summary>
-    public static JsonObject ExportMap(PainterTextureLayout layout, int scaleU = 1, int scaleV = 1)
+    public static JsonObject ExportMap(PainterTextureLayout layout, PainterSetLayout set)
     {
+        var (width, height) = SizeInPainter(layout.Texture, set);
         var channels = new JsonArray();
         for (var component = 0; component < 4; component++)
         {
@@ -250,7 +251,7 @@ internal static class PainterChannelMap
                 ["bitDepth"] = "8",
                 ["dithering"] = false,
                 ["paddingAlgorithm"] = "infinite",
-                ["sizeLog2"] = new JsonArray(Log2(NextPowerOfTwo(layout.Texture.Width) * scaleU), Log2(NextPowerOfTwo(layout.Texture.Height) * scaleV)),
+                ["sizeLog2"] = new JsonArray(Log2(width * set.ScaleU), Log2(height * set.ScaleV)),
             },
         };
     }
@@ -269,7 +270,7 @@ internal static class PainterChannelMap
             foreach (var layout in set.Textures.Where(l => l.Exported))
             {
                 var preset = $"xiv_{set.Name}__{layout.Texture.Key}";
-                presets.Add(new JsonObject { ["name"] = preset, ["maps"] = new JsonArray(ExportMap(layout, set.ScaleU, set.ScaleV)) });
+                presets.Add(new JsonObject { ["name"] = preset, ["maps"] = new JsonArray(ExportMap(layout, set)) });
                 list.Add(new JsonObject { ["rootPath"] = set.Name, ["exportPreset"] = preset });
             }
         }
@@ -313,6 +314,18 @@ internal static class PainterChannelMap
     }
 
     public static int NextPowerOfTwo(int value) => (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(1, value));
+
+    /// <summary>
+    /// Whether a texture is under Painter's smallest size, as one-colour textures shrunk to 16 × 16 are: paint
+    /// would come back as a few large squares, so it takes its set's size instead.
+    /// </summary>
+    public static bool TooSmallToPaint(int width, int height) => Math.Min(NextPowerOfTwo(width), NextPowerOfTwo(height)) < MinSize;
+
+    /// <summary> The size a texture comes back from Painter at: its own in powers of two, or its set's when it is too small to paint on. </summary>
+    public static (int Width, int Height) SizeInPainter(PainterTextureInput texture, PainterSetLayout set)
+        => TooSmallToPaint(texture.Width, texture.Height)
+            ? (set.Width, set.Height)
+            : (NextPowerOfTwo(texture.Width), NextPowerOfTwo(texture.Height));
 
     private static int Clamp(int size) => Math.Clamp(size, MinSize, MaxSize);
 

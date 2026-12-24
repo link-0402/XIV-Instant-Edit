@@ -127,7 +127,7 @@ internal sealed class RefitModel
         for (var i = 0; i < materialCount; i++)
         {
             var offset = (int)U32(bytes, materialTable + i * 4);
-            if (offset >= stringSize)
+            if (offset < 0 || offset >= stringSize)
                 throw new InvalidDataException("A material name points outside the string table.");
             var end = Array.IndexOf(bytes, (byte)0, stringBlock + offset, stringSize - offset);
             if (end < 0)

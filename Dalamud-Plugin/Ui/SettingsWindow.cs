@@ -47,7 +47,9 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
     private string? _animationError;
     private DateTime? _savedSkeletonLibrary;
     private DateTime? _savedFaceLibraries;
+    private int? _pendingBlenderPort;
     private int? _pendingListenPort;
+    private Func<string?>? _listenerProblem;
     private SettingsTab _tab;
     private readonly FileDialogManager _fileDialog = new();
     private Services.Audio.MediaTools? _soundTools;
@@ -57,6 +59,10 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
     private string? _soundToolsMessage;
     private bool _soundToolsFailed;
     private Action<string>? _openSoundLibrary;
+    // Copy report: the text being gathered, then what it came to.
+    private Func<Task<string>>? _report;
+    private Task<string>? _reportTask;
+    private string _reportNote = "";
     // The sound and effect libraries section: Penumbra's mods, the registered ones' files, and a mod being added (its files read on a worker).
     private sealed record LibraryRead(ImmutableArray<(string Directory, string Name, string Root)> Mods, Dictionary<string, ImmutableDictionary<string, string>> Files);
     private Task<LibraryRead>? _libraryTask;
@@ -108,7 +114,6 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
     }
 
     public void Open() => IsOpen = true;
-    public void Close() => IsOpen = false;
 
     internal void AttachAnimations(AnimationEditService? service, string? error)
     {
@@ -117,6 +122,12 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
     }
 
     internal void AttachSoundTools(Services.Audio.MediaTools tools) => _soundTools = tools;
+
+    /// <summary>Why the listener isn't running, or null, for below its port.</summary>
+    internal void AttachListener(Func<string?> problem) => _listenerProblem = problem;
+
+    /// <summary>What Copy report copies, gathered off this thread.</summary>
+    internal void AttachReport(Func<Task<string>> report) => _report = report;
 
     /// <summary>What a library row's Edit button opens: the Sound library window on that library's mod directory.</summary>
     internal void AttachSoundLibrary(Action<string> open) => _openSoundLibrary = open;
@@ -135,6 +146,7 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
         _tools.Refresh();
         _libraryRequested = false;
         _expressionNewName = null;
+        _reportNote = "";
         if (_soundTools is { } sound && _soundToolsTask is not { IsCompleted: false })
             _ = sound.RefreshAsync(CancellationToken.None).ContinueWith(t => _log.Debug(t.Exception!, "Could not read the sound tools' version."),
                 TaskContinuationOptions.OnlyOnFaulted);
@@ -203,6 +215,33 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
             Save();
         }
         Lu.Hint("Also used in the Mod Browser's build window.");
+
+        if (_report is null)
+            return;
+        Divider();
+        Lu.SectionHeader("Help");
+        Lu.HintWrapped("Copies versions, settings and recent errors to paste into a bug report. Folders and your name are left out.");
+        ImGui.Spacing();
+        if (_reportTask is { IsCompleted: true } done)
+        {
+            _reportTask = null;
+            if (done.IsCompletedSuccessfully)
+                ImGui.SetClipboardText(done.Result);
+            else
+                _log.Warning(done.Exception!, "Could not make the report.");
+            _reportNote = done.IsCompletedSuccessfully ? "Copied." : "Could not make the report.";
+        }
+        using (ImRaii.Disabled(_reportTask != null))
+            if (ImGui.Button("Copy report"))
+            {
+                _reportNote = "";
+                _reportTask = _report();
+            }
+        if (_reportNote.Length > 0)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Theme.Muted, _reportNote);
+        }
     }
 
     // ---- Editors ---------------------------------------------------------------------------
@@ -403,7 +442,7 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
             // Blender sweeps the shared backups folder too, with these days.
             SynchronizeCache();
         }
-        Lu.HintWrapped("How long backups, Game Files exports and Timeline Undo edits are kept.");
+        Lu.HintWrapped("How long backups, Game Files exports and Timeline Undo edits are kept. A saved animation's layers stay while its file is unchanged.");
 
         Divider();
         Lu.SectionHeader("Your mods", "animations");
@@ -544,13 +583,13 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
                 using (ImRaii.Disabled())
                 {
                     var off = false;
-                    ImGui.Checkbox("Sounds##library-sounds", ref off);
+                    Lu.Checkbox("Sounds##library-sounds", ref off);
                     ImGui.SameLine();
-                    ImGui.Checkbox("Effects##library-effects", ref off);
+                    Lu.Checkbox("Effects##library-effects", ref off);
                 }
                 ImGui.SameLine();
                 var on = true;
-                if (ImGui.Checkbox("Expressions##library-expressions", ref on))
+                if (Lu.Checkbox("Expressions##library-expressions", ref on))
                     expressionClick = (index, false, null);
             }
             else if (!installed)
@@ -559,9 +598,9 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
             {
                 var sounds = setting.Sounds;
                 var effects = setting.Effects;
-                var changed = ImGui.Checkbox("Sounds##library-sounds", ref sounds);
+                var changed = Lu.Checkbox("Sounds##library-sounds", ref sounds);
                 ImGui.SameLine();
-                changed |= ImGui.Checkbox("Effects##library-effects", ref effects);
+                changed |= Lu.Checkbox("Effects##library-effects", ref effects);
                 if (changed)
                 {
                     var next = new TimelineLibrarySetting { ModDirectory = setting.ModDirectory, Name = setting.Name, Sounds = sounds, Effects = effects };
@@ -572,7 +611,7 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
                 var on = ticked;
                 using (ImRaii.Disabled(library == null && !ticked))
                 {
-                    if (ImGui.Checkbox("Expressions##library-expressions", ref on))
+                    if (Lu.Checkbox("Expressions##library-expressions", ref on))
                         expressionClick = (index, on, library);
                 }
                 if (library == null && !ticked && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
@@ -934,8 +973,8 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
     {
         Lu.SectionHeader("Lists");
         var autoRefresh = _config.AutoRefreshOnScreen;
-        if (Toggle("Refresh On Screen when Penumbra or Glamourer changes", ref autoRefresh,
-                "Reloads the On Screen list when a mod setting changes or a character redraws."))
+        if (Toggle("Refresh On Screen automatically", ref autoRefresh,
+                "Updates the list when your character's files change."))
         {
             _config.AutoRefreshOnScreen = autoRefresh;
             Save();
@@ -969,6 +1008,25 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
             _config.ShowNotifications = showNotifications;
             Save();
         }
+
+        Divider();
+        Lu.SectionHeader("Tours");
+        var tourHints = _config.TourHints;
+        if (Toggle("Show tour hints on new windows", ref tourHints,
+                "A window that has a tour points at it the first time it opens."))
+        {
+            _config.TourHints = tourHints;
+            Save();
+        }
+        ImGui.Spacing();
+        if (ImGui.Button("Reset tours"))
+        {
+            _config.CompletedTours.Clear();
+            _config.HintedTours.Clear();
+            Save();
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Every tour shows as not done, and window hints show again.");
 
         Divider();
         DrawModBrowserSettings();
@@ -1068,9 +1126,19 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
         ImGui.Spacing();
 
         var portWidth = Theme.Scaled(110);
-        var blenderPort = _config.BlenderPort;
+        var blenderPort = _pendingBlenderPort ?? _config.BlenderPort;
         ImGui.SetNextItemWidth(portWidth);
-        if (ImGui.InputInt("Blender port", ref blenderPort, 0, 0)) { _config.BlenderPort = blenderPort; Save(); }
+        if (ImGui.InputInt("Blender port", ref blenderPort, 0, 0)) _pendingBlenderPort = blenderPort;
+        // Applied once the field is left, like the ports below.
+        if (ImGui.IsItemDeactivatedAfterEdit() && _pendingBlenderPort is { } newBlenderPort)
+        {
+            _pendingBlenderPort = null;
+            if (newBlenderPort != _config.BlenderPort)
+            {
+                _config.BlenderPort = newBlenderPort;
+                Save();
+            }
+        }
         Lu.Hint("Must match Blender Listen Port in the add-on's preferences.");
         ImGui.Spacing();
 
@@ -1090,6 +1158,8 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log.Debug(e.Message); }
             }
         }
+        if (_listenerProblem?.Invoke() is { } listenerProblem)
+            ImGui.TextColored(Theme.Warning, listenerProblem);
         Lu.Hint("Blender and Substance Painter send their exports back to this port.");
         ImGui.Spacing();
 
@@ -1098,7 +1168,7 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
 
         Divider();
         Lu.SectionHeader("New hair materials");
-        Lu.HintWrapped("A new hair's mask and normal take their red, green and blue from these files and their alpha from the hair. Without them, both are made from the diffuse.");
+        Lu.HintWrapped("A new hair's mask takes its red, green and blue from the base mask. The base normal is only for hair without a diffuse.");
         ImGui.Spacing();
         var studio = _config.Studio;
         if (ImagePath("Base mask", "##hair-base-mask", studio.HairBaseMask, path => studio.HairBaseMask = path))
@@ -1147,7 +1217,7 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
     /// <summary> A checkbox with its explanation wrapped under the label. Returns true when it was toggled. </summary>
     private static bool Toggle(string label, ref bool value, string hint)
     {
-        var changed = ImGui.Checkbox(label, ref value);
+        var changed = Lu.Checkbox(label, ref value);
         using (ImRaii.PushIndent(ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X, false))
             Lu.HintWrapped(hint);
         return changed;

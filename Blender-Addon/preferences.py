@@ -1,6 +1,6 @@
 import bpy
 
-from bpy.props import IntProperty
+from bpy.props import BoolProperty, IntProperty
 from bpy.types import AddonPreferences, Operator
 
 from .instant_edit.cache import (
@@ -92,6 +92,12 @@ class XIVIEPreferences(AddonPreferences):
         default=42428,
         min=1,
         max=65535,
+    )  # type: ignore
+
+    mesh_ids_at_end: BoolProperty(
+        name="Mesh IDs at End",
+        description='Name meshes "Collar 2.1" instead of "2.1 Collar" when importing, reordering or splitting',
+        default=False,
     )  # type: ignore
 
     def draw(self, context) -> None:

@@ -262,7 +262,7 @@ internal sealed class PenetrationPicker(TimelineSession session, ITimelineHost h
         using (ImRaii.Disabled(backRefused != null))
         {
             var back = linkBack && backRefused == null;
-            if (ImGui.Checkbox("Link back##penetration-pick-back", ref back))
+            if (Lu.Checkbox("Link back##penetration-pick-back", ref back))
                 linkBack = back;
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))

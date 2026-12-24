@@ -15,7 +15,20 @@ namespace InstantEdit.Studio.Services.CleanUp;
 internal sealed record LocationMove(OptionRef Option, string GamePath, string FromRel, string ToRel);
 
 /// <summary>The moves, and the files no option uses once they are done.</summary>
-internal sealed record LocationPlan(IReadOnlyList<LocationMove> Moves, IReadOnlyList<string> Obsolete);
+internal sealed record LocationPlan(IReadOnlyList<LocationMove> Moves, IReadOnlyList<string> Obsolete)
+{
+    /// <summary>The files that move, each old and new place once.</summary>
+    public IReadOnlyList<(string From, string To)> Paths { get; } = Moves.Select(m => (m.FromRel, m.ToRel)).Distinct().ToList();
+
+    /// <summary>The <see cref="Obsolete"/> files nothing uses now either: these go without a new place.</summary>
+    public IReadOnlyList<string> Unused { get; } = UnusedOf(Moves, Obsolete);
+
+    private static List<string> UnusedOf(IReadOnlyList<LocationMove> moves, IReadOnlyList<string> obsolete)
+    {
+        var sources = moves.Select(m => PathNormalizer.RelKey(m.FromRel)).ToHashSet(StringComparer.Ordinal);
+        return obsolete.Where(o => !sources.Contains(PathNormalizer.RelKey(o))).ToList();
+    }
+}
 
 /// <summary>
 /// Puts a mod's files where Penumbra keeps them: the default files at their game path, an option's
@@ -30,7 +43,8 @@ internal static class FileLocations
     /// With it, one copy per content: every mapping of files with the same content (the same id from it) goes to the
     /// place of the first one in the mod's order, the default files first. Without it, each option gets its own copy.
     /// </param>
-    public static LocationPlan Plan(PenumbraModMeta meta, string folder, IReadOnlySet<string> ledgerRelKeys, Func<string, string>? contentOf = null)
+    public static LocationPlan Plan(PenumbraModMeta meta, string folder, IReadOnlySet<string> ledgerRelKeys, Func<string, string>? contentOf = null,
+        CancellationToken token = default)
     {
         var model = CheckModel.Build(meta, folder);
         var placeOf = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -77,17 +91,21 @@ internal static class FileLocations
         // Files every mapping of which moves away; these go wherever they are, at the mod's top level too.
         var released = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var source in moves.Select(m => m.FromRel).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            token.ThrowIfCancellationRequested();
             if (model.Mappings.All(m => !PathNormalizer.SameRel(m.RelPath, source) || moves.Any(mv => mv.Option == m.Container.Option && mv.GamePath == m.Key)))
             {
                 referenced.Remove(source);
                 released.Add(source.Replace('\\', '/'));
             }
+        }
         referenced.UnionWith(model.SkippedMappings.Select(s => s.RelPath));
         referenced.UnionWith(model.AuxiliaryPaths);
 
         var obsolete = new List<string>();
         foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
         {
+            token.ThrowIfCancellationRequested();
             var relPath = Path.GetRelativePath(folder, file).Replace('\\', '/');
             // Other files at the top level are the mod's own (readme, meta.json); only the subfolders are swept.
             if (!relPath.Contains('/') && !released.Contains(relPath) || referenced.Contains(relPath) || Protected(relPath, ledgerRelKeys))
@@ -210,7 +228,7 @@ internal static class FileLocations
                     var key = meta.FilesOf(move.Option).Select(f => f.GamePath).First(k => PathNormalizer.SameGamePath(k, move.GamePath));
                     meta.SetFile(move.Option, key, current.Contains('\\') ? move.ToRel.Replace('/', '\\') : move.ToRel);
                 }
-            })).ConfigureAwait(false);
+            }, looksSame: true)).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -227,6 +245,7 @@ internal static class FileLocations
 
         // meta.json is written: from here on it goes to the end, and what changed is in the backups whatever happens.
         var keep = true;
+        CleanUpResult? result = null;
         try
         {
             if (plan.Moves.Count > 0 && (!penumbra.Reload(name) || !penumbra.IsPresent(name)))
@@ -262,12 +281,12 @@ internal static class FileLocations
                 pending++;
             }
             FileRetry.DeleteEmptyDirectories(folder);
-            return new CleanUpResult(plan.Moves.Count, 0, Array.Empty<string>(), pending, freed);
+            return result = new CleanUpResult(plan.Moves.Count, 0, Array.Empty<string>(), pending, freed);
         }
         finally
         {
-            if (keep)
-                operation.Commit();
+            if (keep && operation.CommitDone() is not null && result is not null)
+                result.Unrecorded = true;
         }
     }
 

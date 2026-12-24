@@ -348,10 +348,14 @@ def run() -> None:
         (root / "game-exports" / "chara").mkdir(parents=True)
         (root / "texture-backups").mkdir()
         (root / "texture-backups" / f"{'A' * 64}.tex").write_bytes(b"original")
+        (root / "texture-projects" / ("C" * 32)).mkdir(parents=True)
         (root / "mod-backups").mkdir()
         (root / "mod-backups" / ("B" * 64)).write_bytes(b"original")
         (root / "package-imports" / "Some Package").mkdir(parents=True)
         (root / "face-libraries").mkdir()
+        for preview in ("animation-preview", "physics-preview", "head-tracking-preview", "material-preview", "item-effect-preview"):
+            (root / preview).mkdir()
+            assert cache._is_owned_root_entry(root / preview), preview
         (root / "TextureSessions.json").write_text("[]", encoding="utf-8")
         (root / f".pending-context-revocations.json.{uuid.uuid4().hex}.tmp").write_text("{", encoding="utf-8")
         # The backup journals move into the cache with the plugin's cache move.
@@ -381,8 +385,21 @@ def run() -> None:
         assert cache.ensure_cache_root() == root
         assert (root / ".instant-edit-cache.json").is_file()
         (root / ".instant-edit-cache.json").unlink()
+        # A marker a power loss left empty or cut off counts as a missing one.
+        marker = root / ".instant-edit-cache.json"
+        whole = json.dumps({"schema": cache.CACHE_SCHEMA, "version": cache.CACHE_VERSION})
+        for broken in (b"", whole[:20].encode("utf-8"), b"\0" * 40, b"\xff\xfe{"):
+            marker.write_bytes(broken)
+            assert cache.ensure_cache_root() == root, broken
+            assert json.loads(marker.read_text("utf-8")) == json.loads(whole), broken
+        marker.write_text('{"schema":"something.else","version":1}', encoding="utf-8")
+        _expect_value_error(cache.ensure_cache_root, "a marker of something else")
         foreign_entry = root / "notes.txt"
         foreign_entry.write_text("user file", encoding="utf-8")
+        marker.write_bytes(b"")
+        _expect_value_error(cache.ensure_cache_root, "an empty marker beside a foreign entry")
+        assert marker.read_bytes() == b"", "a refused folder's marker was written"
+        marker.unlink()
         try:
             cache.ensure_cache_root()
         except ValueError:

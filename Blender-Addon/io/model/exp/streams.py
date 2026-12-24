@@ -37,16 +37,16 @@ def get_corner_vertices(obj: Object, vert_decl: VertexDeclaration, mesh_flow: bo
         indices, source_vertices, source_loops = create_corner_vertex_map(
             obj, loop_vertices, corner_arrays
         )
-        return indices, source_vertices, source_loops, loop_uvs, loop_colours, loop_bitangents, loop_flow
+        return indices, source_vertices, source_loops, loop_normals, loop_uvs, loop_colours, loop_bitangents, loop_flow
 
 def get_submesh_streams(obj: Object, vert_decl: VertexDeclaration, mesh_flow: bool, notes: list[str] | None = None) -> tuple[NDArray, dict[int, NDArray], dict[str, NDArray], NDArray]:
-        loop_count = len(obj.data.loops)
-        indices, source_vertices, source_loops, loop_uvs, loop_colours, loop_bitangents, loop_flow = (
+        indices, source_vertices, source_loops, loop_normals, loop_uvs, loop_colours, loop_bitangents, loop_flow = (
             get_corner_vertices(obj, vert_decl, mesh_flow, notes)
         )
 
         vert_count = len(source_vertices)
-        pos, nor   = get_space_data(obj, source_vertices, source_loops, loop_count)
+        pos        = get_vertex_positions(obj, source_vertices)
+        nor        = loop_normals[source_loops]
         shapes     = get_shape_co(obj, source_vertices)
         uv_arrays  = [array[source_loops] for array in loop_uvs]
         col_arrays = [array[source_loops] for array in loop_colours]

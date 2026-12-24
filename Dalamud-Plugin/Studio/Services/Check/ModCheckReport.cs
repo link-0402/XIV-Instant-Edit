@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
+using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services.Project;
 using Newtonsoft.Json.Linq;
 
@@ -61,19 +63,6 @@ internal sealed record PathResolution(ResolutionSource Source, string RequestedP
         ResolutionSource.Exclusive or ResolutionSource.Unresolved => Services.Severity.Error,
         _ => null,
     };
-
-    public string Describe() => Source switch
-    {
-        ResolutionSource.ModFile        => $"This mod: {RelPath}{Suffix()}",
-        ResolutionSource.AlwaysProvided => $"Provided by every option in a group (for example {RelPath}){Suffix()}",
-        ResolutionSource.Vanilla        => $"Game file{Suffix()}",
-        ResolutionSource.External       => $"Another mod in your collection: {Detail}",
-        ResolutionSource.Conditional    => $"Only when enabled: {string.Join(", ", Providers ?? Array.Empty<string>())}",
-        ResolutionSource.Exclusive      => $"Only in options that can't be enabled together: {string.Join(", ", Providers ?? Array.Empty<string>())}",
-        _                               => $"Missing: {Detail ?? "not in this mod or the game"}",
-    };
-
-    private string Suffix() => Detail is null ? string.Empty : $" ({Detail})";
 }
 
 /// <summary>
@@ -175,7 +164,7 @@ internal sealed record RaceRow(ushort Race, ushort Loaded, bool UsesModModel, bo
 
 internal sealed record RaceTable(string Label, IReadOnlyList<ushort> Shipped, IReadOnlyList<RaceRow> Rows);
 
-/// <summary>meta.json as a check read it, so a repair can tell whether the mod changed since.</summary>
+/// <summary>meta.json (with the old layout's split files) as a check read it, so a repair can tell whether the mod changed since. Size and time are meta.json's.</summary>
 internal sealed record MetaFingerprint(long Size, long LastWriteTicks, string Sha256)
 {
     /// <summary>The fingerprint of a mod folder's meta.json, or null when the folder or the file is gone.</summary>
@@ -187,7 +176,15 @@ internal sealed record MetaFingerprint(long Size, long LastWriteTicks, string Sh
             if (!File.Exists(path))
                 return null;
             var bytes = File.ReadAllBytes(path);
-            return new MetaFingerprint(bytes.LongLength, File.GetLastWriteTimeUtc(path).Ticks, Convert.ToHexString(SHA256.HashData(bytes)));
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(bytes);
+            foreach (var file in Backups.MetaFiles.LegacyFiles(folder).Order(StringComparer.OrdinalIgnoreCase))
+            {
+                hash.AppendData(Encoding.UTF8.GetBytes($"\0{file}\0"));
+                try { hash.AppendData(File.ReadAllBytes(Path.Combine(folder, file))); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { hash.AppendData("\0held"u8); }   // differs once it can be read
+            }
+            return new MetaFingerprint(bytes.LongLength, File.GetLastWriteTimeUtc(path).Ticks, Convert.ToHexString(hash.GetHashAndReset()));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -210,7 +207,53 @@ internal sealed record ModCheckReport(
     ushort? PlayerRace,
     IReadOnlyList<string> Notes)
 {
+    /// <summary>Why the player's collection was not checked though the check was asked to; null when it was, or wasn't asked to.</summary>
+    public string? CollectionMissing { get; init; }
+
+    /// <summary>The files the mod's redirections point at, by path in the mod, without those kept whatever happens to their redirections.</summary>
+    public IReadOnlyDictionary<string, MappedFile> MappedFiles { get; init; } = new Dictionary<string, MappedFile>();
+
     public int Count(Severity severity) => Findings.Count(finding => finding.Severity == severity);
 
     public Repair? Find(string id) => Repairs.FirstOrDefault(repair => repair.Id == id);
+
+    /// <summary>The whole report as plain text, for the copy button, without where the mod is on the disk. <paramref name="stale"/>: the mod changed since the check.</summary>
+    public string ToClipboardText(string modName, bool stale)
+    {
+        var text = new StringBuilder();
+        text.AppendLine($"XIV Instant Edit check: {modName}");
+        text.AppendLine($"Checked {At.ToLocalTime():yyyy-MM-dd HH:mm}{(stale ? " (the mod has changed since)" : string.Empty)}");
+        text.AppendLine($"{ProblemList.Count(Count(Severity.Error), "error")}, {ProblemList.Count(Count(Severity.Warning), "warning")}, {ProblemList.Count(Count(Severity.Info), "note")}");
+        text.AppendLine($"Collection: {Collection?.Describe() ?? CollectionMissing ?? "not checked"}");
+        text.AppendLine($"Your character: {(PlayerRace is { } race ? RaceInfo.NameOf(race) : "not loaded")}");
+        foreach (var (category, label) in ProblemList.Categories)
+        {
+            var findings = Findings.Where(finding => finding.Category == category).ToArray();
+            if (findings.Length == 0)
+                continue;
+            text.AppendLine().AppendLine($"[{label}]");
+            foreach (var finding in findings)
+            {
+                var severity = finding.Severity switch { Severity.Error => "ERROR", Severity.Warning => "WARNING", _ => "note" };
+                text.AppendLine($"{severity} {finding.Code}: {finding.Title}{(finding.Where is { } where ? $" ({where})" : string.Empty)}");
+                text.AppendLine($"  {finding.Detail}");
+                foreach (var repair in finding.RepairIds.Select(Find).OfType<Repair>())
+                    text.AppendLine($"  Fix: {repair.Title}");
+                if (finding.RepairIds.Count == 0 && finding.Manual is { } manual)
+                    text.AppendLine($"  What to do: {manual}");
+            }
+        }
+        if (Notes.Count > 0)
+        {
+            text.AppendLine().AppendLine("[Notes]");
+            foreach (var note in Notes)
+                text.AppendLine(note);
+        }
+        // What the system said of a file it couldn't open names its full path.
+        var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Folder));
+        return text.ToString().Replace(folder, Path.GetFileName(folder), StringComparison.OrdinalIgnoreCase);
+    }
 }
+
+/// <summary>A file redirections point at: its size, and how many of them do.</summary>
+internal sealed record MappedFile(long Size, int Uses);

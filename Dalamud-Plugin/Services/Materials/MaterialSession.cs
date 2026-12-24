@@ -257,6 +257,24 @@ internal sealed class MaterialSession
         PreviewShown = false;
     }
 
+    /// <summary>The mod file no longer holds what was read or saved here: an undo or another tool wrote it. False when it can't be read.</summary>
+    public bool FileChanged() => FileHash() is { } hash && !string.Equals(hash, Source.Sha256, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Lets the next save write over the mod file as it is now; the save backs it up.</summary>
+    public void SaveOverFile()
+    {
+        if (FileHash() is { } hash)
+            Source = Source with { Sha256 = hash };
+    }
+
+    private string? FileHash()
+    {
+        if (Source.IsGameData)
+            return null;
+        try { return PreviewSource.Hash(File.ReadAllBytes(Source.ActualPath)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
     /// <summary>Puts the document back to how it was last saved or opened, as one undo step.</summary>
     public Task Revert() => Apply(_ => History.Saved, "Discard changes");
 
@@ -381,8 +399,8 @@ internal sealed class MaterialSession
 
         if (doc.Table == null || doc.Table.Kind is ColorTableKind.Opaque)
         {
+            notes.Add(doc.Table == null ? "Added a colour table with default rows." : "Replaced the unreadable colour table with default rows.");
             doc = doc.WithTable(ColorTable.NewDawntrail(dyeable: false));
-            notes.Add("Added a colour table with default rows.");
         }
         else if (doc.Table.Kind == ColorTableKind.Legacy && !package.Equals("characterlegacy.shpk", StringComparison.OrdinalIgnoreCase))
         {

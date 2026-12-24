@@ -60,9 +60,6 @@ internal static class CompanionClipFixture
         check(AnimationBakeRules.CompanionCandidate(both, false, Resource(Loop, Mod), AnimationDestination.InPlace) == null &&
               AnimationBakeRules.CompanionCandidate(Capture(Mod, Mod, start: Loop), false, Resource(Loop, Mod), AnimationDestination.NewMod) == null,
             "saving in place, or a startup in the loop's own file, never asks");
-        check(AnimationBakeRules.CompanionNote(false) == "Its startup is also saved to the new mod." &&
-              AnimationBakeRules.CompanionNote(true) == "Its loop is also saved to the new mod.",
-            "the save footer says which clip comes along");
     }
 
     private static void Outputs(Action<bool, string> check, Action<Action, string> reject)

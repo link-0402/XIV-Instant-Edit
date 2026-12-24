@@ -42,6 +42,7 @@ Everything is in the **IE - Instant Edit** tab of the 3D Viewport's sidebar (pre
 - The export target: **In Place** (the imported file), another option of the mod, a new option or
   group, **Save as New Mod**, or **Create Mashup** when models from two or more mods are visible.
   A mashup is a new mod or group with the combined model and the materials and textures it needs.
+  Exporting over the imported file asks first when the import had to leave out parts it couldn't read.
 - Meshes reshaped for another race (a racially scaled import or **Apply Racial Scaling**) only go
   into a model of that race. For gear and accessories, the target list then offers
   **Save as c0801 Model** (the race they're shaped for). The plugin writes the model next to the
@@ -75,6 +76,9 @@ Everything is in the **IE - Instant Edit** tab of the 3D Viewport's sidebar (pre
   Vertices** on that part alone.
 - New meshes join a group by name: `group.part Name`, for example `2.1 Collar`, as in Yet Another
   Addon. **Tools > Move Mesh IDs to Front** converts TexTools' `Collar 2.1` names.
+- Prefer `Collar 2.1`? Tick **Options > Import > Mesh IDs at End**. Imported and renumbered meshes
+  are then named that way, and the Tools button moves the IDs to the end instead. Blender's own
+  Duplicate gives such a mesh another part number, since the number is at the end of the name.
 
 <br clear="right">
 
@@ -92,14 +96,14 @@ Everything is in the **IE - Instant Edit** tab of the 3D Viewport's sidebar (pre
   into the Timeline, which saves it into the animation.
 - **Simple Export / Import** reads and writes MDL, FBX and glTF files without the plugin. Import
   also reads COLLADA (.dae) files. Blender 5 needs a COLLADA add-on for those.
-- **Backups**: an export always keeps a copy of a model before replacing it. The list imports or
-  restores them.
+- **Backups**: an MDL or FBX export always keeps a copy of a model before replacing it. The list
+  imports or restores them. glTF exports aren't backed up.
 - **Tools**:
   - **Remove Hidden Vertices** deletes what other meshes cover on the selected meshes, such as skin
-    under a top. A vertex counts as covered when a material other than its own hides it from every
-    angle within 70 degrees of the surface's normal, so skin never covers skin. The body's shape
-    keys count as currently set. Its redo panel picks whether other visible meshes or only the mesh
-    itself can cover it, and how many rings of covered vertices stay at the edges.
+    under a top. The cut follows the edge of the clothes and runs through the faces. A bare fold
+    such as an armpit stays. The body's shape keys count as currently set. Its redo panel picks
+    whether other visible meshes or only the mesh itself can cover it, and how far the skin
+    reaches under the edge of the clothes.
   - **Apply Racial Scaling** reshapes the selected meshes for another race, like c0201 gear for a
     Miqo'te, as the game's racial deformer does, shape keys and normals included. It uses the
     deformer your character's collection loads, so the plugin must be running. The result exports
@@ -116,7 +120,7 @@ Everything is in the **IE - Instant Edit** tab of the 3D Viewport's sidebar (pre
 - **Send my character to Blender** (Quick Actions in the plugin) puts the character in one
   `XIV Instant Edit Character [name]` collection:
   - one armature with the character's whole skeleton, which every body model is bound to;
-  - each model in its own `Instant Edit [...]` collection, so it still exports on its own;
+  - each model in its own collection, named after its mod, so it still exports on its own;
   - weapons on armatures of their own, hung from the bone that holds them.
 
   A pose or animation sent with it is an action on that armature. Sending the character again
@@ -148,7 +152,7 @@ Everything is in the **IE - Instant Edit** tab of the 3D Viewport's sidebar (pre
   - Exporting the hair without a tag takes back only the entries Quick Export set, and restoring a
     Quick Export backup restores its EST entries too. Simple Export never changes EST.
 - Sizes from Magic Fit: with Magic Fit installed, **Export Magic Fit Sizes** in the Quick Export
-  options exports the model at every size picked under **Sizes** in Magic Fit's **Resize** panel.
+  options exports the model at every size picked under **Sizes** in Magic Fit's **Auto Resize** panel.
   - Magic Fit first resizes the clothing to each size, as shape keys it keeps for next time.
   - The devkit's body parts go out with each size's own weights (the Rue weights at Rue sizes).
     With a Magic Fit newer than 1.1.1, the model's copies of them (the skin under a top, a navel
@@ -166,8 +170,8 @@ Everything is in the **IE - Instant Edit** tab of the 3D Viewport's sidebar (pre
 
 ## Good to know
 
-- Leave the `Instant Edit [...]` collections alone until you've exported: don't rename, move or
-  delete them. Hiding one hides its Context, and deleting it removes the Context.
+- Each model arrives in a collection named after its mod. Don't delete it until you've exported:
+  that removes the Context. Hiding it hides the Context.
 - Every export needs triangulated meshes (an active Triangulate modifier also works and is applied
   on export) and every vertex weighted to at least one bone. The export names the meshes to fix.
   Vertex groups that aren't bones are left out.

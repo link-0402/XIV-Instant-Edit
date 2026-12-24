@@ -116,6 +116,13 @@ internal readonly record struct NodeMenuItem(NodeAction Action, NodePlace? Place
 /// </summary>
 internal static class NodeActions
 {
+    /// <summary>The two answers for a file changed both here and elsewhere, called the same wherever they are offered.</summary>
+    public const string UseSetupHere = "Use setup here", KeepExternalChange = "Keep external change";
+
+    /// <summary>What each answer does.</summary>
+    public const string UseSetupHereHelp       = "Overwrites the external change with your setup here.",
+                        KeepExternalChangeHelp = "Your setup here is ignored until you edit it again.";
+
     public static List<NodeMenuItem> For(NodeCard card, NodeScene scene, NodeViewState? state = null, bool conflict = false)
     {
         var sections = new List<List<NodeMenuItem>>();
@@ -231,6 +238,10 @@ internal static class NodeActions
         return $"Open {string.Join(", ", names.Take(names.Count - 1))} or {names[^1]} to change it";
     }
 
+    /// <summary>The options (and the default files) of a mod that have the file <paramref name="relPath"/> at <paramref name="gamePath"/>.</summary>
+    public static List<OptionRef> OptionsWith(PenumbraModMeta meta, string gamePath, string relPath)
+        => meta.FileCarriers().Where(option => meta.TryGetFile(option, gamePath, out var rel) && PathNormalizer.SameRel(rel, relPath)).ToList();
+
     /// <summary>
     /// Whether a file stays in use once its entries at <paramref name="gamePath"/> in <paramref name="options"/>
     /// are removed: another entry names it, or the save ledger keeps it (what a replacement goes back to), as
@@ -332,8 +343,8 @@ internal static class NodeActions
         NodeAction.OpenInMaterialEditor     => "Open in Material editor",
         NodeAction.SendAnimationToBlender   => "Send this animation to Blender",
         NodeAction.EditItemEffect           => "Edit the item's effect and sound",
-        NodeAction.UseSetupHere             => "Use setup here",
-        NodeAction.KeepExternalChange       => "Keep external change",
+        NodeAction.UseSetupHere             => UseSetupHere,
+        NodeAction.KeepExternalChange       => KeepExternalChange,
         NodeAction.GoTo                     => item.Place is { } place ? "Go to " + place.Short : "Go to",
         NodeAction.MakeUnique               => "Make unique",
         NodeAction.ShowInExplorer           => "Show in Explorer",

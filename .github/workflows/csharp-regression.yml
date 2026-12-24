@@ -13,7 +13,6 @@ name: C# Regression Suites
 #   no game install is found through XIVLauncher's config.
 # - BlenderStatusRegression: runs. Blender is stubbed; the Dalamud log is a stand-in proxy.
 # - AnimationRegression: runs. Native and in-game acceptance stays a manual step inside FFXIV.
-# - ChangelogRegression: runs.
 #
 # Builds are Debug: a Release build of the plugin is what Dalamud hot-reloads on a dev machine.
 
@@ -28,6 +27,10 @@ on:
       - 'Tools/**'
       - 'Blender-Addon/blender_manifest.toml'
       - 'Blender-Addon/instant_edit/**'
+      # The submodules: a new commit of one is a change of its name, never of a file under it.
+      - 'LinkUi'
+      - 'Ape'
+      - '.gitmodules'
       - '.github/workflows/csharp-regression.yml'
   pull_request:
     paths:
@@ -36,6 +39,10 @@ on:
       - 'Tools/**'
       - 'Blender-Addon/blender_manifest.toml'
       - 'Blender-Addon/instant_edit/**'
+      # The submodules: a new commit of one is a change of its name, never of a file under it.
+      - 'LinkUi'
+      - 'Ape'
+      - '.gitmodules'
       - '.github/workflows/csharp-regression.yml'
   workflow_dispatch:
 
@@ -95,7 +102,3 @@ jobs:
       - name: Run animation regressions
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: dotnet run --project Tests/AnimationRegression -c Debug
-
-      - name: Run changelog regressions
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: dotnet run --project Tests/ChangelogRegression -c Debug

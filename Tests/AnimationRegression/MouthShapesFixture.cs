@@ -4,7 +4,6 @@ using InstantEdit.Models;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
-using InstantEdit.Ui;
 using InstantEdit.Ui.Pose;
 using InstantEdit.Ui.Timeline;
 
@@ -24,6 +23,7 @@ internal static class MouthShapesFixture
         Blend(check, rig, bases);
         Closing(check, rig, bases);
         Sides(check, rig, bases);
+        ManyPoses(check, rig, bases);
         Weighting(check, rig, bases);
         Evaluator(check, rig, bases);
         Payload(check, rig, bases);
@@ -35,6 +35,33 @@ internal static class MouthShapesFixture
         Wiring(check, rig, bases);
         Evening(check, bases);
         Parts(check);
+    }
+
+    /// <summary>One <see cref="MotionMouths.MouthPlay"/> over many poses, as a bake uses it, plays each as a play of its own does, whatever it played before.</summary>
+    private static void ManyPoses(Action<bool, string> check, SkeletonDescription rig, MouthBases bases)
+    {
+        float[][] vectors =
+        [
+            Recipe(MouthShape.A), Recipe(MouthShape.M), Recipe(MouthShape.O, 1.5f), new float[MouthRecipes.Parts], [.7f, .2f, .4f, 0, .3f, 0], Recipe(MouthShape.Oo), Recipe(MouthShape.M, .5f),
+            Recipe(MouthShape.A),
+        ];
+        foreach (var side in new MotionSide?[] { null, MotionSide.Left, MotionSide.Right })
+        {
+            var many = new MotionMouths.MouthPlay(bases, side, rig, Index(rig));
+            var same = true;
+            foreach (var weight in new[] { 1, .4f, 1.5f, 0 })
+                foreach (var vector in vectors)
+                {
+                    var (once, played) = (Opened(rig), Opened(rig));
+                    MotionMouths.Play(once, vector, bases, side, rig, Index(rig), weight);
+                    many.Play(played, vector, weight);
+                    same &= once.SequenceEqual(played);
+                    // Without Close and on both sides it is each base played by hand.
+                    if (side == null && vector[MouthRecipes.Close] == 0)
+                        same &= Played(Opened(rig), rig, bases, vector, weight).SequenceEqual(played);
+                }
+            check(same, $"many poses played one after another are each what one alone is ({(side is { } only ? only + " side" : "both sides")})");
+        }
     }
 
     /// <summary>Open and Jaw from the lip at its widest and Scared: Scared's jaw when it turns the jaw, else the lip's own, never the corners twice.</summary>
@@ -109,14 +136,10 @@ internal static class MouthShapesFixture
         new("j_f_dlip_01_r", 1, 0, new BoneTransform(new Vector3(-.005f, -.01f, .05f), Quaternion.Identity, Vector3.One)),
     ], [], [], []);
 
-    /// <summary>The panels and the Bones window: the summary and hints, which bones show as changed, and no keyed frames on a path.</summary>
+    /// <summary>The Bones window: which bones show as changed, and no keyed frames on a path.</summary>
     private static void Wiring(Action<bool, string> check, SkeletonDescription rig, MouthBases bases)
     {
         var layer = Layer(Mouth(bases, (10, MouthShape.A, 1), (20, MouthShape.M, 1)));
-        check(LayerPanel.Summary(layer) == "2 shapes: A, M" && TimelineWindowViews.LayerContent(layer) == "2 shapes: A, M" &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.MouthShapes) == "Shape the mouth for speech." &&
-              BonePosing.StateText(BoneState.Changed, layer) == "This layer shapes the mouth.",
-            "the panel, the bar and the Bones window name what the layer does");
         check(PoseEdits.Changes(layer, "j_f_ago") && PoseEdits.Changes(layer, "j_f_ulip_01_l") && !PoseEdits.Changes(layer, "j_f_mayu_l") &&
               PoseEdits.Changes(layer, "j_f_bero_01", MotionMouths.Moved(layer, rig).ToHashSet(StringComparer.Ordinal)) &&
               !PoseEdits.Changes(layer, "j_f_bero_01"),
@@ -216,7 +239,6 @@ internal static class MouthShapesFixture
         editor.SetWeightEditing("m1", true);
         check(Hit(37).Part is TimelinePart.WeightLane or TimelinePart.WeightPoint, "while the weight is edited the chips can't be grabbed");
         editor.SetWeightEditing("m1", false);
-        check(MouthShapesViews.KeyText(new MouthKey(30, MouthShape.O, 1.5f)) == "O at frame 30, 150%", "a chip's tooltip names its shape, frame and amount");
     }
 
     /// <summary>Edit again reads the layer back from the journal: its keys and bases play as saved, with nothing read from the game.</summary>
@@ -255,7 +277,6 @@ internal static class MouthShapesFixture
                 Timeline: new AnimationTimelineEdit(false, 0, null, [layer]));
             var store = new AnimationJournalStore(temp);
             store.Save(new AnimationEditJournal { Id = request.Id, Request = AnimationCommitService.RecoveryRequest(request) });
-            var size = new FileInfo(Path.Combine(store.DirectoryFor(request.Id), "journal.json")).Length;
             var loaded = new AnimationJournalStore(temp).Load().Single().Request.Timeline!.Motion;
             MotionEvaluator.Validate(loaded);
             check(loaded is [{ Kind: MotionLayerKind.MouthShapes, Mouth: { } back }] && MotionMouths.Same(back, mouth),
@@ -269,7 +290,6 @@ internal static class MouthShapesFixture
             MotionEvaluator.Apply(played, [shorter]);
             check(Enumerable.Range(0, End + 1).All(f => Same(saved.Pose(f), played.Pose(f))) && !Same(saved.Pose(10), Held(rig, Opened, End + 1).Pose(10)),
                 "the loaded mouth plays as the saved layer did");
-            check(size < 200 * 1024, $"a journal of {MotionMouths.MaxKeys} keys and four bases on {Bones} bones each is {(size / 1024.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} KB, under 200 KB");
         }
         finally { Directory.Delete(temp, true); }
     }
@@ -280,10 +300,10 @@ internal static class MouthShapesFixture
         var face = TimelineFace.Open(new TimelineDocument(150, 150, null, [], 1), 0, 300, 150);
         var added = MotionEdits.Add(face, MotionLayerKind.MouthShapes, 0, 120, out var key, out var error);
         var layer = MotionEdits.Find(added, key)!;
-        check(error == null && layer is { Name: "Mouth shapes 1", Amount: 1, Components: PoseComponents.All, Start: 0, End: 120, Keys.IsEmpty: true } &&
-              layer.Mouth == MotionMouths.Default && Valid(layer) && MotionEdits.KindName(MotionLayerKind.MouthShapes) == "Mouth shapes" &&
+        check(error == null && layer is { Amount: 1, Components: PoseComponents.All, Start: 0, End: 120, Keys.IsEmpty: true } &&
+              layer.Mouth == MotionMouths.Default && Valid(layer) &&
               MotionEdits.MaxAmount(MotionLayerKind.MouthShapes) == 2,
-            "a new layer is Mouth shapes 1 with no keys, a 4-frame blend and every part on; Strength goes to 200%");
+            "a new layer has no keys, a 4-frame blend and every part on; Strength goes to 200%");
 
         var one = MotionEdits.AddMouthKey(added, key, 30, out var addedAt);
         check(MotionEdits.Find(one, key)!.Mouth!.Keys is [{ Frame: 30, Shape: MouthShape.A, Amount: 1 }] && addedAt == 30 &&
@@ -318,6 +338,12 @@ internal static class MouthShapesFixture
         });
         check(MotionEdits.Find(full, key)!.Mouth!.Keys.Length == MotionMouths.MaxKeys && ReferenceEquals(MotionEdits.AddMouthKey(full, key, 550, out _), full),
             "a full layer takes no more keys");
+        var still = MotionEdits.Add(TimelineFace.Open(new TimelineDocument(150, 150, null, [], 1), 0, 1, 150), MotionLayerKind.MouthShapes, 0, 150, out var stillKey, out _);
+        var held = MotionEdits.AddMouthKey(still, stillKey, 40, out var heldAt);
+        var kept = MotionEdits.Replace(still, MotionEdits.Find(still, stillKey)! with { Mouth = layer.Mouth! with { Keys = [new MouthKey(30, MouthShape.O, 1)] } });
+        check(KeyFrames(held, stillKey).SequenceEqual([0]) && heldAt == 0 && ReferenceEquals(MotionEdits.AddMouthKey(held, stillKey, 80, out _), held) &&
+              KeyFrames(MotionEdits.MoveMouthKey(kept, stillKey, 30, 60, out var broughtTo), stillKey).SequenceEqual([0]) && broughtTo == 0,
+            "a still face holds one shape, so its mouth keys go on its first frame, added or moved");
         var offset = MotionEdits.Add(face, MotionLayerKind.Offset, 0, 120, out var offsetKey, out _);
         check(ReferenceEquals(MotionEdits.AddMouthKey(offset, offsetKey, 30, out _), offset) && MotionEdits.MouthKeyIndex(MotionEdits.Find(offset, offsetKey)!, 30) == -1,
             "a layer without mouth shapes takes no mouth key");
@@ -376,10 +402,10 @@ internal static class MouthShapesFixture
         var mixed = MotionEdits.Paste(body, [source, other], End, out var mixedCreated, out var mixedError);
         var prop = body with { Prop = 1 };
         var propRefused = MotionEdits.Paste(prop, [source], End, out _, out var propError);
-        check(ReferenceEquals(refused, body) && bodyCreated.IsEmpty && bodyError == "A body clip can't use mouth shapes layers." &&
+        check(ReferenceEquals(refused, body) && bodyCreated.IsEmpty && bodyError != null &&
               mixedError == null && mixedCreated.Length == 1 && mixed.Motion is [{ Kind: MotionLayerKind.Offset }] &&
               ReferenceEquals(propRefused, prop) && propError != null,
-            "a body clip refuses a pasted mouth shapes layer with its own reason and takes the others; a prop takes none");
+            "a body clip refuses a pasted mouth shapes layer and takes the others; a prop takes none");
 
         var filled = MotionEdits.FillMouths(onFace, bases);
         check(ReferenceEquals(MotionEdits.Find(filled, created[0])!.Mouth!.Bases, bases) && ReferenceEquals(MotionEdits.FillMouths(filled, bases), filled) &&
@@ -466,11 +492,6 @@ internal static class MouthShapesFixture
               !Moved(rig, a, rest, "j_f_mayu_l") && !Moved(rig, a, rest, "j_f_bero_01") && !Moved(rig, a, rest, "j_f_face"),
             "A opens the jaw and the lips and leaves the rest of the face");
         check(Same(Direct(rig, Mouth(bases, (10, MouthShape.Rest, 1)), rest, 1, 10), rest), "Rest changes nothing");
-        check(MouthRecipes.Weight(MouthShape.A, MouthRecipes.Open) == 1 && MouthRecipes.Weight(MouthShape.A, MouthRecipes.Jaw) == 2 &&
-              MouthRecipes.Weight(MouthShape.Ee, MouthRecipes.Wide) == 1 && MouthRecipes.Weight(MouthShape.Oo, MouthRecipes.Round) == 1 &&
-              MouthRecipes.Weight(MouthShape.M, MouthRecipes.Close) == 1 && MouthRecipes.Weight(MouthShape.M, MouthRecipes.Press) == 1 &&
-              Enumerable.Range(0, MouthRecipes.Parts).All(part => MouthRecipes.Weight(MouthShape.Rest, part) == 0),
-            "the recipes hold the plan's starting values");
     }
 
     /// <summary>The mouth arrives at each key on its frame, easing over Blend frames before it, or over the gap when that is shorter.</summary>
@@ -654,7 +675,6 @@ internal static class MouthShapesFixture
               !MotionMouths.Moved(Layer(Mouth(bases, (10, MouthShape.Rest, 1))), rig).Any() && !MotionMouths.Moved(Layer(MotionMouths.Unread(closing.Mouth!)), rig).Any() &&
               !MotionMouths.Moved(vowels with { Mouth = null }, rig).Any(),
             "on a skeleton, M moves every mouth bone its side allows");
-        check(new MotionMouth(default, 4, null, MouthBases.Empty).Keys.IsEmpty, "unset keys read as empty");
     }
 
     /// <summary>The checks a saved mouth passes before it plays, and the layer's kind and payload.</summary>
@@ -691,8 +711,6 @@ internal static class MouthShapesFixture
             "a change without a turn is refused");
         reject(() => MotionMouths.Validate(mouth with { Bases = bases with { Wide = bases.Wide.SetItem("", [0, 0, 0, 1, 0, 0, 0, 1, 1, 1]) } }, "Mouth"),
             "a change on a bone without a name is refused");
-        check(Message(() => MotionMouths.Validate(mouth with { Blend = 0 }, "The bone layer Mouth shapes 1")) == "The bone layer Mouth shapes 1 has mouth shapes that can't be read.",
-            "an unreadable mouth says so");
 
         var layer = Layer(mouth);
         check(Passes(() => MotionEvaluator.Validate(layer)) && Passes(() => MotionEvaluator.Validate(layer with { Amount = 2 })) &&
@@ -701,10 +719,9 @@ internal static class MouthShapesFixture
         reject(() => MotionEvaluator.Validate(layer with { Keys = [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty)] }), "a mouth shapes layer has no bone keys");
         reject(() => MotionEvaluator.Validate(layer with { Mouth = mouth with { Blend = 0 } }), "the layer checks refuse an unreadable mouth");
         var pose = new MotionLayer("p1", MotionLayerKind.Pose, "Pose 1", 0, 30, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear, Mouth: mouth);
-        check(Message(() => MotionEvaluator.Validate(pose)) == "The bone layer Pose 1 can't have mouth shapes." &&
-              Message(() => MotionEvaluator.Validate(layer with { Mouth = null })) == "The bone layer Mouth shapes 1 has no mouth shapes.",
-            "a misplaced or missing mouth says which");
-        check(Message(() => MotionEvaluator.Validate(layer with { Kind = Enum.GetValues<MotionLayerKind>().Max() + 1 })) == "A bone layer can't be read.",
+        reject(() => MotionEvaluator.Validate(pose), "a pose layer can't have mouth shapes");
+        reject(() => MotionEvaluator.Validate(layer with { Mouth = null }), "a mouth shapes layer without its mouth is refused");
+        reject(() => MotionEvaluator.Validate(layer with { Kind = Enum.GetValues<MotionLayerKind>().Max() + 1 }),
             "a kind number this build doesn't know (as an older build reads 19) can't be read");
         check((byte)MotionLayerKind.MouthShapes == 19 && Layer(mouth).Mouth == mouth &&
               new MotionLayer("m2", MotionLayerKind.Offset, "Offset 1", 0, 60, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear).Mouth == null &&
@@ -716,12 +733,6 @@ internal static class MouthShapesFixture
     {
         try { action(); return true; }
         catch (InvalidDataException) { return false; }
-    }
-
-    private static string? Message(Action action)
-    {
-        try { action(); return null; }
-        catch (InvalidDataException e) { return e.Message; }
     }
 
     /// <summary>

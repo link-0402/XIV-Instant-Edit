@@ -165,6 +165,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             if (ImGui.Button("Key"))
                 current.Commit(current.WithMotionKeys(PoseEdits.Key(current.Document, layer.Key, frame, targets, pose)));
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesKeyButton);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(several ? "Key the selected bones' current values at the playhead." : "Key this bone's current value at the playhead.");
 
@@ -174,6 +175,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             if (ImGui.Button("Delete key"))
                 current.Commit(current.WithMotionKeys(PoseEdits.Unkey(current.Document, layer.Key, frame, bones)));
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesDeleteKey);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(several ? "Remove the selected bones from the key at the playhead." : "Remove this bone from the key at the playhead.");
 
@@ -187,6 +189,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
                     bone => before != null && index.TryGetValue(bone, out var at) ? before[at] : null)));
             }
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesReset);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(pose ? "Key the pose from the layers above at the playhead." : "Key no change at the playhead so the layers above show through.");
 
@@ -218,6 +221,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             poseClipboard = new PoseCopy(layer.Kind, [.. targets]);
             current.Note(targets.Count == 1 ? "Copied 1 bone." : $"Copied {targets.Count} bones.");
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesCopyPose);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(several ? "Copy the selected bones' values at the playhead to paste into any clip." : "Copy this bone's value at the playhead to paste into any clip.");
 
@@ -245,6 +249,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             if (ImGui.Button("Paste mirrored") && copied != null && !waiting)
                 Paste(current, layer.Key, skeleton, copied, frame, true, local);
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesPasteMirrored);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(noPaste ?? (waiting ? decode.Status : "Key the copied bones mirrored onto the opposite side at the playhead."));
 
@@ -259,6 +264,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
                     at => posing.FramesAt(loaded, current.Document, layer, at)?.Before) is { } mirrored)
                 current.Commit(current.WithMotionKeys(mirrored));
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesMirror);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(pairs.Count == 0 ? "Select a keyed bone in this layer that has a matching bone on the opposite side."
                 : !mirrorReady ? decode.Status
@@ -342,7 +348,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
     /// <see cref="ShowsBreakdown"/> names have the keys it needs, and only they draw it. It reads only the layer's keys, so
     /// it never waits for the motion.
     /// </summary>
-    public void DrawBreakdown(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, bool readOnly)
+    public void DrawBreakdown(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, AnimationTimelineSource loaded, bool readOnly)
     {
         var frame = current.Playhead;
         var index = posing.BoneTree(skeleton).Index;
@@ -352,6 +358,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             : null;
         using (ImRaii.Disabled(readOnly))
         {
+            Tours.TourTargets.MarkNext(Tours.TourTargetIds.BonesBreakdown, ImGui.GetContentRegionAvail().X);
             ImGui.SetNextItemWidth(Theme.Scaled(96));
             using (var combo = ImRaii.Combo("##breakdown-mode", BreakdownName(breakdownMode)))
             {
@@ -381,7 +388,8 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             {
                 if (ImGui.Button("Apply##breakdown"))
                 {
-                    var next = PoseEdits.Breakdown(current.Document, layer.Key, frame, bones, breakdownMode, breakdownAmounts[(int)breakdownMode], out var status);
+                    var next = PoseEdits.Breakdown(current.Document, layer.Key, frame, bones, breakdownMode, breakdownAmounts[(int)breakdownMode], out var status,
+                        BonePosing.LoopFrames(loaded, current.Document));
                     if (status != null)
                         current.Note(status);
                     else
@@ -611,7 +619,9 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         var ring = character || bone is not { } own ? actor : actor * head * own;
         var size = Math.Min(ImGui.GetContentRegionAvail().X, Theme.Scaled(220));
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, (ImGui.GetContentRegionAvail().X - size) / 2));
+        var ballAt = ImGui.GetCursorScreenPos();
         var result = RotationBall.Draw("##bone-ball", size, ring, view);
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.BonesBall, ballAt, ballAt + new Vector2(size));
         // Turns need the bones' frames from the motion, which may still be read.
         if (result.Started && frames != null)
         {
@@ -697,7 +707,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         using (ImRaii.Disabled(!choice.IkEnabled))
         {
             var ik = choice.Ik;
-            if (ImGui.Checkbox("IK##gizmo-ik", ref ik))
+            if (Lu.Checkbox("IK##gizmo-ik", ref ik))
                 overlay.Ik = ik;
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
@@ -710,7 +720,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             DrawHolds(skeleton, true, posing.Selection.Primary!);
         // A hand's or a foot's drag can turn the elbow or knee about the line to the aim; the drag keys the turned pose.
         if (drag && posing.Selection.Primary is { } end && posing.BoneTree(skeleton).Index is var bones && bones.ContainsKey(end) &&
-            PinChains.Chain(skeleton, bones, new MotionPin(end)).Shape == PinChainShape.Limb)
+            PinChains.Chain(skeleton, bones, new PinSpec(end)).Shape == PinChainShape.Limb)
         {
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Muted, "Bend");
@@ -759,7 +769,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
                     }
                 }
                 var held = holds.Holds(head, bone);
-                if (ImGui.Checkbox($"{label}##hold-{bone}", ref held))
+                if (Lu.Checkbox($"{label}##hold-{bone}", ref held))
                     holds.Hold(head, bone, held);
                 any |= held;
                 if (ImGui.IsItemHovered())

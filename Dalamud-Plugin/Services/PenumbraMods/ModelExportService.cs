@@ -230,6 +230,7 @@ internal sealed class ModelExportService
             if (writeError is not null)
                 return new ExportResult(false, ResultCode.WriteFailed, writeError);
             committedTarget = targetFile;
+            _backups.Share(ModelBackupStore.NamesOf(sourceModDirectory, resolved.Target.Directory, resolved.Target.Folder), targetRelative);
             ModelFileWriter.AddToHistory(_history, HistorySource.ModelImport, "Imported from Blender", changed, resolved.Target.Folder,
                 sourceGamePath, sourceModStableId, e => _log.Warning(e, "A model export couldn't be added to the save history."));
 
@@ -241,7 +242,14 @@ internal sealed class ModelExportService
             {
                 var groupError = CommitVariantGroup(groupWrite);
                 if (groupError is not null)
+                {
+                    if (!backingUp && ModelFileWriter.DeleteCreated(targetFile))
+                    {
+                        committedTarget = null;
+                        return new ExportResult(false, ResultCode.WriteFailed, $"Penumbra variant setup failed: {groupError}");
+                    }
                     warnings.Add($"Penumbra variant setup failed: {groupError}");
+                }
                 // The new option maps the model only now, so its hair skeleton can only be built after the write.
                 if (buildHair)
                 {
@@ -254,14 +262,11 @@ internal sealed class ModelExportService
             }
 
             // Without tags, this only takes the model's share out of the item's groups.
+            IReadOnlyList<(string Group, string Option)> turnOn = [];
             if (createAttributeGroups && attributeTags is not null)
-            {
-                var attributeError = _attributes.WriteAttributeGroups(
+                turnOn = _attributes.WriteExportGroups(
                     resolved.Target.Folder, resolvedGamePath, attributeTags, attributeMasks,
-                    sourceManipulations);
-                if (attributeError is not null)
-                    warnings.Add($"Penumbra attribute group setup failed: {AttributeGroupErrorMessage(attributeError)}");
-            }
+                    sourceManipulations, warnings, targetRelative);
 
             if (hairPlan is not null)
                 warnings.AddRange(_hair.TryApply(hairPlan, resolved.Target.Folder, resolved.Target.Directory, targetRelative));
@@ -273,7 +278,7 @@ internal sealed class ModelExportService
                 resolved.Target.Folder, sourceGamePath, targetRelative, racialScalingRace, sourceOptionTemplate));
 
             var reloadError = await _framework.RunOnFrameworkThread(
-                () => _activation.ReloadModOnFramework(resolved.Target.Directory)).ConfigureAwait(false);
+                () => _activation.ReloadModOnFramework(resolved.Target.Directory, turnOn)).ConfigureAwait(false);
             if (reloadError is not null)
                 warnings.Add(reloadError.Message);
             else
@@ -328,8 +333,13 @@ internal sealed class ModelExportService
             if (resolved.Target is null)
                 return new VariantTargetsResult(false, resolved.Code,
                     resolved.Error ?? "The original Penumbra mod is no longer available.", []);
-            return new VariantTargetsResult(true, ResultCode.VariantTargetsLoaded, "Compatible Penumbra targets loaded.",
-                ReadVariantTargets(resolved.Target.Folder, sourceGamePath, resolved.Target.Directory, _backups));
+            var groups = ReadVariantTargets(resolved.Target.Folder, sourceGamePath, resolved.Target.Directory, _backups);
+            // The options list the backups under the mod folder's name now, the import itself under the one it had then.
+            var names = ModelBackupStore.NamesOf(sourceModDirectory, resolved.Target.Directory, resolved.Target.Folder);
+            foreach (var relative in groups.SelectMany(group => group.Options).Select(option => option.ModelPath)
+                         .Append(resolved.Target.RelativePath).Distinct(StringComparer.OrdinalIgnoreCase))
+                _backups.Share(names, relative);
+            return new VariantTargetsResult(true, ResultCode.VariantTargetsLoaded, "Compatible Penumbra targets loaded.", groups);
         }
         catch (Exception e)
         {
@@ -424,7 +434,7 @@ internal sealed class ModelExportService
                         throw new InvalidDataException(attributeError);
                 }
                 // The staged meta.json already has the mod's identifier, which keys the EST and hair skeleton records.
-                var warnings = new List<string>();
+                var warnings = OffWarnings(PartOptions(staging, context.ResolvedGamePath)).ToList();
                 if (hairSkeleton is not null)
                 {
                     var prepared = await _hair.PrepareAsync(hairSkeleton, staging, modName, relativeModel).ConfigureAwait(false);

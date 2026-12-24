@@ -90,13 +90,23 @@ internal static class CompressionCheck
     /// <summary> How a material reads opacity from the texture: the byte (BGRA order), the level that draws, and whether it blends. </summary>
     private readonly record struct Opacity(int Byte, float Level, bool Blended);
 
+    /// <summary> Half the cores at most: checks run while the game draws. </summary>
+    private static readonly ParallelOptions Parallelism = new() { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) };
+
+    /// <summary> What <see cref="Compare"/> counts over the whole image, per opacity where there are several. </summary>
+    private sealed class Totals(int opacities, int angleBins)
+    {
+        public readonly long[] Counted = new long[opacities], Changed = new long[opacities], AngleHistogram = new long[angleBins];
+        public long RowFlips, Drawn, Large, Angles, Turned;
+    }
+
     /// <param name="twoChannel">The texture was compressed to red and green only (BC5), so blue and alpha aren't compared.</param>
-    public static CompressionCheckResult Compare(ReadOnlySpan<byte> original, ReadOnlySpan<byte> decoded, int width, int height,
+    public static CompressionCheckResult Compare(ReadOnlyMemory<byte> originalImage, ReadOnlyMemory<byte> decodedImage, int width, int height,
         IReadOnlyList<TextureUse> uses, bool twoChannel, CompressionTolerances? tolerances = null)
     {
         tolerances ??= CompressionTolerances.Default;
         var pixels = (long)width * height;
-        if (width <= 0 || height <= 0 || original.Length < pixels * 4 || decoded.Length < pixels * 4)
+        if (width <= 0 || height <= 0 || originalImage.Length < pixels * 4 || decodedImage.Length < pixels * 4)
             throw new ArgumentException("The images don't match the texture's size.");
 
         // Blended materials scale opacity by 1 / g_AlphaThreshold; with no threshold the channel draws everything.
@@ -110,95 +120,116 @@ internal static class CompressionCheck
         var firstColorChannel = uses.Count > 0 && uses.All(use => use.Role == TextureRole.Normal) ? 2 : 0;
         var tileSize = tolerances.Tile;
         int tilesX = (width + tileSize - 1) / tileSize, tilesY = (height + tileSize - 1) / tileSize, tiles = tilesX * tilesY;
-        var counted = new long[opacities.Length];
-        var changed = new long[opacities.Length];
+        var totals = new Totals(opacities.Length, normal ? 1801 : 0);
         var tileCounted = opacities.Select(_ => new int[tiles]).ToArray();
         var tileChanged = opacities.Select(_ => new int[tiles]).ToArray();
         var tileRowFlips = index ? new int[tiles] : [];
-        long rowFlips = 0, drawn = 0, large = 0, angles = 0, turned = 0;
-        var angleHistogram = normal ? new long[1801] : [];
         var tileAngles = normal ? new int[tiles] : [];
         var tileTurned = normal ? new int[tiles] : [];
         var channels = twoChannel ? 2 : 4;
 
-        for (var y = 0; y < height; y++)
-        for (var x = 0; x < width; x++)
+        // One row of tiles at a time: each writes only its own tiles, and the totals are added up at its end.
+        Parallel.For(0, tilesY, Parallelism, band =>
         {
-            var i = (y * width + x) * 4;
-            var tile = y / tileSize * tilesX + x / tileSize;
-            var shown = true;
-            for (var o = 0; o < opacities.Length; o++)
+            ReadOnlySpan<byte> original = originalImage.Span, decoded = decodedImage.Span;
+            var counted = new long[opacities.Length];
+            var changed = new long[opacities.Length];
+            long rowFlips = 0, drawn = 0, large = 0, angles = 0, turned = 0;
+            var angleHistogram = normal ? new long[1801] : [];
+            for (var y = band * tileSize; y < Math.Min(height, (band + 1) * tileSize); y++)
+            for (var x = 0; x < width; x++)
             {
-                var (at, level, blended) = opacities[o];
-                if (blended)
+                var i = (y * width + x) * 4;
+                var tile = y / tileSize * tilesX + x / tileSize;
+                var shown = true;
+                for (var o = 0; o < opacities.Length; o++)
                 {
-                    // Opacity as the material blends it; pixels drawn at under a quarter don't count as shown.
-                    double before = Math.Min(1, original[i + at] / level), after = Math.Min(1, decoded[i + at] / level);
-                    if (before < 0.25)
-                        shown = false;
-                    if (before < 0.02 && after < 0.02)
-                        continue;
-                    counted[o]++;
-                    tileCounted[o][tile]++;
-                    if (Math.Abs(before - after) > tolerances.OpacityStep)
+                    var (at, level, blended) = opacities[o];
+                    if (blended)
                     {
-                        changed[o]++;
-                        tileChanged[o][tile]++;
-                    }
-                }
-                else
-                {
-                    bool before = original[i + at] >= level, after = decoded[i + at] >= level;
-                    if (before)
-                    {
+                        // Opacity as the material blends it; pixels drawn at under a quarter don't count as shown.
+                        double before = Math.Min(1, original[i + at] / level), after = Math.Min(1, decoded[i + at] / level);
+                        if (before < 0.25)
+                            shown = false;
+                        if (before < 0.02 && after < 0.02)
+                            continue;
                         counted[o]++;
                         tileCounted[o][tile]++;
+                        if (Math.Abs(before - after) > tolerances.OpacityStep)
+                        {
+                            changed[o]++;
+                            tileChanged[o][tile]++;
+                        }
                     }
                     else
-                        shown = false;
-                    if (before != after)
                     {
-                        changed[o]++;
-                        tileChanged[o][tile]++;
+                        bool before = original[i + at] >= level, after = decoded[i + at] >= level;
+                        if (before)
+                        {
+                            counted[o]++;
+                            tileCounted[o][tile]++;
+                        }
+                        else
+                            shown = false;
+                        if (before != after)
+                        {
+                            changed[o]++;
+                            tileChanged[o][tile]++;
+                        }
+                    }
+                }
+                if (index && Pair(decoded[i + 2]) is var pair && pair != Pair(original[i + 2]) && !NearbyPair(original, width, height, x, y, pair))
+                {
+                    rowFlips++;
+                    tileRowFlips[tile]++;
+                }
+                if (!shown)
+                    continue;
+                drawn++;
+                for (var c = firstColorChannel; c < channels; c++)
+                {
+                    // Red, green, blue, alpha; BGRA order puts them at bytes 2, 1, 0 and 3.
+                    var at = ByteOf(c);
+                    if (Math.Abs(original[i + at] - decoded[i + at]) > tolerances.LargeError)
+                    {
+                        large++;
+                        break;
+                    }
+                }
+                if (normal)
+                {
+                    var angle = Angle(original, decoded, i);
+                    angleHistogram[Math.Min(1800, (int)(angle * 20))]++;
+                    angles++;
+                    tileAngles[tile]++;
+                    if (angle > tolerances.MaxNormalAngleP99)
+                    {
+                        turned++;
+                        tileTurned[tile]++;
                     }
                 }
             }
-            if (index && Pair(decoded[i + 2]) is var pair && pair != Pair(original[i + 2]) && !NearbyPair(original, width, height, x, y, pair))
+            lock (totals)
             {
-                rowFlips++;
-                tileRowFlips[tile]++;
-            }
-            if (!shown)
-                continue;
-            drawn++;
-            for (var c = firstColorChannel; c < channels; c++)
-            {
-                // Red, green, blue, alpha; BGRA order puts them at bytes 2, 1, 0 and 3.
-                var at = ByteOf(c);
-                if (Math.Abs(original[i + at] - decoded[i + at]) > tolerances.LargeError)
+                totals.RowFlips += rowFlips;
+                totals.Drawn += drawn;
+                totals.Large += large;
+                totals.Angles += angles;
+                totals.Turned += turned;
+                for (var o = 0; o < opacities.Length; o++)
                 {
-                    large++;
-                    break;
+                    totals.Counted[o] += counted[o];
+                    totals.Changed[o] += changed[o];
                 }
+                for (var bin = 0; bin < angleHistogram.Length; bin++)
+                    totals.AngleHistogram[bin] += angleHistogram[bin];
             }
-            if (normal)
-            {
-                var angle = Angle(original, decoded, i);
-                angleHistogram[Math.Min(1800, (int)(angle * 20))]++;
-                angles++;
-                tileAngles[tile]++;
-                if (angle > tolerances.MaxNormalAngleP99)
-                {
-                    turned++;
-                    tileTurned[tile]++;
-                }
-            }
-        }
+        });
 
         double cutoutChange = 0, cutoutTileChange = 0, opacityChange = 0, opacityTileChange = 0;
         for (var o = 0; o < opacities.Length; o++)
         {
-            var share = counted[o] > 0 ? changed[o] / (double)counted[o] : 0;
+            var share = totals.Counted[o] > 0 ? totals.Changed[o] / (double)totals.Counted[o] : 0;
             var tileShare = WorstTile(tileCounted[o], tileChanged[o], tolerances);
             if (opacities[o].Blended)
             {
@@ -221,13 +252,13 @@ internal static class CompressionCheck
                     rowTileChange = Math.Max(rowTileChange, tileRowFlips[t] / (double)(tileWidth * tileHeight));
             }
         double angleP99 = 0;
-        if (angles > 0)
+        if (totals.Angles > 0)
         {
             long seen = 0;
-            for (var bin = 0; bin < angleHistogram.Length; bin++)
+            for (var bin = 0; bin < totals.AngleHistogram.Length; bin++)
             {
-                seen += angleHistogram[bin];
-                if (seen >= angles * 0.99)
+                seen += totals.AngleHistogram[bin];
+                if (seen >= totals.Angles * 0.99)
                 {
                     angleP99 = bin / 20.0;
                     break;
@@ -241,12 +272,12 @@ internal static class CompressionCheck
             CutoutTileChange = cutoutTileChange,
             OpacityChange = opacityChange,
             OpacityTileChange = opacityTileChange,
-            RowChange = index ? rowFlips / (double)pixels : 0,
+            RowChange = index ? totals.RowFlips / (double)pixels : 0,
             RowTileChange = rowTileChange,
             NormalAngleP99 = angleP99,
-            NormalTurnedShare = angles > 0 ? turned / (double)angles : 0,
+            NormalTurnedShare = totals.Angles > 0 ? totals.Turned / (double)totals.Angles : 0,
             NormalTileTurned = normal ? WorstTile(tileAngles, tileTurned, tolerances) : 0,
-            LargeErrorShare = drawn > 0 ? large / (double)drawn : 0,
+            LargeErrorShare = totals.Drawn > 0 ? totals.Large / (double)totals.Drawn : 0,
         };
         return result with { Problem = ProblemOf(result, tolerances) };
     }
@@ -303,7 +334,7 @@ internal static class CompressionCheck
     }
 
     /// <summary> The byte of a channel (0 red, 1 green, 2 blue, 3 alpha) in BGRA order. </summary>
-    private static int ByteOf(int channel) => channel switch { 0 => 2, 1 => 1, 2 => 0, _ => 3 };
+    internal static int ByteOf(int channel) => channel switch { 0 => 2, 1 => 1, 2 => 0, _ => 3 };
 
     /// <summary> How far a normal turns, in degrees, with Z rebuilt from red and green as the shaders do. </summary>
     private static double Angle(ReadOnlySpan<byte> original, ReadOnlySpan<byte> decoded, int i)

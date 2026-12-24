@@ -30,6 +30,7 @@ internal sealed class LivePage : IScreenPage
 {
     private static readonly TimeSpan RevalidateEvery = TimeSpan.FromSeconds(2);
     private const string MoreMenuId = "##StudioMoreMenu";
+    private const string DeletePopupId = "Delete mod##StudioDelete";
 
     private readonly StudioHost _host;
     private readonly ModEditor _editor;
@@ -54,6 +55,7 @@ internal sealed class LivePage : IScreenPage
     private readonly ModStore _store;
     private readonly PortSession _pack;
     private readonly PortEditor _packEditor;
+    private readonly TextureSlotEditor _packTextures;
     private readonly LiveFocus _focus = new();
     private readonly SetupNodes _nodes;
     private readonly ItemSetupView _setup;
@@ -68,11 +70,14 @@ internal sealed class LivePage : IScreenPage
     private readonly ModelInspector _itemInspector;
     private readonly AnimationSetupView _animation;
 
+    private readonly HistoryButton? _undo;
+
     private int _validatedRevision = -1;
     private int _validatedPack = -1;
     private readonly Stopwatch _sinceValidated = new();
     private bool _penumbraAvailable;
     private bool _restored;
+    private bool _askDelete;
 
     private static readonly ScreenView[] ViewList =
     {
@@ -90,7 +95,14 @@ internal sealed class LivePage : IScreenPage
         _sync    = editor.Sync;
         _close   = close;
 
+        _undoOwner = $"mod-undo:{windowId}";
+        if (host.History is { } history)
+            _undo = new HistoryButton(history.Log, history.Flow, _undoOwner, UndoEnded);
+
         _store = new ModStore(editor, host.GameData);
+        host.Backups.Recorded += RowMade;
+        host.Backups.Undone   += RowUndone;
+        host.Backups.Restored += RowRestored;
         _pack  = new PortSession(host, _store);
         _store.Requests = _pack.ItemRequest;
         _store.Issues   = () => _pack.Issues;
@@ -104,7 +116,7 @@ internal sealed class LivePage : IScreenPage
         _pack.EffectRows      = SetupEffectRows;
         _pack.EffectProblem   = SetupEffectProblem;
         _pack.EffectRowsStamp = () => _session.Project?.Meta.Revision ?? 0;
-        var packTextures = new TextureSlotEditor(_pack, thumbnails);
+        var packTextures = _packTextures = new TextureSlotEditor(_pack, thumbnails);
         _packEditor    = new PortEditor(host, _pack);
         var nodes = _nodes = new SetupNodes(host, _pack, thumbnails, packTextures, _packEditor, new SetupModLinks
         {
@@ -132,7 +144,7 @@ internal sealed class LivePage : IScreenPage
         _status    = new SyncStatus(host, _session, _sync, () => _store.NotSaved.Count);
         _check     = new CheckView(host, editor, _session);
         _resources = new ResourceInspector(editor, _session, thumbnails, _actions, textures, _handoffs) { LivesIn = _tree.DrawLivesIn, Merged = _tree.MergedOf };
-        _options   = new OptionInspector(editor, _session, _actions) { PartsOf = PartsOf };
+        _options   = new OptionInspector(editor, _session, _actions, () => _pack.Flush()) { PartsOf = PartsOf };
         // A write in flight holds what this window made of the mod's groups: a Parts group removed meanwhile could come back.
         _actions.RemoveGroupBlock = id => _store.IsMadeHereParts(id) && editor.Sync.WritingOpenMod ? Services.Check.RepairApplier.BusyReason : null;
         // A Parts group is listed by option only: opening one from a model turns the list to options.
@@ -242,12 +254,204 @@ internal sealed class LivePage : IScreenPage
         Revalidate(project);
         TrackSelection(project);
         TrackItems();
-        _pack.FlushIfDue();
+        if (!_editor.IsCopied)
+            _pack.FlushIfDue();
+        HandleKeys();
         return true;
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // Undo
+    // ─────────────────────────────────────────────────────────────────────────
+
+    // What Ctrl+Z takes back: changes made since the window opened. Older ones are undone in the History tab.
+    private readonly DateTimeOffset _opened = DateTimeOffset.UtcNow;
+    private readonly string _undoOwner;
+    private global::InstantEdit.Services.History.HistoryEntry? _undoNext;
+    private (int, int) _undoCounts = (-1, -1);
+
+    // Redoing a row runs on another thread; which one, for the message.
+    private (Services.Backups.BackupEntry Row, System.Threading.Tasks.Task<IReadOnlyList<string>> Run)? _redoing;
+
+    // When a row was last undone or redone here: the mod is read again after it.
+    private DateTime _rowAt = DateTime.MinValue;
+    private static readonly TimeSpan RowReadWithin = TimeSpan.FromSeconds(10);
+
+    // The save history's events, from whichever thread made the change.
+    private void RowMade(Services.Backups.BackupEntry row)
+    {
+        if (OfThisMod(row))
+            _store.Steps.Changed();
+    }
+
+    private void RowUndone(Services.Backups.BackupEntry row, Services.Backups.BackupEntry redo)
+    {
+        if (OfThisMod(row))
+            _store.Steps.RowUndone(row, redo);
+    }
+
+    private void RowRestored(Services.Backups.BackupEntry row)
+    {
+        if (!OfThisMod(row))
+            return;
+        _store.Steps.RowUndone(row, null);
+        _store.Steps.Changed();
+    }
+
+    private bool OfThisMod(Services.Backups.BackupEntry row)
+        => string.Equals(Path.TrimEndingDirectorySeparator(row.ModFolder), Path.TrimEndingDirectorySeparator(Path.GetFullPath(_editor.Project.FolderPath)), StringComparison.OrdinalIgnoreCase)
+        || row.ModId != Guid.Empty && row.ModId == _editor.Project.Meta.Identifier;
+
+    /// <summary>What Undo takes back next: the mod's newest change in the save history, or a step of the items' set-ups or the files' replacements made since.</summary>
+    private (global::InstantEdit.Services.History.HistoryEntry? Row, ModStep? Step) NextUndo()
+    {
+        var row = UndoNext();
+        return _store.Steps.Newest is { } step && (row == null || step.At > row.At) ? (null, step) : (row, null);
+    }
+
+    /// <summary>The newest change of the mod in the save history, read again when the history changed.</summary>
+    private global::InstantEdit.Services.History.HistoryEntry? UndoNext()
+    {
+        if (_host.History is not { } history || _session.Project is not { } project)
+            return null;
+        var counts = history.Log.Counts;
+        if (counts != _undoCounts)
+        {
+            _undoCounts = counts;
+            _undoNext = ModUndo.Newest(history.Log.Entries, project.FolderName, project.Meta.Identifier, _opened);
+        }
+        return _undoNext;
+    }
+
+    /// <summary>Why no change of the save history can be undone or redone just now, or null.</summary>
+    private string? UndoBlock()
+        => _redoing != null                       ? "Redoing."
+         : _undo == null || _undo.Entries == null ? "The save history isn't ready."
+         : _undo.Pending                          ? "Undoing."
+         : _undo.OtherRunning                     ? HistoryButton.OtherRunningText
+         : _editor.RestoreBlock();
+
+    /// <summary>
+    /// Why no step can be undone or redone just now, or null: something restores the mod, a restore isn't read back
+    /// yet, or files from outside the mod are on their way in, whose row in the save history comes first.
+    /// </summary>
+    private string? StepBlock()
+        => _redoing != null                        ? "Redoing."
+         : _undo is { Pending: true }              ? "Undoing."
+         : _editor.Check.OperationLabel != null    ? "Wait until the current change finishes."
+         : _editor.EntriesBlock is { } entries     ? entries
+         : _sync.Running is { Committing: true }    ? Services.Check.RepairApplier.BusyReason   // its row in the save history would come after the undo
+         : _session.Graph.BuiltAt < _rowAt && DateTime.UtcNow - _rowAt < RowReadWithin ? "Reading the mod again."
+         : _sync.Busy && _session.Project is { } project && project.Sidecar.Replacements.Any(r => SourceLinks.LinksOutside(r, project.FolderPath))
+                                                   ? Services.Check.RepairApplier.BusyReason
+         : null;
+
+    private void StepUndo()
+    {
+        _pack.Flush();   // an edit not saved yet is what is undone
+        _session.SettleStep();
+        while (NextUndo() is var (row, step) && (row != null || step != null))
+        {
+            if ((row != null ? UndoBlock() : StepBlock()) is { } why)
+                _session.Notify(why, Severity.Warning);
+            else if (row != null)
+                _undo!.Start(row);
+            else if (RunStep(step!, undo: true) is var outcome && outcome == StepOutcome.Nothing)
+                continue;   // an undone row took it back too
+            else if (outcome == StepOutcome.Changed)
+                _session.Notify($"Not undone: {step!.Label} changed since.", Severity.Warning);
+            else
+                _session.Notify($"Undone: {step!.Label}.", Severity.Info);
+            return;
+        }
+    }
+
+    private void StepRedo()
+    {
+        _pack.Flush();   // an edit not saved yet leaves nothing to redo
+        _session.SettleStep();
+        var next = _store.Steps.Next;
+        if (next == null)
+            return;
+        if ((next is ModStep ? StepBlock() : UndoBlock()) is { } why)
+        {
+            _session.Notify(why, Severity.Warning);
+        }
+        else if (next is ModStep step)
+        {
+            if (RunStep(step, undo: false) == StepOutcome.Done)
+                _session.Notify($"Redone: {step.Label}.", Severity.Info);
+            else
+                _session.Notify($"Not redone: {step.Label} changed since.", Severity.Warning);
+        }
+        else if (next is Services.Backups.BackupEntry row && _host.RedoRow is { } redo && _session.Project is { } project)
+        {
+            _store.Steps.BeginRow(row);
+            _redoing = (row, redo(row, project.FolderPath));
+        }
+    }
+
+    private StepOutcome RunStep(ModStep step, bool undo)
+        => step is ReplacementStep files ? _store.StepReplacements(files, undo) : _pack.StepSetUps((SetUpStep)step, undo);
+
+    /// <summary>Every frame: ends a redo of a save history row once it has run.</summary>
+    private void PollRedo()
+    {
+        if (_redoing is not { Run.IsCompleted: true } done)
+            return;
+        _redoing = null;
+        _rowAt = DateTime.UtcNow;
+        _store.Steps.EndRow(done.Run.IsCompletedSuccessfully);
+        if (!done.Run.IsCompletedSuccessfully)
+            _session.Notify($"Not redone: {done.Run.Exception?.GetBaseException().Message}", Severity.Warning);
+        else if (done.Run.Result.Count > 0)
+            _session.Notify($"Redone: {done.Row.Label}. {done.Run.Result[0]}", Severity.Warning);
+        else
+            _session.Notify($"Redone: {done.Row.Label}.", Severity.Info);
+    }
+
+    private static string LabelOf(object redo) => redo is ModStep step ? step.Label : ((Services.Backups.BackupEntry)redo).Label;
+
+    private void UndoEnded(global::InstantEdit.Services.History.HistoryEntry entry, global::InstantEdit.Services.History.HistoryRunResult? result, string? refused)
+    {
+        _rowAt = DateTime.UtcNow;
+        if (refused != null || result is { Stopped: { } } && result.Stopped != "Cancelled")
+            _session.Notify($"Not undone: {refused ?? result!.Stopped}", Severity.Warning);
+        else if (result is { Stopped: null })
+            _session.Notify($"Undone: {entry.Label}.", Severity.Info);
+    }
+
+    /// <summary>Ctrl+Z takes back the mod's newest change, Ctrl+Y and Ctrl+Shift+Z put it back, while the window has the focus and nothing is held or typed.</summary>
+    private void HandleKeys()
+    {
+        if (_host.Keys is not { } keys || !ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
+            return;
+        keys.Claim();
+        if (ImGui.GetIO().WantTextInput || ImGui.IsAnyItemActive() || ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
+            return;
+        if (keys.Ctrl && keys.Pressed(ImGuiKey.Z, Dalamud.Game.ClientState.Keys.VirtualKey.Z, ctrl: true))
+        {
+            if (keys.Shift) StepRedo();
+            else            StepUndo();
+        }
+        else if (keys.Ctrl && keys.Pressed(ImGuiKey.Y, Dalamud.Game.ClientState.Keys.VirtualKey.Y, ctrl: true))
+            StepRedo();
+    }
+
     /// <summary>Saves the items' pending edits into the mod now (the window is closing).</summary>
-    public void Flush() => _pack.Flush();
+    public void Flush()
+    {
+        _pack.Flush();
+        _packTextures.ReleaseUnusedParts();
+    }
+
+    public void Release()
+    {
+        _check.StopScans();
+        _host.Backups.Recorded -= RowMade;
+        _host.Backups.Undone   -= RowUndone;
+        _host.Backups.Restored -= RowRestored;
+    }
 
     /// <summary>
     /// Reads the mod's items again when the mod changed, and lets go of the item or the entry that
@@ -499,12 +703,21 @@ internal sealed class LivePage : IScreenPage
 
     public void DrawPopups()
     {
+        _packTextures.ReleaseUnusedParts();
         _actions.DrawPopups();
         _packEditor.DrawPopups();   // the item set-up's confirmations: paste, remove, presets
         _paste.DrawPopups();
         _move.DrawPopups();
         _handoffs.DrawDialogs();
         IssueList.DrawPopup(_session.Issues, _session.Focus);
+        if (_undo?.Flow is { } flow)
+            HistoryPrompt.Draw(flow, _undoOwner);
+        _undo?.Poll();
+        PollRedo();
+        if (_askDelete)
+            ImGui.OpenPopup(DeletePopupId);
+        _askDelete = false;
+        ModJobItems.DeletePopup(_host, DeletePopupId, _editor.Project.FolderPath, _editor.Name);
     }
 
     /// <summary>Re-runs the validator after edits, and every few seconds for files changing on disk.</summary>
@@ -532,6 +745,7 @@ internal sealed class LivePage : IScreenPage
         _validatedRevision = _session.Revision;
         _sinceValidated.Restart();
         var issues = ReplacementValidator.Validate(_session, _host.ImageFiles);
+        ImcGroupLook.AddIssues(_session, imc => ImcGroupLook.GameRows(_host.GameData, imc), issues);
         if (!_penumbraAvailable)
             issues.Add(new PortIssue(Severity.Warning, new Target(TargetKind.Project),
                 "Penumbra is not available. Changes are still saved to the mod."));
@@ -590,10 +804,23 @@ internal sealed class LivePage : IScreenPage
 
     public float ToolbarButtonsWidth
         => Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.FileImport, "File Stash")
-         + ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.X;
+         + ImGui.GetFrameHeight() * 3 + ImGui.GetStyle().ItemSpacing.X * 3;
 
     public void DrawToolbarButtons()
     {
+        var (row, step) = NextUndo();
+        var undo = step?.Label ?? row?.Label;
+        var undoBlock = undo == null ? null : row != null ? UndoBlock() : StepBlock();
+        if (Lu.IconButton("##undo", FontAwesomeIcon.Undo,
+                undo == null ? "Nothing to undo since you opened this window." : undoBlock ?? $"Undo: {undo} (Ctrl+Z)", undo != null && undoBlock == null))
+            StepUndo();
+        ImGui.SameLine();
+        var redo = _store.Steps.Next;
+        var redoBlock = redo == null ? null : redo is ModStep ? StepBlock() : UndoBlock();
+        if (Lu.IconButton("##redo", FontAwesomeIcon.Redo,
+                redo == null ? "Nothing to redo." : redoBlock ?? $"Redo: {LabelOf(redo)} (Ctrl+Y)", redo != null && redoBlock == null))
+            StepRedo();
+        ImGui.SameLine();
         if (Lu.IconTextButton(FontAwesomeIcon.FileImport, "File Stash",
                 "Extracts models and textures from a Sims 4 .package or Unity .unitypackage."))
             _host.TogglePackageImport();
@@ -608,12 +835,14 @@ internal sealed class LivePage : IScreenPage
             if (ImGui.MenuItem("Reload in Penumbra", "", false, _penumbraAvailable))
                 _host.PenumbraIpc.ReloadMod(project.FolderName);
             Lu.Tooltip("Reloads the mod in Penumbra.");
-            bool canCopy = _editor.CanDuplicate(out var copyReason);
-            if (ImGui.MenuItem("Duplicate mod", "", false, canCopy))
-                _editor.Duplicate();
-            Lu.Tooltip(canCopy
-                ? "Copies the mod to \"Name (copy)\", adds it to Penumbra and opens the copy."
-                : copyReason);
+            // Penumbra selects by folder name: a folder opened from elsewhere would select another mod.
+            bool listed = _penumbraAvailable && ModLibrary.IsModFolder(project.FolderPath, _host.PenumbraIpc.GetModDirectory(), project.FolderName);
+            if (ImGui.MenuItem("Select in Penumbra", "", false, listed) && _host.PenumbraIpc.OpenModPage(project.FolderName) is { } failed)
+                _session.Notify(failed, Severity.Error);
+            _askDelete |= ModJobItems.Draw(_host, project.FolderPath, _editor.Name, _editor.Settings.Enabled == true);
+            if (_host.OpenHistory is { } openHistory && ImGui.MenuItem("Save history"))
+                openHistory();
+            Lu.Tooltip("Every change saved into your mods, with its undo.");
             ImGui.Separator();
             if (ImGui.MenuItem("Close window"))
                 _close();
@@ -713,6 +942,7 @@ internal sealed class LivePage : IScreenPage
     /// <summary>
     /// An option picked on the left: what it changes in the items, seen with the mod's own order and the collection's picks. A part
     /// picked here is picked as the option sees it (the item inspector shows it), and what is changed here saves into the mod.
+    /// An option that changes none of them but has files shows those, as an entry that is no item does.
     /// </summary>
     private void DrawOptionSetUp(string place)
     {
@@ -720,6 +950,15 @@ internal sealed class LivePage : IScreenPage
             return;
         var (order, picks, stamp) = ModOrder(project);
         var scene = _nodes.ForOption(place, order, picks, stamp);
+        if (_session.Selection is { } picked && Models.Resources.ResourceGraph.OptionOf(picked.Root) is { } option
+            && LiveFocus.ShowsOwnFiles(scene.Note == null, _store.Reading, _session.Graph.OptionRoot(option)))
+        {
+            if (_pack.SelectedIn != null)
+                _pack.Selection = null;   // a part picked in the view of what it changes: the inspector shows the files' pick now
+            _tree.Draw();
+            _optionShowsNodes = _tree.ShowsNodes;
+            return;
+        }
         _optionShowsNodes = scene.Cards.Count > 0;
         if (NodeHeader.Draw(_nodes.Canvas, scene, new NodeHeaderSpec(found.Option.Name)
             {
@@ -828,6 +1067,8 @@ internal sealed class LivePage : IScreenPage
 
     public void DrawStatusIndicators()
     {
+        if (_host.Jobs.LineOf(_editor.Project.FolderPath) != null)
+            ModJobItems.CancelButton(_host);
         if (!_editor.Graphs.IsBuilding)
             return;
         ImGui.SameLine(0, Theme.S(18));
@@ -835,9 +1076,10 @@ internal sealed class LivePage : IScreenPage
         Lu.Tooltip("Reading mod files");
     }
 
-    /// <summary>What a change here did, or what Instant Edit reported for the last hand-off started from this window.</summary>
+    /// <summary>What a change here did, what copies or exports the mod, or what Instant Edit reported for the last hand-off started from this window.</summary>
     public (string Text, Vector4 Color)? StatusLine
         => _session.LiveStatus is { } status ? (status.Text, LocalWidgets.SeverityColor(status.Severity))
+         : _host.Jobs.LineOf(_editor.Project.FolderPath) is { } job ? (job, LocalWidgets.SeverityColor(Severity.Info))
          : _handoffs.Message is { } h ? (h.Text, HandoffColor(h.Severity))
          : null;
 

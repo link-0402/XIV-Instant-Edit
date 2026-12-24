@@ -120,12 +120,15 @@ internal sealed class LayerSync
             if (incoming.Fix is { Kind: MotionFixKind.MatchLoop } match && layer.Fix is { Kind: MotionFixKind.MatchLoop } own)
                 incoming = incoming with { Fix = match with { LoopFirst = own.LoopFirst, LoopSecond = own.LoopSecond, Fade = own.Fade } };
             var fitted = MotionEdits.Fit(incoming, spanKept ? doc.Length : length, doc.Length) with { Key = layer.Key };
-            // A measured body is yours: each twin keeps its own, so a partner's stays unmeasured.
+            // A measured body is yours: each twin keeps its own, so a partner's stays unmeasured. So is who the partner is.
             if (fitted.Fix is { Kind: MotionFixKind.Clipping } fix)
-                fitted = fitted with { Fix = fix with { Body = layer.Fix?.Body } };
+                fitted = fitted with { Fix = fix with { Body = layer.Fix?.Body, Partner = layer.Fix?.Partner } };
             // So is an impact's skin, read from the actor's own body, and its hit sound, chosen for its own clip.
             if (fitted.Impact is { } impact)
                 fitted = fitted with { Impact = impact with { Body = layer.Impact?.Body, Sound = layer.Impact?.Sound } };
+            // So is a penetration's stroke sound, chosen for its own clip.
+            if (fitted.Penetration is { } penetration)
+                fitted = fitted with { Penetration = penetration with { Sound = layer.Penetration?.Sound } };
             // So is a hand shape's fingertip check: it is of the actor's own hands.
             if (fitted.Fix is { Hand: { } hand } shape && layer.Fix?.Hand is { } ownHand)
                 fitted = fitted with { Fix = shape with { Hand = hand with { Tips = ownHand.Tips } } };

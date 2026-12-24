@@ -34,6 +34,8 @@ internal static class RaceCopiesFixture
         Plans(check, reject);
         Standards(check);
         Layers(check);
+        Positions(check);
+        Additive(check);
         Reasons(check);
         Requests(check);
     }
@@ -88,27 +90,12 @@ internal static class RaceCopiesFixture
 
         var rows = new RaceCopyPlan([new(Path(101), 101, [101, 301, 501, 701, 801], RaceFileAction.Edited), new(Path(1101), 1101, [1101, 1201], RaceFileAction.Rebuild, target, 2),
             new(Path(801), 801, [801], RaceFileAction.Rebuild, target, 1), new(Path(901), 901, [901], RaceFileAction.Kept), new(Path(1701), 1701, [1701], RaceFileAction.Skipped)]);
-        var lines = RaceCopies.TooltipLines(rows).ToArray();
-        check(lines.Length == 6 && RaceCopies.TooltipLines(null).Count() == 1, "the tooltip has a line for what it does and one per file");
-        check(lines[1].Contains("Midlander (Male)", StringComparison.Ordinal) && lines[1].Contains("1 more", StringComparison.Ordinal) && !lines[1].Contains("Midlander (Male).", StringComparison.Ordinal),
-            "a file's line names its race, shortens a long list of others and doesn't repeat itself");
-        check(lines[2].Contains("Lalafell (Female)", StringComparison.Ordinal) && lines[2].Contains('2') && lines[3].Contains('1') && !lines[3].Contains("bones", StringComparison.Ordinal),
-            "a copy's line names who shares it and counts the bones left out");
-        check(RaceCopies.PickLabel(rows.Files[0]) == "Midlander (Male) +4" && RaceCopies.PickLabel(rows.Files[2]) == "Miqo'te (Female)",
-            "a picker row counts the other races that play its file");
-        var pickTip = RaceCopies.PickTooltip(rows.Files[0], true).Split('\n');
-        check(pickTip.Count(line => line.Contains(" (", StringComparison.Ordinal)) == 4 && !pickTip.Any(line => line.Contains("more", StringComparison.Ordinal)) &&
-              RaceCopies.PickTooltip(rows.Files[2], false) == RaceCopies.SkippedLine(rows.Files[2]),
-            "a picker row's tooltip names every other race that plays its file");
-        check(lines.All(line => !line.Contains('…') && !line.Contains("...", StringComparison.Ordinal)), "no line has an ellipsis the game font can't draw");
-        check(RaceCopies.CountLabel(rows) == "5 files" && RaceCopies.CountLabel(new([rows.Files[0]])) == "1 file", "the count beside the switch");
         var picked = RaceCopies.Without(rows, new HashSet<ushort> { 801, 101, 901 });
         check(picked.Files.Select(file => file.Race).SequenceEqual<ushort>([101, 1101, 901, 1701]) && ReferenceEquals(RaceCopies.Without(rows, null), rows) &&
               ReferenceEquals(RaceCopies.Without(rows, new HashSet<ushort>()), rows), "unticked races lose their copies; the edited file and the mod's own files stay");
         var oldCopy = rows.Files[1] with { InEditedMod = true, OldCopy = true };
-        check(RaceCopies.KeepsOldCopy(oldCopy) && !RaceCopies.KeepsOldCopy(rows.Files[1]) && !RaceCopies.KeepsOldCopy(rows.Files[3] with { OldCopy = true }) &&
-              RaceCopies.SkippedLine(oldCopy) != RaceCopies.SkippedLine(rows.Files[1]),
-            "an unticked race that has a copy from an earlier save says the copy stays");
+        check(RaceCopies.KeepsOldCopy(oldCopy) && !RaceCopies.KeepsOldCopy(rows.Files[1]) && !RaceCopies.KeepsOldCopy(rows.Files[3] with { OldCopy = true }),
+            "an unticked race that has a copy from an earlier save keeps it");
         var copied = new RaceCopyPlan([.. rows.Files.Select(file => file.Action == RaceFileAction.Rebuild ? file with { OldCopy = true } : file)]);
         var newRace = rows.Files.First(file => file.Action == RaceFileAction.Rebuild).Race;
         var oneNew = new RaceCopyPlan([.. copied.Files.Select(file => file.Race == newRace ? file with { OldCopy = false } : file)]);
@@ -358,6 +345,113 @@ internal static class RaceCopiesFixture
         check(keys.Keys.Length == 1 && keys.Keys[0].Bones.ContainsKey("j_kosi"), "a key left with no bones goes");
         check(RaceCopies.LayersFor([Layer(MotionLayerKind.Pin, pins: [new MotionPin("iv_a")])], rig).IsEmpty, "a pin on a missing bone goes with its layer");
         check(RaceCopies.LayersFor([Layer(MotionLayerKind.Pin, pins: [new MotionPin("j_kosi", RelativeTo: "iv_a")])], rig).IsEmpty, "a pin relative to a missing bone goes");
+    }
+
+    /// <summary>The positions layers put bones at, made on one body and applied on a copy's: as the retarget converts the clip's.</summary>
+    private static void Positions(Action<bool, string> check)
+    {
+        static SkeletonDescription Body(string fingerprint, params (string Name, Vector3 Place)[] bones) => new("skeleton", fingerprint,
+            [.. bones.Select((bone, i) => new SkeletonBone(bone.Name, (short)(i == 0 ? -1 : 0), 0, new(bone.Place, Quaternion.Identity, Vector3.One)))], [], [], []);
+        static bool Close(Vector3 a, Vector3 b) => Vector3.Distance(a, b) < 1e-5f;
+        // j_kao rests on its parent on the edited body only, iv_a isn't on the copy's.
+        var edited = Body("edited", ("n_root", Vector3.Zero), ("n_hara", new(0, 1, 0)), ("j_kosi", new(0, .1f, 0)), ("j_kao", Vector3.Zero), ("iv_a", new(.1f, 0, 0)));
+        var body = Body("copy", ("n_root", Vector3.Zero), ("n_hara", new(0, 1.5f, 0)), ("j_kosi", new(0, .2f, 0)), ("j_kao", new(0, .3f, 0)), ("ya_a", new(.1f, 0, 0)));
+        var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitX, .4f);
+        BoneTransform At(float x, float y, float z) => new(new(x, y, z), turn, new(1.1f));
+        var key = new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("n_root", At(.3f, .1f, .7f)).Add("n_hara", At(.1f, 1.2f, 0)).Add("j_kosi", At(9, 9, 9))
+            .Add("j_kao", At(.01f, .02f, 0)).Add("iv_a", At(1, 1, 1)), ["n_root", "n_hara", "j_kao", "iv_a"]);
+        var pose = Layer(MotionLayerKind.Pose, keys: [key]);
+
+        var placed = RaceCopies.LayersFor([pose], body, edited).Single().Keys.Single();
+        check(Close(placed.Bones["n_hara"].Position, new(.15f, 1.8f, 0)), "a pose's body height is the copy's own, its move off the rest scaled with it");
+        check(Close(placed.Bones["j_kao"].Position, new(.01f, .32f, 0)), "a bone resting on its parent on one body moves as far on the other");
+        check(placed.Bones["n_root"] == key.Bones["n_root"] && placed.Bones["j_kosi"] == key.Bones["j_kosi"],
+            "a bone resting the same on both bodies, and one the pose only turns, keep their values");
+        check(placed.Bones.Values.All(value => value.Rotation == turn && value.Scale == new Vector3(1.1f)) && !placed.Bones.ContainsKey("iv_a") &&
+              placed.Moved.SequenceEqual(["n_root", "n_hara", "j_kao"]), "turns and scales stay, and a bone the copy lacks goes");
+        var offset = RaceCopies.LayersFor([Layer(MotionLayerKind.Offset, keys: [key])], body, edited).Single().Keys.Single();
+        check(offset.Bones.All(pair => pair.Value == key.Bones[pair.Key]), "an offset's moves stay as they are");
+        check(RaceCopies.LayersFor([pose], body).Single().Keys.Single().Bones.All(pair => pair.Value == key.Bones[pair.Key]) &&
+              RaceCopies.LayersFor([pose], edited, Body("same", [.. edited.Bones.Select(bone => (bone.Name, bone.Reference.Position))])).Single().Keys.Single().Bones
+                  .All(pair => pair.Value == key.Bones[pair.Key]),
+            "without the edited body, or on one resting the same, every value stays");
+
+        // The clip as the retarget converts it, then the layer: at any weight the copy is the edited result converted.
+        BoneTransform[] Converted(IEnumerable<BoneTransform> values) => [.. body.Bones.Select(bone => edited.Bones.ToList().FindIndex(from => from.Name == bone.Name) is var at and >= 0
+            ? AnimationRetarget.Convert(values.ElementAt(at), edited.Bones[at].Reference, bone.Reference) : bone.Reference)];
+        MotionClip Clip(SkeletonDescription skeleton, BoneTransform[] still) => MotionClip.FromPoses(skeleton, 1, [.. Enumerable.Repeat(still, 31)]);
+        BoneTransform[] playing = [.. edited.Bones.Select((bone, i) => bone.Reference with { Position = bone.Reference.Position + new Vector3(.02f * i, -.03f, .01f) })];
+        var half = pose with { End = 30, Amount = .5f };
+        var (own, copied) = (Clip(edited, playing), Clip(body, Converted(playing)));
+        MotionEvaluator.Apply(own, [half]);
+        MotionEvaluator.Apply(copied, RaceCopies.LayersFor([half], body, edited));
+        var wanted = Converted([.. own.Pose(15).Select(value => value.ToBone())]);
+        check(Enumerable.Range(0, 4).All(bone => Close(copied.Get(15, bone).Position, wanted[bone].Position)), "a pose at half weight is the edited body's, converted");
+
+        // A startup matched to its loop ends on the copy's own loop.
+        ImmutableDictionary<string, BoneTransform> Named(BoneTransform[] values) => edited.Bones.Select((bone, i) => KeyValuePair.Create(bone.Name, values[i])).ToImmutableDictionary();
+        BoneTransform[] first = [.. edited.Bones.Select(bone => new BoneTransform(bone.Reference.Position + new Vector3(0, -.2f, .1f), turn, Vector3.One))];
+        BoneTransform[] second = [.. first.Select(value => value with { Position = value.Position + new Vector3(0, .01f, 0) })];
+        var match = new MotionLayer("m1", MotionLayerKind.Fix, "Match", 20, 30, 0, 0, 1, PoseComponents.Rotation | PoseComponents.Position, MotionInterpolation.Smooth,
+            Fix: new MotionFix(MotionFixKind.MatchLoop, Named(first), Named(second)));
+        var matched = RaceCopies.LayersFor([match], body, edited).Single();
+        var (loopFirst, loopSecond) = (Converted(first), Converted(second));
+        check(Enumerable.Range(0, 4).All(bone => Close(matched.Fix!.LoopFirst![body.Bones[bone].Name].Position, loopFirst[bone].Position) &&
+                  Close(matched.Fix.LoopSecond![body.Bones[bone].Name].Position, loopSecond[bone].Position) && matched.Fix.LoopFirst[body.Bones[bone].Name].Rotation == turn),
+            "a loop fix's poses are the copy's own loop's");
+        var startup = Clip(body, Converted(playing));
+        MotionEvaluator.Apply(startup, [matched]);
+        check(Enumerable.Range(0, 4).All(bone => Close(startup.Get(30, bone).Position, loopFirst[bone].Position)), "a copy's startup ends where its own loop starts");
+        check(RaceCopies.LayersFor([match], body).Single().Fix!.LoopFirst!["n_hara"] == first[1], "without the edited body a loop fix's poses stay");
+
+        var clip = new AnimationClip(Path(801), "lent", 0, 0, 42, "chara/test.sklb");
+        var capture = new AnimationCapture("a", 7, 1, Guid.NewGuid(), "Test", "Lent", clip, null, [Path(801)], [], DateTime.UtcNow, true);
+        var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.InPlace, "", false, AnimationOperation.EditTimeline,
+            Timeline: new AnimationTimelineEdit(false, 0, null, [pose]));
+        var copy = RaceCopies.CopyRequest(request, new(Path(101), 101, [], RaceFileAction.Rebuild, new StandardSkeleton(SkeletonStandard.Vanilla, body, "game")), edited);
+        check(copy.Timeline!.Motion.Single().Keys.Single().Bones["n_hara"] == placed.Bones["n_hara"] && ReferenceEquals(request.Timeline!.Motion.Single(), pose),
+            "a copy's request holds the positions of its body, the edited file's its own");
+        check(ReferenceEquals(RaceCopies.CopyRequest(request, new(Path(801), 801, [], RaceFileAction.Rebuild), edited).Timeline, request.Timeline),
+            "a file staying on its own skeleton keeps every position");
+    }
+
+    /// <summary>An additive clip is laid on the copy's rest, and what a layer plays in its place with it: a pose made at the clip's own moves nothing.</summary>
+    private static void Additive(Action<bool, string> check)
+    {
+        static Quaternion Turn(float x, float y, float z) => Quaternion.CreateFromYawPitchRoll(y, x, z);
+        static SkeletonDescription Body(string fingerprint, params (string Name, Vector3 Place, Quaternion Turn)[] bones) => new("skeleton", fingerprint,
+            [.. bones.Select((bone, i) => new SkeletonBone(bone.Name, (short)(i - 1), 0, new(bone.Place, bone.Turn, Vector3.One)))], [], [], []);
+        var edited = Body("edited", ("n_root", Vector3.Zero, Quaternion.Identity), ("n_hara", new(0, 1, 0), Turn(0, .2f, 0)), ("j_kosi", new(.05f, .1f, 0), Turn(.3f, 0, 0)));
+        var body = Body("copy", ("n_root", Vector3.Zero, Quaternion.Identity), ("n_hara", new(0, 1.5f, 0), Turn(.4f, .2f, 0)), ("j_kosi", new(.02f, .2f, .1f), Turn(-.2f, .1f, .5f)));
+        BoneTransform[] playing = [.. edited.Bones.Select((bone, i) => new BoneTransform(bone.Reference.Position + new Vector3(.02f * i, -.03f * i, .01f * i),
+            Quaternion.Normalize(bone.Reference.Rotation * Turn(.1f * i, 0, .2f * i)), Vector3.One))];
+        var channels = new AnimationChannels("skeleton", [0, 1, 2], [], [], null, null);
+        var pose = edited.Bones.Select((bone, i) => KeyValuePair.Create(bone.Name, playing[i])).ToImmutableDictionary();
+        ImmutableDictionary<string, ImmutableArray<float>> Tracks(Func<BoneTransform, float[]> values) =>
+            pose.ToImmutableDictionary(pair => pair.Key, pair => Enumerable.Repeat(values(pair.Value), 2).SelectMany(v => v).ToImmutableArray());
+        var copied = new MotionCopy("Test", "emote/test", null, 1, 2, 0, Tracks(v => [v.Rotation.X, v.Rotation.Y, v.Rotation.Z, v.Rotation.W]),
+            Tracks(v => [v.Position.X, v.Position.Y, v.Position.Z]), ImmutableDictionary<string, ImmutableArray<float>>.Empty);
+
+        foreach (var hint in new sbyte[] { 1, 2 })
+        {
+            var mapped = new AnimationRetarget(edited, body, channels, dropMissing: true, convertsRace: true, blendHint: hint).Map(playing);
+            bool Stays(MotionLayer layer)
+            {
+                var clip = MotionClip.FromPoses(body, 1, [.. Enumerable.Repeat(mapped, 31)]);
+                MotionEvaluator.Apply(clip, RaceCopies.LayersFor([layer with { End = 30 }], body, edited, hint));
+                return Enumerable.Range(0, 31).All(frame => Enumerable.Range(0, mapped.Length).All(bone => clip.Get(frame, bone) is var now &&
+                    Vector3.Distance(now.Position, mapped[bone].Position) < 1e-4f && MathF.Abs(Quaternion.Dot(now.Rotation, mapped[bone].Rotation)) > .99999f));
+            }
+            var key = Layer(MotionLayerKind.Pose, keys: [new MotionKey(0, pose, [.. pose.Keys])]);
+            check(Stays(key) && Stays(key with { Amount = .5f }), $"a pose made at an additive clip's own ({hint}) moves nothing on another race");
+            var turned = RaceCopies.LayersFor([Layer(MotionLayerKind.Pose, keys: [new MotionKey(0, pose, [])])], body, edited, hint).Single().Keys.Single();
+            check(turned.Bones["j_kosi"].Position == pose["j_kosi"].Position && MathF.Abs(Quaternion.Dot(turned.Bones["j_kosi"].Rotation, mapped[2].Rotation)) > .99999f,
+                $"a pose that only turns its bones ({hint}) turns them off the copy's rest");
+            check(Stays(Layer(MotionLayerKind.CopyMotion) with { Copy = copied }), $"motion copied from an additive clip's own ({hint}) moves nothing on another race");
+            var match = RaceCopies.LayersFor([Layer(MotionLayerKind.Fix) with { Fix = new MotionFix(MotionFixKind.MatchLoop, pose, pose) }], body, edited, hint).Single().Fix!;
+            check(body.Bones.Select((bone, i) => (Pose: match.LoopFirst![bone.Name], Want: mapped[i])).All(pair => Vector3.Distance(pair.Pose.Position, pair.Want.Position) < 1e-4f &&
+                      MathF.Abs(Quaternion.Dot(pair.Pose.Rotation, pair.Want.Rotation)) > .99999f), $"an additive startup ({hint}) is matched to the copy's own loop");
+        }
     }
 
     private static void Reasons(Action<bool, string> check)

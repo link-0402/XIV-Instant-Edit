@@ -138,7 +138,7 @@ internal static class NeckSeamViews
         if (colour && comparison.ColourDiffers && comparison.Gain(settings) is { } gain)
             lines.Add($"Colour: {target} diffuse × {gain.X:0.00} red, × {gain.Y:0.00} green, × {gain.Z:0.00} blue");
         if (influence && comparison.TargetSample.Influence is { } from && comparison.BaseSample.Influence is { } to)
-            lines.Add($"Skin tone influence: {from:0.00} → {to:0.00}" + (to < 0.05f
+            lines.Add($"Skin tone influence: {from:0.000} → {to:0.000}" + (to < 0.05f
                 ? $", matching the {@base} so your skin colour no longer tints the {target}"
                 : $", so your skin colour tints the {target} to match the {@base}"));
         else if (colour && comparison.InfluenceDiffers)

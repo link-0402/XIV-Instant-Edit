@@ -188,7 +188,7 @@ internal sealed class PhysicsPreviewService : IDisposable
                 TryDelete(Path.Combine(sessionFolder, older));
             if (oldSession != null && !sameSession)
                 TryDelete(oldSession);
-            log.Information($"{Noun} preview {next} registered in {collection.Name} at {gamePath}.");
+            log.Information($"{Noun} preview {next} registered at {gamePath}.");
             if (await penumbra.RedrawObjectAsync(objectIndex).ConfigureAwait(false) is { } redraw)
                 return redraw;
             CheckAfterRedraw(objectIndex, collection.Id, gamePath, file, bytes.Length, sessionFolder, next);

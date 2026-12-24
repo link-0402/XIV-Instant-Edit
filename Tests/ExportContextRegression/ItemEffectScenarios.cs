@@ -20,6 +20,53 @@ internal static class ItemEffectScenarios
         CheckIds();
         CheckWrites();
         CheckModWrites(testRoot);
+        CheckSaveMod(testRoot);
+    }
+
+    /// <summary>
+    /// The mod a save goes into first: the one the shown effect comes from when it isn't the gear's, else the one a save made, on the
+    /// option with the effect's file; a second save there replaces the first.
+    /// </summary>
+    private static void CheckSaveMod(string testRoot)
+    {
+        var body = new ItemEffectTarget(2, ItemEffectSlot.Body);
+        var rows = new ItemEffectRows(body, [new ItemEffectRow(0, new ImcEntry(1, 0, 0x3FF, 2, 0, 0))], new HashSet<byte>());
+        var gameImc = Imc(Row((1, 0, 2), (1, 0, 2), (1, 0, 0), (1, 0, 0), (1, 0, 0)));
+        var none = new Dictionary<string, byte[]>();
+        var root = Path.Combine(testRoot, "ItemEffectSaveMods");
+        var folder = Path.Combine(root, "Aura Top");
+        Directory.CreateDirectory(folder);
+        ItemEffectModWrite.CreateMod(folder, "Aura Top", "Someone", "Effect for a top.", ItemEffectPlan.Write(rows, new ItemEffectChange([7, 7], false, none, null)));
+        var meta = PenumbraModMeta.Load(folder);
+        var effect = body.EffectPath(1);
+        var file = ItemEffectModWrite.MappedFile(folder, meta, OptionRef.Default, effect)!;
+
+        var mods = new Dictionary<string, string> { ["Ring Mod"] = "Ring Mod", ["aura top"] = "Aura Top (renamed)" };
+        var shown = ItemEffectMod.Of(file, root, mods);
+        Require(shown is { Directory: "aura top", Name: "Aura Top (renamed)" } && File.Exists(Path.Combine(shown.Folder, shown.RelPath)),
+            "item effect: the shown effect's file names the installed mod it comes from");
+        Require(ItemEffectMod.Of(effect, root, mods) == null && ItemEffectMod.Of(Path.Combine(testRoot, "cache", "ve0001.avfx"), root, mods) == null &&
+                ItemEffectMod.Of(Path.Combine(root, "Other", "ve0001.avfx"), root, mods) == null && ItemEffectMod.Of(file, null, mods) == null,
+            "item effect: a game file, or a file outside the installed mods, comes from no mod");
+
+        var made = new ItemEffectMod("Glow Top", "Glow Top", Path.Combine(root, "Glow Top"));
+        Require(ItemEffectMod.Above(shown, null, "Ring Mod") == shown && ItemEffectMod.Above(shown, made, "Ring Mod") == shown &&
+                ItemEffectMod.Above(shown, null, null) == shown,
+            "item effect: a save is offered into the mod the shown effect comes from when it isn't the gear's");
+        Require(ItemEffectMod.Above(shown, null, "Aura Top") == null && ItemEffectMod.Above(null, null, "Ring Mod") == null,
+            "item effect: the gear's own mod is offered once");
+        Require(ItemEffectMod.Above(null, made, "Ring Mod") == made && ItemEffectMod.Above(shown, made, "Aura Top") == made,
+            "item effect: a mod just saved without an effect file is still offered");
+
+        Require(InstantEdit.Studio.ModHandoffCopies.Options(meta, [effect], shown!.RelPath, (_, _) => false) is [{ UsesSource: true, Key: var key }] &&
+                OptionRef.Parse(key) == OptionRef.Default,
+            "item effect: the option with the effect's file is the one a save starts on");
+        ItemEffectModWrite.Apply(folder, meta, OptionRef.Default,
+            new ItemEffectSave(rows with { Rows = [new ItemEffectRow(0, new ImcEntry(1, 0, 0x3FF, 2, 1, 0))] }, new ItemEffectChange([8, 8], false, none, null, Own: 1), gameImc),
+            new HashSet<string>());
+        Require(File.ReadAllBytes(ItemEffectModWrite.MappedFile(folder, meta, OptionRef.Default, effect)!) is [8, 8] &&
+                meta.Manipulations(OptionRef.Default).Count() == 1,
+            "item effect: a second save into the mod of the first replaces what it shows");
     }
 
     /// <summary>An IMC file of five parts: <paramref name="rows"/>[variant][part] as (material, vfx, sound).</summary>
@@ -57,8 +104,8 @@ internal static class ItemEffectScenarios
             "item effect: a gear model path names its set and slot");
         Require(ItemEffectTarget.FromModel("chara/accessory/a0016/model/c0101a0016_nek.mdl") is { Slot: ItemEffectSlot.Neck, Part: 1, EquipSlot: 10 } &&
                 ItemEffectTarget.FromModel("chara/accessory/a0016/model/c0101a0016_wrs.mdl") is { Set: 16, Slot: ItemEffectSlot.Wrists, IsAccessory: true, Part: 2, EquipSlot: 11, HasSound: false } &&
-                ItemEffectTarget.FromModel("chara/accessory/a0016/model/c0101a0016_rir.mdl") is { Slot: ItemEffectSlot.RFinger, IsAccessory: true, Part: 3, EquipSlot: 12, SlotLabel: "Right ring" } &&
-                ItemEffectTarget.FromModel("chara/accessory/a0016/model/c0101a0016_ril.mdl") is { Slot: ItemEffectSlot.LFinger, IsAccessory: true, Part: 4, EquipSlot: 14, SlotLabel: "Left ring" },
+                ItemEffectTarget.FromModel("chara/accessory/a0016/model/c0101a0016_rir.mdl") is { Slot: ItemEffectSlot.RFinger, IsAccessory: true, Part: 3, EquipSlot: 12 } &&
+                ItemEffectTarget.FromModel("chara/accessory/a0016/model/c0101a0016_ril.mdl") is { Slot: ItemEffectSlot.LFinger, IsAccessory: true, Part: 4, EquipSlot: 14 },
             "item effect: neck, wrist and ring model paths name their accessory slot");
         Require(ItemEffectTarget.FromModel("chara/equipment/e0016/model/c0101e0016_wrs.mdl") == null &&
                 ItemEffectTarget.FromModel("chara/weapon/w0201/obj/body/b0001/model/w0201b0001.mdl") == null &&

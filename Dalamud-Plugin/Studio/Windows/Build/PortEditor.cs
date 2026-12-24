@@ -347,6 +347,9 @@ internal sealed class PortEditor
     /// <summary>The effect picked for an item, read off the render thread and set once it is read.</summary>
     private (uint Item, Task<ItemEffectSetup> Read)? _effectPick;
 
+    /// <summary>Whether a picked effect is still being read: it goes to the item it was picked for once read.</summary>
+    public bool ReadingEffect => _effectPick != null;
+
     /// <summary>Model files dropped on an item's "Race model", until a race is picked for them; and whether their menu has shown.</summary>
     private (uint Item, DroppedPaths Paths)? _raceFiles;
     private bool _raceFilesShown;
@@ -638,6 +641,7 @@ internal sealed class PortEditor
 
     private void DrawPastePopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(ConfirmPasteId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
 
@@ -653,6 +657,7 @@ internal sealed class PortEditor
             return;
         }
 
+        var key = Confirm.Keys();
         ImGui.TextUnformatted($"Paste \"{copied.Name}\" from {from.DisplayName} onto {target.Subject.DisplayName}.");
         ImGui.TextUnformatted($"Which paths should its {copied.Textures.Count} texture(s) use?");
         ImGui.Spacing();
@@ -679,7 +684,7 @@ internal sealed class PortEditor
         ImGui.PopTextWrapPos();
 
         ImGui.Spacing();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)) || key == DialogKey.Cancel)
             ImGui.CloseCurrentPopup();
         ImGui.EndPopup();
     }

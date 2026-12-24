@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using InstantEdit.Studio.Services.Library;
 using InstantEdit.Studio.Services.Resources;
 
 namespace InstantEdit.Studio.Services.Check;
@@ -56,13 +57,30 @@ internal sealed partial class ModCheck
         }
     }
 
+    /// <summary>The folders of identical copies of this mod.</summary>
+    private IReadOnlyList<string> _copies = Array.Empty<string>();
+
+    private void FindCopies(IProgress<CheckProgress>? progress)
+    {
+        if (_input.Similar.Count < 2)
+            return;
+        var own = Path.GetFileName(Path.TrimEndingDirectorySeparator(_input.Folder));
+        var sets = DuplicateModScan.Find(_input.Similar, folder => DuplicateModScan.Fingerprint(folder, _token, _input.Hashes), progress, _token);
+        _copies = sets.FirstOrDefault(set => set.Contains(own, StringComparer.OrdinalIgnoreCase))
+            ?.Where(folder => !folder.Equals(own, StringComparison.OrdinalIgnoreCase)).ToArray() ?? Array.Empty<string>();
+    }
+
     private void LiveFindings()
     {
+        if (_copies.Count > 0)
+            AddFinding("X006", "X006", CheckCategory.Dependencies, Severity.Info, "Installed twice",
+                $"{string.Join(", ", _copies)} {(_copies.Count == 1 ? "is an identical copy" : "are identical copies")} of this mod.",
+                manual: "Keep one and delete the others in Penumbra.");
         if (_input.Collection?.Context is not { } live)
             return;
         if (live.ModEnabled == false)
             AddFinding("X003", "X003", CheckCategory.Dependencies, Severity.Warning, "Mod is disabled in your collection",
-                $"This mod is disabled in {live.Name}, so your character is not using it.");
+                $"This mod is disabled in {live.Name}, so your character is not using it.{(live.EnabledAnywhere == false ? " It is not enabled in any collection." : string.Empty)}");
         foreach (var group in _overridden.GroupBy(o => o.Provider))
             AddFinding($"X004:{group.Key}", "X004", CheckCategory.Dependencies, Severity.Warning, "Another mod replaces some of this mod's files",
                 $"{group.Key} replaces {group.Count()} of this mod's files in {live.Name} (for example {string.Join(", ", group.Take(3).Select(o => o.Mapping.Key))}). Raise this mod's priority in Penumbra to make it win.",

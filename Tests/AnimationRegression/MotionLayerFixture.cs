@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations;
@@ -27,7 +28,8 @@ internal static class MotionLayerFixture
         Amplitudes(check);
         Poses(check);
         Order(check);
-        Spaces(check);
+        Spaces(check, reject);
+        Hemispheres(check);
         Validation(check, reject);
         Documents(check);
         Journals(check);
@@ -414,7 +416,7 @@ internal static class MotionLayerFixture
             "applied layers keep each rotation on its previous sample's hemisphere");
     }
 
-    private static void Spaces(Action<bool, string> check)
+    private static void Spaces(Action<bool, string> check, Action<Action, string> reject)
     {
         check(Degrees(MotionEvaluator.Pow(Q(Vector3.UnitZ, 90), .5f), Q(Vector3.UnitZ, 45)) < .01f &&
               Degrees(MotionEvaluator.Pow(Q(Vector3.UnitZ, 90), 2), Q(Vector3.UnitZ, 180)) < .01f &&
@@ -431,6 +433,11 @@ internal static class MotionLayerFixture
             new(-Vector3.UnitY, Quaternion.Identity, Vector3.One),
         ];
         var model = MotionEvaluator.ModelSpace(rig, local);
+        // Into a buffer that held another pose.
+        MotionTransform[] buffer = [.. Enumerable.Repeat(new MotionTransform(Vector3.One, Q(Vector3.UnitX, 70), 2 * Vector3.One), local.Length)];
+        MotionEvaluator.ModelSpace(rig, local, buffer);
+        check(buffer.SequenceEqual(model), "model space into a used buffer is what a new pose gets");
+        reject(() => MotionEvaluator.ModelSpace(rig, local, new MotionTransform[local.Length - 1]), "a buffer of another length is refused");
         var back = MotionEvaluator.LocalSpace(rig, model);
         check(local.Zip(back).All(p => Vector3.Distance(p.First.Position, p.Second.Position) < 1e-5f &&
                                         Degrees(p.First.Rotation, p.Second.Rotation) < .01f &&
@@ -439,6 +446,36 @@ internal static class MotionLayerFixture
         // Havok composes a child's position without its parent's scale.
         check(Vector3.Distance(model[2].Position, model[1].Position + Vector3.Transform(local[2].Position, model[1].Rotation)) < 1e-5f,
             "a child's model position is its parent's plus its own turned by the parent, never scaled by it");
+    }
+
+    /// <summary>The last walk over a clip: each bone's turns on the hemisphere of the sample before, bit for bit what the bone by bone walk gives.</summary>
+    private static void Hemispheres(Action<bool, string> check)
+    {
+        var smooth = Clip();
+        var version = smooth.Version;
+        MotionEvaluator.Continuity(smooth);
+        check(smooth.Values.SequenceEqual(Clip().Values) && smooth.Version == version, "a clip whose turns never flip sign is left as it is, its version too");
+
+        // The arm flips in a run, the hand at every other sample, the tail at the last one, and the root from its first sample on.
+        var flipped = Clip();
+        foreach (var (bone, at) in new (int, Func<int, bool>)[] { (0, i => i < 4), (1, i => i is > 6 and < 15), (2, i => i % 2 == 1), (3, i => i == 30) })
+            for (var i = 0; i < flipped.Samples; i++)
+                if (at(i))
+                    flipped.Set(i, bone, flipped.Get(i, bone) with { Rotation = -flipped.Get(i, bone).Rotation });
+        var walked = flipped.Clone();
+        for (var b = 0; b < walked.Bones; b++)
+            for (var i = 1; i < walked.Samples; i++)
+                if (walked.Get(i, b) is var value && Quaternion.Dot(walked.Get(i - 1, b).Rotation, value.Rotation) < 0)
+                    walked.Set(i, b, value with { Rotation = -value.Rotation });
+        var kept = flipped.Clone();
+        version = kept.Version;
+        MotionEvaluator.Continuity(kept);
+        check(MemoryMarshal.AsBytes(kept.Values).SequenceEqual(MemoryMarshal.AsBytes(walked.Values)) && kept.Version != version,
+            "turns that flip sign flip back, bit for bit, and the clip has a new version");
+        check(Enumerable.Range(0, kept.Bones).All(b => Enumerable.Range(0, kept.Samples).All(i =>
+                kept.Get(i, b) is var now && flipped.Get(i, b) is var was && now.Position == was.Position && now.Scale == was.Scale &&
+                (now.Rotation == was.Rotation || now.Rotation == -was.Rotation) && (i == 0 ? now == was : Quaternion.Dot(kept.Get(i - 1, b).Rotation, now.Rotation) >= 0))),
+            "each sample keeps its own turn, place and scale, on the side of the one before; the first never flips");
     }
 
     private static void Validation(Action<bool, string> check, Action<Action, string> reject)

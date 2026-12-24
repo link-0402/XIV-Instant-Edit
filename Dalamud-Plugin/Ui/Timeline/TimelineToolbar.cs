@@ -14,7 +14,7 @@ namespace InstantEdit.Ui.Timeline;
 /// </summary>
 /// <param name="slappy">Slappy &amp; Grabby's pairs for the Slappy popup; null until the plugin attaches them.</param>
 internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers pickers, TimelineLoader loader, LivePosePanel livePose,
-    TimelineTexts texts, SaveFooter saveFooter, Window bonesWindow, BlenderMotionPanel blenderMotion, PlayBar playBar, FreeCamera freeCamera,
+    TimelineTexts texts, SaveFooter saveFooter, Window bonesWindow, BlenderMotionPanel blenderMotion, MirrorControl mirror, PlayBar playBar, FreeCamera freeCamera,
     CurveView curves, Func<SlappyPairs?> slappy)
 {
     /// <summary>The reason an item waits while the timeline reads, saves or builds.</summary>
@@ -44,9 +44,11 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
     /// </summary>
     public void Draw(TimelineEditor current)
     {
+        var start = ImGui.GetCursorScreenPos();
         TimelineUi.DrawUndoRedo("##timeline", current, session.ReadOnly);
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.ToolbarHistory, start);
         ImGui.SameLine(0, Theme.Scaled(12));
-        playBar.Draw("##timeline-play");
+        playBar.Draw("##timeline-play", current);
         DrawRight(current);
     }
 
@@ -141,6 +143,7 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
         var on = curves.Shown;
         using (ImRaii.PushId("##timeline-curves"))
             clicked = Lu.ToggleButton("Curves", ref on);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.ToolbarCurves);
         TimelineUi.Tip(curves.Shown ? "Hide the curves." : "Show the selected bone's rotation and position curves below the lanes.");
         if (clicked)
             curves.Shown = !curves.Shown;
@@ -230,6 +233,8 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
                 SlappySpotCombo(view.Spot, pairs.PickSpot);
             }
         }
+        if (view.LeftOut)
+            ImGui.TextColored(Theme.Muted, "Only adult bodies can be paired.");
         using (ImRaii.Disabled(view.AddBlocked != null))
         {
             if (ImGui.Button("Add##slappy-add"))
@@ -333,6 +338,7 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
         if (EffectProblems(current) is { } effects)
             notes.Add(effects);
         notes.AddRange(blenderMotion.Notes(current));
+        notes.AddRange(mirror.Notes());
         notes.AddRange(saveFooter.Notes());
         notes.AddRange(livePose.Notes());
         return notes;

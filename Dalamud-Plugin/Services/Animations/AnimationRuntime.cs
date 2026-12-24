@@ -137,9 +137,8 @@ internal static class LiveBindings
 internal static unsafe class AnimationRuntime
 {
     private const ulong StampOffset = 14695981039346656037UL;
-    // GPose characters (the posed copies and actors posing tools add) start here; the player's copy is 201.
+    // GPose characters (the posed copies and actors posing tools add) start here.
     private const int FirstGPoseIndex = 200;
-    private const int GPosePlayerIndex = 201;
 
     private static ulong StampMix(ulong hash, ulong value)
         => (hash ^ value) * 1099511628211UL;
@@ -154,7 +153,7 @@ internal static unsafe class AnimationRuntime
         if (gposing)
         {
             if (gposeTarget is ICharacter { Address: not 0, ObjectIndex: >= FirstGPoseIndex } target) return target;
-            if (objects[GPosePlayerIndex] is ICharacter { Address: not 0 } posed) return posed;
+            if (objects[Actors.YourCopy.Index] is ICharacter { Address: not 0 } posed) return posed;
         }
         return objects.LocalPlayer;
     }
@@ -162,15 +161,11 @@ internal static unsafe class AnimationRuntime
     /// <summary>A character's identity across captures: its content id, or for an actor without one (some GPose actors) its object id.</summary>
     private static ulong ActorId(Character* actor, IGameObject subject) => actor->ContentId != 0 ? actor->ContentId : subject.GameObjectId;
 
-    public static (ulong ActorId, long Address, ushort Index)? Identity(IObjectTable objects) => Identity(objects.LocalPlayer);
-
     public static (ulong ActorId, long Address, ushort Index)? Identity(IGameObject? subject)
     {
         if (subject is not ICharacter { Address: not 0 }) return null;
         return (ActorId((Character*)subject.Address, subject), subject.Address, subject.ObjectIndex);
     }
-
-    public static RuntimeChangeStamp? CaptureChangeStamp(IObjectTable objects) => CaptureChangeStamp(objects.LocalPlayer);
 
     public static RuntimeChangeStamp? CaptureChangeStamp(IGameObject? subject)
     {
@@ -226,12 +221,6 @@ internal static unsafe class AnimationRuntime
         return new(actorId, player.Address, player.ObjectIndex, timelineIds.Length, timelineFingerprint,
             skeleton->PartialSkeletonCount, skeletonFingerprint, activeControls, controlFingerprint);
     }
-
-    public static RuntimeAnimationSnapshot? Capture(IObjectTable objects)
-        => Capture(objects.LocalPlayer, null);
-
-    public static RuntimeAnimationSnapshot? Capture(IObjectTable objects, RuntimeCaptureCache? cache)
-        => Capture(objects.LocalPlayer, cache);
 
     /// <summary>What <paramref name="subject"/> plays now: its timelines and every weighted binding, or null when it can't be read.</summary>
     public static RuntimeAnimationSnapshot? Capture(IGameObject? subject, RuntimeCaptureCache? cache)
@@ -367,6 +356,23 @@ internal static unsafe class AnimationRuntime
             catch (InvalidDataException) { }
         return result.ToImmutable();
     }
+    /// <summary>Each binding's blend hint: 0 for a normal clip, 1 or 2 for an additive one.</summary>
+    public static ImmutableDictionary<int, sbyte> InspectPapBlendHints(byte[] bytes)
+    {
+        using var doc = new AnimationNative.Document(new AnimationPap(bytes).Havok);
+        var result = ImmutableDictionary.CreateBuilder<int, sbyte>();
+        for (var i = 0; i < doc.Container->Bindings.Length; i++)
+        {
+            try
+            {
+                var binding = doc.Container->Bindings[i].ptr;
+                _ = AnimationNative.Fingerprint(binding);
+                result[i] = binding->BlendHint.Storage;
+            }
+            catch (InvalidDataException) { }
+        }
+        return result.ToImmutable();
+    }
     public static ImmutableDictionary<int, float> InspectPapDurations(byte[] bytes)
     {
         using var doc = new AnimationNative.Document(new AnimationPap(bytes).Havok);
@@ -383,11 +389,5 @@ internal static unsafe class AnimationRuntime
             catch (InvalidDataException) { }
         }
         return result.ToImmutable();
-    }
-    public static string InspectSkeleton(byte[] bytes)
-    {
-        using var doc = new AnimationNative.Document(AnimationPap.SkeletonHavok(bytes));
-        if (doc.Container->Skeletons.Length != 1) throw new InvalidDataException("The skeleton file must contain exactly one skeleton.");
-        return SkeletonFingerprint(doc.Container->Skeletons[0].ptr);
     }
 }

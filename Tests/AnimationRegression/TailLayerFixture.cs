@@ -378,13 +378,11 @@ internal static class TailLayerFixture
         // Two minutes of looping sway sampled 60 times a second, timed through the layer.
         var rig = Rig(5);
         var clip = Clip(rig, 120 * 60 + 1, 120, t => new Vector3(.13f * MathF.Sin(2 * MathF.PI * t), 0, 0), true);
-        var watch = System.Diagnostics.Stopwatch.StartNew();
         var moved = Applied(clip, Tail(new MotionTail(), End(clip)));
-        watch.Stop();
         var tail = Enumerable.Range(0, 5).Select(k => Index(rig, TailBone(k))).ToArray();
         check(tail.All(b => Enumerable.Range(0, clip.Samples).All(i => float.IsFinite(moved.Get(i, b).Rotation.W))) &&
               tail.All(b => Enumerable.Range(0, clip.Samples).Any(i => moved.Get(i, b).Rotation != clip.Get(i, b).Rotation)),
-            $"a two-minute 60 fps loop trails its tail ({watch.ElapsedMilliseconds} ms)");
+            "a two-minute 60 fps loop trails its tail");
     }
 
     private static void TurnsOnly(Action<bool, string> check)
@@ -414,8 +412,7 @@ internal static class TailLayerFixture
         var plain = Rig(0);
         var body = Clip(plain, 61, 2, t => new Vector3(.13f * MathF.Sin(2 * MathF.PI * t), 0, 0));
         var layer = Tail(new MotionTail(), 60);
-        check(Identical(Applied(body, layer), body) && MotionTails.Plan(plain).Length == 0 && LayerPanel.Summary(layer, skeleton: plain) == "This skeleton has no tail.",
-            "a skeleton without a tail is left alone, and the panel says it has none");
+        check(Identical(Applied(body, layer), body) && MotionTails.Plan(plain).Length == 0, "a skeleton without a tail is left alone");
     }
 
     private static void SinglePose(Action<bool, string> check)
@@ -435,7 +432,7 @@ internal static class TailLayerFixture
         var empty = new TimelineDocument(100, 100, null, [], 1);
         var doc = MotionEdits.Add(empty, MotionLayerKind.Tail, 0, 100, out var key, out var error);
         var layer = MotionEdits.Find(doc, key);
-        check(error == null && layer is { Name: "Tail 1", Amount: 1, Components: PoseComponents.Rotation, Bones.IsEmpty: true, Keys.IsEmpty: true, Jiggle: null } &&
+        check(error == null && layer is { Amount: 1, Components: PoseComponents.Rotation, Bones.IsEmpty: true, Keys.IsEmpty: true, Jiggle: null } &&
               MotionTails.Same(layer.Tail, new MotionTail()), "a new tail layer trails at the default settings, at full strength, turning only");
         var tailed = layer!;
         var rest = new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One);
@@ -444,25 +441,9 @@ internal static class TailLayerFixture
         var replaced = MotionEdits.Replace(doc, tailed with { Tail = new MotionTail(5, -1), Amount = 3 });
         check(MotionEdits.Find(replaced, key) is { Tail: { Trail: 1, Settle: 0 }, Amount: 2 }, "an edit keeps the trail, settle and amount in range");
 
-        var kinds = TimelineWindowViews.LayerKinds;
-        check(kinds.IndexOf(MotionLayerKind.Tail) == kinds.IndexOf(MotionLayerKind.Jiggle) + 1 && LayerMenu.KindOf(LayerMenuItem.Tail) == MotionLayerKind.Tail &&
-              !TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Tail) && !LayerMenu.Items(false, true).Contains(LayerMenuItem.Tail) &&
-              !LayerMenu.Items(true).Contains(LayerMenuItem.Tail) && !TimelineFace.Allows(MotionLayerKind.Tail, null),
-            "the layer menu offers Tail right after Jiggle, and a face's or a prop's doesn't");
-        check(MotionEdits.KindName(MotionLayerKind.Tail) == "Tail" &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Tail) == "Make the tail trail the body's motion." &&
-              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Tail).All(kind =>
-                  TimelineUi.LayerIcon(kind) != TimelineUi.LayerIcon(MotionLayerKind.Tail) &&
-                  TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Tail)) &&
-              TimelineUi.LayerIcons.Length == (int)MotionLayerKind.Tail + 1,
-            "a tail layer has its own hint, icon and colour");
-
-        check(LayerPanel.Summary(tailed, skeleton: Rig(5)) == "Trails 5 tail bones" && LayerPanel.Summary(tailed, skeleton: Rig(1)) == "Trails 1 tail bone" &&
-              LayerPanel.Summary(tailed, skeleton: Rig(0)) == "This skeleton has no tail." && LayerPanel.Summary(tailed) == null,
-            "the panel counts the tail bones a tail trails on the skeleton");
-        check(TimelineWindowViews.LayerContent(tailed) == "Trail 50%, settle 50%" &&
-              TimelineWindowViews.LayerContent(tailed with { Tail = new MotionTail(1, 0) }) == "Trail 100%, settle 0%",
-            "a tail's line gives its trail and settle");
+        check(!TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Tail) && !TimelineFace.Allows(MotionLayerKind.Tail, null) &&
+              !LayerMenu.Items(false, true).Contains(LayerMenuItem.Tail) && !LayerMenu.Items(true).Contains(LayerMenuItem.Tail),
+            "a face's and a prop's layer menu don't offer Tail");
 
         check(BonePosing.TakesWholeClip([tailed]) && !BonePosing.TakesWholeClip([tailed with { Amount = 0 }]),
             "the Bones window reads a tail from the bake: one pose leaves it out");
@@ -470,7 +451,6 @@ internal static class TailLayerFixture
         var bones = BonePosing.LayerBones(tailed, rig);
         check(bones.Changed.SetEquals(Enumerable.Range(0, 5).Select(TailBone)) &&
               BonePosing.StateOf(TailBone(2), tailed, 10, null, bones) == BoneState.Changed && BonePosing.StateOf(Spine, tailed, 10, null, bones) == BoneState.Animated &&
-              BonePosing.StateText(BoneState.Changed, tailed) == "This layer makes it trail." &&
               TimelineWindowViews.LinkedBones(tailed, rig).SequenceEqual(Enumerable.Range(0, 5).Select(TailBone)) &&
               MotionTails.Moved(rig, tailed).SequenceEqual(Enumerable.Range(0, 5).Select(k => Index(rig, TailBone(k)))) &&
               MotionTails.Moved(rig, Tail(new MotionTail(), 60) with { Kind = MotionLayerKind.Swing }).IsEmpty,

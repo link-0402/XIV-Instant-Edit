@@ -25,9 +25,9 @@ public sealed class PenumbraIpcService : IDisposable
     private readonly ICallGateSubscriber<string, string, (int, string, bool, bool)>      _getModPath;
     private readonly ICallGateSubscriber<Dictionary<Guid, string>>                       _getCollections;
     private readonly ICallGateSubscriber<string, int>                                    _addMod;
+    private readonly ICallGateSubscriber<string, string, int>                            _deleteMod;
     private readonly InstantEdit.Services.PenumbraMods.PenumbraGroupShrinkAccess        _groupShrink;
     private readonly ICallGateSubscriber<string, int>                                    _installMod;
-    private readonly ICallGateSubscriber<string, string, int>                            _deleteMod;
     private readonly ICallGateSubscriber<string, string, Dictionary<string, object?>>    _getChangedItems;
     private readonly ICallGateSubscriber<string, string, int, bool, Task>                _convertTexture;
     private readonly ICallGateSubscriber<byte, (Guid, string)?>                          _getCollection;
@@ -35,11 +35,6 @@ public sealed class PenumbraIpcService : IDisposable
     private readonly ICallGateSubscriber<Guid, string, string, bool, (int, (bool, int, Dictionary<string, List<string>>, bool)?)> _getCurrentModSettings;
 
     // ── Events ────────────────────────────────────────────────────────────────
-
-    /// <summary>Raised when Penumbra signals it has fully initialised.</summary>
-    public event Action? PenumbraInitialized;
-    /// <summary>Raised when Penumbra is disposing.</summary>
-    public event Action? PenumbraDisposed;
 
     /// <summary>A mod folder was added to Penumbra (an import finished, or a mod was created). May be raised off the framework thread.</summary>
     public event Action<string>? ModAdded;
@@ -52,8 +47,6 @@ public sealed class PenumbraIpcService : IDisposable
     /// <summary>A mod's settings changed in a collection (mod folder name). May be raised off the framework thread.</summary>
     public event Action<string>? ModSettingChanged;
 
-    private ICallGateSubscriber<object>? _initializedSub;
-    private ICallGateSubscriber<object>? _disposedSub;
     private ICallGateSubscriber<string, object>? _modAddedSub;
     private ICallGateSubscriber<string, object>? _modDeletedSub;
     private ICallGateSubscriber<string, string, object>? _modMovedSub;
@@ -71,28 +64,14 @@ public sealed class PenumbraIpcService : IDisposable
         _getModPath      = pi.GetIpcSubscriber<string, string, (int, string, bool, bool)>("Penumbra.GetModPath.V5");
         _getCollections  = pi.GetIpcSubscriber<Dictionary<Guid, string>>         ("Penumbra.GetCollections.V5");
         _addMod          = pi.GetIpcSubscriber<string, int>                      ("Penumbra.AddMod.V5");
+        _deleteMod       = pi.GetIpcSubscriber<string, string, int>              ("Penumbra.DeleteMod.V5");
         _groupShrink     = new InstantEdit.Services.PenumbraMods.PenumbraGroupShrinkAccess(pi);
         _installMod      = pi.GetIpcSubscriber<string, int>                      ("Penumbra.InstallMod.V5");
-        _deleteMod       = pi.GetIpcSubscriber<string, string, int>              ("Penumbra.DeleteMod.V5");
         _getChangedItems = pi.GetIpcSubscriber<string, string, Dictionary<string, object?>>("Penumbra.GetChangedItems.V5");
         _convertTexture  = pi.GetIpcSubscriber<string, string, int, bool, Task>  ("Penumbra.ConvertTextureFile");
         _getCollection   = pi.GetIpcSubscriber<byte, (Guid, string)?>            ("Penumbra.GetCollection");
         _getCollectionForObject = pi.GetIpcSubscriber<int, (bool, bool, (Guid, string))>("Penumbra.GetCollectionForObject.V5");
         _getCurrentModSettings  = pi.GetIpcSubscriber<Guid, string, string, bool, (int, (bool, int, Dictionary<string, List<string>>, bool)?)>("Penumbra.GetCurrentModSettings.V5");
-
-        try
-        {
-            _initializedSub = pi.GetIpcSubscriber<object>("Penumbra.Initialized");
-            _initializedSub.Subscribe(OnPenumbraInitialized);
-        }
-        catch (Exception ex) { _log.Debug(ex, "[Studio] Could not subscribe to Penumbra.Initialized"); }
-
-        try
-        {
-            _disposedSub = pi.GetIpcSubscriber<object>("Penumbra.Disposed");
-            _disposedSub.Subscribe(OnPenumbraDisposed);
-        }
-        catch (Exception ex) { _log.Debug(ex, "[Studio] Could not subscribe to Penumbra.Disposed"); }
 
         try
         {
@@ -115,8 +94,6 @@ public sealed class PenumbraIpcService : IDisposable
         catch (Exception ex) { _log.Debug(ex, "[Studio] Could not subscribe to Penumbra.ModSettingChanged"); }
     }
 
-    private void OnPenumbraInitialized() => PenumbraInitialized?.Invoke();
-    private void OnPenumbraDisposed()    => PenumbraDisposed?.Invoke();
     private void OnModAdded(string dir)                     => ModAdded?.Invoke(dir);
     private void OnModDeleted(string dir)                   => ModDeleted?.Invoke(dir);
     private void OnModMoved(string from, string to)         => ModMoved?.Invoke(from, to);
@@ -124,8 +101,6 @@ public sealed class PenumbraIpcService : IDisposable
 
     public void Dispose()
     {
-        try { _initializedSub?.Unsubscribe(OnPenumbraInitialized); } catch { /* ignore */ }
-        try { _disposedSub?.Unsubscribe(OnPenumbraDisposed); }       catch { /* ignore */ }
         try { _modAddedSub?.Unsubscribe(OnModAdded); }               catch { /* ignore */ }
         try { _modDeletedSub?.Unsubscribe(OnModDeleted); }           catch { /* ignore */ }
         try { _modMovedSub?.Unsubscribe(OnModMoved); }               catch { /* ignore */ }
@@ -250,13 +225,6 @@ public sealed class PenumbraIpcService : IDisposable
         catch (Exception ex) { _log.Warning(ex, "[Studio] InstallMod failed"); return PenumbraApiEc.UnknownError; }
     }
 
-    /// <summary>Deletes a mod (its folder included) through Penumbra.</summary>
-    public PenumbraApiEc DeleteMod(string modDirectory, string modName = "")
-    {
-        try   { return (PenumbraApiEc)_deleteMod.InvokeFunc(modDirectory, modName); }
-        catch (Exception ex) { _log.Warning(ex, "[Studio] DeleteMod failed"); return PenumbraApiEc.UnknownError; }
-    }
-
     /// <summary>The names of the game items a mod changes, as Penumbra identifies them, or null.</summary>
     public IReadOnlyCollection<string>? GetChangedItems(string modDirectory, string modName = "")
     {
@@ -270,6 +238,16 @@ public sealed class PenumbraIpcService : IDisposable
     /// </summary>
     public (Guid Id, string Name)? PlayerCollection()
     {
+        if (CharacterCollection() is { } own)
+            return own;
+
+        try   { return _getCollection.InvokeFunc(226); }   // ApiCollectionType.Current
+        catch (Exception ex) { _log.Debug(ex, "[Studio] GetCollection failed"); return null; }
+    }
+
+    /// <summary>The collection the player character uses, never the one open in Penumbra's window; null when no character is loaded or it uses none.</summary>
+    public (Guid Id, string Name)? CharacterCollection()
+    {
         try
         {
             var (valid, _, collection) = _getCollectionForObject.InvokeFunc(0);
@@ -277,9 +255,7 @@ public sealed class PenumbraIpcService : IDisposable
                 return collection;
         }
         catch (Exception ex) { _log.Debug(ex, "[Studio] GetCollectionForObject failed"); }
-
-        try   { return _getCollection.InvokeFunc(226); }   // ApiCollectionType.Current
-        catch (Exception ex) { _log.Debug(ex, "[Studio] GetCollection failed"); return null; }
+        return null;
     }
 
     /// <summary>
@@ -298,15 +274,15 @@ public sealed class PenumbraIpcService : IDisposable
         catch (Exception ex) { _log.Debug(ex, "[Studio] GetCurrentModSettings failed"); return null; }
     }
 
-    /// <summary>Whether a mod is on in a collection (inherited settings included) and at what priority. Null when it has no settings there.</summary>
-    public (bool Enabled, int Priority)? ModState(Guid collection, string modDirectory)
+    /// <summary>Whether a mod is on in a collection (inherited settings included) and at what priority; off without one when it has no settings there. Null when Penumbra cannot say.</summary>
+    public (bool Enabled, int? Priority)? ModState(Guid collection, string modDirectory)
     {
         try
         {
             var (ec, settings) = _getCurrentModSettings.InvokeFunc(collection, modDirectory, string.Empty, false);
-            if ((PenumbraApiEc)ec != PenumbraApiEc.Success || settings is not { } s)
+            if ((PenumbraApiEc)ec != PenumbraApiEc.Success)
                 return null;
-            return (s.Item1, s.Item2);
+            return settings is { } s ? (s.Item1, s.Item2) : (false, null);
         }
         catch (Exception ex) { _log.Debug(ex, "[Studio] GetCurrentModSettings failed"); return null; }
     }
@@ -390,25 +366,28 @@ public sealed class PenumbraIpcService : IDisposable
     }
 
     /// <summary>
-    /// Each mod's import date and the folder Penumbra files it under ("Gear/Shoes", empty at the top),
-    /// by mod folder name, read in one pass over Penumbra's mod list. Null when Penumbra cannot say.
-    /// Call on the framework thread.
+    /// Each mod's import date, the folder Penumbra files it under ("Gear/Shoes", empty at the top) and
+    /// when its settings were last changed in any collection (default when Penumbra has no date), by mod
+    /// folder name, read in one pass over Penumbra's mod list. Null when Penumbra cannot say. Call on the
+    /// framework thread.
     /// </summary>
-    internal IReadOnlyDictionary<string, (DateTime Added, string Folder)>? ModListFacts()
+    internal IReadOnlyDictionary<string, (DateTime Added, string Folder, DateTime Configured)>? ModListFacts()
     {
         try
         {
             using var list = new Penumbra.Api.IpcSubscribers.GetModListAdapter(_pi).Invoke();
-            var result = new Dictionary<string, (DateTime, string)>(list.Count, StringComparer.OrdinalIgnoreCase);
+            var result = new Dictionary<string, (DateTime, string, DateTime)>(list.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var mod in list)
             {
                 using (mod)
                 {
-                    DateTime added = default;
+                    DateTime added = default, configured = default;
                     string folder = string.Empty;
                     try { added = mod.ImportDate.UtcDateTime; } catch (Exception) { /* left unknown */ }
                     try { folder = mod.Folder ?? string.Empty; } catch (Exception) { /* at the top */ }
-                    result[mod.Identifier] = (added, folder);
+                    try { configured = mod.LastConfigEdit.UtcDateTime; } catch (Exception) { /* left unknown */ }
+                    // Penumbra dates a mod it knows nothing of 1970.
+                    result[mod.Identifier] = (added, folder, configured.Year > 1970 ? configured : default);
                 }
             }
             return result;
@@ -453,6 +432,13 @@ public sealed class PenumbraIpcService : IDisposable
     {
         try   { return (PenumbraApiEc)_addMod.InvokeFunc(modDirectory); }
         catch (Exception ex) { _log.Warning(ex, "[Studio] AddMod failed"); return PenumbraApiEc.UnknownError; }
+    }
+
+    /// <summary>Has Penumbra drop a mod, deleting its folder if it is still there. NothingChanged when Penumbra doesn't know it.</summary>
+    public PenumbraApiEc DeleteMod(string modDirectory)
+    {
+        try   { return (PenumbraApiEc)_deleteMod.InvokeFunc(modDirectory, string.Empty); }
+        catch (Exception ex) { _log.Warning(ex, "[Studio] DeleteMod failed"); return PenumbraApiEc.UnknownError; }
     }
 }
 

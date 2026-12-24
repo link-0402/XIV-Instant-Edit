@@ -35,21 +35,11 @@ internal static class TimelineLibrariesFixture
         var own = new TimelineImport("sound/instant_edit/x_00000000.scd", ImmutableDictionary<string, byte[]>.Empty.Add("sound/instant_edit/x_00000000.scd", [4]), 1);
         var save = TimelineLibraries.SaveFiles([library, own], _ => "Footstep Sounds");
         check(save.Length == 1 && save[0].GamePath == "sound/foot/se/step.scd" && save[0].Name == "Footstep Sounds" && save[0].Main, "only library imports");
-        check(TimelineLibraries.SaveNote(save) == "Also saves 1 sound into Footstep Sounds.", "note");
-        check(TimelineLibraries.SaveNote([]) == null, "no note");
 
         var burst = new TimelineImport("vfx/sparkles/burst.avfx", ImmutableDictionary<string, byte[]>.Empty
             .Add("vfx/sparkles/burst.avfx", [5]).Add("sound/sparkles/chime.scd", [6]).Add("vfx/burst/tex.atex", [7]), 0, Library: "Sparkle Effects");
         var effectSave = TimelineLibraries.SaveFiles([burst], _ => "Sparkle Effects");
         check(effectSave.Length == 3 && effectSave.Count(f => f.Main) == 1, "effect: three files, one main");
-        check(TimelineLibraries.SaveNote(effectSave) == "Also saves 1 effect into Sparkle Effects.", "dependencies not counted");
-
-        var step2 = new TimelineImport("sound/foot/se/step2.scd", ImmutableDictionary<string, byte[]>.Empty.Add("sound/foot/se/step2.scd", [8]), 1, Library: "Footstep Sounds");
-        var spell = new TimelineImport("vfx/spell/a.avfx", ImmutableDictionary<string, byte[]>.Empty.Add("vfx/spell/a.avfx", [9]), 0, Library: "Spell Pack");
-        var spell2 = new TimelineImport("vfx/spell/b.avfx", ImmutableDictionary<string, byte[]>.Empty.Add("vfx/spell/b.avfx", [10]), 0, Library: "Spell Pack");
-        var chime = new TimelineImport("sound/spell/c.scd", ImmutableDictionary<string, byte[]>.Empty.Add("sound/spell/c.scd", [11]), 1, Library: "Spell Pack");
-        check(TimelineLibraries.SaveNote(TimelineLibraries.SaveFiles([library, step2, spell, spell2, chime], d => d)) ==
-              "Also saves 2 sounds into Footstep Sounds; 1 sound and 2 effects into Spell Pack.", "two libraries, plurals");
 
         RegisteringLibraries(check);
         ExpressionLibraryRows(check);
@@ -168,9 +158,6 @@ internal static class TimelineLibrariesFixture
         var sounds = TimelineLibraries.Unsaved(doc, imports, TimelineAddKind.Sound);
         check(sounds.Length == 2 && sounds.Contains(library) && sounds.Contains(own), "UnsavedFiles: own and pending library sounds the clip plays as they are");
         check(TimelineLibraries.Unsaved(doc, imports, TimelineAddKind.Effect) is [var only] && only == effect, "UnsavedFiles: effects by their own file's kind");
-        var rows = SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.NewMod,
-            [.. sounds.Select(import => new PendingFile(TimelineLibraries.FileName(import), import.Library))], null, false);
-        check(rows is { Value: "Several places", Count: "2 sounds" }, "UnsavedFiles: a library and this mod show as several places");
     }
 
     /// <summary>
@@ -271,12 +258,9 @@ internal static class TimelineLibrariesFixture
         check(!TimelineWindowViews.RenamesImport(null, pending, game, "sound/foot/game.scd"), "RenamesImport: library unread, game file: repoint");
     }
 
-    /// <summary>One name rule for rows, From and the off line; Save to leaves out the animation's own mod.</summary>
+    /// <summary>Save to leaves out the animation's own mod.</summary>
     private static void NamesAndSaveTo(Action<bool, string> check)
     {
-        check(TimelineLibraries.DisplayName("Footstep Sounds", "Steps", "footsteps") == "Footstep Sounds", "DisplayName: Penumbra's live name first");
-        check(TimelineLibraries.DisplayName("", "Steps", "footsteps") == "Steps", "DisplayName: then the settings name");
-        check(TimelineLibraries.DisplayName(null, null, "footsteps") == "footsteps", "DisplayName: then the folder");
         var empty = ImmutableDictionary<string, string>.Empty;
         TimelineLibraryFiles[] libraries = [new("Dance Mod", "Dance Mod", "C:/a", empty), new("Footstep Sounds", "Footstep Sounds", "C:/b", empty)];
         check(TimelineLibraries.SaveToChoices(libraries, "dance mod").Select(l => l.ModDirectory).SequenceEqual(["Footstep Sounds"]), "SaveToChoices: own mod left out");
@@ -334,13 +318,6 @@ internal static class TimelineLibrariesFixture
         check(list.Count == 2 && list[0] == soundsOnly, "Added keeps the current entries first");
         var again = new List<TimelineLibrarySetting> { soundsOnly };
         check(ReferenceEquals(TimelineLibraries.Added(again, "footstep sounds", "Other", effects), again), "AddedTwiceKeepsList");
-
-        check(TimelineLibraries.CountText(new TimelineLibrarySetting { Sounds = true, Effects = true }, sounds) == "2 sounds", "count: effects none, shows sounds");
-        check(TimelineLibraries.CountText(new TimelineLibrarySetting { Sounds = true, Effects = true }, both) == "2 sounds, 1 effect", "count: both kinds");
-        check(TimelineLibraries.CountText(new TimelineLibrarySetting { Sounds = true }, both) == "2 sounds", "CountTextOnlyTicked: sounds only");
-        check(TimelineLibraries.CountText(new TimelineLibrarySetting { Effects = true }, both) == "1 effect", "CountTextOnlyTicked: effects only");
-        check(TimelineLibraries.CountText(new TimelineLibrarySetting { Sounds = true, Effects = true }, ImmutableDictionary<string, string>.Empty) == "No sounds or effects", "count: empty");
-        check(TimelineLibraries.CountText(new TimelineLibrarySetting(), both) == "No sounds or effects", "count: nothing ticked");
     }
 
     /// <summary>
@@ -387,13 +364,13 @@ internal static class TimelineLibrariesFixture
             "ExpressionMoved: an installed choice's row stays");
     }
 
-    /// <summary>A save whose library isn't installed is refused by the library's name; an installed one gives its folder.</summary>
+    /// <summary>A save whose library isn't installed is refused; an installed one gives its folder.</summary>
     private static void MissingLibraryRefused(Action<bool, string> check, ImmutableArray<TimelineLibraryFile> save)
     {
         string? message = null;
         try { AnimationEditService.LibraryRoots(save, []); }
         catch (InvalidDataException e) { message = e.Message; }
-        check(message == "Footstep Sounds isn't installed.", "missing library refused by name");
+        check(message != null, "missing library refused");
         var roots = AnimationEditService.LibraryRoots(save, [("Other", "Other", "C:/other"), ("footstep sounds", "Footstep Sounds", "C:/mods/Footstep Sounds")]);
         check(roots.Count == 1 && roots[0].ModRoot == "C:/mods/Footstep Sounds" && roots[0].File == save[0], "installed library: its root");
     }

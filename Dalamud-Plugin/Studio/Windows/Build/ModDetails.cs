@@ -62,8 +62,13 @@ internal sealed class DraftDetails : IModDetails
         _session.MarkDirty();   // saved with the next session flush
     }
 
-    public IReadOnlyList<string>? Tags => null;
-    public void SetTags(IReadOnlyList<string> tags) { }
+    public IReadOnlyList<string>? Tags => _cfg.ModTags;
+
+    public void SetTags(IReadOnlyList<string> tags)
+    {
+        _cfg.ModTags = new List<string>(tags);
+        _session.MarkDirty();
+    }
 
     public string NameHint => _session.DefaultModName();
     public string NameHelp => "Name of the mod folder created under Penumbra's mod directory.";

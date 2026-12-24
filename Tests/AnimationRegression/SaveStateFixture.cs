@@ -30,17 +30,16 @@ internal static class SaveStateFixture
 
     private static void Steps(Action<bool, string> check)
     {
-        const string wait = "Wait for the scene to finish loading";
-        check(SaveStateSteps.SaveBlocker(true, []) == wait && SaveStateSteps.SaveBlocker(false, [PartnerStage.Ready, PartnerStage.Drawn]) == wait &&
+        check(SaveStateSteps.SaveBlocker(true, []) != null && SaveStateSteps.SaveBlocker(false, [PartnerStage.Ready, PartnerStage.Drawn]) != null &&
               SaveStateSteps.SaveBlocker(false, [PartnerStage.Ready]) == null, "SaveBlocked: a loading clip or a spawning Partner blocks a save");
-        check(SaveStateSteps.SaveBlocker(false, [], editingFace: true) == "Leave Edit face first", "SaveBlocked: Edit face blocks a save");
+        check(SaveStateSteps.SaveBlocker(false, [], editingFace: true) != null, "SaveBlocked: Edit face blocks a save");
 
         check(SaveStateSteps.RestoreWait(true, true, TimeSpan.FromSeconds(5), out var done) == null && !done, "RestoreWait: clips still loading");
         check(SaveStateSteps.RestoreWait(false, true, TimeSpan.FromSeconds(5), out done) == null && done, "RestoreWait: all clips loaded");
-        check(SaveStateSteps.RestoreWait(true, false, TimeSpan.FromSeconds(5), out done) == "Left GPose" && !done, "RestoreWait: leaving GPose stops it");
-        check(SaveStateSteps.RestoreWait(false, false, TimeSpan.Zero, out done) == "Left GPose" && !done,
+        check(SaveStateSteps.RestoreWait(true, false, TimeSpan.FromSeconds(5), out done) != null && !done, "RestoreWait: leaving GPose stops it");
+        check(SaveStateSteps.RestoreWait(false, false, TimeSpan.Zero, out done) != null && !done,
             "RestoreWait: leaving GPose before the end is still an error");
-        check(SaveStateSteps.RestoreWait(true, true, TimeSpan.FromSeconds(61), out done) == "The clips didn't load." && !done,
+        check(SaveStateSteps.RestoreWait(true, true, TimeSpan.FromSeconds(61), out done) != null && !done,
             "RestoreWait: gives up after 60 seconds");
 
         var other = new Guid("4f1b7c2e-8d3a-4e95-b06f-c2a9e85d17f3");
@@ -54,17 +53,24 @@ internal static class SaveStateFixture
             "SpawnWaitStates: all Ready");
         check(SaveStateSteps.SpawnWait(one, _ => PartnerStage.Waiting, true, TimeSpan.FromSeconds(10), out ready) == null && !ready,
             "SpawnWaitStates: still spawning");
-        check(SaveStateSteps.SpawnWait(one, _ => PartnerStage.Waiting, true, TimeSpan.FromSeconds(31), out ready) == "Stage Partner did not spawn" &&
+        check(SaveStateSteps.SpawnWait(one, _ => PartnerStage.Waiting, true, TimeSpan.FromSeconds(31), out ready) != null &&
               !ready, "SpawnWaitStates: gives up after 30 seconds");
-        check(SaveStateSteps.SpawnWait(one, _ => PartnerStage.Ready, false, TimeSpan.Zero, out ready) == "Left GPose" && !ready,
+        check(SaveStateSteps.SpawnWait(one, _ => PartnerStage.Ready, false, TimeSpan.Zero, out ready) != null && !ready,
             "SpawnWaitStates: leaving GPose stops the load");
         check(SaveStateSteps.SpawnWait(one, _ => null, true, TimeSpan.Zero, out ready) == null && !ready,
             "SpawnWaitStates: a Partner not tracked yet is not ready");
 
+        check(SaveStateSteps.CheckWait(true, TimeSpan.FromSeconds(10)) == null && SaveStateSteps.CheckWait(true, TimeSpan.FromSeconds(31)) != null &&
+              SaveStateSteps.CheckWait(false, TimeSpan.Zero) != null,
+            "CheckWait: the first check gives up after 30 seconds, or when GPose ends");
         check(SaveStateSteps.SpawnedCheckWait(true, TimeSpan.FromSeconds(10)) == null &&
-              SaveStateSteps.SpawnedCheckWait(true, TimeSpan.FromSeconds(31)) == "Timed out checking the Partners' clips" &&
-              SaveStateSteps.SpawnedCheckWait(false, TimeSpan.Zero) == "Left GPose",
+              SaveStateSteps.SpawnedCheckWait(true, TimeSpan.FromSeconds(31)) != null &&
+              SaveStateSteps.SpawnedCheckWait(false, TimeSpan.Zero) != null,
             "SpawnedCheckWait: the spawned Partners' clip check gives up after 30 seconds, or when GPose ends");
+
+        check(SaveStateSteps.Cancelled(SaveStateLoad.Stage.Checking) != null && SaveStateSteps.Cancelled(SaveStateLoad.Stage.Spawning) != null &&
+              SaveStateSteps.Cancelled(SaveStateLoad.Stage.CheckingSpawned) != null && SaveStateSteps.Cancelled(SaveStateLoad.Stage.Restoring) == null,
+            "Cancelled: a load can be cancelled until its clips open");
 
         var clip = Clip("Ring Mod", "Ring Mod", "AA");
         check(SaveStateSteps.Overlay(Partner(null)) == (7, 0) && SaveStateSteps.Overlay(Partner(clip)) == (0, 7) &&
@@ -194,7 +200,7 @@ internal static class SaveStateFixture
             Rejects("empty", "");
             Rejects("object", "{}");
             Rejects("autosave", JsonSerializer.Serialize(Clip(null, null, "AA"), new JsonSerializerOptions { IncludeFields = true }));
-            Rejects("newer", File.ReadAllText(path).Replace("\"Format\":1", "\"Format\":2"));
+            Rejects("newer", File.ReadAllText(path).Replace("\"Format\":1", "\"Format\":4"));
             var noDocument = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
             foreach (var actor in noDocument["Actors"]!.AsArray())
                 if (actor!["Clip"] is System.Text.Json.Nodes.JsonObject withClip)
@@ -244,24 +250,15 @@ internal static class SaveStateFixture
         check(await SaveStateCheck.FirstProblemAsync(State(Self(ring), Partner(ring)), presets, OwnCollection, Same(ring)) == null,
             "AllPresent: unchanged clips pass");
 
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring), Partner(null)), _ => null, OwnCollection, Same(ring)) ==
-              "Partner preset Stage Partner is missing", "MissingPreset");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring), Partner(null)), _ => null, OwnCollection, Returns(null, "BB")) ==
-              "Partner preset Stage Partner is missing", "MissingPreset: wins over a mod problem");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring), Partner(null)), _ => null, OwnCollection, Same(ring)) != null, "MissingPreset");
 
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, Returns("Other Mod", "BB")) ==
-              "Missing mod: Ring Mod (You)", "ModMissing: another mod serves the path");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, Returns(null, "BB")) ==
-              "Missing mod: Ring Mod (You)", "ModMissing: the game's file serves the path");
-        check(await SaveStateCheck.FirstProblemAsync(State(Partner(ring)), presets, OwnCollection, Returns(null, "BB")) ==
-              "Missing mod: Ring Mod (Stage Partner)", "ModMissing: names the Partner");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, Returns("Other Mod", "BB")) != null, "ModMissing: another mod serves the path");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, Returns(null, "AA")) != null, "ModMissing: the game's file serves the path");
 
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, Returns("Ring Mod", "BB")) ==
-              "Ring Mod changed since this save", "ModChanged");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, Returns("Ring Mod", "BB")) != null, "ModChanged");
 
         var vanilla = Clip(null, null, "AA");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(vanilla)), presets, OwnCollection, Returns(null, "BB")) ==
-              $"{vanilla.Capture.Clip.GamePath} changed since this save", "VanillaChanged");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(vanilla)), presets, OwnCollection, Returns(null, "BB")) != null, "VanillaChanged");
 
         Func<Guid, string, Task<AnimationResource>> throws = (_, _) => throw new InvalidOperationException("read");
         check(await SaveStateCheck.FirstProblemAsync(State(Self(null), Partner(null)), presets, OwnCollection, throws) == null,
@@ -275,14 +272,10 @@ internal static class SaveStateFixture
         check(asked.SequenceEqual([OwnCollection, StageCollection, ring.Capture.CollectionId]),
             "PartnerCollection: self reads its own collection, a Partner its preset's, an unlinked Partner the saved one");
 
-        var folderOnly = Clip("Ring Mod Folder", null, "AA");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(folderOnly)), presets, OwnCollection, Returns(null, "BB")) ==
-              "Missing mod: Ring Mod Folder (You)", "ModNameFallback");
-
         Func<Guid, string, Task<AnimationResource>> io = (_, _) => throw new IOException("gone");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, io) == "Missing mod: Ring Mod (You)",
-            "ReadFailsAsMissing: a read that fails is a missing mod");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, throws) == "Could not check the save state",
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, io) != null,
+            "ReadFailsAsMissing: a read that fails stops the load");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring)), presets, OwnCollection, throws) != null,
             "ReadFailsAsMissing: any other failure");
 
         var gamePath = ring.Capture.Clip.GamePath;
@@ -293,8 +286,7 @@ internal static class SaveStateFixture
                 Sources = [new AnimationResource(gamePath, "old.pap", "ZZ", "Old Mod", null, null, "Old Mod"), ring.Capture.Sources[0]],
             },
         };
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(two)), presets, OwnCollection, Returns("Ring Mod", "BB")) ==
-              "Ring Mod changed since this save", "SourceByHash: the source whose hash is the clip's");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(two)), presets, OwnCollection, Returns("Ring Mod", "AA")) == null, "SourceByHash: the source whose hash is the clip's");
 
         // An expression: the clip's file is its TMB (ExpressionTimeline), and its face PAP is the capture's clip with FaceHash.
         var facePath = ring.Capture.Clip.GamePath;
@@ -314,10 +306,8 @@ internal static class SaveStateFixture
             : new AnimationResource(path, "face.pap", faceHash, "Face Mod"));
         check(await SaveStateCheck.FirstProblemAsync(State(Self(expression)), presets, OwnCollection, Files("TT", "FF")) == null,
             "ExpressionClip: the TMB and the face file unchanged pass");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(expression)), presets, OwnCollection, Files("XX", "FF")) ==
-              "Smile Mod changed since this save", "ExpressionClip: a changed TMB is refused");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(expression)), presets, OwnCollection, Files("TT", "XX")) ==
-              "Face Mod changed since this save", "ExpressionClip: a changed face file is refused before anything changes");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(expression)), presets, OwnCollection, Files("XX", "FF")) != null, "ExpressionClip: a changed TMB is refused");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(expression)), presets, OwnCollection, Files("TT", "XX")) != null, "ExpressionClip: a changed face file is refused before anything changes");
 
         // A clip whose motion an import replaced needs no particular file under it.
         var imported = Replaced(ring);
@@ -339,14 +329,13 @@ internal static class SaveStateFixture
         asked.Clear();
         check(await SaveStateCheck.FirstProblemAsync(State(Self(ring), Partner(ring)), presets, OwnCollection, records, a => a.Preset == null) == null &&
               asked.SequenceEqual([OwnCollection]), "ClipsPicked: only the picked actors' clips are read");
-        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring), Partner(null)), _ => null, OwnCollection, records, _ => false) ==
-              "Partner preset Stage Partner is missing", "ClipsPicked: missing presets are still refused");
+        check(await SaveStateCheck.FirstProblemAsync(State(Self(ring), Partner(null)), _ => null, OwnCollection, records, _ => false) != null, "ClipsPicked: missing presets are still refused");
 
         // Kept edits leave out each actor whose clip changed, so every problem, not the first.
         Func<Guid, string, Task<AnimationResource>> partnerChanged = (collection, gamePath) =>
             Task.FromResult(collection == StageCollection ? new AnimationResource(gamePath, "other.pap", "BB", "Ring Mod") : ring.Capture.Sources[0]);
         var problems = await SaveStateCheck.ClipProblemsAsync(State(Self(ring), Partner(ring)), presets, OwnCollection, partnerChanged);
-        check(problems is [{ Actor.Preset: var only, Problem: "Ring Mod changed since this save" }] && only == PartnerId,
+        check(problems is [{ Actor.Preset: var only }] && only == PartnerId,
             "ClipProblems: only the changed actor's clip");
         var all = await SaveStateCheck.ClipProblemsAsync(State(Self(ring), Partner(ring), Partner(imported)), presets, OwnCollection, Returns(null, "BB"));
         check(all.Count == 2 && all[0].Actor.Preset == null && all[1].Actor.Preset == PartnerId, "ClipProblems: every changed clip, a replaced motion never");

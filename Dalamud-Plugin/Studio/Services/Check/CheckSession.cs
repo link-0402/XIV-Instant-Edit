@@ -14,6 +14,7 @@ namespace InstantEdit.Studio.Services.Check;
 /// </summary>
 internal sealed class CheckSession
 {
+    private readonly Library.FileHashes _hashes = new();
     private Task<ModCheckReport>? _run;
     private CancellationTokenSource? _cancel;
     private CheckProgress? _progress;
@@ -34,14 +35,14 @@ internal sealed class CheckSession
     /// <summary>Why the last check failed, or null.</summary>
     public string? Error { get; private set; }
 
-    /// <summary>Check against the player's collection too ("Use my collection").</summary>
-    public bool UseCollection { get; set; }
-
     /// <summary>A check or an operation is under way.</summary>
     public bool Busy => _run is not null || _operation is not null || _held;
 
     // A restore from the save history writes into the mod: held like an operation, so nothing else changes it meanwhile.
     private bool _held;
+
+    /// <summary>Whether a save history restore holds the mod (see <see cref="Hold"/>).</summary>
+    public bool Held => _held;
 
     /// <summary>Holds the mod for a change made from outside (a save history undo), like an operation; false when one is under way. Render thread.</summary>
     public bool Hold(string label)
@@ -73,8 +74,11 @@ internal sealed class CheckSession
     /// <summary>How the last operation went.</summary>
     public (bool Ok, string Message)? LastOperation { get; private set; }
 
-    /// <summary>Starts a check. <paramref name="capture"/> reads the player's collection first, when the check should use it.</summary>
-    public void Start(CheckInput input, Func<Task<ICollectionView?>>? capture = null)
+    /// <summary>
+    /// Starts a check. <paramref name="capture"/> reads the player's collection first, when the check should use it;
+    /// <paramref name="installed"/> are the mods to look for copies of this one among, once they are listed.
+    /// </summary>
+    public void Start(CheckInput input, Func<Task<ICollectionView?>>? capture = null, Task<IReadOnlyList<Project.InstalledMod>>? installed = null)
     {
         if (Busy)
             return;
@@ -82,10 +86,13 @@ internal sealed class CheckSession
         _cancel = new CancellationTokenSource();
         var token = _cancel.Token;
         Volatile.Write(ref _progress, new CheckProgress("Starting check", 0, 5));
+        input = input with { Hashes = _hashes };
         _run = Task.Run(async () =>
         {
-            var collection = capture is null ? null : await capture().ConfigureAwait(false);
-            return ModCheck.Run(collection is null ? input : input.WithCollection(collection), new SyncProgress(p => Volatile.Write(ref _progress, p)), token);
+            var read = capture is null ? input : input.WithCollection(await capture().ConfigureAwait(false));
+            if (installed is not null)
+                read = read with { Similar = CheckInput.SimilarTo(await installed.WaitAsync(token).ConfigureAwait(false), read.Folder) };
+            return ModCheck.Run(read, new SyncProgress(p => Volatile.Write(ref _progress, p)), token);
         }, token);
     }
 

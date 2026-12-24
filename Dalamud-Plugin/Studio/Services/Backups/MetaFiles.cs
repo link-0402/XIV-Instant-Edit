@@ -48,21 +48,24 @@ internal sealed class MetaFiles
         return taken;
     }
 
-    /// <summary>Writes every file back as it was and removes the copies set aside since.</summary>
+    /// <summary>Writes every file back as it was and removes the copies set aside since, under <see cref="ModFiles.Gate"/>.</summary>
     public void PutBack(string folder)
     {
-        foreach (var (relPath, bytes) in _files)
+        lock (ModFiles.Gate)
         {
-            var path = Path.Combine(folder, relPath);
-            var temp = path + ".instant-edit-tmp";
-            File.WriteAllBytes(temp, bytes);
-            File.Move(temp, path, overwrite: true);
-        }
-        foreach (var aside in _newAsides)
-        {
-            var path = Path.Combine(folder, aside);
-            if (File.Exists(path))
-                File.Delete(path);
+            foreach (var (relPath, bytes) in _files)
+            {
+                var path = Path.Combine(folder, relPath);
+                var temp = path + ".instant-edit-tmp";
+                File.WriteAllBytes(temp, bytes);
+                File.Move(temp, path, overwrite: true);
+            }
+            foreach (var aside in _newAsides)
+            {
+                var path = Path.Combine(folder, aside);
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
         }
     }
 }

@@ -57,7 +57,7 @@ internal static class HistoryImportScenarios
         var rows = Build(journals: [done, undone, failed, first, second, old]);
         Require(rows.All(row => row.Imported), "history import: every imported row is marked imported");
         Require(rows.SingleOrDefault(row => row.Record == done.Id.ToString("N")) is
-                { Source: HistorySource.Animation, Label: "Timeline save", State: HistoryState.Done } single && single.At == Now.AddDays(-1) &&
+                { Source: HistorySource.Animation, State: HistoryState.Done } single && single.At == Now.AddDays(-1) &&
                 single.LastAt == Now.AddDays(-1) && single.Files is [{ RelativePath: "pose/one.pap", BackupName: "one.pap.1.bak" }],
             "history import: a completed animation save is one Done row, dated when it was saved");
         Require(rows.SingleOrDefault(row => row.Record == undone.Id.ToString("N")) is { State: HistoryState.Undone },
@@ -65,7 +65,7 @@ internal static class HistoryImportScenarios
         Require(rows.All(row => row.Record != failed.Id.ToString("N") && row.Record != old.Id.ToString("N")),
             "history import: a save that didn't finish, and one older than the retention, are left out");
         Require(rows.SingleOrDefault(row => row.Source == HistorySource.AnimationBatch) is
-                { Label: "Saved 2 animations", State: HistoryState.Done, Files.Count: 2, Saves.Count: 2 } row && row.Record == batch.ToString("N") &&
+                { State: HistoryState.Done, Files.Count: 2, Saves.Count: 2 } row && row.Record == batch.ToString("N") &&
                 row.At == Now.AddHours(-3) && row.LastAt == Now.AddHours(-2) && row.Saves[0].At == Now.AddHours(-3),
             "history import: a Save every actor batch is one row with a save per animation");
         var undoneBatch = Guid.Parse("9a3f6c1e-4b7d-4e2a-b5c8-0d1e7f3a9b62");
@@ -76,6 +76,13 @@ internal static class HistoryImportScenarios
         ]);
         Require(batchRows is [{ Source: HistorySource.AnimationBatch, State: HistoryState.Undone, Saves.Count: 2 }],
             "history import: a batch whose every save was undone is one Undone row");
+        // "Keep for" raised since: a record trimmed for its layers is young again by its date, but can't be undone any more.
+        var layersOnly = Journal(mods, "Completed", Now.AddDays(-1), "pose/nine.pap", Path.Combine(backups, "nine.pap.1.bak"));
+        layersOnly.LayersOnly = true;
+        var third = Journal(mods, "Completed", Now.AddHours(-1), "pose/ten.pap", "", batch);
+        third.LayersOnly = true;
+        Require(Build(journals: [layersOnly]).Count == 0 && Build(journals: [first, second, third]) is [{ Saves.Count: 2 }],
+            "history import: a record kept only for its layers is no row, nor a save of its batch's");
         var known = Build(journals: [done], existing: [new HistoryEntry { Source = HistorySource.Animation, Record = done.Id.ToString("N") }]);
         Require(known.Count == 0, "history import: a save the log already lists isn't imported again");
     }
@@ -129,13 +136,13 @@ internal static class HistoryImportScenarios
         var rows = Build(compression: journal, existing: [new HistoryEntry { Source = HistorySource.Compression, Record = logged.ToString("N") }]);
         var empty = Guid.Empty.ToString("N");
         Require(rows.Where(row => row.Source == HistorySource.Compression && row.Record == empty).OrderBy(row => row.At).ToList() is [var together, var alone] &&
-                together is { Label: "Compressed textures", State: HistoryState.Done, Files.Count: 2 } && together.At == a.Compressed && together.LastAt == b.Compressed &&
+                together is { State: HistoryState.Done, Files.Count: 2 } && together.At == a.Compressed && together.LastAt == b.Compressed &&
                 alone is { State: HistoryState.Undone, Files: [{ RelativePath: "chara/c_d.tex" }] },
             "history import: old compression records 30 seconds apart are one row; a restored one is Undone");
         Require(rows.SingleOrDefault(row => row.Record == crashed.ToString("N")) is { Source: HistorySource.Compression, Files.Count: 2 },
             "history import: a run's records that the log doesn't list are one row keyed by the run");
         Require(rows.All(row => row.Record != logged.ToString("N")), "history import: a run the log already lists isn't imported again");
-        Require(rows.SingleOrDefault(row => row.Source == HistorySource.Refit) is { Label: "Refit", Imported: true, Files.Count: 1 } hair &&
+        Require(rows.SingleOrDefault(row => row.Source == HistorySource.Refit) is { Imported: true, Files.Count: 1 } hair &&
                 hair.Record == refit.Refit.ToString("O"),
             "history import: a refit group is one row");
         var partly = Build(compression: new TextureBackupJournal { Compressed = [a, b], Restored = [b.File] });
@@ -163,7 +170,7 @@ internal static class HistoryImportScenarios
         };
         var unsaved = new TextureEditSession { ModDirectory = "Ring Mod", RelativePath = "chara/band_d.tex", GamePath = "chara/band_d.tex" };
         var rows = Build(sessions: [session, unsaved], hashOf: path => hashes.GetValueOrDefault(path, string.Empty));
-        Require(rows is [{ Source: HistorySource.TextureSession, Label: "Texture edit", State: HistoryState.Done, Imported: true } row] &&
+        Require(rows is [{ Source: HistorySource.TextureSession, State: HistoryState.Done, Imported: true } row] &&
                 row.Record == session.Id.ToString("N") && row.At == Now.AddHours(-2) && row.LastAt == Now.AddHours(-1) &&
                 row.Files is [{ BeforeHash: "H1", AfterHash: "H3", BackupName: "ring_d.tex.1.bak" } file] && file.BackupTargetId == new string('b', 64) &&
                 row.Saves.Count == 2 && row.Saves[0] is { BeforeHash: "H1", AfterHash: "H2" } && row.Saves[1] is { BeforeHash: "H2", AfterHash: "H3" },
@@ -260,7 +267,7 @@ internal static class HistoryImportScenarios
         };
         var rows = Build(journals: [journal], mainStore: store, hashOf: path => string.Equals(path, current, StringComparison.OrdinalIgnoreCase) ? "NOW" : "OTHER")
             .Where(row => row.Source == HistorySource.ImportedBackup).OrderBy(row => row.At).ToList();
-        Require(rows.All(row => row is { Label: "Saved file", Imported: true, State: HistoryState.Done, ModDirectory: "Ring Mod" }) &&
+        Require(rows.All(row => row is { Imported: true, State: HistoryState.Done, ModDirectory: "Ring Mod" }) &&
                 rows.SelectMany(row => row.Files).All(file => file.BackupName != "ring.mtrl.1.bak"),
             "history import: a main-store backup a journal names isn't imported twice; the others are Saved file rows");
         Require(rows is [var together, var last] && together.Files.Count == 2 &&

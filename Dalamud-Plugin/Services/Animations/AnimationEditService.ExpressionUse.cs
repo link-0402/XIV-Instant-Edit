@@ -69,7 +69,7 @@ internal sealed partial class AnimationEditService
         var outputs = ImmutableDictionary<string, byte[]>.Empty.Add(manifest.Files.Keys.Single(), tmb);
         var request = new AnimationBakeRequest(id, capture, AnimationDestination.NewMod, modName, false, AnimationOperation.CopyFaces);
         var journal = await commits.PrepareAsync(request, manifest, outputs, token, facePacks: packs);
-        recovery = recovery.Insert(0, journal);
+        AddRecovery(journal);
         await commits.CommitAsync(journal, manifest, () => CheckActorAsync(capture, false), message =>
         {
             Status = message;

@@ -2,8 +2,8 @@ using InstantEdit.Services.Painter;
 
 namespace InstantEdit.Services.TextureEditor;
 
-/// <summary> What a fill changed: the touched tiles as they were (by <see cref="PaintStroke.TileKey"/>) and the texels it wrote. </summary>
-internal sealed record PaintEdit(IReadOnlyDictionary<int, byte[]> Before, PixelRect Dirty);
+/// <summary> What a fill changed: the touched tiles as they were and as it left them (by <see cref="PaintStroke.TileKey"/>), and the texels it wrote. </summary>
+internal sealed record PaintEdit(IReadOnlyDictionary<int, byte[]> Before, IReadOnlyDictionary<int, byte[]> After, PixelRect Dirty);
 
 /// <summary>
 /// The Fill tool: paints the colour over the texels that match the clicked one. A texel matches when none of the
@@ -12,7 +12,7 @@ internal sealed record PaintEdit(IReadOnlyDictionary<int, byte[]> Before, PixelR
 /// The match is decided on the texture as it was before the fill; a mask weight then scales the paint per texel.
 /// With <c>over</c> (an overlay's layer) every channel is compared, any two clear texels match, and the colour is laid over
 /// the texels instead.
-/// Runs on a worker: a full 8K fill reads 64 million texels.
+/// Runs on a worker: a full 8K fill reads 64 million texels. One that fails partway puts the texels back.
 /// </summary>
 internal static class FloodFill
 {
@@ -24,7 +24,7 @@ internal static class FloodFill
             throw new ArgumentException("The mask doesn't match the texture's size.", nameof(mask));
         var channels = over ? ChannelMask.All : settings.Channels;
         if (x < 0 || y < 0 || x >= width || y >= height || (channels & ChannelMask.All) == 0)
-            return new PaintEdit(new Dictionary<int, byte[]>(), PixelRect.Empty);
+            return new PaintEdit(new Dictionary<int, byte[]>(), new Dictionary<int, byte[]>(), PixelRect.Empty);
         var pixels = painted.Pixels;
         var seed = (y * width + x) * 4;
         var reference = (pixels[seed], pixels[seed + 1], pixels[seed + 2], pixels[seed + 3]);
@@ -122,7 +122,7 @@ internal static class FloodFill
         var channels = settings.Channels;
         var colour = settings.Colour;
         var pixels = painted.Pixels;
-        Parallel.For(dirty.Y, dirty.Bottom, y =>
+        void Row(int y)
         {
             for (var x = dirty.X; x < dirty.Right; x++)
             {
@@ -147,8 +147,19 @@ internal static class FloodFill
                 if ((channels & ChannelMask.A) != 0)
                     pixels[p + 3] = Blend(pixels[p + 3], colour.A, weight);
             }
-        });
-        return new PaintEdit(before, dirty);
+        }
+        try
+        {
+            Parallel.For(dirty.Y, dirty.Bottom, Row);
+            return new PaintEdit(before, EditHistory.AfterTiles(painted, before), dirty);
+        }
+        catch (Exception)
+        {
+            // The document isn't told of a failed fill, so none of it may stay.
+            foreach (var (key, tile) in before)
+                PaintStroke.WriteTile(painted, key, tile);
+            throw;
+        }
     }
 
     private static byte Blend(byte from, byte to, float weight) => (byte)MathF.Round(from + (to - from) * weight);

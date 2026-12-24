@@ -53,66 +53,6 @@ def calc_tangents_with_bitangent(normals: NDArray, bitangents: NDArray, signs: N
     
     return normalise_vectors(tangents)
 
-def calc_tangents(positions: NDArray, uvs: NDArray, indices: NDArray, normals: NDArray) -> tuple[NDArray, NDArray]:
-    triangles     = indices.reshape(-1, 3)
-    num_triangles = len(triangles)
-    
-    tri_pos = positions[triangles] 
-    tri_uvs = uvs[triangles]       
-    
-    edge1_3d = tri_pos[:, 1] - tri_pos[:, 0] 
-    edge2_3d = tri_pos[:, 2] - tri_pos[:, 0] 
-    
-    edge1_uv = tri_uvs[:, 1] - tri_uvs[:, 0] 
-    edge2_uv = tri_uvs[:, 2] - tri_uvs[:, 0] 
-    
-    uv_determinants = edge1_uv[:, 0] * edge2_uv[:, 1] - edge2_uv[:, 0] * edge1_uv[:, 1]
-    valid_mask      = np.abs(uv_determinants) > 1e-6
-    
-    tri_tan   = np.zeros((num_triangles, 3), dtype=single)
-    tri_bitan = np.zeros((num_triangles, 3), dtype=single)
-    
-    if np.any(valid_mask):
-        valid_determinants = uv_determinants[valid_mask]
-        
-        tri_tan[valid_mask] = (
-            (edge2_uv[valid_mask, 1:2] * edge1_3d[valid_mask]) - (edge1_uv[valid_mask, 1:2] * edge2_3d[valid_mask])
-        ) / valid_determinants[:, np.newaxis]
-        
-        tri_bitan[valid_mask] = (
-            (edge1_uv[valid_mask, 0:1] * edge2_3d[valid_mask]) - (edge2_uv[valid_mask, 0:1] * edge1_3d[valid_mask])
-        ) / valid_determinants[:, np.newaxis]
-    
-    if np.any(~valid_mask):
-        tri_tan[~valid_mask]   = np.array([1.0, 0.0, 0.0])
-        tri_bitan[~valid_mask] = np.array([0.0, 1.0, 0.0])
-    
-    vert_tan    = np.zeros_like(positions)
-    vert_bitan  = np.zeros_like(positions)
-    vert_counts = np.zeros(len(positions))
-    
-    for i in range(3):  
-        np.add.at(vert_tan, triangles[:, i], tri_tan)
-        np.add.at(vert_bitan, triangles[:, i], tri_bitan)
-        np.add.at(vert_counts, triangles[:, i], 1)
-    
-    vert_counts = np.maximum(vert_counts, 1)
-    tangents    = vert_tan / vert_counts[:, np.newaxis]
-    bitangents  = vert_bitan / vert_counts[:, np.newaxis]
-    
-    tangents   = normalise_vectors(tangents)
-    bitangents = normalise_vectors(bitangents)
-    
-    signs = calc_sign(vert_tan, vert_bitan, normals)
-    bitangents = vert_bitan * signs[:, np.newaxis]
-    
-    return tangents, bitangents
-
-def calc_sign(tangents: NDArray, bitangents: NDArray, normals: NDArray) -> NDArray:
-    dot_product = np.sum(tangents * np.cross(normals, bitangents), axis=1)
-
-    return np.where(dot_product >= 0, -1.0, 1.0)
-
 def normalise_vectors(vectors: NDArray) -> NDArray:
     """Assumes float vectors."""
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)

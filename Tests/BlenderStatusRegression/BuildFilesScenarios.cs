@@ -1,13 +1,9 @@
 using InstantEdit.Studio;
 using InstantEdit.Studio.Models;
-using InstantEdit.Studio.Models.Nodes;
 using InstantEdit.Studio.Models.Project;
-using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
-using InstantEdit.Studio.Services.Live;
-using InstantEdit.Studio.Services.Nodes;
+using InstantEdit.Studio.Services.Check;
 using InstantEdit.Studio.Services.Project;
-using InstantEdit.Studio.Services.Resources;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
@@ -30,7 +26,6 @@ internal static class BuildFilesScenarios
     private static readonly RaceGender ElezenM = new(PlayerRace.Elezen, PlayerGender.Male);
 
     private const ushort Bc7 = 0x6432, Bc3 = 0x3431;
-    private const string TopModel   = "chara/equipment/e6000/model/c0101e6000_top.mdl";
     private const string ElezenTop  = "chara/equipment/e6000/model/c0501e6000_top.mdl";
     private const string EffectPath = "chara/equipment/e6000/vfx/eff/ve0001.avfx";
     private const string EffectTex  = "vfx/test/texture/glow_t.atex";
@@ -51,8 +46,10 @@ internal static class BuildFilesScenarios
         Directory.CreateDirectory(root);
         try
         {
-            RouteProof(root);
             await Parity(root);
+            await AddedEntries(root);
+            await Combinations(root);
+            await PartSwitches(root);
         }
         finally
         {
@@ -60,64 +57,160 @@ internal static class BuildFilesScenarios
         }
     }
 
-    // ── Which wires the Files view draws ─────────────────────────────────────
+    // ── What goes in without an item ─────────────────────────────────────────
 
-    /// <summary>
-    /// Whether a graph built from the plan's recipes alone, as the mod window's unsaved item edits are, links a model
-    /// made from a .mdl to its preset material and that to its .png texture; and what it does with a model made from
-    /// the game's, a slot with no image and the item's effect.
-    /// </summary>
-    private static void RouteProof(string root)
+    /// <summary>A build of loose files, swaps and typed metadata only: they are in meta.json, the files at the planned paths, and an empty group stays.</summary>
+    private static async Task AddedEntries(string root)
     {
-        var sources = Path.Combine(root, "Route Sources");
-        Directory.CreateDirectory(sources);
-        var model = Path.Combine(sources, "top.mdl");
-        File.WriteAllBytes(model, InstantEdit.TestSupport.TestModels.TwoMeshModel());
-        var diffuse = Path.Combine(sources, "top_d.png");
-        using (var image = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(16, 16, new(200, 80, 80, 255)))
-            SixLabors.ImageSharp.ImageExtensions.SaveAsPng(image, diffuse);
-
-        var material = MaterialSetup.FromPreset(MaterialPresets.All.First(p => p.Name == "Gear with Diffuse"), "mt_c0101e6000_top_a");
-        material.Option = PackPlace.Default;
-        foreach (var tex in material.Textures)
-            tex.Option = PackPlace.Default;   // the normal, the mask and the index keep no image
-        Slot(material, TextureType.Diffuse).SourcePath = diffuse;
-        var item = new ItemBuildRequest
+        const string made = "chara/equipment/e6000/model/c0101e6000_top.mdl", gone = "chara/equipment/e6000/model/c0201e6000_top.mdl";
+        const string from = "chara/equipment/e6000/texture/v01_c0101e6000_top_d.tex", to = "chara/equipment/e0100/texture/v01_c0101e0100_top_d.tex";
+        var source = Path.Combine(root, "loose.mdl");
+        File.WriteAllBytes(source, InstantEdit.TestSupport.TestModels.TwoMeshModel());
+        var eqp = MetaEntryForm.New(InstantEdit.Studio.Services.Check.MetaType.Eqp);
+        MetaEntryForm.SetItem(eqp, 6000, 1);
+        var defaults = new PackExtras
         {
-            Option              = PackPlace.Default,
-            Subject             = new GearSubject(TopItem),
-            Models              =
-            [
-                new() { Race = HyurM.Race, Gender = HyurM.Gender, SourcePath = model, Option = PackPlace.Default },
-                new() { Race = ElezenM.Race, Gender = ElezenM.Gender, UseDummy = true, Option = PackPlace.Default },
-            ],
-            Materials           = [material],
-            ModelMaterialSlots  = [new() { MaterialIndex = 0 }],
-            NativeRaces         = [HyurM, ElezenM],
-            MaterialRaces       = [HyurM],
-            MaterialRaceByModel = new Dictionary<string, RaceGender> { [HyurM.RaceCode] = HyurM, [ElezenM.RaceCode] = HyurM },
-            DummyBasePaths      = new Dictionary<string, string> { [ElezenM.RaceCode] = ElezenTop },
-            Effect              = new ItemEffectBuild { Number = 1, GamePath = EffectPath, SourcePath = model },
+            Files = [new() { GamePath = made, Source = source }, new() { GamePath = gone, Source = Path.Combine(root, "not there.mdl") }],
+            Swaps = [new() { GamePath = from, Target = to }],
         };
-        var compile = LiveCompiler.Compile(item, new LiveCompileInputs { OptionOf = p => OptionRef.Parse(p), PresetPath = MaterialPresetLibrary.FindPresetPath });
-        var graph = ResourceGraphBuilder.Build(new GraphInput { Folder = Path.Combine(root, "Route Mod"), Files = [], Swaps = [], Replacements = compile.Files.Values.ToList() },
-            new ModFileFactsCache(), new FakeVanillaFiles(), CancellationToken.None);
+        var groups = new List<PackGroup>
+        {
+            new()
+            {
+                Id = ColourGroup, Name = "Colour",
+                Options =
+                [
+                    new()
+                    {
+                        Id = ColourRed, Name = "Red",
+                        Extras = new() { Files = [new() { GamePath = made, Source = source }], Manipulations = [eqp.ToString(Newtonsoft.Json.Formatting.None)] },
+                    },
+                    new() { Id = ColourBlue, Name = "Blue" },
+                ],
+            },
+            new() { Id = CutGroup, Name = "Cut", Options = [new() { Id = CutLong, Name = "Long" }] },
+        };
+        var modRoot = Path.Combine(root, "Added Mods");
+        Directory.CreateDirectory(modRoot);
+        var report = await new BuildJob(new BuildRequest
+        {
+            ModRoot = modRoot, ModName = "Added", DisplayName = "Added", PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            CacheDirectory = Path.Combine(root, "Cache"), Meta = new ModMetaInfo { Tags = ["Gear", "Test"] }, Items = [],
+            Groups = groups.Select(g => g.Clone()).ToList(), Extras = defaults,
+        }).Task;
+        Require(report.FatalError == null && report.Failed == 1, $"added entries: built, with only the missing file failing ({report.FatalError}, {report.Failed})");
 
-        ResourceNode? Node(string gamePath) => graph.Nodes.Values.FirstOrDefault(n => n.Origin == OriginKind.Added && PathNormalizer.SameGamePath(n.GamePath, gamePath));
-        IEnumerable<ResourceNode> Children(ResourceNode? node) => node?.Children.Select(link => link.Node) ?? [];
-        var subject = new GearSubject(TopItem);
-        var materialPath = subject.MaterialGamePath(subject.MaterialNameFor(material.Name, HyurM), HyurM);
-        var diffusePath = subject.TextureGamePath(MaterialNaming.ComposeTextureName(material.Name, Slot(material, TextureType.Diffuse).Postfix));
+        var folder = Path.Combine(modRoot, "Added");
+        var meta = PenumbraModMeta.Load(folder);
+        var red = new OptionRef(ColourGroup.ToString(), ColourRed.ToString());
+        Require(meta.SwapsOf(OptionRef.Default).Single() is { GamePath: from, Target: to }, "added entries: the swap is in the default files");
+        Require(meta.FilesOf(OptionRef.Default).Single().GamePath == made && meta.FilesOf(red).Single().GamePath == made, "added entries: each place has its file");
+        Require(meta.Manipulations(red).Single() is { } row && PenumbraModMeta.IdentityOf(row) == PenumbraModMeta.IdentityOf(eqp), "added entries: the metadata is in its option");
+        Require(meta.Groups.Count == 2 && meta.Tags.SequenceEqual(["Gear", "Test"]), $"added entries: without items an empty group stays, and the tags are written ({meta.Groups.Count})");
+        var planned = BuildFilePlan.Plan([], groups, _ => null, defaults);
+        Require(planned.Count == 3 && planned.Where(f => f.GamePath == made).All(f => File.Exists(Path.Combine(folder, f.Rel))),
+            $"added entries: the Files view lists them where the build puts them ({string.Join(", ", planned.Select(f => f.Rel))})");
 
-        var mtrl = Node(materialPath);
-        Require(Children(Node(TopModel)).Contains(mtrl) && mtrl != null && Children(mtrl).Any(t => PathNormalizer.SameGamePath(t.GamePath, diffusePath) && t.Origin == OriginKind.Added),
-            "route: the graph of the recipes links the .mdl's model to its preset material and that to its .png");
-        bool dummyLinked = Children(Node(ElezenTop)).Contains(mtrl);
-        bool effectLinked = Children(Node(TopModel)).Any(c => PathNormalizer.SameGamePath(c.GamePath, EffectPath));
-        int invented = Children(mtrl).Count(t => t.Origin == OriginKind.Added && !compile.Files.Values.Any(r => PathNormalizer.SameGamePath(r.GamePath, t.GamePath)));
-        // Why the Files view wires from the requests instead: the graph misses these.
-        Require(!dummyLinked && !effectLinked && invented > 0,
-            $"route: the graph of the recipes alone leaves the model made from the game's and the effect unlinked, and adds textures no file is made for (dummy {dummyLinked}, effect {effectLinked}, made up {invented})");
+        // Typed metadata wins over a row the set-up makes about the same thing.
+        var carrier = new ModCarrier();
+        carrier.Eqp.Add(new ModEqpOverride { SetId = 6000, Slot = EquipSlot.Body, Entry = 7 });
+        carrier.Typed.Add(eqp.ToString(Newtonsoft.Json.Formatting.None));
+        var both = Path.Combine(root, "Typed Wins");
+        Directory.CreateDirectory(both);
+        ModMetaWriter.Write(both, "Typed Wins", carrier, [], new ModMetaInfo());
+        Require(PenumbraModMeta.Load(both).Manipulations(OptionRef.Default).Single() is { } kept && Newtonsoft.Json.Linq.JToken.DeepEquals(MetaEntryForm.ValueOf(kept), MetaEntryForm.ValueOf(eqp)),
+            "added entries: a typed entry replaces the one the item makes");
+    }
+
+    /// <summary>A combining group reaches meta.json as Penumbra reads one: its options carry nothing, and a container for each combination carries the files.</summary>
+    private static async Task Combinations(string root)
+    {
+        const string made = "chara/equipment/e6000/model/c0101e6000_top.mdl", from = "chara/equipment/e6000/texture/v01_c0101e6000_top_d.tex",
+                     to = "chara/equipment/e0100/texture/v01_c0101e0100_top_d.tex";
+        var source = Path.Combine(root, "loose.mdl");
+        var group = new PackGroup
+        {
+            Id = ColourGroup, Name = "Layers", Combining = true, Priority = 2,
+            Choices = [new() { Name = "Belt", Description = "A belt" }, new() { Name = "Coat", OnByDefault = true }],
+            Options =
+            [
+                new(), new() { Id = ColourRed, Extras = new() { Files = [new() { GamePath = made, Source = source }] } },
+                new(), new() { Id = ColourBlue, Extras = new() { Swaps = [new() { GamePath = from, Target = to }] } },
+            ],
+        };
+        group.NameCombinations();
+        var modRoot = Path.Combine(root, "Combining Mods");
+        Directory.CreateDirectory(modRoot);
+        var report = await new BuildJob(new BuildRequest
+        {
+            ModRoot = modRoot, ModName = "Layers", DisplayName = "Layers", PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            CacheDirectory = Path.Combine(root, "Cache"), Meta = new ModMetaInfo(), Items = [], Groups = [group.Clone()],
+        }).Task;
+        Require(report.FatalError == null && report.Failed == 0, $"combining group: built ({report.FatalError}, {report.Failed})");
+        var folder = Path.Combine(modRoot, "Layers");
+        var meta = PenumbraModMeta.Load(folder);
+        var view = meta.Groups.Single();
+        Require(view is { Type: ModGroupType.Combining, Options.Count: 2, FileSets.Count: 4 } && view.Options.Select(o => o.Name).SequenceEqual(["Belt", "Coat"]),
+            $"combining group: its options and a file set for each combination are written ({view.Type}, {view.Options.Count}, {view.FileSets.Count})");
+        Require(view.FileSets.Select(s => s.Name).SequenceEqual(group.Options.Select(o => o.Name)), $"combining group: in the order Penumbra reads ({string.Join(", ", view.FileSets.Select(s => s.Name))})");
+        Require(meta.FilesOf(view.FileSets[1].Ref).Single() is { GamePath: made } file && File.Exists(Path.Combine(folder, file.RelPath)) && meta.SwapsOf(view.FileSets[3].Ref).Single().Target == to
+                && !meta.FilesOf(view.FileSets[0].Ref).Any() && !meta.FilesOf(view.FileSets[2].Ref).Any(), "combining group: each combination carries its own files");
+        var json = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(Path.Combine(folder, "meta.json")))["Groups"]![0]!;
+        Require((long)json["DefaultSettings"]! == 2 && (int)json["Priority"]! == 2 && json["Options"]!.All(o => o["Files"] == null) && (string?)json["Options"]![0]!["Description"] == "A belt",
+            "combining group: its default options are bits, and the options carry no files");
+    }
+
+    /// <summary>An IMC group made by hand reaches meta.json as Penumbra reads one: the item, its values, and the parts of each option.</summary>
+    private static async Task PartSwitches(string root)
+    {
+        var imc = MetaEntryForm.New(MetaType.Imc);
+        MetaEntryForm.SetItem(imc, 6000, 2);
+        imc["Manipulation"]!["Entry"]!["MaterialId"] = 0L;
+        PackGroup Group(string name, params PackChoice[] choices)
+            => new() { Name = name, Priority = 3, Page = 1, Imc = new PackImc { Item = imc.ToString(Newtonsoft.Json.Formatting.None), AllVariants = false }, Choices = [.. choices] };
+        var switches = Group("Switches", new() { Name = "Belt", Description = "A belt", Parts = 0b11 }, new() { Name = "Cape", Parts = 0b100, OnByDefault = true });
+        var modRoot = Path.Combine(root, "Switch Mods");
+        Directory.CreateDirectory(modRoot);
+        var report = await new BuildJob(new BuildRequest
+        {
+            ModRoot = modRoot, ModName = "Switches", DisplayName = "Switches", PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            CacheDirectory = Path.Combine(root, "Cache"), Meta = new ModMetaInfo(), Items = [], Groups = [switches.Clone(), Group("Empty")],
+        }).Task;
+        Require(report.FatalError == null && report.Failed == 0, $"IMC group: built ({report.FatalError}, {report.Failed})");
+        var meta = PenumbraModMeta.Load(Path.Combine(modRoot, "Switches"));
+        var view = meta.Groups.Single();
+        Require(view is { Type: ModGroupType.Imc, Options.Count: 2 } && Guid.Parse(view.Id) == switches.Id && view.Options.Select(o => o.Name).SequenceEqual(["Belt", "Cape"]),
+            $"IMC group: it is written with its options, and one without any is left out ({view.Type}, {view.Options.Count})");
+        Require(meta.PartsOf(view.Id, 0) == 0b11 && meta.PartsOf(view.Id, 1) == 0b100 && meta.ChoiceDescription(view.Id, 0) == "A belt" && meta.IsOptionDefault(view, 1) && !meta.IsOptionDefault(view, 0),
+            "IMC group: each option has its parts, description and default");
+        Require(meta.GroupPriority(view.Id) == 3 && meta.GroupPage(view.Id) == 1 && !meta.ImcFlag(view.Id, "AllVariants") && meta.ImcFlag(view.Id, "OnlyAttributes"), "IMC group: with its settings");
+        Require(meta.ImcOf(view.Id) is { } read && PenumbraModMeta.IdentityOf(read) == PenumbraModMeta.IdentityOf(imc) && (int)read["Manipulation"]!["Entry"]!["MaterialId"]! == 1,
+            "IMC group: it is about the item, with a material set, as Penumbra needs one");
+
+        // With an item that writes materials, the group has to say the folder and effect its rows do, as it wins over them.
+        ModImcOverride Row(byte variant) => new()
+        {
+            Slot = EquipSlot.Body, SetId = 6000, Variant = variant, DecalId = 0, VfxId = 7, MaterialAnimationId = 0, AttributeMask = 0x3FF, SoundId = 0,
+        };
+        var look = new BuildJob(new BuildRequest
+        {
+            ModRoot = modRoot, ModName = "Look", DisplayName = "Look", PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            CacheDirectory = Path.Combine(root, "Cache"), Meta = new ModMetaInfo(), Groups = [switches.Clone()],
+            Items =
+            [
+                new()
+                {
+                    Subject = new GearSubject(new GameDataService.GameItem { RowId = 1, Name = "Top", ModelId = 6000, Slot = EquipSlot.Body }), Models = [],
+                    Materials = [MaterialSetup.FromPreset(MaterialPresets.All.First(p => p.Name == "Gear with Diffuse"), "mt_c0101e6000_top_a")],
+                    ModelMaterialSlots = [], NativeRaces = [], ImcOverrides = [Row(1), Row(2)],
+                },
+            ],
+        });
+        Require((await look.Task).FatalError == null, "IMC group: built beside an item with materials");
+        var beside = PenumbraModMeta.Load(Path.Combine(modRoot, "Look"));
+        var made = beside.Groups.Single(g => g.Type == ModGroupType.Imc).Id;
+        Require(beside.ImcOf(made)?["Manipulation"]?["Entry"] is { } entry && (int)entry["MaterialId"]! == 1 && (int)entry["VfxId"]! == 7 && !beside.ImcFlag(made, "OnlyAttributes"),
+            "IMC group: it carries the item's material folder and effect");
     }
 
     // ── Parity with a real build ─────────────────────────────────────────────
@@ -130,7 +223,7 @@ internal static class BuildFilesScenarios
     /// </summary>
     private static async Task Parity(string root)
     {
-        var (items, groups, mod, noEffect) = await BuildPack(root);
+        var (items, groups, mod) = await BuildPack(root);
         var meta = PenumbraModMeta.Load(mod);
         var plan = BuildFilePlan.Plan(items, groups, MaterialPresetLibrary.FindPresetPath);
 
@@ -151,12 +244,11 @@ internal static class BuildFilesScenarios
         PlannedFile? Part(string name) => plan.SingleOrDefault(f => f.Item == RobeItem.RowId && f.PartName == name);
         var alphaNormal = Part("mt_c0101e6004_rob_a, Normal");
         var plainNormal = Part("mt_c0101e6004_rob_b, Normal");
-        Require(alphaNormal is { SameFile: null, Skip: null, Sub: "Alpha from robe_d.png" } && plainNormal is { SameFile: null, Skip: null }
+        Require(alphaNormal is { SameFile: null, Skip: null } && plainNormal is { SameFile: null, Skip: null }
                 && plainNormal.Rel != alphaNormal.Rel,
             $"parity: a dyeable material's normal takes its diffuse's alpha, and the same placeholder normal elsewhere is a file of its own ({alphaNormal?.Sub}, {plainNormal?.SameFile?.GamePath})");
         var goneDiffuse = plan.Where(f => f.Item == RobeItem.RowId && f.PartName.StartsWith("mt_c0101e6004_rob_c", StringComparison.Ordinal)).ToList();
-        Require(goneDiffuse.Count == 4 && goneDiffuse.All(f => f.Skip?.EndsWith("Build skips this file", StringComparison.Ordinal) == true)
-                && goneDiffuse.Single(f => f.PartName.EndsWith(", Normal")).Skip!.StartsWith("gone_d.png ", StringComparison.Ordinal),
+        Require(goneDiffuse.Count == 4 && goneDiffuse.All(f => f.Skip != null),
             $"parity: a dyeable diffuse that is gone skips what is made from it (index, shaded mask, normal) and so the material ({string.Join(", ", goneDiffuse.Select(f => $"{f.PartName}: {f.Skip}"))})");
 
         // An effect's other file the build skips for one item is still written for the next.
@@ -169,11 +261,11 @@ internal static class BuildFilesScenarios
                 && boots.Select(f => f.Place).ToHashSet().SetEquals([PackPlace.Of(CutGroup, CutLong), PackPlace.Of(CutGroup, CutShort)]),
             $"parity: model variants go under their own names into their options ({string.Join(", ", boots.Select(f => f.Rel))})");
         var dance = plan.Where(f => f.Item == DanceKey).ToList();
-        Require(dance.Count == 2 && dance.All(f => f.Place == Red) && dance.Count(f => f.Skip != null) == 1 && dance.Any(f => f is { Skip: null, Sub: "dance.pap" }),
+        Require(dance.Count == 2 && dance.All(f => f.Place == Red) && dance.Count(f => f.Skip != null) == 1 && dance.Any(f => f is { Skip: null, Source: "dance.pap" }),
             $"parity: an animation's files go into its option, the one whose file is gone skipped ({string.Join(", ", dance.Select(f => $"{f.Rel}: {f.Skip}"))})");
 
         var shared = plan.Where(f => f.SameFile != null).ToList();
-        Require(shared.Count >= 2 && shared.All(f => f.Rel == f.SameFile!.Rel && f.Source.StartsWith("Placeholder", StringComparison.Ordinal))
+        Require(shared.Count >= 2 && shared.All(f => f.Rel == f.SameFile!.Rel)
                 && shared.Any(f => f.Item == GlovesItem.RowId && f.SameFile!.Item == TopItem.RowId),
             $"parity: identical placeholders are one file, across items too ({string.Join(", ", shared.Select(f => $"{Path.GetFileName(f.GamePath)} → {f.Rel}"))})");
 
@@ -191,148 +283,12 @@ internal static class BuildFilesScenarios
                 && plan.Any(f => f.Part.Kind == TargetKind.Effect && PathNormalizer.SameGamePath(f.GamePath, EffectTex)),
             "parity: the dummy model goes into its option, the variant slot is two files, and the effect's texture is planned");
 
-        FilesView(items, groups, plan, noEffect);
-        Picks(plan);
-        Inspector(plan);
         State(items, groups);
-        Empty();
     }
 
-    // ── The Files view of the plan ───────────────────────────────────────────
-
-    private static readonly string Blue = PackPlace.Of(ColourGroup, ColourBlue);
     private static readonly string Red  = PackPlace.Of(ColourGroup, ColourRed);
 
-    private static NodePlace PlaceOf(string place) => new("opt:" + place, Label(place), place.Length == 0 ? "Default files" : place);
-    private static string Label(string place) => place.Length == 0 ? "Default files" : "Colour › " + (place == Blue ? "Blue" : "Red");
-
-    private static PlannedFile FileOf(NodeCard card) => (PlannedFile)card.Tag!;
-
-    private static NodeCard? CardAt(NodeScene scene, string place, string gamePath)
-        => scene.Cards.FirstOrDefault(c => FileOf(c).Place == place && PathNormalizer.SameGamePath(FileOf(c).GamePath, gamePath));
-
-    /// <summary>The top's first material and its normal, as nodes.</summary>
-    private static (NodeCard? Material, NodeCard? Normal) TopA(NodeScene scene)
-    {
-        var top = new GearSubject(TopItem);
-        var material = CardAt(scene, PackPlace.Default, top.MaterialGamePath(top.MaterialNameFor("mt_c0101e6000_top_a", HyurM), HyurM));
-        var normal = scene.Cards.FirstOrDefault(c => FileOf(c) is { Item: var item, Part: { Kind: TargetKind.Texture, Index: 0 } part }
-            && item == TopItem.RowId && FileOf(c).PartName.EndsWith(", Normal", StringComparison.Ordinal) && part.SubIndex >= 0);
-        return (material, normal);
-    }
-
-    /// <summary>
-    /// The scene of the plan: a node per place and game path naming its place, the placeholders written as one file a
-    /// node each, the file Build skips a missing node, nothing taking a wire; the words under the names; the wires a
-    /// model, a material and an effect lead by; and with the item's effect off, no effect at all.
-    /// </summary>
-    private static void FilesView(List<ItemBuildRequest> items, List<PackGroup> groups, List<PlannedFile> plan, ItemBuildRequest noEffect)
-    {
-        var scene = FileSceneBuilder.ForDraft(plan, PlaceOf);
-        var cards = scene.Cards;
-        Require(scene.Kind == NodeSceneKind.Files && scene.Draft && cards.Count == plan.Count
-                && cards.Select(c => (FileOf(c).Place, PathNormalizer.GamePath(FileOf(c).GamePath))).Distinct().Count() == cards.Count
-                && cards.All(c => c.UsedBy is [{ } used] && used.Key == "opt:" + FileOf(c).Place),
-            $"files view: one node per place and game path, each naming its place ({cards.Count} nodes, {plan.Count} files)");
-        var deduped = cards.Where(c => FileOf(c).SameFile != null).ToList();
-        Require(deduped.Count >= 2 && deduped.Select(c => c.Id).Distinct().Count() == deduped.Count
-                && deduped.All(c => CardAt(scene, FileOf(c).SameFile!.Place, FileOf(c).SameFile!.GamePath) is { } first && first.Id != c.Id),
-            $"files view: placeholders written as one file stay a node each, beside the one they share ({deduped.Count})");
-        var skipped = cards.Where(c => FileOf(c).Skip != null).ToList();
-        Require(skipped.Count > 0 && skipped.All(c => c.Origin == NodeOrigin.Missing && FileOf(c).Skip!.EndsWith("Build skips this file", StringComparison.Ordinal))
-                && cards.Except(skipped).All(c => c.Origin == NodeOrigin.Here),
-            "files view: the file Build skips is a missing node carrying why, the rest are the pack's own");
-        Require(cards.All(c => c.RefusesWire && c.Sockets.All(s => s.Takes == null && !s.Placeholder && s.Blocked == null)),
-            "files view: no node takes a wire, and no row starts one");
-
-        var model = CardAt(scene, PackPlace.Default, TopModel);
-        var (material, normal) = TopA(scene);
-        var placeholder = cards.FirstOrDefault(c => FileOf(c).Source.StartsWith("Placeholder", StringComparison.Ordinal));
-        var variant = cards.FirstOrDefault(c => FileOf(c).Place == Blue && FileOf(c).Part.Kind == TargetKind.Texture);
-        Require(model?.Sub == HyurM.DisplayName && material?.Sub.EndsWith(" preset", StringComparison.Ordinal) == true && normal?.Sub == "normal.tex"
-                && variant?.Sub == "blue.tex" && placeholder?.Sub.StartsWith("Placeholder · ", StringComparison.Ordinal) == true
-                && placeholder.Sub.Length > "Placeholder · ".Length,
-            $"files view: under the names, a model's race, a material's preset, a texture's file or placeholder colour ({model?.Sub}; {material?.Sub}; {normal?.Sub}; {variant?.Sub}; {placeholder?.Sub})");
-
-        var effect = CardAt(scene, PackPlace.Default, EffectPath);
-        var effectTexture = CardAt(scene, PackPlace.Default, EffectTex);
-        var dummy = cards.FirstOrDefault(c => FileOf(c).Place == Blue && FileOf(c).Part.Kind == TargetKind.Model && PathNormalizer.SameGamePath(FileOf(c).GamePath, ElezenTop));
-        Require(model != null && material != null && normal != null && effect != null && effectTexture != null && dummy != null
-                && model.Sockets.Any(s => s.To.Contains(material.Id)) && dummy.Sockets.Any(s => s.To.Contains(material.Id))
-                && model.Sockets.Any(s => s.Label == "Effect" && s.To.SequenceEqual([effect.Id]))
-                && material.Sockets.Any(s => s.To.Contains(normal.Id)) && effect.Sockets.Any(s => s.To.Contains(effectTexture.Id))
-                && !scene.Tops.Contains(material.Id) && !scene.Tops.Contains(effectTexture.Id) && scene.Tops.Contains(model.Id),
-            "files view: a model leads to its materials and its item's effect, the model made from the game's too; a material to its textures; the effect to its file ("
-            + string.Join("; ", new[] { model, dummy, material, effect }.Select(c => c == null ? "none" : $"{c.Title}: {string.Join(", ", c.Sockets.Select(s => $"{s.Label}→{string.Join("+", s.To.Select(id => scene.Find(id)?.Title))}"))}")) + ")");
-        var blueDiffuse = variant != null && material != null ? material.Sockets.Where(s => s.To.Contains(variant.Id)).ToList() : [];
-        var topB = cards.FirstOrDefault(c => FileOf(c) is { Item: var i, Part.Kind: TargetKind.Material } f && i == TopItem.RowId && f.PartName == "mt_c0101e6000_top_b" && f.Place.Length == 0);
-        Require(blueDiffuse.Count == 0 && topB?.Sockets.Any(s => s.To.Contains(variant!.Id) && s.To.Count == 2) == true,
-            "files view: a material in the default files leads to its texture in every option that has one");
-
-        var off = BuildFilePlan.Plan(items.Select(i => i.Subject.Key == TopItem.RowId ? noEffect : i).ToList(), groups, MaterialPresetLibrary.FindPresetPath);
-        var offScene = FileSceneBuilder.ForDraft(off, PlaceOf);
-        Require(off.Count > 0 && !off.Any(f => f.Item == TopItem.RowId && f.Part.Kind == TargetKind.Effect)
-                && offScene.Cards.Where(c => FileOf(c).Item == TopItem.RowId).All(c => c.Sockets.All(s => s.Label != "Effect")),
-            "files view: with the item's effect off, there is no effect node and no Effect row");
-    }
-
-    /// <summary>What a pick on the left marks: an item's files, an option's, a group's options', the default files' only lit.</summary>
-    private static void Picks(List<PlannedFile> plan)
-    {
-        HashSet<string> Marked(FilePick pick) => FileSceneBuilder.ForDraft(plan, PlaceOf, pick).Cards.Where(c => c.Marked).Select(c => c.Id).ToHashSet();
-        HashSet<string> Ids(Func<PlannedFile, bool> which) => plan.Where(which).Select(FileSceneBuilder.IdOf).ToHashSet();
-
-        var item = FilePick.ForBuildItem(GlovesItem.RowId, plan);
-        var place = FilePick.ForBuildPlace(Blue, plan, PlaceOf);
-        var group = FilePick.ForBuildGroup(ColourGroup, plan, PlaceOf);
-        var defaults = FilePick.ForBuildPlace(PackPlace.Default, plan, PlaceOf);
-        Require(item.Leads && Ids(f => f.Item == GlovesItem.RowId) is { Count: > 0 } gloves && Marked(item).SetEquals(gloves),
-            "picks: an item marks exactly its files");
-        Require(place.Leads && Ids(f => f.Place == Blue) is { Count: > 0 } blue && Marked(place).SetEquals(blue) && place.Places.SetEquals(["opt:" + Blue]),
-            "picks: an option marks its own files and lights its rows");
-        Require(group.Leads && Ids(f => f.Place == Red).Count > 0 && Marked(group).SetEquals(Ids(f => f.Place == Blue || f.Place == Red))
-                && group.Places.SetEquals(["opt:" + Blue, "opt:" + Red]),
-            "picks: a group marks every option's files and lights their rows");
-        var defaultScene = FileSceneBuilder.ForDraft(plan, PlaceOf, defaults);
-        Require(!defaults.Leads && !defaultScene.MarksLead && Marked(defaults).SetEquals(Ids(f => f.Place.Length == 0)),
-            "picks: the default files only highlight theirs, as in a mod window");
-        Require(BuildFilePlan.PickFor(new Target(TargetKind.Texture, GlovesItem.RowId, 0, 0), plan, PlaceOf).Key == item.Key
-                && BuildFilePlan.PickFor(Target.ForPackOption(Blue), plan, PlaceOf).Key == place.Key
-                && BuildFilePlan.PickFor(Target.ForPackGroup(ColourGroup), plan, PlaceOf).Key == group.Key
-                && BuildFilePlan.PickFor(null, plan, PlaceOf).IsEmpty,
-            "picks: a part picked marks its item's files, an option or a group its own");
-    }
-
-    /// <summary>The inspector's rows, Go to and the menu of a file.</summary>
-    private static void Inspector(List<PlannedFile> plan)
-    {
-        static string Text(PlannedFile file) => string.Join(" | ", BuildFilePlan.Rows(file, Label).Select(r => $"{r.Label}={r.Value}{(r.Problem ? " (!)" : "")}"));
-        var scene = FileSceneBuilder.ForDraft(plan, PlaceOf);
-        var (material, normal) = TopA(scene);
-        var plain = FileOf(normal!);
-        var deduped = plan.First(f => f.SameFile != null);
-        var skipped = plan.Single(f => f.Source == "gone_n.tex");
-        Require(Text(plain) == $"Game path={plain.GamePath} | Mod path={plain.Rel} | Goes into=Default files | Made from=normal.tex | Set up in=Top › mt_c0101e6000_top_a, Normal",
-            $"rows: a file's game path, mod path, place, source and part ({Text(plain)})");
-        Require(Text(deduped).Contains($" | One file with={Path.GetFileName(deduped.SameFile!.GamePath)} of {deduped.SameFile.ItemName} | Goes into=", StringComparison.Ordinal),
-            $"rows: a placeholder written as one file says which ({Text(deduped)})");
-        Require(Text(skipped).Contains("Made from=gone_n.tex, not found: Build skips this file (!)", StringComparison.Ordinal) && !Text(skipped).Contains("One file with"),
-            $"rows: a skipped file says why, as a problem ({Text(skipped)})");
-
-        var copy = FileOf(material!) with { Part = new Target(TargetKind.Material, TopItem.RowId, 2) };
-        Require(BuildFilePlan.GoTo(plain, 2) == plain.Part && plain.Part.Kind == TargetKind.Texture && BuildFilePlan.GoTo(FileOf(material!), 2) == FileOf(material!).Part
-                && BuildFilePlan.GoTo(copy, 2) == new Target(TargetKind.Item, TopItem.RowId),
-            "go to: a file's part, and the item for a material copy that is not one of the item's own");
-
-        static List<NodeAction> Menu(NodeCard card, NodeScene scene) => NodeActions.For(card, scene).Select(i => i.Action).Where(a => a != NodeAction.Separator).ToList();
-        var model = CardAt(scene, PackPlace.Default, TopModel)!;
-        var goTo = NodeActions.For(normal!, scene).Single(i => i.Action == NodeAction.GoTo);
-        Require(Menu(model, scene) is [NodeAction.CopyGamePath, NodeAction.GoTo, NodeAction.Fold or NodeAction.Unfold]
-                && Menu(normal!, scene) is [NodeAction.CopyGamePath, NodeAction.GoTo] && NodeActions.Label(goTo) == "Go to Top",
-            $"menu: copy the game path, go to the item, fold ({string.Join(", ", Menu(model, scene))}; {NodeActions.Label(goTo)})");
-    }
-
-    /// <summary>The view's state: nothing worked out before it is asked, once per revision, the scene again only for a new plan or pick.</summary>
+    /// <summary>The view's state: the set-up is read once per revision, a failure clears on the next one, and a source file that went shows.</summary>
     private static void State(List<ItemBuildRequest> items, List<PackGroup> groups)
     {
         int takes = 0, runs = 0;
@@ -342,30 +298,17 @@ internal static class BuildFilesScenarios
             takes++;
             return new BuildFilesInput(items, groups);
         }
-        Require(state.Plan == null && state.Scene(null, PlaceOf) == null && !state.Busy && runs == 0 && state.Note == BuildFilesState.Listing,
-            "files state: nothing is worked out before it is asked for, and the view says it is listing");
+        Require(state.Plan == null && !state.Busy && runs == 0, "files state: nothing is worked out before it is asked for");
         state.Refresh(1, Take);
         var first = state.Plan;
         state.Refresh(1, Take);
         Require(takes == 1 && runs == 1 && first is { Count: > 0 } && ReferenceEquals(first, state.Plan) && !state.Busy,
             $"files state: the set-up is read once per revision ({takes} reads, {runs} runs)");
 
-        var scene = state.Scene(null, PlaceOf);
-        var again = state.Scene(null, PlaceOf);
-        var picked = state.Scene(new Target(TargetKind.Item, GlovesItem.RowId), PlaceOf);
-        var samePick = state.Scene(new Target(TargetKind.Model, GlovesItem.RowId, 0), PlaceOf);
-        state.Refresh(2, Take);
-        var replanned = state.Scene(new Target(TargetKind.Model, GlovesItem.RowId, 0), PlaceOf);
-        Require(scene != null && ReferenceEquals(scene, again) && !ReferenceEquals(scene, picked) && ReferenceEquals(picked, samePick)
-                && takes == 2 && ReferenceEquals(first, state.Plan) && ReferenceEquals(samePick, replanned),
-            "files state: the scene is built again only for a new pick, a new revision with the same files keeping it");
-        Require(state.Note == null && BuildFilePlan.CountText(1) == "1 file" && BuildFilePlan.CountText(12) == "12 files",
-            "files state: with a plan in, the view has no note, and counts its files");
-
         var failing = new BuildFilesState(_ => Task.FromException<List<PlannedFile>>(new IOException("disk gone")));
         failing.Refresh(1, Take);
-        Require(failing.Failure is IOException && failing.Note == BuildFilesState.Failed && failing.Plan == null && !failing.Busy,
-            "files state: a planning that fails says so, and keeps why for the log");
+        Require(failing.Failure is IOException && failing.Plan == null && !failing.Busy,
+            "files state: a planning that fails keeps why for the log");
 
         int throwingTakes = 0;
         var unreadable = new BuildFilesState(work => Task.FromResult(work()));
@@ -377,29 +320,11 @@ internal static class BuildFilesScenarios
         bool threw = false;
         try { unreadable.Refresh(1, Throw); unreadable.Refresh(1, Throw); }
         catch (InvalidOperationException) { threw = true; }
-        bool failedThen = !threw && unreadable.Failure is InvalidOperationException && unreadable.Note == BuildFilesState.Failed && throwingTakes == 1;
+        bool failedThen = !threw && unreadable.Failure is InvalidOperationException && throwingTakes == 1;
         if (!threw)
             unreadable.Refresh(2, Take);
         Require(failedThen && unreadable.Failure == null && unreadable.Plan is { Count: > 0 },
-            $"files state: reading the set-up failing says so, is not read again for the same revision, and clears on the next (threw {threw}, reads {throwingTakes})");
-
-        var marked = FileSceneBuilder.ForDraft(state.Plan!, PlaceOf, FilePick.ForBuildItem(GlovesItem.RowId, state.Plan!));
-        var unmarked = FileSceneBuilder.ForDraft(state.Plan!, PlaceOf);
-        Require(marked.Find(BuildFilePlan.FirstMarked(marked)) is { Marked: true } firstMarked && FileOf(firstMarked).Item == GlovesItem.RowId
-                && BuildFilePlan.FirstMarked(unmarked) == null,
-            "files state: a new pick brings its first marked file into view; with nothing marked, none");
-        Require(BuildFilePlan.LeavesFiles(new Target(TargetKind.Texture, TopItem.RowId, 0, 0)) && BuildFilePlan.LeavesFiles(new Target(TargetKind.Effect, TopItem.RowId))
-                && !BuildFilePlan.LeavesFiles(new Target(TargetKind.Item, TopItem.RowId)) && !BuildFilePlan.LeavesFiles(Target.ForPackOption(Blue))
-                && !BuildFilePlan.LeavesFiles(Target.ForPackGroup(ColourGroup)),
-            "files state: a go to naming a part leaves the Files view, a pick on the left only marks");
-
-        // One pick per plan and selection: a part of the same item is the same pick.
-        var pickA = state.Pick(new Target(TargetKind.Item, GlovesItem.RowId), PlaceOf);
-        var pickB = state.Pick(new Target(TargetKind.Texture, GlovesItem.RowId, 0, 0), PlaceOf);
-        Require(ReferenceEquals(pickA, pickB) && state.PickKey == "item:" + GlovesItem.RowId
-                && new Target?[] { null, Target.ForPackOption(Blue), Target.ForPackGroup(ColourGroup), new Target(TargetKind.Model, TopItem.RowId, 0) }
-                    .All(t => BuildFilePlan.PickKey(t) == BuildFilePlan.PickFor(t, state.Plan!, PlaceOf).Key),
-            "files state: the pick is made once per plan and selection, its key known without making it");
+            $"files state: reading the set-up failing is not read again for the same revision, and clears on the next (threw {threw}, reads {throwingTakes})");
 
         // Planned again from what was read, every few seconds: a source file that went shows, the set-up is not read again.
         var now = TimeSpan.Zero;
@@ -422,16 +347,8 @@ internal static class BuildFilesScenarios
         now = TimeSpan.FromSeconds(4.2);
         watched.Refresh(1, TakeCounted);
         Require(kept && clockTakes == 1 && clockRuns == 3 && !ReferenceEquals(before, watched.Plan)
-                && watched.Plan!.Single(f => f.Item == DanceKey && f.Sub == "dance.pap").Skip != null,
+                && watched.Plan!.Single(f => f.Item == DanceKey && f.Source == "dance.pap").Skip != null,
             $"files state: planned again every few seconds from what was read, the same files keeping their plan, a file gone showing ({clockTakes} reads, {clockRuns} runs, kept {kept})");
-    }
-
-    /// <summary>An empty pack: no files, and the view says so.</summary>
-    private static void Empty()
-    {
-        var plan = BuildFilePlan.Plan([], [], MaterialPresetLibrary.FindPresetPath);
-        var scene = FileSceneBuilder.ForDraft(plan, PlaceOf);
-        Require(plan.Count == 0 && scene.Cards.Count == 0 && scene.Note == "Nothing to build yet", $"files view: an empty pack has no files ({scene.Note})");
     }
 
     /// <summary>
@@ -441,7 +358,7 @@ internal static class BuildFilesScenarios
     /// and a library effect with its texture; a vest with only a material named as the top's; and gloves whose option
     /// was removed, with a white placeholder diffuse.
     /// </summary>
-    private static async Task<(List<ItemBuildRequest> Items, List<PackGroup> Groups, string Mod, ItemBuildRequest TopWithoutEffect)> BuildPack(string root)
+    private static async Task<(List<ItemBuildRequest> Items, List<PackGroup> Groups, string Mod)> BuildPack(string root)
     {
         var sources = Path.Combine(root, "Parity Sources");
         Directory.CreateDirectory(Path.Combine(sources, "colours"));
@@ -664,7 +581,7 @@ internal static class BuildFilesScenarios
         }).Task;
         Require(build.FatalError == null && build.Entries.Where(e => e.Outcome == BuildOutcome.Failed).All(e => $"{e.Label} {e.Detail}".Contains("gone", StringComparison.Ordinal)),
             $"parity: the pack is built, only what is made from missing files failing ({build.FatalError}{string.Join("; ", build.Entries.Where(e => e.Outcome == BuildOutcome.Failed).Select(e => $"{e.Label}: {e.Detail}"))})");
-        return (items, groups, Path.Combine(modRoot, "Build Files"), Top(null));
+        return (items, groups, Path.Combine(modRoot, "Build Files"));
     }
 
     private static TextureSlot Slot(MaterialSetup material, TextureType type) => material.Textures.First(t => t.Type == type);

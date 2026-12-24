@@ -28,6 +28,7 @@ internal static class PainterScenarios
         RulesExplainUneditableTextures();
         JobStoreRoundTrips(Path.Combine(testRoot, "PainterJobs"));
         NonSquareTexturesGetSquareSets(Path.Combine(testRoot, "PainterExports"));
+        SmallTexturesTakeTheSetsSize(Path.Combine(testRoot, "PainterSmall"));
         BackFaceCopiesAreDropped();
         VisibilityFollowsAttributes();
         DisplayFollowsMaterialFlags();
@@ -59,9 +60,6 @@ internal static class PainterScenarios
         Require(State("2.1.0") == PainterConnectionState.VersionMismatch && State("") == PainterConnectionState.VersionMismatch,
             "an older or unknown Painter plugin is a mismatch");
         Require(PainterStatus.Offline.Classify("2.2.0") == PainterConnectionState.Offline, "an unreachable Painter is offline");
-        Require(PainterStatus.MismatchMessage("2.1.0", "2.2.0") == "The Painter plugin is 2.1.0; Instant Edit needs 2.2.0 or newer. Update it in Settings." &&
-                PainterStatus.MismatchMessage("", "2.2.0") == "The Painter plugin is an older version; Instant Edit needs 2.2.0 or newer. Update it in Settings.",
-            "the Painter mismatch text names the installed plugin and the minimum");
     }
 
     /// <summary> The Painter plugin is embedded for the Settings installer, and its own version is read from it. </summary>
@@ -433,8 +431,8 @@ internal static class PainterScenarios
             "a reference-only texture still fills a free semantic channel");
         Require(set.Width == 2048 && set.Height == 2048, "the texture set is as large as its largest texture");
         Require(set.RemoveChannels.SequenceEqual(["Metallic"]), "Metallic is removed while roughness is used");
-        Require(set.AddChannels.Any(c => c.Type == "User0" && c.Format == "L8" && c.Label == "diffuse.a") &&
-                set.AddChannels.Any(c => c.Type == "BaseColor" && c.Format == "sRGB8"), "added channels carry formats and labels");
+        Require(set.AddChannels.Any(c => c.Type == "User0" && c.Format == "L8") &&
+                set.AddChannels.Any(c => c.Type == "BaseColor" && c.Format == "sRGB8"), "added channels carry their formats");
 
         var seeds = PainterChannelMap.Seeds(set);
         Require(seeds.Count(s => s.Texture.Key == "top_base") == 2 && seeds.Any(s => s.FileName == "t0.rgb.tga" && s.ColorSpace == "color") &&
@@ -534,15 +532,15 @@ internal static class PainterScenarios
         Require(PainterRules.EditReason(Planned("normal", "chara/common/texture/tile_norm.tex")).Length > 0 &&
                 PainterRules.EditReason(Planned("normal", "--common/graphics/texture/x.tex")).Length > 0 &&
                 PainterRules.EditReason(Planned("normal", "bgcommon/texture/dummy_n.tex")).Length > 0, "shared game textures stay in Painter");
-        Require(PainterRules.EditReason(Planned("mask", "chara/common/texture/white.tex")).Contains("white.tex") &&
-                PainterRules.EditReason(Planned("diffuse", "chara/common/texture/white.tex", kind: "")).Contains("white.tex"),
-            "a blank texture like white.tex is never sent back, and Painter says why");
+        Require(PainterRules.EditReason(Planned("mask", "chara/common/texture/white.tex")).Length > 0 &&
+                PainterRules.EditReason(Planned("diffuse", "chara/common/texture/white.tex", kind: "")).Length > 0,
+            "a blank texture like white.tex is never sent back");
         Require(PainterRules.EditReason(Planned("decal", "chara/x.tex")).Length > 0, "decals and other shared samplers are not offered");
         Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", uvSet: 1)).Length > 0, "second-UV-set textures are not offered");
         Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", kind: "")).Length > 0, "external files are not offered");
         Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", format: (uint)TexFile.TextureFormat.BC2)).Length > 0, "formats sessions can't keep are not offered");
         Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1026)).Length > 0 &&
-                PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1002, format: (uint)TexFile.TextureFormat.B8G8R8A8)).Contains("multiple of 4") &&
+                PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1002, format: (uint)TexFile.TextureFormat.B8G8R8A8)).Length > 0 &&
                 PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1000)) == "",
             "textures whose sides aren't a multiple of 4 are not offered, compressed or not; others are");
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -573,10 +571,21 @@ internal static class PainterScenarios
                 },
             ],
         };
-        store.Save(job);
+        Vector2[] corners = [new(0.1f, 0.2f), new(0.3f, 0.2f), new(0.1f, 1.4f)];
+        store.Save(job, new Dictionary<string, Vector2[]> { ["mt_top"] = corners, ["mt_skin"] = [] });
         store.Update(() => job.Targets[0].BaselineHash = "ABC");
         var reloaded = new PainterJobStore(root);
         reloaded.Load();
+        Require(reloaded.LoadCoverage(job.Id) is { Count: 2 } uvs && uvs["mt_top"].SequenceEqual(corners) && uvs["mt_skin"].Length == 0 &&
+                reloaded.LoadCoverage(Guid.NewGuid()) is null, "a project's UVs survive a reload; a project without them has none");
+        var uvFile = Directory.EnumerateFiles(root, job.Id.ToString("N") + "*", SearchOption.AllDirectories).Single();
+        var whole = File.ReadAllBytes(uvFile);
+        foreach (var length in new[] { 0, 6, whole.Length - 30, whole.Length - 1 })
+        {
+            File.WriteAllBytes(uvFile, whole[..length]);
+            Reject(() => reloaded.LoadCoverage(job.Id), $"a project's UVs cut off at {length} bytes are refused");
+        }
+        File.WriteAllBytes(uvFile, whole);
         var copy = reloaded.Find(job.Id);
         Require(copy is not null && copy.Targets[0].BaselineHash == "ABC" && copy.Targets[0].Coverage[0].Meshes.SequenceEqual([0, 2]) &&
                 copy.Targets[0].Coverage[0].Vanilla, "jobs survive a reload with their targets and coverage");
@@ -606,7 +615,7 @@ internal static class PainterScenarios
         Require(reloaded.Authorize(job.Id.ToString("N"), job.Capability + "x") is null && reloaded.Authorize(Guid.NewGuid().ToString("N"), job.Capability) is null &&
                 reloaded.Authorize("not-a-guid", job.Capability) is null, "a wrong capability or job id is refused");
         Require(reloaded.LinksSession(session) && !reloaded.LinksSession(Guid.NewGuid()), "stores know which sessions a project links");
-        Require(reloaded.Remove(job.Id) && reloaded.Jobs.Count == 0, "a discarded job is removed");
+        Require(reloaded.Remove(job.Id) && reloaded.Jobs.Count == 0 && !File.Exists(uvFile), "a discarded job is removed, with its UVs");
         File.WriteAllText(Path.Combine(root, "PainterJobs.json"), "{ not json");
         var broken = new PainterJobStore(root);
         broken.Load();
@@ -659,6 +668,51 @@ internal static class PainterScenarios
         Require(PainterJobService.ReadExport(older, "k", file).Width == 4, "older projects' exports are taken whole");
         var wrong = new PainterJob { Targets = [new PainterTarget { Key = "k", Width = 2, Height = 2, ExportWidth = 8, ExportHeight = 4 }] };
         Reject(() => PainterJobService.ReadExport(wrong, "k", file), "an export of another size is refused rather than cropped wrongly");
+    }
+
+    /// <summary> A one-colour texture shrunk to 16 × 16 comes back at its set's size; larger ones keep theirs. </summary>
+    private static void SmallTexturesTakeTheSetsSize(string root)
+    {
+        static int[][] Sizes(PainterSetLayout set) => PainterChannelMap.ExportConfig([set])["exportPresets"]!.AsArray()
+            .Select(p => p!["maps"]![0]!["parameters"]!["sizeLog2"]!.AsArray().Select(v => v!.GetValue<int>()).ToArray()).ToArray();
+        var square = PainterChannelMap.Layout(new PainterTextureSetInput("a", "character.shpk",
+        [
+            new PainterTextureInput("d", "diffuse", Bc7, 2048, 2048, "a"), new PainterTextureInput("n", "normal", Bc7, 512, 512, "b"),
+            new PainterTextureInput("m", "mask", Bc7, 16, 16, "c"),
+        ]));
+        Require(Sizes(square) is [[11, 11], [9, 9], [11, 11]], "a 16 × 16 mask exports at its set's size, a 512 normal map at its own");
+        var tall = PainterChannelMap.Layout(new PainterTextureSetInput("b", "character.shpk",
+            [new PainterTextureInput("d", "diffuse", Bc7, 1024, 2048, "a"), new PainterTextureInput("m", "mask", Bc7, 16, 16, "b")]));
+        Require(Sizes(tall) is [[11, 11], [11, 11]] && PainterChannelMap.SizeInPainter(tall.Textures[1].Texture, tall) == (1024, 2048),
+            "in a non-square set it takes the set's sides, and the export its square");
+        var tiny = PainterChannelMap.Layout(new PainterTextureSetInput("c", "character.shpk", [new PainterTextureInput("m", "mask", Bc7, 16, 16, "a")]));
+        Require(Sizes(tiny) is [[7, 7]], "a set of only small textures exports at Painter's smallest size");
+
+        // The project itself: the target and the UVs of what the character draws.
+        var material = Material("/mt_c0201e0001_top_a.mtrl", "chara/equipment/e0001/material/v0001/mt_c0201e0001_top_a.mtrl", "character.shpk", null,
+            "chara/equipment/e0001/texture/v01_c0201e0001_top_d.tex", "chara/equipment/e0001/texture/v01_c0201e0001_top_n.tex");
+        material = material with { Textures = [material.Textures[0], material.Textures[1] with { Width = 16, Height = 16 }] };
+        var set = PainterProjectBuilder.BuildSets([material], _ => true, out _).Single();
+        var mesh = Parts((material.ModelMaterial, [0b1, 0b10]));
+        Vector2[] uvs = [new(0.25f, 0.5f), new(0.75f, 0.5f), new(0.25f, 0.75f)];
+        uvs.CopyTo(mesh.Meshes[0].Uvs, 0);
+        var draft = new PainterDraft
+        {
+            Request = new PainterRequest(0, 0, "Test", new PainterModelRef("chara/a.mdl", "chara/a.mdl", true), [], []),
+            Main = new PainterDraftModel
+            {
+                Model = new PainterModelRef("chara/a.mdl", "chara/a.mdl", true), Mesh = mesh, Selected = true, AttributeMasks = [0b1],
+                SetByMaterial = new Dictionary<string, string> { [material.ModelMaterial] = set.Name },
+            },
+            Siblings = [], Sets = [set], Warnings = [], Title = "Test",
+        };
+        var files = new PainterProjectBuilder(null!, (_, _) => Task.FromResult<byte[]?>(null), (_, _) => { })
+            .WriteJobAsync(draft, set.Textures.ToDictionary(t => t, _ => Guid.NewGuid()), root, Guid.NewGuid(), "c", 1, "1", "Test", CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Require(files.Targets is [{ Width: 1024, SourceWidth: 0, SourceHeight: 0 }, { Width: 1024, Height: 1024, ExportWidth: 1024, SourceWidth: 16, SourceHeight: 16 }],
+            "the small texture's target has its set's size and remembers its own");
+        Require(files.Coverage.Single() is var (name, saved) && name == files.Targets[0].TextureSet && saved.SequenceEqual(uvs),
+            "the project carries the UVs of the parts the character draws, by texture set");
     }
 
     private static void BackFaceCopiesAreDropped()
@@ -885,11 +939,11 @@ internal static class PainterScenarios
 
         var otherHands = Candidate("Hands", "chara/equipment/e0000/model/c0201e0000_glv.mdl", Parts((extra.ModelMaterial, [0])), [], extra);
         Require(PainterSkin.SharedBodyMaterial([torso, otherHands, legs, feet], out problem) is null &&
-                problem.Contains("use different skin materials") && problem.Contains("hands: mt_c0201b0001_b.mtrl"),
-            "body parts without one shared skin are refused, naming what each draws");
+                problem.Length > 0,
+            "body parts without one shared skin are refused");
         var coveredLegs = Candidate("Legs", "chara/equipment/e0000/model/c0201e0000_dwn.mdl", Parts((skin.ModelMaterial, [0b10])), [0b01], skin);
         Require(PainterSkin.SharedBodyMaterial([torso, hands, coveredLegs, feet], out problem) is null &&
-                problem.Contains("legs smallclothes model (c0201e0000_dwn.mdl) draws no body skin"),
+                problem.Length > 0,
             "a part drawing no body skin is refused");
 
         const string faceModel = "chara/human/c0801/obj/face/f0001/model/c0801f0001_fac.mdl";

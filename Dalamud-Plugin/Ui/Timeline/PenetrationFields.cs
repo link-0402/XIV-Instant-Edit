@@ -212,7 +212,7 @@ internal static class PenetrationFields
                     continue;
                 ImGui.SameLine(0, Theme.Scaled(10));
                 var on = penetration.Holds.Contains(bone);
-                if (ImGui.Checkbox(label + "##penetration-hold-" + bone, ref on))
+                if (Lu.Checkbox(label + "##penetration-hold-" + bone, ref on))
                     Commit(current, layer, penetration with { Holds = [.. feet.Where(foot => foot == bone ? on : penetration.Holds.Contains(foot))] });
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                     ImGui.SetTooltip("Stays where it is while the hips move.");

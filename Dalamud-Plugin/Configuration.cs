@@ -15,6 +15,18 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Version of the in-game changelog the user last opened.</summary>
     public string LastSeenChangelogVersion { get; set; } = "";
 
+    /// <summary> Tours finished to their last step, by tour key. </summary>
+    public List<string> CompletedTours { get; set; } = [];
+
+    /// <summary> Tours whose hint a window has shown, by tour key; each window hints once. </summary>
+    public List<string> HintedTours { get; set; } = [];
+
+    /// <summary> The main window's tours card was answered, so it never shows again. </summary>
+    public bool ToursOffered { get; set; }
+
+    /// <summary> A window that has a tour points at it the first time it opens. </summary>
+    public bool TourHints { get; set; } = true;
+
     /// <summary> Port the Blender add-on listens on for import commands. </summary>
     public int BlenderPort { get; set; } = 42424;
 
@@ -167,6 +179,9 @@ public sealed class Configuration : IPluginConfiguration
     /// </summary>
     public bool AutoFixHeels { get; set; }
 
+    /// <summary>The model files whose heels fix was undone: the automatic fix leaves them alone until Fix offset is pressed on them.</summary>
+    public List<string> HeelsUndoneModels { get; set; } = [];
+
     /// <summary>
     /// Quick Actions' face asymmetry: write the asymmetric face straight into the mods (no preview) for every
     /// new face the local player draws, without pressing Make asymmetric.
@@ -240,6 +255,9 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary> The physics builder previews every change on your character once you let go of a control. </summary>
     public bool PhysicsAutoPreview { get; set; }
+
+    /// <summary> The physics builder opens in Simple mode, the sliders for how a body part looks, or in Advanced: the one used last. </summary>
+    public bool PhysicsSimple { get; set; } = true;
 
     /// <summary> The physics builder draws the area being edited on your character. </summary>
     public bool PhysicsShowOverlay { get; set; } = true;

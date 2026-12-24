@@ -19,6 +19,31 @@ internal sealed record ItemEffectSave(ItemEffectRows Rows, ItemEffectChange Chan
 }
 
 /// <summary>
+/// The mod an item's shown effect comes from, or that a save made: its folder's name in Penumbra, its name, its folder on disk and the
+/// effect's file in it (empty when it has none).
+/// </summary>
+internal sealed record ItemEffectMod(string Directory, string Name, string Folder, string RelPath = "")
+{
+    /// <summary>The mod of <paramref name="mods"/> (folder name to name) under <paramref name="root"/> that <paramref name="file"/> lies in; null for a game file or one outside them.</summary>
+    public static ItemEffectMod? Of(string file, string? root, IReadOnlyDictionary<string, string>? mods)
+    {
+        if (string.IsNullOrWhiteSpace(root) || mods == null || !Path.IsPathFullyQualified(file) || !PathRules.IsPathWithin(file, root))
+            return null;
+        var parts = Path.GetRelativePath(root, file).Split(Path.DirectorySeparatorChar, 2);
+        return parts.Length == 2 && mods.FirstOrDefault(mod => string.Equals(mod.Key, parts[0], StringComparison.OrdinalIgnoreCase)) is { Key: { } directory } found
+            ? new ItemEffectMod(directory, found.Value, Path.Combine(root, directory), parts[1])
+            : null;
+    }
+
+    /// <summary>
+    /// The mod a save is offered into before the gear's own (<paramref name="gear"/>, its folder's name), which it wins over: the one the
+    /// effect <paramref name="shown"/> comes from, else the one a save <paramref name="made"/> for the item; null without either.
+    /// </summary>
+    public static ItemEffectMod? Above(ItemEffectMod? shown, ItemEffectMod? made, string? gear)
+        => shown != null && !string.Equals(shown.Directory, gear, StringComparison.OrdinalIgnoreCase) ? shown : made;
+}
+
+/// <summary>
 /// Writes an item effect change into a mod: its files as new files of one option and its IMC edits into that option (replacing
 /// the option's edits of the same rows), or as a mod of its own. Reads and writes files: off the framework thread.
 /// </summary>
@@ -124,20 +149,7 @@ internal static class ItemEffectModWrite
     /// </summary>
     public static void CreateMod(string folder, string name, string author, string description, ItemEffectWrite write)
     {
-        var files = new JsonObject();
-        foreach (var (gamePath, bytes) in write.Files)
-        {
-            var normalized = PathRules.NormalizeGamePath(gamePath).ToLowerInvariant();
-            if (!AnimationDependencies.SafeGamePath(normalized))
-                throw new InvalidDataException($"{gamePath} can't be added to a mod.");
-            var relative = normalized.Replace('/', '\\');
-            var full = Path.GetFullPath(Path.Combine(folder, relative));
-            if (!PathRules.IsPathWithin(full, folder))
-                throw new InvalidDataException($"{gamePath} can't be added to a mod.");
-            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            File.WriteAllBytes(full, bytes);
-            files[normalized] = relative;
-        }
+        var files = NewModWriter.WriteFiles(folder, write.Files);
         var manipulations = new JsonArray([.. write.Imc.Select(m => JsonNode.Parse(m.Json()))]);
         ModMetadata.WriteJsonAtomic(Path.Combine(folder, "meta.json"), ModMetadata.CreateV4ModMetadata(name, author, description, "",
             new JsonObject { ["Files"] = files, ["FileSwaps"] = new JsonObject(), ["Manipulations"] = manipulations }));

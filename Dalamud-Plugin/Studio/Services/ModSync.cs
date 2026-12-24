@@ -141,8 +141,8 @@ internal sealed class ModSync : IDisposable
         if (!ReferenceEquals(project, _project))
             Follow(project);
 
-        // No update starts while a move runs: it would write by the options' addresses before the move.
-        if (_running == null && _editor.IsMoving)
+        // No update starts while a move, a file on its way in or a restore runs: it would write by the entries before it.
+        if (_running == null && (_editor.EntriesBlock != null || _editor.Check is { Held: true }))
             return;
 
         // Mods closed with changes still to write go first: nothing else will write them.

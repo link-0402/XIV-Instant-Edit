@@ -49,10 +49,13 @@ internal sealed class LibraryScans
     private IReadOnlyList<InstalledMod>? _lastList;
     private long _lastSignature;
 
-    private volatile ModUsage? _usage;
+    /// <summary>A result with what it was read for, published in one write.</summary>
+    private sealed record ReadFor<T, TStamp>(T Value, TStamp Stamp);
+
+    private volatile ReadFor<ModUsage, long>? _usage;
     private volatile IReadOnlySet<string>? _active;
     private volatile bool _activeUnknown;
-    private volatile IReadOnlyDictionary<string, IReadOnlyList<string>>? _duplicatesOf;
+    private volatile ReadFor<IReadOnlyDictionary<string, IReadOnlyList<string>>, (long Signature, long Generation)>? _duplicatesOf;
     private volatile IReadOnlyDictionary<string, IReadOnlyList<ChangeTag>>? _changes;
     private volatile IReadOnlyDictionary<string, long>? _sizes;
     private volatile CheckProgress? _progress;
@@ -76,8 +79,14 @@ internal sealed class LibraryScans
     /// <summary>The running scan's step, or null when none runs.</summary>
     public CheckProgress? Progress => _progress;
 
-    /// <summary>Folder names of the mods enabled in any collection; null until read.</summary>
-    public ModUsage? Usage => _usage;
+    /// <summary>Whether a scan runs, also one too short to report <see cref="Progress"/>.</summary>
+    public bool Scanning => !_running.IsCompleted;
+
+    /// <summary>
+    /// Folder names of the mods enabled in any collection; null until read, once a mod's settings changed since, and when Penumbra
+    /// didn't answer: mods are deleted on the strength of it, so an old one isn't given out.
+    /// </summary>
+    public ModUsage? Usage => _usage is { } read && read.Stamp == Interlocked.Read(ref _usageGeneration) ? read.Value : null;
 
     /// <summary>
     /// Folder names of the mods enabled in the collection last asked for (<c>activeIn</c>); null until
@@ -91,8 +100,12 @@ internal sealed class LibraryScans
     /// <summary>Tests: runs after a save wrote its snapshot, before the snapshot replaces the cache file.</summary>
     internal Action? SavingForRegression { get; set; }
 
-    /// <summary>For each mod installed more than once, the folder names of its other copies; null until scanned.</summary>
-    public IReadOnlyDictionary<string, IReadOnlyList<string>>? DuplicatesOf => _duplicatesOf;
+    /// <summary>
+    /// For each mod installed more than once, the folder names of its other copies; null until scanned, and once a mod changed since
+    /// (see <see cref="Usage"/>). Asked on the thread that calls <see cref="Need"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>>? DuplicatesOf
+        => _duplicatesOf is { } read && read.Stamp == (_lastSignature, Interlocked.Read(ref _generation)) ? read.Value : null;
 
     /// <summary>What each mod changes, by folder name; null until scanned.</summary>
     public IReadOnlyDictionary<string, IReadOnlyList<ChangeTag>>? Changes => _changes;
@@ -117,6 +130,7 @@ internal sealed class LibraryScans
     /// <param name="activeIn">The collection whose enabled mods are <see cref="Active"/>; null reads none.</param>
     public void Need(bool usage, bool duplicates, bool changes, IReadOnlyList<InstalledMod> mods, bool sizes = false, Guid? activeIn = null)
     {
+        var signature = Signature(mods);   // also while a scan runs: DuplicatesOf goes by it
         if (!_running.IsCompleted)
             return;
         if (activeIn is not { } asked)
@@ -132,7 +146,7 @@ internal sealed class LibraryScans
             _active = null;
             _activeUnknown = false;
         }
-        var stamp = (Signature(mods), Interlocked.Read(ref _generation));
+        var stamp = (signature, Interlocked.Read(ref _generation));
         var usageGeneration = Interlocked.Read(ref _usageGeneration);
         var readUsage   = usage && _usageReadFor != usageGeneration;
         var readActive  = activeIn is { } collection && _activeReadFor != (collection, usageGeneration);
@@ -191,7 +205,7 @@ internal sealed class LibraryScans
         Interlocked.Increment(ref _generation);
     }
 
-    /// <summary>A mod's settings changed: the next scan reads the collections again. The old result stays until then.</summary>
+    /// <summary>A mod's settings changed: <see cref="Usage"/> is gone until the next scan reads the collections again; <see cref="Active"/> stays until then.</summary>
     public void InvalidateUsage() => Interlocked.Increment(ref _usageGeneration);
 
     /// <summary>Writes what changed since the last save to the cache folder (the plugin is closing). Waits briefly for a cancelled scan.</summary>
@@ -218,8 +232,8 @@ internal sealed class LibraryScans
             if (readUsage is { } generation)
             {
                 _progress = new CheckProgress("Reading collections", 0, 1);
-                if (_collections() is { } collections)
-                    _usage = ModUsageScan.From(collections, _enabledByMod);
+                // No answer drops the old result: a mod turned on since would still count as unused.
+                _usage = _collections() is { } collections ? new(ModUsageScan.From(collections, _enabledByMod), generation) : null;
                 // Read once, also when Penumbra didn't answer, so a missing Penumbra isn't asked every frame.
                 _usageReadFor = generation;
                 Interlocked.Increment(ref _revision);
@@ -248,7 +262,7 @@ internal sealed class LibraryScans
                 foreach (var set in sets)
                     foreach (var folder in set)
                         others[folder] = set.Where(f => !string.Equals(f, folder, StringComparison.OrdinalIgnoreCase)).ToArray();
-                _duplicatesOf = others;
+                _duplicatesOf = new(others, stamp);
                 _duplicatesFor = stamp;
                 Interlocked.Increment(ref _revision);
             }
@@ -505,6 +519,8 @@ internal sealed class LibraryScans
         {
             hash.Add(mod.FolderName, StringComparer.OrdinalIgnoreCase);
             hash.Add(mod.LastWrite);
+            hash.Add(mod.Name);
+            hash.Add(mod.Id);
         }
         _lastList = mods;
         _lastSignature = hash.ToHashCode();

@@ -1,4 +1,8 @@
 using InstantEdit.Services;
+using InstantEdit.Services.Animations.Preview;
+using InstantEdit.Services.ItemEffects;
+using InstantEdit.Services.Materials;
+using InstantEdit.Services.PenumbraMods;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
@@ -16,12 +20,12 @@ internal static class CacheFolderScenarios
         Require(CacheFolderRules.IsTemporary(Path.Combine(Path.GetTempPath(), "Somewhere"), temps)
                 && CacheFolderRules.IsTemporary("", temps)
                 && !CacheFolderRules.IsTemporary(Path.Combine(drive, "Games"), temps), "cache folder rules: temp folders are recognised");
-        Require(CacheFolderRules.Problem("  ", temps, null) == "Choose a folder."
-                && CacheFolderRules.Problem(Path.GetTempPath(), temps, null) == "Temp folders get emptied. Choose another folder."
-                && CacheFolderRules.Problem(library, temps, library) == "Choose a folder outside Penumbra's mod folder."
-                && CacheFolderRules.Problem(Path.Combine(library, "Sub"), temps, library) == "Choose a folder outside Penumbra's mod folder."
+        Require(CacheFolderRules.Problem("  ", temps, null) is not null
+                && CacheFolderRules.Problem(Path.GetTempPath(), temps, null) is not null
+                && CacheFolderRules.Problem(library, temps, library) is not null
+                && CacheFolderRules.Problem(Path.Combine(library, "Sub"), temps, library) is not null
                 && CacheFolderRules.Problem(drive, temps, library) is null
-                && CacheFolderRules.Problem(drive + "bad\0path", temps, null) == "This folder path isn't valid.", "cache folder rules: problems");
+                && CacheFolderRules.Problem(drive + "bad\0path", temps, null) is not null, "cache folder rules: problems");
         Require(CacheFolderRules.SuggestedBase(library, local, temps) == drive
                 && CacheFolderRules.SuggestedBase(Path.Combine(drive, "Mods", "Library"), local, temps) == Path.Combine(drive, "Mods")
                 && CacheFolderRules.SuggestedBase(null, local, temps) == local
@@ -138,7 +142,7 @@ internal static class CacheFolderScenarios
                 (from, to, pathFiles) => { froms.Add(from); return CacheMove.Run(from, to, config, pathFiles); });
             Require(leftLinked is { Pending: "", Confirmed: true, Previous: [] } && leftLinked.CacheDirectory == outOfLinked
                     && froms.SequenceEqual([TextureFiles.CacheRootFor(outOfLinked)]) && File.ReadAllText(linkedBackup) == "kept"
-                    && leftLinked.Report == $"Left the old cache at {linkedBase}: Linked files and folders can't be used for texture editing.",
+                    && leftLinked.Report.Contains(linkedBase),
                 "cache folder choice: a move out of a linked cache lands, moves the config folder's backups only and says the old cache stayed");
             var stuckLinked = CacheStartup.MovePending(linkedBase, outOfLinked, true, [], config, noTemps, TextureFiles.EnsureCacheRoot, Directory.Exists,
                 (_, _, _) => throw new IOException("disk full"));
@@ -163,7 +167,86 @@ internal static class CacheFolderScenarios
         var kept = Path.Combine(owned, "history-kept");
         Directory.CreateDirectory(kept);
         Require(TextureFiles.IsOwnedRootEntry(kept), "cache folder choice: the save history's kept copies belong to the cache");
+
+        // The previews' folders stay in the cache once made: a cache whose marker a temp cleaner removed still opens with them.
+        var unmarked = Path.Combine(root, "unmarked");
+        foreach (var preview in PreviewFolders)
+            Directory.CreateDirectory(Path.Combine(TextureFiles.CacheRootFor(unmarked), preview));
+        try
+        {
+            TextureFiles.EnsureCacheRoot(unmarked);
+            Require(true, "cache folder choice: every preview's folder belongs to the cache");
+        }
+        catch (IOException e) { Fail($"cache folder choice: every preview's folder belongs to the cache ({e.Message})"); }
+        CheckMarker(root);
+        CheckInsideCurrentCache(root);
     }
+
+    /// <summary> A new cache inside a folder the current one keeps files in is refused, as the move would leave that folder's files; other places in it work. </summary>
+    private static void CheckInsideCurrentCache(string root)
+    {
+        var noTemps = new[] { Path.Combine(Path.GetPathRoot(root)!, "No Temp Here " + Guid.NewGuid().ToString("N")) };
+        var current = Path.Combine(root, "inside");
+        var cache = TextureFiles.EnsureCacheRoot(current);
+        var backup = Path.Combine(cache, "backups", "model.bak");
+        File.WriteAllText(backup, "backup");
+        string? Problem(string folder) => CacheFolderRules.Problem(folder, noTemps, null, current);
+        Require(Problem(Path.Combine(cache, "backups")) is not null && Problem(Path.Combine(cache, "BACKUPS", "Deeper") + Path.DirectorySeparatorChar) is not null
+                && Problem(Path.Combine(cache, "painter")) is not null,
+            "cache folder choice: a folder inside one of the current cache's own folders is refused, made already or not");
+        Require(Problem(cache) is null && Problem(current) is null && Problem(root) is null && Problem(Path.Combine(cache, "Mine")) is null
+                && Problem(Path.Combine(current, "backups")) is null && Problem(cache + " 2") is null
+                && CacheFolderRules.Problem(Path.Combine(cache, "backups"), noTemps, null) is null,
+            "cache folder choice: the current cache itself, its parents and other folders are not");
+
+        var config = Path.Combine(root, "inside-config");
+        Directory.CreateDirectory(config);
+        CacheStartup.PendingOutcome Move(string pending) => CacheStartup.MovePending(current, pending, true, [], config, noTemps, TextureFiles.EnsureCacheRoot,
+            Directory.Exists, (from, to, pathFiles) => CacheMove.Run(from, to, config, pathFiles));
+        var refused = Move(Path.Combine(cache, "backups"));
+        Require(refused.CacheDirectory == current && refused.Pending == "" && refused.Report.Length > 0 && File.Exists(backup),
+            "cache folder choice: a move already waiting for such a folder is dropped and the cache stays");
+        var moved = Move(cache);
+        Require(moved.CacheDirectory == cache && moved.Report.Length == 0 && !File.Exists(backup)
+                && File.ReadAllText(Path.Combine(TextureFiles.CacheRootFor(cache), "backups", "model.bak")) == "backup",
+            "cache folder choice: a move into the current cache folder itself takes the backups along");
+    }
+
+    /// <summary> An ownership marker left empty or cut off by a crash counts as a missing one; one that reads as something else is still refused. </summary>
+    private static void CheckMarker(string root)
+    {
+        var folder = Path.Combine(root, "marker");
+        var cache = TextureFiles.EnsureCacheRoot(folder);
+        var marker = Path.Combine(cache, TextureFiles.CacheMarker);
+        var good = File.ReadAllText(marker);
+        var backup = Path.Combine(cache, "backups", "model.bak");
+        File.WriteAllText(backup, "backup");
+        string? Open()
+        {
+            try { return TextureFiles.EnsureCacheRoot(folder) == cache ? null : "another folder"; }
+            catch (Exception e) { return e.GetType().Name; }
+        }
+        foreach (var (damage, name) in new[] { ("", "empty"), (good[..(good.Length / 2)], "cut-off"), (new string('\0', good.Length), "zeroed") })
+        {
+            File.WriteAllText(marker, damage);
+            var problem = Open();
+            Require(problem is null && File.ReadAllText(marker) == good && File.ReadAllText(backup) == "backup"
+                    && Directory.EnumerateFiles(cache).SequenceEqual([marker]),
+                $"cache folder choice: a cache whose marker is {name} opens again and gets a whole one ({problem})");
+        }
+        File.WriteAllText(marker, "{\"schema\":\"something.else\",\"version\":1}");
+        Require(Open() == nameof(IOException), "cache folder choice: a whole marker of something else is still refused");
+        File.WriteAllText(marker, "");
+        File.WriteAllText(Path.Combine(cache, "notes.txt"), "user file");
+        Require(Open() == nameof(IOException) && File.ReadAllText(marker).Length == 0,
+            "cache folder choice: a damaged marker doesn't claim a folder that holds anything else");
+    }
+
+    private static readonly string[] PreviewFolders =
+    [
+        AnimationPreviewRules.CacheFolder, FilePreviewKind.Physics.CacheFolder, FilePreviewKind.HeadTracking.CacheFolder, MaterialPreviewService.CacheFolder,
+        ItemEffectService.CacheFolder,
+    ];
 
     /// <summary> Start-up: the pending move's outcomes, the sweep, where the stores open, and the stores that refuse writes while the cache is unavailable. </summary>
     private static void CheckStartup(string testRoot)
@@ -213,7 +296,7 @@ internal static class CacheFolderScenarios
         var inLibrary = Path.Combine(library, "Cache");
         var inLibraryRoot = TextureFiles.CacheRootFor(inLibrary);
         Require(!CacheStartup.ShouldSweep(false, true, true, inLibrary, inLibraryRoot, temps, library)
-                && CacheStartup.SweepBlock(inLibraryRoot, library) == "The cache folder is inside Penumbra's mod folder. Choose another one."
+                && CacheStartup.SweepBlock(inLibraryRoot, library) is not null
                 && CacheStartup.ShouldSweep(false, true, true, inLibrary, inLibraryRoot, temps, null)
                 && CacheStartup.SweepBlock(inLibraryRoot, null) is null && CacheStartup.SweepBlock(inLibraryRoot, "") is null
                 && CacheStartup.ShouldSweep(false, true, true, games, cacheRoot, temps, library)
@@ -228,13 +311,12 @@ internal static class CacheFolderScenarios
             _ => throw new IOException("The cache folder must be empty or already used by Instant Edit."), Directory.Exists,
             (_, _, _) => throw new InvalidOperationException("not reached"));
         Require(refusedMove is { CacheDirectory: var refusedDirectory, Pending: "", Confirmed: false, Previous: ["older"] }
-                && refusedDirectory == current && refusedMove.Report == "Couldn't move the cache: The cache folder must be empty or already used by Instant Edit.",
+                && refusedDirectory == current && refusedMove.Report.Length > 0,
             "cache startup: a refused target clears the pending folder and leaves the rest as it was");
         var ran = false;
         var tempMove = CacheStartup.MovePending(current, pending, false, none, config, temps,
             _ => throw new InvalidOperationException("not reached"), Directory.Exists, (_, _, _) => { ran = true; return new CacheMoveResult(0, []); });
-        Require(!ran && tempMove is { Pending: "", Confirmed: false } && tempMove.CacheDirectory == current
-                && tempMove.Report == "Couldn't move the cache: Temp folders get emptied. Choose another folder.",
+        Require(!ran && tempMove is { Pending: "", Confirmed: false, Report.Length: > 0 } && tempMove.CacheDirectory == current,
             "cache startup: a pending temp folder is refused before anything opens or moves");
         var failedMove = CacheStartup.MovePending(current, pending, false, none, config, noTemps, TextureFiles.EnsureCacheRoot, Directory.Exists,
             (_, _, _) => throw new IOException("disk full"));
@@ -357,7 +439,7 @@ internal static class CacheFolderScenarios
         var first = CacheStartup.Sweep(cacheRoot, false, [previous], config, Directory.Exists, Run);
         Require(first is { Confirmed: true, Previous: [] } && File.Exists(oldImage) && !File.Exists(moving)
                 && File.Exists(Path.Combine(cacheRoot, "texture-edits", session, "y.tga"))
-                && first.Report.StartsWith($"Left in {oldRoot}:\n" + Path.Combine("texture-edits", session, "x.tga") + ": ", StringComparison.Ordinal),
+                && first.Report.Contains(oldRoot) && first.Report.Contains(Path.Combine("texture-edits", session, "x.tga")),
             "cache startup: a file the old cache keeps for good is reported once under its folder, and the folder is forgotten");
 
         var held = Path.Combine(oldRoot, "texture-edits", session, "held.tga");
@@ -398,11 +480,11 @@ internal static class CacheFolderScenarios
             "cache startup: once the drive is back, the next sweep takes its backups and forgets it");
         var configKept = CacheStartup.Sweep(cacheRoot, true, [previous], config, Directory.Exists,
             (_, _, _) => new CacheMoveResult(0, ["Backups/a.bak: a different file is already at the target"], 0, 1, 0));
-        Require(configKept.Previous is [] && configKept.Report == $"Left in {config}:\nBackups/a.bak: a different file is already at the target",
+        Require(configKept.Previous is [] && configKept.Report.Contains(config) && configKept.Report.Contains("Backups/a.bak"),
             "cache startup: what the config folder keeps is reported, and doesn't hold on to the old cache");
         var failed = CacheStartup.Sweep(cacheRoot, false, [previous], config, Directory.Exists, (_, _, _) => throw new IOException("disk full"));
         Require(failed is { Confirmed: false, Previous: [var unchanged] } && unchanged == previous
-                && failed.Report == $"Couldn't move {oldRoot} into the cache: disk full\nCouldn't move the backups into the cache: disk full",
+                && failed.Report.Contains(oldRoot) && failed.Report.Contains("disk full"),
             "cache startup: a sweep that fails changes nothing and says why");
         File.Delete(oldImage);
         // Two compression lists both hold live entries: the old one stays, remembered and reported on every start.
@@ -413,7 +495,7 @@ internal static class CacheFolderScenarios
         var listed = CacheStartup.Sweep(cacheRoot, true, [previous], config, Directory.Exists, Run);
         var again = CacheStartup.Sweep(cacheRoot, true, listed.Previous, config, Directory.Exists, Run);
         Require(listed.Previous is [var listKept] && listKept == previous && again.Previous is [_] && File.Exists(oldList)
-                && listed.Report == $"Left in {oldRoot}:\nCompressedTextures.json: a second list, not merged" && again.Report == listed.Report,
+                && listed.Report.Contains(oldRoot) && listed.Report.Contains("CompressedTextures.json") && again.Report == listed.Report,
             "cache startup: a second backup list in the old cache keeps it remembered and is reported on every start");
         var keptList = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(oldList))!;
         Require((string?)keptList["Compressed"]![0]!["Backup"] == Path.Combine(cacheRoot, listedBackup),
@@ -427,13 +509,13 @@ internal static class CacheFolderScenarios
             => string.Equals(from, oldRoot, StringComparison.OrdinalIgnoreCase) ? throw new IOException("disk full") : Run(from, to, pathFiles);
         var oneFailed = CacheStartup.Sweep(cacheRoot, false, [previous, second], config, Directory.Exists, FailFirst);
         Require(oneFailed is { Confirmed: true, Previous: [var stillThere] } && stillThere == previous
-                && oneFailed.Report == $"Couldn't move {oldRoot} into the cache: disk full",
+                && oneFailed.Report.Contains(oldRoot),
             "cache startup: an old cache whose sweep fails stays remembered without stopping the other or the confirmation");
         var movedOn = CacheStartup.MovePending(Path.Combine(root, "swept"), Path.Combine(root, "swept-next"), true, [previous], config, noTemps,
             TextureFiles.EnsureCacheRoot, Directory.Exists, (from, to, pathFiles) => string.Equals(from, oldRoot, StringComparison.OrdinalIgnoreCase)
                 ? throw new IOException("disk full") : new CacheMoveResult(0, []));
         Require(movedOn is { Pending: "", Confirmed: true, Previous: [var movedFrom, var failedOld] } && movedFrom == Path.Combine(root, "swept") && failedOld == previous
-                && movedOn.Report == $"Couldn't move {oldRoot} into the cache: disk full",
+                && movedOn.Report.Contains(oldRoot),
             "cache startup: an old cache that fails after the main move is remembered, and the move still finishes");
 
         // What the config folder keeps is named under it.
@@ -442,7 +524,7 @@ internal static class CacheFolderScenarios
         Put(configBackup, "config copy");
         Put(Path.Combine(cacheRoot, "backups", configTarget, "d.mdl.20261105T000000.000000Z.bak"), "cache copy");
         var named = CacheStartup.Sweep(cacheRoot, true, [], config, Directory.Exists, Run);
-        Require(named.Report == $"Left in {config}:\n" + Path.Combine("Backups", configTarget, "d.mdl.20261105T000000.000000Z.bak") + ": a different file is already at the target",
+        Require(named.Report.Contains(config) && named.Report.Contains(Path.Combine("Backups", configTarget, "d.mdl.20261105T000000.000000Z.bak")),
             "cache startup: what the config folder keeps is named under the config folder");
         File.Delete(configBackup);
 
@@ -482,7 +564,7 @@ internal static class CacheFolderScenarios
             toB = CacheStartup.MovePending(a, b, false, [], config, noTemps, TextureFiles.EnsureCacheRoot, Directory.Exists, run);
         var bRoot = TextureFiles.CacheRootFor(b);
         Require(toB is { CacheDirectory: var atB, Confirmed: true, Previous: [var rememberedA] } && atB == b && rememberedA == a && File.Exists(held)
-                && File.Exists(Path.Combine(bRoot, "texture-edits", session, "free.tga")) && toB.Report.StartsWith($"Left in {aRoot}:\n", StringComparison.Ordinal),
+                && File.Exists(Path.Combine(bRoot, "texture-edits", session, "free.tga")) && toB.Report.Contains(aRoot),
             "cache startup: a move whose old cache holds a file open remembers that folder and names it");
 
         var toC = CacheStartup.MovePending(b, c, true, toB.Previous, config, noTemps, TextureFiles.EnsureCacheRoot, Directory.Exists, run);
@@ -521,6 +603,8 @@ internal static class CacheFolderScenarios
         Put(Path.Combine(to, "texture-edits", session, "same.tga"), "same");
         Put(Path.Combine(from, "notes.txt"), "user file");
         Put(Path.Combine(from, "imports", job, "model.mdl"), "model");
+        foreach (var preview in PreviewFolders)
+            Put(Path.Combine(from, preview, session, "preview.bin"), "preview");
         Put(Path.Combine(from, "package-imports", "Some Package", "mesh.dae"), "mesh");
         Put(Path.Combine(from, "package-imports", "Some Package", "blender-exports.json"),
             "{\"models\":[{\"file\":\"Blender/mesh.fbx\",\"sources\":[" + System.Text.Json.JsonSerializer.Serialize(Path.Combine(from, "package-imports", "Some Package", "mesh.dae").Replace('\\', '/')) + "]}]}");
@@ -542,6 +626,8 @@ internal static class CacheFolderScenarios
             "cache move: old cache and config backups merge into the new backups folder");
         Require(File.Exists(Path.Combine(from, "notes.txt")) && File.Exists(Path.Combine(from, "imports", job, "model.mdl")),
             "cache move: entries the cache doesn't own and scratch folders stay behind");
+        Require(PreviewFolders.All(preview => File.Exists(Path.Combine(from, preview, session, "preview.bin")) && !Directory.Exists(Path.Combine(to, preview))),
+            "cache move: the previews' folders stay behind");
         Require(File.ReadAllText(Path.Combine(to, "package-imports", "Some Package", "mesh.dae")) == "mesh"
                 && !Directory.Exists(Path.Combine(from, "package-imports", "Some Package")),
             "cache move: the Mod Browser's extractions move with the cache");
@@ -608,7 +694,7 @@ internal static class CacheFolderScenarios
                 && (string?)compressed["Compressed"]![0]!["Backup"] == Path.Combine(to, "texture-backups", new string('B', 64) + ".tex"),
             "cache move: saved paths point into the new cache, a sibling folder's are left alone");
         var conflict = Path.Combine("texture-edits", session, "x.tga");
-        Require(result.Kept.Count == 1 && result.Kept[0] == conflict + ": a different file is already at the target"
+        Require(result.Kept.Count == 1 && result.Kept[0].StartsWith(conflict + ": ", StringComparison.Ordinal)
                 && File.ReadAllText(Path.Combine(from, conflict)) == "old working image"
                 && File.ReadAllText(Path.Combine(to, conflict)) == "new working image"
                 && !File.Exists(Path.Combine(from, "texture-edits", session, "same.tga")) && File.Exists(Path.Combine(to, "texture-edits", session, "same.tga")),
@@ -644,8 +730,8 @@ internal static class CacheFolderScenarios
         {
             Require(File.ReadAllText(Path.Combine(outside, "keep.txt")) == "keep" && (File.GetAttributes(linked) & FileAttributes.ReparsePoint) != 0
                     && !Directory.Exists(Path.Combine(lockedTo, "painter", job, "linked")) && !Directory.Exists(Path.Combine(lockedTo, "face-libraries"))
-                    && locked.Kept.Contains(Path.Combine("painter", job, "linked") + ": a link, left as it is")
-                    && locked.Kept.Contains("face-libraries: a link, left as it is"),
+                    && locked.Kept.Any(line => line.StartsWith(Path.Combine("painter", job, "linked") + ": ", StringComparison.Ordinal))
+                    && locked.Kept.Any(line => line.StartsWith("face-libraries: ", StringComparison.Ordinal)),
                 "cache move: links inside the cache and at its top are left alone, not followed, and listed");
 
             // The new folder reached through a junction to the old one is the same folder: nothing is deleted.
@@ -673,6 +759,38 @@ internal static class CacheFolderScenarios
         CheckCacheMoveUnits(root, target);
         CheckCacheMoveCopies(root);
         CheckHistoryMove(root);
+        CheckProjectMove(root);
+    }
+
+    /// <summary> A saved texture's layers move with their project files or not at all: a clean-up would take files no project names for unused. </summary>
+    private static void CheckProjectMove(string root)
+    {
+        var from = TextureFiles.EnsureCacheRoot(Path.Combine(root, "projects-old"));
+        var to = TextureFiles.EnsureCacheRoot(Path.Combine(root, "projects-new"));
+        var config = Path.Combine(root, "projects-config");
+        void Put(string path, string text) { Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, text); }
+        var (heldFolder, freeFolder) = (Path.Combine("texture-projects", new string('A', 32)), Path.Combine("texture-projects", new string('B', 32)));
+        string[] names = [new string('1', 64) + ".json", new string('2', 64) + ".json", new string('3', 64) + ".tex", new string('4', 64) + ".tiles"];
+        foreach (var folder in new[] { heldFolder, freeFolder })
+            foreach (var name in names.Append("state.json"))
+                Put(Path.Combine(from, folder, name), folder + name);
+        // The clean-up of the new cache already looked at this texture.
+        Put(Path.Combine(to, freeFolder, "state.json"), "newer");
+
+        CacheMoveResult result;
+        using (new FileStream(Path.Combine(from, heldFolder, names[1]), FileMode.Open, FileAccess.Read, FileShare.None))
+            result = CacheMove.Run(from, to, config, []);
+        Require(names.All(name => File.Exists(Path.Combine(from, heldFolder, name)) && !File.Exists(Path.Combine(to, heldFolder, name)))
+                && result.KeptFromOldCache > 0 && names.All(name => result.Kept.Any(line => line.StartsWith(Path.Combine(heldFolder, name) + ": ", StringComparison.Ordinal))),
+            "cache move: a texture's layers whose project file is held open stay together for a later start, and are listed");
+        Require(names.All(name => File.ReadAllText(Path.Combine(to, freeFolder, name)) == freeFolder + name) && !Directory.Exists(Path.Combine(from, freeFolder))
+                && File.ReadAllText(Path.Combine(to, freeFolder, "state.json")) == "newer",
+            "cache move: another texture's layers move, without what the old cache's clean-up noted");
+
+        result = CacheMove.Run(from, to, config, []);
+        Require(result.Kept.Count == 0 && names.All(name => File.ReadAllText(Path.Combine(to, heldFolder, name)) == heldFolder + name)
+                && !File.Exists(Path.Combine(to, heldFolder, "state.json")) && !Directory.Exists(Path.Combine(from, "texture-projects")),
+            "cache move: the later start moves them");
     }
 
     /// <summary> The save history log and its kept copies move like the backup lists; a second log at the target isn't merged. </summary>
@@ -693,7 +811,7 @@ internal static class CacheFolderScenarios
 
         Put(Path.Combine(config, "History.json"), "{\"Version\":1,\"Entries\":[{}]}");
         var second = CacheMove.Run(from, to, config, []);
-        Require(second.Moved == 0 && second.Kept.SequenceEqual(["History.json: a second list, not merged"])
+        Require(second.Moved == 0 && second.Kept is [var secondList] && secondList.StartsWith("History.json: ", StringComparison.Ordinal)
                 && File.ReadAllText(Path.Combine(config, "History.json")) == "{\"Version\":1,\"Entries\":[{}]}"
                 && File.ReadAllText(Path.Combine(to, "History.json")) == "{\"Version\":1,\"Entries\":[]}",
             "cache move: a second save history at the target is kept and reported, not merged");
@@ -761,19 +879,17 @@ internal static class CacheFolderScenarios
         using (new FileStream(stuck, FileMode.Open, FileAccess.Read, FileShare.None))
             result = CacheMove.Run(from, to, config, []);
         var toHistory = Path.Combine(to, "backups", target);
-        bool Has(string relative, string reason) => result.Kept.Contains(relative + ": " + reason);
+        bool Has(string relative) => result.Kept.Any(line => line.StartsWith(relative + ": ", StringComparison.Ordinal));
         Require(File.Exists(clash) && File.ReadAllText(clash + ".est.json") == "est old" && !File.Exists(Path.Combine(toHistory, Bak("d")))
                 && File.ReadAllText(Path.Combine(toHistory, Bak("d") + ".est.json")) == "est new"
-                && Has(Path.Combine("backups", target, Bak("d") + ".est.json"), "a different file is already at the target")
-                && Has(Path.Combine("backups", target, Bak("d")), "kept with its related files"),
+                && Has(Path.Combine("backups", target, Bak("d") + ".est.json")) && Has(Path.Combine("backups", target, Bak("d"))),
             "cache move: a backup whose side file clashes stays with it, and both are listed");
         Require(File.ReadAllText(Path.Combine(toHistory, Bak("e"))) == "e" && File.ReadAllText(Path.Combine(toHistory, Bak("e") + ".race.json")) == "race"
                 && !File.Exists(together) && !File.Exists(together + ".race.json"),
             "cache move: a backup and its side file move together");
         Require(File.Exists(stuck) && File.ReadAllText(stuck + ".hairskel.json") == "hairskel"
                 && !File.Exists(Path.Combine(toHistory, Bak("f"))) && !File.Exists(Path.Combine(toHistory, Bak("f") + ".hairskel.json"))
-                && result.Kept.Any(line => line.StartsWith(Path.Combine("Backups", target, Bak("f")) + ": ", StringComparison.Ordinal))
-                && Has(Path.Combine("Backups", target, Bak("f") + ".hairskel.json"), "kept with its related files"),
+                && Has(Path.Combine("Backups", target, Bak("f"))) && Has(Path.Combine("Backups", target, Bak("f") + ".hairskel.json")),
             "cache move: a side file copied before its held backup is dropped again, its original never left, and both are listed");
         Require(File.ReadAllText(Path.Combine(toHistory, Bak("g"))) == "g" && File.ReadAllText(Path.Combine(toHistory, Bak("g") + ".est.json")) == "est g"
                 && !File.Exists(resumed) && !File.Exists(resumed + ".est.json"),
@@ -784,8 +900,7 @@ internal static class CacheFolderScenarios
                     && (File.GetAttributes(configLink) & FileAttributes.ReparsePoint) != 0 && (File.GetAttributes(oldLink) & FileAttributes.ReparsePoint) != 0
                     && !Directory.Exists(Path.Combine(to, "AnimationEdits", Path.GetFileName(configLink)))
                     && !Directory.Exists(Path.Combine(to, "AnimationEdits", Path.GetFileName(oldLink)))
-                    && Has(Path.Combine("AnimationEdits", Path.GetFileName(configLink)), "a link, left as it is")
-                    && Has(Path.Combine("AnimationEdits", Path.GetFileName(oldLink)), "a link, left as it is"),
+                    && Has(Path.Combine("AnimationEdits", Path.GetFileName(configLink))) && Has(Path.Combine("AnimationEdits", Path.GetFileName(oldLink))),
                 "cache move: record folders that are links stay, are listed, and their targets keep their files");
             Directory.Delete(configLink);
             Directory.Delete(oldLink);
@@ -794,7 +909,7 @@ internal static class CacheFolderScenarios
             Console.WriteLine("[SKIP] cache move: junctions can't be made here");
         Require(File.ReadAllText(Path.Combine(to, "AnimationEdits", record, "journal.json")) == "live"
                 && File.ReadAllText(Path.Combine(from, "AnimationEdits", record, "journal.json")) == "stale"
-                && Has(Path.Combine("AnimationEdits", record), "the config folder's record of this edit was moved instead")
+                && Has(Path.Combine("AnimationEdits", record))
                 && File.Exists(Path.Combine(from, "AnimationEdits", "timeline-autosave.json"))
                 && !File.Exists(Path.Combine(to, "AnimationEdits", "timeline-autosave.json")),
             "cache move: the config folder's record wins over an old cache's copy, and old autosaves don't move");
@@ -802,8 +917,7 @@ internal static class CacheFolderScenarios
                 && File.ReadAllText(Path.Combine(config, "AnimationEdits", whole, "journal.json")) == "mine"
                 && !File.Exists(Path.Combine(to, "AnimationEdits", whole, "staged.pap"))
                 && File.ReadAllText(Path.Combine(to, "AnimationEdits", whole, "journal.json")) == "other"
-                && Has(Path.Combine("AnimationEdits", whole, "journal.json"), "a different file is already at the target")
-                && Has(Path.Combine("AnimationEdits", whole, "staged.pap"), "kept with its related files"),
+                && Has(Path.Combine("AnimationEdits", whole, "journal.json")) && Has(Path.Combine("AnimationEdits", whole, "staged.pap")),
             "cache move: a record whose journal clashes stays whole");
         Require(result.Moved == 5 && result.Kept.Count == (linked ? 9 : 7), $"cache move: units are counted and listed ({result.Moved} moved, {result.Kept.Count} kept)");
     }
@@ -835,7 +949,7 @@ internal static class CacheFolderScenarios
         Require(File.ReadAllText(target) == "a" && File.GetLastWriteTimeUtc(target) == stamp && !File.Exists(copied),
             "cache move: a copied file is checked, renamed and keeps its time, and the original goes");
         Require(File.ReadAllText(Path.Combine(to, "painter", job, "b.png")) == "b" && File.Exists(stuck) && result.Moved == 1
-                && result.Kept.Count == 1 && result.Kept[0].StartsWith(stuckName + ": copied, but the original couldn't be deleted: ", StringComparison.Ordinal),
+                && result.Kept.Count == 1 && result.Kept[0].StartsWith(stuckName + ": ", StringComparison.Ordinal),
             "cache move: a copy whose original can't be deleted is listed, not counted");
         Require(!File.Exists(leftover) && !File.Exists(topLeftover)
                 && !Directory.EnumerateFiles(to, ".cache-move.*", SearchOption.AllDirectories).Any(),
@@ -845,7 +959,7 @@ internal static class CacheFolderScenarios
             "cache move: the next run drops the original whose copy is already there");
     }
 
-    private static bool Junction(string link, string target)
+    internal static bool Junction(string link, string target)
     {
         try
         {

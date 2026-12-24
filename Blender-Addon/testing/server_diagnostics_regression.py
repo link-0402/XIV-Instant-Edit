@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import types
 
 
@@ -18,8 +19,8 @@ def _load_modules():
     package.__path__ = [str(root)]
     sys.modules[package_name] = package
 
-    # context.py only touches bpy inside functions, so the real field table loads without Blender.
-    sys.modules.setdefault("bpy", types.SimpleNamespace())
+    # context.py only reads the Blender version outside functions, so the real field table loads without Blender.
+    sys.modules.setdefault("bpy", types.SimpleNamespace(app=types.SimpleNamespace(version=(5, 2, 0))))
     loaded = {}
     for name in ("cache", "diagnostics", "context"):
         spec = importlib.util.spec_from_file_location(f"{package_name}.{name}", root / f"{name}.py")
@@ -32,6 +33,15 @@ def _load_modules():
     plugin_http = types.ModuleType(f"{package_name}.plugin_http")
     plugin_http.post_json = lambda *_args, **_kwargs: (200, b'{"ok":true}')
     sys.modules[plugin_http.__name__] = plugin_http
+    # Both need Blender: no export runs here, and the user is in Object Mode.
+    steps = types.ModuleType(f"{package_name}.steps")
+    steps.running = lambda: False
+    sys.modules[steps.__name__] = steps
+    ops = types.ModuleType(f"{package_name}.ops")
+    ops._snapshot_object_state = lambda _context: ((), None, "OBJECT")
+    ops._restore_object_state = ops._still_exists = None
+    ops.InstantImport = types.SimpleNamespace(last_skipped_parts=[])
+    sys.modules[ops.__name__] = ops
 
     spec = importlib.util.spec_from_file_location(f"{package_name}.server", root / "server.py")
     server = importlib.util.module_from_spec(spec)
@@ -94,6 +104,7 @@ def _expect_cache_code(server, payload, expected: str) -> None:
 
 def _stub_blender(server, operator) -> None:
     server.bpy = types.SimpleNamespace(
+        app=types.SimpleNamespace(background=True),
         context=types.SimpleNamespace(
             mode="OBJECT",
             scene=types.SimpleNamespace(
@@ -148,6 +159,61 @@ def _check_failed_imports_release_their_cache_job(server, cache, valid, temporar
                                      "importOptions": server._normalise_import_options(None)})
     server.poll_import_queue()
     assert not captured and not job.exists()
+
+
+def _check_finished_imports_are_reported(server, valid) -> None:
+    """An import that went through is reported to a plugin that asked for it, bounded and without
+    local paths; an older plugin, which would refuse the status, hears nothing."""
+    ops = sys.modules[f"{server.__package__}.ops"]
+    posted, answered = [], threading.Event()
+
+    def post(port, endpoint, payload, **_kwargs):
+        posted.append((port, endpoint, payload))
+        answered.set()
+        return 200, b'{"ok":true}'
+
+    def finish(skipped, **fields):
+        def operator(*_args, **_kwargs):
+            ops.InstantImport.last_skipped_parts = skipped
+            return {"FINISHED"}
+
+        _stub_blender(server, operator)
+        posted.clear()
+        answered.clear()
+        server._import_queue.put_nowait({**copy.deepcopy(valid), **fields,
+                                         "importOptions": server._normalise_import_options(None)})
+        server.poll_import_queue()
+
+    original = server.post_json
+    server.post_json = post
+    try:
+        report = {"importReport": server.IMPORT_REPORT_CAPABILITY}
+        finish([], **report)
+        assert answered.wait(10) and len(posted) == 1
+        port, endpoint, payload = posted[0]
+        assert (port, endpoint) == (valid["callbackPort"], "/import/status")
+        assert payload == {
+            "schema": "instant-edit.import-status", "version": 1, "status": "imported",
+            "component": "blender_addon", "operation": "import",
+            "skippedParts": [], "skippedPartCount": 0,
+            **{name: valid[name] for name in ("pluginInstanceId", "contextId", "importId", "capability")},
+        }, payload
+
+        finish([r"C:\Users\Example\skin.tex", "x" * 200, *(f"{index}.0" for index in range(38))], **report)
+        assert answered.wait(10)
+        payload = posted[0][2]
+        assert payload["status"] == "imported_with_warnings" and payload["skippedPartCount"] == 40, payload
+        assert len(payload["skippedParts"]) == server.MAX_REPORTED_PARTS and payload["skippedParts"][2] == "0.0"
+        assert max(map(len, payload["skippedParts"])) == server.MAX_REPORTED_PART_LENGTH
+        assert "Example" not in json.dumps(payload), payload
+
+        for fields in ({}, {"importReport": True}, {"importReport": "instant-edit.import-report.v9"}):
+            finish(["1.0"], **fields)
+            assert not answered.wait(0.2) and not posted, fields
+    finally:
+        server.post_json = original
+        ops.InstantImport.last_skipped_parts = []
+    print("[PASS] finished imports are reported to a plugin that asks for it, and to no other")
 
 
 def _request(port: int, method: str, path: str, body: str | None = None, headers: dict | None = None):
@@ -325,8 +391,10 @@ def run() -> None:
         status = server._status_payload()
         assert server.TEXTURE_CACHE_CAPABILITY in status["capabilities"]
         assert status["cacheRoot"] == str(cache.cache_root())
+        assert status["waitingForAnswer"] is False
         diagnostics_folder = Path(temporary) / "diagnostics"
         cache.diagnostics_root = lambda: diagnostics_folder
+        _check_finished_imports_are_reported(server, valid)
         captured = []
         server._notify_import_failure = lambda data, failure: captured.append((data, failure))
         server.bpy = types.SimpleNamespace(

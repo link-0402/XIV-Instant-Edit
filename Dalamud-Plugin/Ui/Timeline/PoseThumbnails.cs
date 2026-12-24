@@ -21,18 +21,7 @@ internal sealed class PoseThumbnails(ITextureProvider textures) : IDisposable
     private const int Grace = 120;
     private const long MaximumImageBytes = 64L * 1024 * 1024;
 
-    private sealed class Picture
-    {
-        public Task<IDalamudTextureWrap?>? Reading;
-        public IDalamudTextureWrap? Wrap;
-        // Read, with nothing to show: an image that failed, or a pose file holding no picture.
-        public bool None;
-        public int Used;
-    }
-
-    // By source: an image file's path, or a pose file's for the picture it holds.
-    private readonly Dictionary<string, Picture> pictures = new(StringComparer.OrdinalIgnoreCase);
-    private int reading;
+    private TileCache<IDalamudTextureWrap>? cache;
     private bool disposed;
 
     /// <summary>The picture for <paramref name="entry"/>'s tile, or null while it loads or when there is none.</summary>
@@ -46,31 +35,9 @@ internal sealed class PoseThumbnails(ITextureProvider textures) : IDisposable
         return Get(entry.Path, true) ?? (entry.Shared is { } shared ? Get(shared, false) : null);
     }
 
-    private IDalamudTextureWrap? Get(string path, bool pose)
-    {
-        if (disposed)
-            return null;
-        var frame = ImGui.GetFrameCount();
-        if (!pictures.TryGetValue(path, out var picture))
-            pictures[path] = picture = new Picture();
-        picture.Used = frame;
-        if (picture.Reading is { IsCompleted: true } done)
-        {
-            picture.Reading = null;
-            reading--;
-            if (done.IsCompletedSuccessfully && done.Result is { } wrap)
-                picture.Wrap = wrap;
-            else
-                picture.None = true;
-        }
-        if (picture.Wrap == null && !picture.None && picture.Reading == null && reading < Loading)
-        {
-            reading++;
-            picture.Reading = Task.Run(() => pose ? Held(path) : Read(path));
-            LetGo(frame);
-        }
-        return picture.Wrap;
-    }
+    private IDalamudTextureWrap? Get(string path, bool pose) => disposed
+        ? null
+        : (cache ??= new((source, held) => held ? Held(source) : Read(source), Loading, Kept, Grace)).Get(path, pose, ImGui.GetFrameCount());
 
     private async Task<IDalamudTextureWrap?> Read(string path)
     {
@@ -88,9 +55,11 @@ internal sealed class PoseThumbnails(ITextureProvider textures) : IDisposable
             : null;
     }
 
-    /// <summary>The image at most <see cref="Edge"/> pixels on its longer side.</summary>
+    /// <summary>The image at most <see cref="Edge"/> pixels on its longer side; null for one too large to decode.</summary>
     private async Task<IDalamudTextureWrap?> Small(byte[] image)
     {
+        if (PoseLibrary.TooLarge(image))
+            return null;
         var full = await textures.CreateFromImageAsync(image, "InstantEdit.PoseBrowser").ConfigureAwait(false);
         var scale = (float)Edge / Math.Max(full.Width, full.Height);
         if (scale >= 1)
@@ -110,35 +79,8 @@ internal sealed class PoseThumbnails(ITextureProvider textures) : IDisposable
         }
     }
 
-    /// <summary>Lets go of the pictures not drawn for a while, oldest first, while more than <see cref="Kept"/> are held.</summary>
-    private void LetGo(int frame)
-    {
-        var held = pictures.Count(pair => pair.Value.Wrap != null);
-        if (held <= Kept)
-            return;
-        foreach (var (path, picture) in pictures.Where(pair => pair.Value.Wrap != null && frame - pair.Value.Used > Grace)
-                     .OrderBy(pair => pair.Value.Used).Take(held - Kept).ToList())
-        {
-            picture.Wrap!.Dispose();
-            pictures.Remove(path);
-        }
-    }
-
     /// <summary>Lets go of every picture, and of the ones still loading once they are made.</summary>
-    public void Clear()
-    {
-        foreach (var picture in pictures.Values)
-        {
-            picture.Wrap?.Dispose();
-            picture.Reading?.ContinueWith(task =>
-            {
-                if (task.IsCompletedSuccessfully)
-                    task.Result?.Dispose();
-            }, TaskScheduler.Default);
-        }
-        pictures.Clear();
-        reading = 0;
-    }
+    public void Clear() => cache?.Clear();
 
     public void Dispose()
     {

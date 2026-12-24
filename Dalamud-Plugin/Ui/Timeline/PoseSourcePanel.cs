@@ -164,7 +164,7 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         var subject = RecordingSubject.Self;
         try
         {
-            if (session.Playback.ActorIndex() is { } index && index != AnimationPlayback.GPosePlayerIndex)
+            if (session.Playback.ActorIndex() is { } index && index != Services.Actors.YourCopy.Index)
                 subject = RecordingSubject.Target;
         }
         catch (InvalidOperationException)

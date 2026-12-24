@@ -18,6 +18,9 @@ internal sealed record DroppedPaths(IReadOnlyList<string> Files, IReadOnlyList<s
 
     public bool IsEmpty => Files.Count == 0 && Folders.Count == 0;
 
+    /// <summary>The files, then the folders.</summary>
+    public IEnumerable<string> All => Files.Concat(Folders);
+
     /// <summary>
     /// Something dragged that isn't a file on disk, such as a texture from an On Screen row. Only the
     /// targets that know its type take it; to the others the drag carries no paths.
@@ -308,9 +311,9 @@ internal static class FileDrop
             : $"{Path.GetFileName(file)} cannot replace a {Path.GetExtension(gamePath)} file — drop a {string.Join(" / ", accepted)} file.";
     }
 
-    /// <summary>Why paths cannot be added to a mod: files only (folders are not added whole).</summary>
+    /// <summary>Why paths cannot be added to a mod: files, or folders for the files in them (looked into once dropped).</summary>
     public static string? RejectForAdding(DroppedPaths p)
-        => p.Files.Count == 0 ? "Drop files to add them to the mod." : null;
+        => p.IsEmpty ? "Drop files to add them to the mod." : null;
 
     /// <summary>Why paths cannot fill a race model: .mdl files, or folders holding them.</summary>
     public static string? RejectForModel(DroppedPaths p)

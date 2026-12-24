@@ -108,7 +108,8 @@ internal static class ContentsRows
         foreach (var pack in groups)
         {
             var group = DraftGroup(pack);
-            bool groupMatches = filter.Length == 0 || pack.Name.Contains(filter, StringComparison.OrdinalIgnoreCase);
+            bool groupMatches = filter.Length == 0 || pack.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                || pack.Imc != null && pack.Choices.Exists(c => c.Name.Contains(filter, StringComparison.OrdinalIgnoreCase));
             var options = pack.Options.Where(o => groupMatches || o.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
                     || ItemsIn(PackPlace.Of(pack.Id, o.Id)).Count > 0)
                 .ToList();
@@ -118,7 +119,9 @@ internal static class ContentsRows
             rows.Add(new ContentsRow(ContentsRowKind.Group, Group: group));
             if (folding.IsFolded(ContentsFolding.GroupKey(group)) && filter.Length == 0)
                 continue;
-            if (pack.Options.Count == 0)
+            if (pack.Imc != null && pack.Choices.Count > 0)
+                rows.Add(new ContentsRow(ContentsRowKind.Note, Depth: 1, Text: $"{pack.Choices.Count} attribute option(s), no files", Group: group));
+            else if (pack.Options.Count == 0)
                 rows.Add(new ContentsRow(ContentsRowKind.Note, Depth: 1, Text: "No options yet — add one with +", Group: group));
             foreach (var option in options)
             {
@@ -159,9 +162,9 @@ internal static class ContentsRows
     /// <summary>A group the draft makes, as the left pane lists it.</summary>
     public static ContentsGroup DraftGroup(PackGroup pack)
     {
-        bool full = pack.Multi && pack.Options.Count >= PenumbraModMeta.MaxOptions(ModGroupType.Multi);
-        return new ContentsGroup(pack.Id.ToString("D"), pack.Name, pack.Multi ? ModGroupType.Multi : ModGroupType.Single,
-            pack.Options.Count, pack.Options.Count, full ? $"Maximum of {PenumbraModMeta.MaxOptions(ModGroupType.Multi)} options reached." : null, pack, null);
+        var type = pack.Imc != null ? ModGroupType.Imc : pack.Combining ? ModGroupType.Combining : pack.Multi ? ModGroupType.Multi : ModGroupType.Single;
+        return new ContentsGroup(pack.Id.ToString("D"), pack.Name, type, pack.HasChoices ? pack.Choices.Count : pack.Options.Count, pack.Options.Count,
+            PortSession.WhyNoNewOption(pack), pack, null);
     }
 
     // ── An open mod ──────────────────────────────────────────────────────────

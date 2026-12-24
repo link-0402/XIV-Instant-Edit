@@ -119,6 +119,7 @@ internal sealed partial class PortSession
         copy.VariantGroup   = null;
         copy.SlotLinkFiles  = null;
         copy.VariantPaths.Clear();
+        copy.VariantNames.Clear();
         copy.ClearVariantLinks();
 
         var there = item.Models.FindIndex(m => m != model && m.RaceGender == model.RaceGender && PlaceOf(item, m) == place);
@@ -196,12 +197,95 @@ internal sealed partial class PortSession
         MarkDirty();
     }
 
+    // ── Emotes ───────────────────────────────────────────────────────────────
+
+    private static IEnumerable<AnimationChange> AnimationChanges(PortItem item) => item.Animation?.Timelines.SelectMany(t => t.Changes) ?? [];
+
+    /// <summary>The files an emote has for the place it is now in become its own there, where it has none.</summary>
+    private static void JoinOwnAnimations(PortItem item)
+    {
+        foreach (var timeline in item.Animation?.Timelines ?? [])
+            foreach (var change in timeline.Changes.Where(c => string.Equals(c.Place, item.Meta.Option ?? PackPlace.Default, StringComparison.OrdinalIgnoreCase)).ToList())
+                item.Animation!.TakeIn(timeline, change, replace: false);
+    }
+
+    /// <summary>Why <paramref name="place"/> can't have files of its own for a timeline of an animation item, or null when it can.</summary>
+    public string? WhyNoChangeIn(PortItem item, AnimationTimelineSetup timeline, string place)
+        => !Exists(place)                                    ? OptionGone
+         : PlaceOf(item) == place                            ? AlreadyIn(place)
+         : timeline.Changes.Exists(c => c.Place == place)    ? $"{Label(place)} already has its own."
+         : null;
+
+    /// <summary>Gives <paramref name="place"/> files of its own for a timeline, none yet; null when refused (the reason in the status).</summary>
+    public AnimationChange? ChangeAnimationIn(PortItem item, AnimationTimelineSetup timeline, string place)
+    {
+        if (Refused(WhyNoChangeIn(item, timeline, place)))
+            return null;
+        var change = new AnimationChange { Place = place };
+        timeline.Changes.Add(change);
+        MarkDirty();
+        return change;
+    }
+
+    /// <summary>
+    /// Several .pap files for one timeline: an option for each, named after its file, in the group the item's other files per option are
+    /// in, or else a new one named after the item. A file for an option already there replaces its file.
+    /// </summary>
+    public PackGroup SpreadAnimations(PortItem item, AnimationTimelineSetup timeline, IReadOnlyList<string> files)
+    {
+        var group = AnimationChanges(item).Select(c => Find(c.Place)?.Group).FirstOrDefault(g => g is { Combining: false })
+                    ?? AddGroup(Services.Project.ModPaste.UniqueName(Groups.Select(g => g.Name), item.Subject.DisplayName), multi: false);
+        var keys = VariantKeys(files);
+        // Two files that would share an option keep their whole names.
+        var names = files.ToDictionary(f => f, f => OptionNameFor(keys[f], timeline.Label), StringComparer.OrdinalIgnoreCase);
+        foreach (var file in names.GroupBy(n => n.Value, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).SelectMany(g => g.Select(n => n.Key)).ToList())
+            names[file] = keys[file];
+        int placed = 0;
+        foreach (var file in names.Keys)
+        {
+            var name = names[file];
+            var option = group.Options.Find(o => string.Equals(o.Name.Trim(), name, StringComparison.OrdinalIgnoreCase)) ?? AddOption(group, name);
+            if (option == null)
+                break;
+            placed++;
+            var place = PackPlace.Of(group.Id, option.Id);
+            if (place == PlaceOf(item))
+            {
+                timeline.PapSource = file;
+                continue;
+            }
+            var change = timeline.Changes.Find(c => c.Place == place);
+            if (change == null)
+                timeline.Changes.Add(change = new AnimationChange { Place = place });
+            change.PapSource = file;
+        }
+        MarkDirty();
+        if (placed < names.Count)
+            Notify($"{group.Name} is full: {placed} of {names.Count} files went in.", Severity.Warning);
+        else
+            Notify($"{placed} files went into options of {group.Name}.", Severity.Info);
+        return group;
+    }
+
+    /// <summary>A file's option name without the timeline it is for at its end ("Wave_loop" of the Loop), so an emote's start, loop and end share options.</summary>
+    internal static string OptionNameFor(string key, string timeline)
+    {
+        if (timeline.Length == 0 || !key.EndsWith(timeline, StringComparison.OrdinalIgnoreCase))
+            return key;
+        var cut = key[..^timeline.Length];
+        var name = cut.TrimEnd(' ', '_', '-', '.');
+        return name.Length > 0 && name.Length < cut.Length ? name : key;
+    }
+
     /// <summary>Whether a place other than the item's own has metadata of its own for some item (see <see cref="ItemMeta.InPlaces"/>).</summary>
     public bool HasOwnMeta(string place)
         => Items.Exists(i => PlaceOf(i) != place && i.Meta.InPlaces.Exists(p => Exists(p.Place) && Valid(p.Place) == place));
 
-    /// <summary>Whether anything goes into <paramref name="place"/>: what <see cref="ContentsOf"/> lists, or an item's own metadata there.</summary>
-    public bool HasContents(string place) => ContentsOf(place).Count > 0 || HasOwnMeta(place);
+    /// <summary>Whether anything of an item goes into <paramref name="place"/>: what <see cref="ContentsOf"/> lists, or an item's own metadata there.</summary>
+    public bool HasItems(string place) => ContentsOf(place).Count > 0 || HasOwnMeta(place);
+
+    /// <summary>Whether anything goes into <paramref name="place"/>: of an item, or a loose file, swap or metadata entry.</summary>
+    public bool HasContents(string place) => HasItems(place) || Exists(place) && !ExtrasOf(place).IsEmpty;
 
     /// <summary>Gives <paramref name="place"/> metadata of its own for the item: a copy of the item's EQP and skeleton rows, edited there from then on.</summary>
     public void ChangeMetaIn(PortItem item, string place)
@@ -512,6 +596,14 @@ internal sealed partial class PortSession
             foreach (var slot in item.Materials.SelectMany(m => m.Textures))
                 foreach (var change in slot.Changes.Where(c => c.Place == from).ToList())
                     slot.Changes.Add(new TextureChange { Place = to, SourcePath = change.SourcePath });
+
+            foreach (var timeline in item.Animation?.Timelines ?? [])
+                foreach (var change in timeline.Changes.Where(c => c.Place == from).ToList())
+                {
+                    var copy = change.Clone();
+                    copy.Place = to;
+                    timeline.Changes.Add(copy);
+                }
 
             if (item.Meta.In(from) is { } rows)
             {

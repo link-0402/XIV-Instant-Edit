@@ -144,6 +144,22 @@ internal sealed class BatchSources
     }
 }
 
+/// <summary>
+/// A mod's own animation file, edited as that file whether or not its option is on (Apply preset to a mod): each of
+/// <paramref name="GamePaths"/> the mod maps to it reads it, whatever the collection plays there.
+/// </summary>
+internal sealed record PinnedModFile(string ModDirectory, string ModRoot, string ModName, string RelativePath, ImmutableArray<string> GamePaths)
+{
+    public bool Has(string gamePath) => GamePaths.Contains(gamePath, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The file on disk; throws when <see cref="RelativePath"/> leaves the mod's folder.</summary>
+    public string FullPath()
+    {
+        var path = Path.GetFullPath(Path.Combine(ModRoot, RelativePath));
+        return PathRules.IsPathWithin(path, ModRoot) ? path : throw new InvalidDataException("The animation file is outside its mod folder.");
+    }
+}
+
 internal sealed class AnimationResources(PenumbraIpc penumbra, AnimationModService animationMods, IDataManager data, IFramework framework, IPluginLog log)
 {
     private readonly ResourceSourceAttributor sources = Attributor(penumbra, log);
@@ -156,6 +172,16 @@ internal sealed class AnimationResources(PenumbraIpc penumbra, AnimationModServi
     {
         get => batch.Value;
         set => batch.Value = value;
+    }
+
+    // The mod file the running load or save edits as that file, for its own async flow only (see PinnedModFile).
+    private static readonly AsyncLocal<PinnedModFile?> modFile = new();
+
+    /// <summary>The mod file whose game paths the reads of this async flow take from it, not from the collection; null for none.</summary>
+    internal static PinnedModFile? ModFile
+    {
+        get => modFile.Value;
+        set => modFile.Value = value;
     }
 
     /// <summary>
@@ -219,6 +245,12 @@ internal sealed class AnimationResources(PenumbraIpc penumbra, AnimationModServi
         CancellationToken token, AnimationResourceCache? cache)
     {
         token.ThrowIfCancellationRequested();
+        if (ModFile is { } pinned && pinned.Has(gamePath))
+        {
+            var file = pinned.FullPath();
+            var own = await ReadFileAsync(gamePath, file, token);
+            return (new AnimationResource(gamePath, file, AnimationPap.Hash(own), pinned.ModDirectory, pinned.ModRoot, pinned.RelativePath, pinned.ModName), own);
+        }
         if (cache?.TryGet(gamePath, out var cached) == true) return cached;
         var resolved = await animationMods.ResolveAnimationPathAsync(collection, gamePath);
         // In a Save every actor batch, a file an earlier save of it wrote stands for the file from before, which is read instead.

@@ -41,7 +41,10 @@ internal sealed class ModelBackupService
         _hair = hair;
     }
 
-    /// <summary>Restore a timestamped MDL backup beside an authorized source model.</summary>
+    /// <summary>
+    /// Restore a timestamped MDL backup beside an authorized source model; with <paramref name="backupHash"/>, only while the backup
+    /// still has that hash.
+    /// </summary>
     public async Task<ExportResult> RestoreSourceBackupAsync(
         string sourceModDirectory,
         string sourceFilePath,
@@ -50,7 +53,8 @@ internal sealed class ModelBackupService
         string sourceGamePath,
         string backupName,
         string backupTargetId,
-        Guid? sourceModStableId = null)
+        Guid? sourceModStableId = null,
+        string? backupHash = null)
     {
         if (!IsSafeModName(sourceModDirectory) || !IsSafeGamePath(sourceGamePath) ||
             !IsSafeLocalModelPath(sourceFilePath) || !TryGetBackupOriginal(backupName, out var originalName))
@@ -76,22 +80,14 @@ internal sealed class ModelBackupService
                 return new ExportResult(false, ResultCode.InvalidRestore, "The backup target is invalid.");
             if (targetRelativePath is null)
                 return new ExportResult(false, ResultCode.BackupUnavailable, "Backup storage is unavailable.");
-            var effectiveRelativePath = targetRelativePath;
-            var targetPath = resolved.Target.FilePath;
-            var expectedTarget = _backups.Describe(sourceModDirectory, effectiveRelativePath);
-            if (!string.Equals(expectedTarget.Id, backupTargetId, StringComparison.Ordinal))
-            {
-                var option = ReadVariantTargets(resolved.Target.Folder, sourceGamePath, sourceModDirectory, _backups)
-                    .SelectMany(group => group.Options)
-                    // Options that share one model file share its backups, so any of them will do.
-                    .FirstOrDefault(candidate => string.Equals(candidate.BackupTargetId, backupTargetId, StringComparison.Ordinal));
-                if (option is null)
-                    return new ExportResult(false, ResultCode.InvalidBackupTarget, "This backup doesn't belong to this import.");
-                effectiveRelativePath = option.ModelPath;
-                targetPath = Path.GetFullPath(Path.Combine(resolved.Target.Folder,
-                    effectiveRelativePath.Replace('/', Path.DirectorySeparatorChar)));
-                expectedTarget = _backups.Describe(sourceModDirectory, effectiveRelativePath);
-            }
+            // Not the import's old name once another mod has it: those backups are that mod's.
+            var names = ModelBackupStore.NamesOf(sourceModDirectory, resolved.Target.Directory, resolved.Target.Folder);
+            if (BackedUpModel(_backups, resolved.Target.Folder, names, targetRelativePath,
+                    sourceGamePath, backupTargetId) is not { } effectiveRelativePath)
+                return new ExportResult(false, ResultCode.InvalidBackupTarget, "This backup doesn't belong to this import.");
+            var targetPath = effectiveRelativePath == targetRelativePath
+                ? resolved.Target.FilePath
+                : Path.GetFullPath(Path.Combine(resolved.Target.Folder, effectiveRelativePath.Replace('/', Path.DirectorySeparatorChar)));
             var parent = Path.GetDirectoryName(targetPath)!;
             var backupPath = _backups.Resolve(backupTargetId, backupName);
             if (!string.Equals(Path.GetFileName(targetPath), originalName, StringComparison.OrdinalIgnoreCase) ||
@@ -101,6 +97,8 @@ internal sealed class ModelBackupService
                 (File.Exists(backupPath) && (File.GetAttributes(backupPath) & FileAttributes.ReparsePoint) != 0) ||
                 (File.Exists(targetPath) && (File.GetAttributes(targetPath) & FileAttributes.ReparsePoint) != 0))
                 return new ExportResult(false, ResultCode.DestinationUnsafe, "The backup path contains an unsupported link.");
+            if (!ModelBackupStore.IsWhole(backupPath, backupHash))
+                return new ExportResult(false, ResultCode.BackupMissing, ModelBackupStore.Damaged(effectiveRelativePath));
 
             // The hair's EST entries go with the model both ways: the backup taken of the
             // current file keeps today's, and the restored backup's own are put back.
@@ -119,11 +117,12 @@ internal sealed class ModelBackupService
             var restoredHairSkeleton = _backups.ReadHairSkeletonState(backupPath);
             // A race export's restore point also undoes what the export changed in the mod's options.
             var raceState = _backups.ReadRaceState(backupPath);
-            var writeError = _writer.RestoreModelBackup(targetPath, backupPath, sourceModDirectory, effectiveRelativePath, currentEst,
+            var writeError = _writer.RestoreModelBackup(targetPath, backupPath, names[0], effectiveRelativePath, currentEst,
                 currentHairSkeleton);
             if (writeError is not null)
                 return new ExportResult(false, ResultCode.RestoreWriteFailed, writeError);
             committedTarget = targetPath;
+            _backups.Share(names, effectiveRelativePath);
 
             var warnings = new List<string>();
             if (restoredEst is not null)
@@ -145,6 +144,9 @@ internal sealed class ModelBackupService
             {
                 try
                 {
+                    // An export from before the mod folder was renamed kept the race's model under the old name.
+                    if (ModJson.JsonString(raceState["raceFile"]) is { } raceFile)
+                        _backups.Share(names, raceFile);
                     warnings.AddRange(_race.UndoRaceExport(resolved.Target.Folder, resolved.Target.Directory, raceState));
                 }
                 catch (Exception e)
@@ -204,14 +206,13 @@ internal sealed class ModelBackupService
                 sourceModDirectory, sourceFilePath, sourceModRootPath, targetRelativePath, sourceModStableId).ConfigureAwait(false);
             if (resolved.Target is null)
                 return new ExportResult(false, resolved.Code, resolved.Error ?? "The source mod is unavailable.");
-            var validIds = ReadVariantTargets(resolved.Target.Folder, sourceGamePath, sourceModDirectory, _backups)
-                .SelectMany(group => group.Options)
-                .Select(option => option.BackupTargetId)
-                .Where(id => id is not null)
-                .Append(_backups.Describe(sourceModDirectory, targetRelativePath).Id);
-            if (!validIds.Contains(backupTargetId, StringComparer.Ordinal))
+            var names = ModelBackupStore.NamesOf(sourceModDirectory, resolved.Target.Directory, resolved.Target.Folder);
+            if (BackedUpModel(_backups, resolved.Target.Folder, names, targetRelativePath,
+                    sourceGamePath, backupTargetId) is not { } relativePath)
                 return new ExportResult(false, ResultCode.InvalidBackupTarget, "This backup doesn't belong to this import.");
-            _backups.Clear(backupTargetId);
+            // Under each of the mod folder's names (see Share), or they would be back with the next one.
+            foreach (var name in names)
+                _backups.Clear(_backups.Describe(name, relativePath).Id);
             return new ExportResult(true, ResultCode.BackupsCleared, "Backups cleared.");
         }
         catch (Exception error)
@@ -224,4 +225,19 @@ internal sealed class ModelBackupService
         }
     }
 
+    /// <summary>
+    /// The mod-relative model whose backups <paramref name="backupTargetId"/> names, under any of the mod folder's
+    /// <paramref name="directories"/> (<see cref="ModelBackupStore.NamesOf"/>): the import's own (<paramref name="targetRelativePath"/>), or
+    /// one an option has at the game path. Null when it's neither.
+    /// </summary>
+    internal static string? BackedUpModel(ModelBackupStore backups, string modFolder, IReadOnlyList<string> directories, string targetRelativePath,
+        string sourceGamePath, string backupTargetId)
+    {
+        bool Names(string relative) => directories.Any(directory => backups.Describe(directory, relative).Id == backupTargetId);
+        if (Names(targetRelativePath))
+            return targetRelativePath;
+        // Options that share one model file share its backups, so any of them will do.
+        return ReadVariantTargets(modFolder, sourceGamePath).SelectMany(group => group.Options)
+            .Select(option => option.ModelPath).FirstOrDefault(Names);
+    }
 }

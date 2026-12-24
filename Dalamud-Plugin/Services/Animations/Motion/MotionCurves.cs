@@ -142,10 +142,10 @@ internal static class MotionCurves
     /// </summary>
     public static KeyCurve? OfKeys(MotionLayer layer, string bone, int from, int to, float loop = 0)
     {
-        if (layer.Kind is not (MotionLayerKind.Offset or MotionLayerKind.Pose) || Track(layer, bone, false) is not { } turns)
-            return null;
-        var moves = layer.Kind == MotionLayerKind.Pose ? Track(layer, bone, true) : turns;
         var wrap = MotionEvaluator.Wraps(layer, loop) ? loop : 0;
+        if (layer.Kind is not (MotionLayerKind.Offset or MotionLayerKind.Pose) || Track(layer, bone, false, wrap) is not { } turns)
+            return null;
+        var moves = layer.Kind == MotionLayerKind.Pose ? Track(layer, bone, true, wrap) : turns;
         from = Math.Min(from, turns.Frames[0]);
         to = Math.Max(to, turns.Frames[^1]);
         var count = Math.Clamp(to - from + 1, 1, MaxFrames);
@@ -155,10 +155,10 @@ internal static class MotionCurves
         for (var i = 0; i < count; i++)
         {
             frames[i] = from + i;
-            turned[i] = MotionEvaluator.Near(MotionEvaluator.Sample(turns.Frames, turns.Values, turns.Curves, frames[i], wrap),
+            turned[i] = MotionEvaluator.Near(MotionEvaluator.Sample(turns, frames[i], wrap),
                 MotionEvaluator.NearKeys(layer, turns.Frames, frames[i], wrap));
             if (moved != null)
-                moved[i] = MotionEvaluator.Near(MotionEvaluator.Sample(moves!.Frames, moves.Values, moves.Curves, frames[i], wrap),
+                moved[i] = MotionEvaluator.Near(MotionEvaluator.Sample(moves!, frames[i], wrap),
                     MotionEvaluator.NearKeys(layer, moves.Frames, frames[i], wrap));
         }
         var keys = ImmutableArray.CreateBuilder<CurveKey>();
@@ -168,8 +168,8 @@ internal static class MotionCurves
         return new KeyCurve(Of(frames, turned, moved, null), keys.ToImmutable());
     }
 
-    /// <summary>The bone's keys in the layer as the evaluator reads them: every key naming it, or with <paramref name="positions"/> those that move it.</summary>
-    private static MotionEvaluator.Track? Track(MotionLayer layer, string bone, bool positions)
+    /// <summary>The bone's keys in the layer as the evaluator reads them: every key naming it, or with <paramref name="positions"/> those that move it, round the loop length <paramref name="wrap"/> (0 for none).</summary>
+    internal static MotionEvaluator.Track? Track(MotionLayer layer, string bone, bool positions, float wrap)
     {
         var frames = new List<int>();
         var values = new List<MotionTransform>();
@@ -183,7 +183,7 @@ internal static class MotionCurves
             values.Add(transform with { Rotation = Quaternion.Normalize(transform.Rotation) });
             curves.Add(MotionEvaluator.CurveOf(layer, key));
         }
-        return frames.Count == 0 ? null : new MotionEvaluator.Track([.. frames], [.. values], [.. curves]);
+        return frames.Count == 0 ? null : MotionEvaluator.TrackOf(MotionFlow.Frames(layer), [.. frames], [.. values], [.. curves], wrap);
     }
 
     /// <summary>A channel of <paramref name="value"/>: the angle of <paramref name="shown"/> (its turn as the curve shows it), or the move in centimetres.</summary>

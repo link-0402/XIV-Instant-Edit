@@ -114,7 +114,7 @@ internal static class PinPartnerFields
         ImGui.Separator();
         var waiting = reading != null;
         using (ImRaii.Disabled(waiting))
-            ImGui.Checkbox(TimelineWindowViews.PinSnap + "##pin-snap", ref snap);
+            Lu.Checkbox(TimelineWindowViews.PinSnap + "##pin-snap", ref snap);
         ImGui.TextColored(Theme.Muted, snap ? TimelineWindowViews.PinSnaps : TimelineWindowViews.PinKeepsGap);
         if ((blocked ?? failed) is { } why)
             ImGui.TextColored(Theme.Warning, why);

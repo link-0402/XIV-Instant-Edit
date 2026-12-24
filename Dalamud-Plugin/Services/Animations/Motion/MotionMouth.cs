@@ -278,32 +278,45 @@ internal static class MotionMouths
     public static void Play(Span<MotionTransform> pose, ReadOnlySpan<float> vector, MouthBases bases, MotionSide? side, SkeletonDescription skeleton,
         Dictionary<string, int> index, float weight)
     {
-        if (!(weight > 0) || vector.Length < MouthRecipes.Parts)
-            return;
-        var close = Math.Min(1, vector[MouthRecipes.Close] * weight);
-        if (close > 0)
+        if (weight > 0 && vector.Length >= MouthRecipes.Parts)
+            new MouthPlay(bases, side, skeleton, index).Play(pose, vector, weight);
+    }
+
+    /// <summary>
+    /// Bases to play on many poses of one skeleton: the bones Close and each part change are found once, the first time one is played. For
+    /// one bake on one thread; never kept past it or shared.
+    /// </summary>
+    internal sealed class MouthPlay(MouthBases bases, MotionSide? side, SkeletonDescription skeleton, Dictionary<string, int> index)
+    {
+        private readonly MotionExpressionMixes.BoneChange[]?[] parts = new MotionExpressionMixes.BoneChange[]?[MouthRecipes.Parts];
+        private (int Bone, MotionTransform Reference)[]? closing;
+
+        /// <summary>Plays <paramref name="vector"/> onto one pose at <paramref name="weight"/>, as <see cref="MotionMouths.Play"/> describes.</summary>
+        public void Play(Span<MotionTransform> pose, ReadOnlySpan<float> vector, float weight)
         {
-            var bones = skeleton.Bones;
-            for (var b = 0; b < bones.Length && b < pose.Length; b++)
+            if (!(weight > 0) || vector.Length < MouthRecipes.Parts)
+                return;
+            var close = Math.Min(1, vector[MouthRecipes.Close] * weight);
+            if (close > 0)
+                foreach (var (b, rest) in closing ??= Closing())
+                    if (b < pose.Length)
+                        pose[b] = new(Vector3.Lerp(pose[b].Position, rest.Position, close), MotionEvaluator.Slerp(pose[b].Rotation, rest.Rotation, close),
+                            Vector3.Lerp(pose[b].Scale, rest.Scale, close));
+            for (var part = MouthRecipes.Open; part < MouthRecipes.Parts; part++)
             {
-                if (!Closes(bones[b].Name, side))
+                var k = vector[part] * weight;
+                if (!(k > 0))
                     continue;
-                var rest = MotionTransform.From(bones[b].Reference);
-                pose[b] = new(Vector3.Lerp(pose[b].Position, rest.Position, close), MotionEvaluator.Slerp(pose[b].Rotation, rest.Rotation, close),
-                    Vector3.Lerp(pose[b].Scale, rest.Scale, close));
+                if (part == MouthRecipes.Jaw)
+                    k *= MouthEvening.Factor(bases, skeleton);
+                foreach (var (b, c) in parts[part] ??= MotionExpressionMixes.Resolve(Base(bases, part), index, bone => Allowed(bone, side)))
+                    pose[b] = MotionExpressionMixes.ApplyDelta(pose[b], c.AsSpan(), k);
             }
         }
-        for (var part = MouthRecipes.Open; part < MouthRecipes.Parts; part++)
-        {
-            var k = vector[part] * weight;
-            if (!(k > 0))
-                continue;
-            if (part == MouthRecipes.Jaw)
-                k *= MouthEvening.Factor(bases, skeleton);
-            foreach (var (bone, c) in Base(bases, part))
-                if (index.TryGetValue(bone, out var b) && Allowed(bone, side))
-                    pose[b] = MotionExpressionMixes.ApplyDelta(pose[b], c.AsSpan(), k);
-        }
+
+        /// <summary>The mouth bones Close takes back, each with its reference.</summary>
+        private (int, MotionTransform)[] Closing() =>
+            [.. Enumerable.Range(0, skeleton.Bones.Length).Where(b => Closes(skeleton.Bones[b].Name, side)).Select(b => (b, MotionTransform.From(skeleton.Bones[b].Reference)))];
     }
 
     /// <summary>Whether a key of <paramref name="mouth"/> uses <paramref name="part"/>.</summary>

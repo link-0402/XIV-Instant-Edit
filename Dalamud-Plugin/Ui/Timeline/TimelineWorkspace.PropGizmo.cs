@@ -34,16 +34,27 @@ internal sealed partial class TimelineWorkspace
     {
         if (session.ReadOnly || editor is not { Selected.Count: 1, PrimaryEvent: { } ev } current)
             return null;
-        var race = session.Source?.Clip.Resolution?.ActorModel is ['c', .. var digits] && ushort.TryParse(digits, out var r)
-            ? r : session.CatalogKey?.Race;
-        if (race == null || !PropPlaceEditor.Shows(current.Document, ev, race) || PropPlaceEditor.SummonOf(current.Document, ev) is not { } summon)
+        // A prop control shows its prop's Placement with only the state to pick: the gizmo is the summon's own.
+        if (!PropPlaceEditor.IsSummon(ev) || !PropPlaceEditor.Shows(current.Document, ev, PropRace()) ||
+            PropPlaceEditor.SummonOf(current.Document, ev) is not { } summon)
+            return null;
+        return AttachOf(current, summon) is { } at ? (summon, at.Base, at.Place) : null;
+    }
+
+    private ushort? PropRace() => session.Source?.Clip.Resolution?.ActorModel is ['c', .. var digits] && ushort.TryParse(digits, out var race)
+        ? race : session.CatalogKey?.Race;
+
+    /// <summary>A summon's vanilla attach entry and current place; null while its attach point hasn't been learned yet.</summary>
+    private (AtchEntry Base, TimelinePropPlace Place)? AttachOf(TimelineEditor current, TimelineEvent summon)
+    {
+        if (PropRace() is not { } race)
             return null;
         var model = (ushort)(summon.Values?.GetValueOrDefault("Model") ?? 0);
-        if (animations?.PropTypes.CodeOf(model) is not { } code || session.AttachTable(race.Value) is not { } table)
+        if (animations?.PropTypes.CodeOf(model) is not { } code || session.AttachTable(race) is not { } table)
             return null;
         var shownState = TimelinePropPlaces.CurrentState(current.Document, summon);
         var place = summon.Place ?? new TimelinePropPlace(shownState, false, null, Vector3.Zero, Vector3.Zero, 1);
-        return table.Entry(code, place.State) is { } from ? (summon, from, place) : null;
+        return table.Entry(code, place.State) is { } from ? (from, place) : null;
     }
 
     /// <summary>The prop gizmo; called from the overlay's draw.</summary>
@@ -113,8 +124,11 @@ internal sealed partial class TimelineWorkspace
     /// <summary>Ends a prop drag the overlay no longer draws; called every frame by the overlay.</summary>
     internal void CheckPropGizmo()
     {
-        if (propDrag != null && !PropGizmoWanted)
-            EndPropGizmo();
+        if (PropGizmoWanted)
+            return;
+        // The overlay may stay up for the bones: a gizmo gone from under the mouse would keep taking its clicks.
+        propGizmoOver = false;
+        EndPropGizmo();
     }
 
     /// <summary>Ends a prop drag: its move/turn so far is kept on its summon while its editor is still the open one.</summary>

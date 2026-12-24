@@ -234,6 +234,20 @@ internal static class MotionCutFixture
               Math.Abs(turned[1000] - turned[999] - (turned[1] - turned[0])) < .02f &&
               Enumerable.Range(0, 1000).All(k => turned[k + 1] - turned[k] is > .25f and < 1.4f),
             "a seam blend half each side closes the loop without a pop and leaves the frames outside it");
+
+        // The same on a loop shorter than the blend: its two halves share the frames instead of counting them twice.
+        foreach (var (length, frames) in new[] { (8, 20), (20, 30), (30, 60) })
+        {
+            var brief = new MotionCuts(length, [new(0, length)], [], new MotionJoin(frames, JoinPlacement.Centered));
+            var (before, after) = MotionCutter.Window(brief, -1, length);
+            var short_ = Angles(MotionCutter.Apply(SpinAt(length * 10 + 1, length, f => 3f * f), brief, length));
+            var last = length * 10;
+            float At(int k) => k <= last ? short_[k] : short_[k - last] + short_[last] - short_[0];
+            var jump = Enumerable.Range(1, last).Max(k => Math.Abs(At(k + 1) - 2 * At(k) + At(k - 1)));
+            var still = Enumerable.Range(0, last).Max(k => Math.Abs(short_[k + 1] - short_[k]));
+            check(before + after <= length && jump < .1f,
+                $"a {frames}-frame seam blend on a {length}-frame loop stays inside it and doesn't pop ({before + after} frames, {jump:0.000} deg, {still:0.000} a sample at most)");
+        }
     }
 
     /// <summary>The arm's angle about Z at every sample, each within 180 of the one before.</summary>

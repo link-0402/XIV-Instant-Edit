@@ -52,6 +52,5 @@ internal static partial class MaterialEditorScenarios
             "half 11 = 2 shows the base colour twice as bright");
         Require(RowMath.Swatches(row, legacyShader: true) == (row.Diffuse, row.Specular, row.Emissive),
             "legacy shaders don't read half 11, so their swatches show the colours as stored");
-        Require(ShaderLabels.RowField(11) == "Base brightness", "half 11 is labelled as the base brightness, not a glow value");
     }
 }

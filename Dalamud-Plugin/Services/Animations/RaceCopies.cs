@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Numerics;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
@@ -183,15 +184,16 @@ internal static class RaceCopies
     /// <paramref name="request"/> as it bakes <paramref name="file"/>: for its race on its standard, with the layers that standard can hold.
     /// A file on its own skeleton is baked as the request says, with nothing to rebuild. A copy always names its race, also the header's own:
     /// without one the header would take the race of the skeleton the clip plays on, the character's (see <see cref="AnimationBakeRules.RepairedModel"/>).
+    /// <paramref name="editedOn"/> is the skeleton the layers were made on and <paramref name="blendHint"/> the clip's (see <see cref="LayersFor"/>).
     /// </summary>
-    public static AnimationBakeRequest CopyRequest(AnimationBakeRequest request, RaceFile file)
+    public static AnimationBakeRequest CopyRequest(AnimationBakeRequest request, RaceFile file, SkeletonDescription? editedOn = null, sbyte blendHint = 0)
     {
         if (file.Target is not { } target)
             return request with { RepairTarget = null, RepairModel = null, RepairSkeleton = null };
         return request with
         {
             RepairTarget = target.Standard, RepairModel = Model(file.Race), RepairSkeleton = target.Skeleton,
-            Timeline = request.Timeline! with { Motion = LayersFor(request.Timeline.Motion, target.Skeleton) },
+            Timeline = request.Timeline! with { Motion = LayersFor(request.Timeline.Motion, target.Skeleton, editedOn, blendHint) },
         };
     }
 
@@ -354,11 +356,19 @@ internal static class RaceCopies
 
     /// <summary>
     /// <paramref name="layers"/> as a copy on <paramref name="skeleton"/> applies them: without the bones it lacks, and without a layer
-    /// left with none of the bones it named (an empty list would mean every bone) or one the skeleton still can't hold.
+    /// left with none of the bones it named (an empty list would mean every bone) or one the skeleton still can't hold. The positions
+    /// a pose layer's keys and a loop fix's poses put bones at are the body's they were made on, <paramref name="editedOn"/>'s: they
+    /// become this one's as the clip's own do (<see cref="AnimationRetarget.ConvertPosition"/>). Null leaves them. An additive clip
+    /// (<paramref name="blendHint"/> not 0) is laid on the copy's rest instead (<see cref="AnimationRetarget.Transfer"/>), so the poses and
+    /// copied motions played in its place are too, turns included: kept, one made at the clip's own pose would turn a bone by what the rests differ.
+    /// A bone this body hangs from another one is laid on its rest in every clip (<see cref="AnimationRetarget.Rehang"/>), as the clip's own is.
     /// </summary>
-    public static ImmutableArray<MotionLayer> LayersFor(IEnumerable<MotionLayer> layers, SkeletonDescription skeleton)
+    public static ImmutableArray<MotionLayer> LayersFor(IEnumerable<MotionLayer> layers, SkeletonDescription skeleton, SkeletonDescription? editedOn = null,
+        sbyte blendHint = 0)
     {
+        var additive = blendHint != 0;
         var have = skeleton.Bones.Select(bone => bone.Name).ToHashSet(StringComparer.Ordinal);
+        var rests = Rests(editedOn, skeleton, additive);
         var result = ImmutableArray.CreateBuilder<MotionLayer>();
         foreach (var layer in layers)
         {
@@ -367,17 +377,105 @@ internal static class RaceCopies
                 (pin.Top == null || have.Contains(pin.Top))).ToImmutableArray();
             var keys = layer.Keys.Where(key => key.Bones.IsEmpty || key.Bones.Keys.Any(have.Contains)).Select(key => key with
             {
-                Bones = key.Bones.RemoveRange(key.Bones.Keys.Where(name => !have.Contains(name))),
+                Bones = (layer.Kind == MotionLayerKind.Pose ? Placed(key.Bones, key.Moved, rests, additive) : key.Bones).RemoveRange(key.Bones.Keys.Where(name => !have.Contains(name))),
                 Moved = key.Moved.Where(have.Contains).ToImmutableArray(),
             }).ToImmutableArray();
             if (bones.IsEmpty && !layer.Bones.IsEmpty || pins.IsEmpty && !layer.Pins.IsEmpty || keys.IsEmpty && !layer.Keys.IsEmpty)
                 continue;
             var kept = layer with { Bones = bones, Pins = pins, Keys = keys };
+            if (kept.Fix is { LoopFirst: { } first, LoopSecond: { } second } fix)
+                kept = kept with { Fix = fix with { LoopFirst = Placed(first, first.Keys, rests, additive), LoopSecond = Placed(second, second.Keys, rests, additive) } };
+            if (kept.Copy is { } copy)
+                kept = kept with { Copy = Laid(copy, rests, additive) };
             try { MotionEvaluator.CheckBones([kept], skeleton); }
             catch (InvalidDataException) { continue; }
             result.Add(kept);
         }
         return result.ToImmutable();
+    }
+
+    /// <summary>
+    /// The rests, on each body, of the bones both have and rest at another place or, <paramref name="additive"/>, otherwise differently, with how
+    /// far an additive clip's moves are stretched (<see cref="AnimationRetarget.PlacementScale"/>) and, for a bone the two hang from
+    /// different ones, how its move goes over; none without <paramref name="from"/>.
+    /// </summary>
+    private static Dictionary<string, Rest> Rests(SkeletonDescription? from, SkeletonDescription to, bool additive)
+    {
+        var rests = new Dictionary<string, Rest>(StringComparer.Ordinal);
+        if (from == null)
+            return rests;
+        var (index, onto) = (MotionEvaluator.Index(from), MotionEvaluator.Index(to));
+        for (var b = 0; b < to.Bones.Length; b++)
+        {
+            var bone = to.Bones[b];
+            if (!index.TryGetValue(bone.Name, out var at))
+                continue;
+            var own = from.Bones[at];
+            AnimationRetarget.Rehang? hung = Above(from, at, onto) == Above(to, b, index) ? null
+                : AnimationRetarget.Rehang.Between(from, at, own.Parent, to, b, bone.Parent);
+            if (hung != null || (additive ? own.Reference != bone.Reference : own.Reference.Position != bone.Reference.Position))
+                rests[bone.Name] = new(own.Reference, bone.Reference,
+                    AnimationRetarget.PlacementScale(own.Parent < 0 || from.Bones[own.Parent].Parent < 0, own.Reference, bone.Reference), hung);
+        }
+        return rests;
+
+        // The nearest bone above that the other body has too.
+        static string? Above(SkeletonDescription skeleton, int bone, IReadOnlyDictionary<string, int> other)
+        {
+            var parent = skeleton.Bones[bone].Parent;
+            while (parent >= 0 && !other.ContainsKey(skeleton.Bones[parent].Name))
+                parent = skeleton.Bones[parent].Parent;
+            return parent < 0 ? null : skeleton.Bones[parent].Name;
+        }
+    }
+
+    private readonly record struct Rest(BoneTransform From, BoneTransform To, float Scale, AnimationRetarget.Rehang? Hung)
+    {
+        /// <summary><paramref name="value"/>'s move off this body's rest, laid on the other's.</summary>
+        public BoneTransform Lay(BoneTransform value) => Hung is { } hung ? hung.Lay(value, From, To) : AnimationRetarget.Transfer(value, From, To, Scale);
+    }
+
+    /// <summary>
+    /// <paramref name="pose"/> with the positions of <paramref name="moved"/> on the other body of <paramref name="rests"/>; turns and scales stay,
+    /// but <paramref name="additive"/> those of every bone, and always those of a bone hung from another one, are laid on that body's rest too.
+    /// </summary>
+    private static ImmutableDictionary<string, BoneTransform> Placed(ImmutableDictionary<string, BoneTransform> pose, IEnumerable<string> moved,
+        Dictionary<string, Rest> rests, bool additive)
+    {
+        var places = moved.ToHashSet(StringComparer.Ordinal);
+        return pose.SetItems(pose.Where(pair => rests.TryGetValue(pair.Key, out var rest) && (additive || rest.Hung != null || places.Contains(pair.Key))).Select(pair =>
+        {
+            var (value, rest) = (pair.Value, rests[pair.Key]);
+            var laid = additive || rest.Hung != null ? rest.Lay(value)
+                : value with { Position = AnimationRetarget.ConvertPosition(value.Position, rest.From.Position, rest.To.Position) };
+            return KeyValuePair.Create(pair.Key, places.Contains(pair.Key) ? laid : laid with { Position = value.Position });
+        }));
+    }
+
+    /// <summary>
+    /// A copied motion laid on the other body's rest (<see cref="LayersFor"/>): every bone's for an <paramref name="additive"/> clip, else only
+    /// those hung from another bone; its scales stay.
+    /// </summary>
+    private static MotionCopy Laid(MotionCopy copy, Dictionary<string, Rest> rests, bool additive)
+    {
+        return copy with
+        {
+            Rotations = Each(copy.Rotations, 4, (v, rest) =>
+            {
+                var turn = rest.Lay(rest.From with { Rotation = new Quaternion(v[0], v[1], v[2], v[3]) }).Rotation;
+                return [turn.X, turn.Y, turn.Z, turn.W];
+            }),
+            Positions = Each(copy.Positions, 3, (v, rest) =>
+            {
+                var place = rest.Lay(rest.From with { Position = new Vector3(v[0], v[1], v[2]) }).Position;
+                return [place.X, place.Y, place.Z];
+            }),
+        };
+
+        ImmutableDictionary<string, ImmutableArray<float>> Each(ImmutableDictionary<string, ImmutableArray<float>> tracks, int stride,
+            Func<float[], Rest, float[]> lay) =>
+            tracks.SetItems(tracks.Where(pair => rests.TryGetValue(pair.Key, out var rest) && (additive || rest.Hung != null)).Select(pair => KeyValuePair.Create(pair.Key,
+                pair.Value.Chunk(stride).SelectMany(v => lay(v, rests[pair.Key])).ToImmutableArray())));
     }
 
     /// <summary>The race a human path names.</summary>

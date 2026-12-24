@@ -15,6 +15,12 @@ internal static class PartnerPlacement
     public static Quaternion Turn(float yaw) => Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw);
 
     /// <summary>
+    /// Whether a partner's spot and facing relative to you are yours, give or take a centimetre and a degree. Both clips then share one
+    /// character space in the scene too, as links, pins and Fix clipping always take them to.
+    /// </summary>
+    public static bool OnYourSpot(Vector3 offset, float yaw) => offset.Length() < .01f && MathF.Abs(MathF.IEEERemainder(yaw, MathF.Tau)) < MathF.PI / 180;
+
+    /// <summary>
     /// An actor's drawn spot without the height of its draw offset: Simple Heels lifts you by your heels until a sitting
     /// clip holds them off, so a save and its load see you drawn at different heights.
     /// </summary>

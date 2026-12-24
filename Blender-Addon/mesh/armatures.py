@@ -200,6 +200,8 @@ def merge_into(context, base, additional, meshes):
 
 def combine_armatures(context, base, additional):
     """Return (new rig, reassigned mesh count), restoring all state on failure."""
+    from ..instant_edit.hair_rig import RIG_PROPERTY
+
     if context.mode != "OBJECT":
         raise ValueError("Switch to Object Mode to combine armatures.")
     candidates = available_armatures(context)
@@ -250,6 +252,10 @@ def combine_armatures(context, base, additional):
         result.select_set(True)
         context.view_layer.objects.active = result
         _append_bones(result, additional, base_inverse @ additional.matrix_world)
+        # Hair weighted to a custom rig's bones exports only from an armature that carries the rig.
+        rigs = [obj[RIG_PROPERTY] for obj in originals if RIG_PROPERTY in obj]
+        if len(rigs) == 1:
+            result[RIG_PROPERTY] = rigs[0]
         context.view_layer.update()
         for binding in bindings:
             _reassign_mesh(binding, originals, result, context)

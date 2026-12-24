@@ -68,6 +68,7 @@ internal sealed class DragHolds
     private static HashSet<string> Unticked(ImmutableArray<string> defaults) =>
         new(Ends.Select(end => end.Bone).Except(defaults), StringComparer.Ordinal);
 
+    // For a drag: a knee or an elbow bent backward where it begins comes round with the drag instead of at once.
     private static ImmutableArray<HipAnchor> Anchors(SkeletonDescription skeleton, bool head, IEnumerable<string> held, string end) =>
-        head ? HeadSolver.Anchors(skeleton, held, end) : HipSolver.Anchors(skeleton, held);
+        [.. (head ? HeadSolver.Anchors(skeleton, held, end) : HipSolver.Anchors(skeleton, held)).Select(anchor => anchor with { Rest = anchor.Rest with { Drag = true } })];
 }

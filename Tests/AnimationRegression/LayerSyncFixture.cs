@@ -85,7 +85,28 @@ internal static class LayerSyncFixture
         Follows(check, you, partner);
         Tips(check, you, partner);
         OneSide(check, you, partner);
+        StrokeSounds(check, you, partner);
         Journal(check);
+    }
+
+    /// <summary>A stroke sound goes on the clip it was chosen for: a synced change of a penetration layer leaves each clip its own.</summary>
+    private static void StrokeSounds(Action<bool, string> check, WorkspaceKey you, WorkspaceKey partner)
+    {
+        var third = Guid.Parse("c4a1e6f2-7b35-4d98-8e0c-2f6d9b1a5370");
+        MotionLayer Layer(string? sound) => new("m1", MotionLayerKind.Penetration, "Penetration: Partner", 0, 50, 0, 0, 1, PoseComponents.None,
+            MotionInterpolation.Linear, Sync: "s12", Penetration: new MotionPenetration(PenetrationRole.Giving, PenetrationTarget.Vagina, third,
+                "chara/test.pap", 0, Sound: sound != null ? new StrokeSound(sound) : null));
+        var a = new TimelineEditor(new TimelineDocument(50, 50, null, [], 1) { Motion = [Layer("sound/test/ring.scd")], NextMotionKey = 2 });
+        var b = new TimelineEditor(new TimelineDocument(50, 50, null, [], 1) { Motion = [Layer(null)], NextMotionKey = 2 });
+        var sync = new LayerSync();
+        void Update() => sync.Update([new SyncSide(you, a, true), new SyncSide(partner, b, true)], you);
+        Update();
+        a.Commit(MotionEdits.Replace(a.Document, a.Document.Motion[0] with { Amount = .5f }));
+        Update();
+        check(b.Document.Motion[0] is { Amount: .5f, Penetration.Sound: null }, "a synced change of a penetration layer brings no stroke sound to the twin");
+        b.Commit(MotionEdits.Replace(b.Document, b.Document.Motion[0] with { Amount = .3f }));
+        Update();
+        check(a.Document.Motion[0] is { Amount: .3f, Penetration.Sound.Path: "sound/test/ring.scd" }, "a change from the twin keeps this clip's stroke sound");
     }
 
     /// <summary>A synced layer whose twin's clip isn't open (closed, or another clip open there) keeps its sync through an edit, with no extra undo step.</summary>

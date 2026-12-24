@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Numerics;
+using System.Text.Json.Serialization;
 using InstantEdit.Models;
 
 namespace InstantEdit.Services.Animations.Motion;
@@ -141,7 +142,11 @@ internal enum MotionHandSide : byte
 /// fingertip bends.
 /// </summary>
 internal sealed record MotionHand(MotionHandSide Side, string Shape, float Curl = 0, float Spread = 0, bool KeepMotion = false,
-    bool Tips = false, ImmutableDictionary<string, Quaternion>? Turns = null);
+    bool Tips = false, ImmutableDictionary<string, Quaternion>? Turns = null)
+{
+    /// <summary>What <see cref="HandShapes"/> takes of it.</summary>
+    public static implicit operator FingerPose(MotionHand hand) => new(hand.Shape, hand.Curl, hand.Spread, hand.Turns);
+}
 
 /// <summary>
 /// A fix layer's fix. For <see cref="MotionFixKind.MatchLoop"/>, <paramref name="LoopFirst"/> and
@@ -159,10 +164,13 @@ internal sealed record MotionHand(MotionHandSide Side, string Shape, float Curl 
 /// <param name="Body">For Fix clipping, the body it was measured on, null until measured; null for other fixes.</param>
 /// <param name="Seam">For a close or a match, the frames at the seam it smooths (Smooth seam), part of its length; other
 /// fixes keep the default. Journals written before it load with the default.</param>
+/// <param name="Partner">For Fix clipping, the partner whose body hands are kept out of too; null for none, for other fixes, and for
+/// journals written before it, which are written back without it.</param>
 internal sealed record MotionFix(MotionFixKind Kind, ImmutableDictionary<string, BoneTransform>? LoopFirst = null,
     ImmutableDictionary<string, BoneTransform>? LoopSecond = null, int Fade = 0, MotionHand? Hand = null, MotionAxes Axes = MotionAxes.None,
     JoinPlacement Placement = JoinPlacement.Centered, NaturalChecks Checks = NaturalChecks.None, ClipChecks Clip = ClipChecks.None, float Gap = 0,
-    ClipBody? Body = null, int Seam = MotionFix.DefaultSeam)
+    ClipBody? Body = null, int Seam = MotionFix.DefaultSeam,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ClipPartner? Partner = null)
 {
     /// <summary>The Smooth seam a close or a match starts with, and the most it takes.</summary>
     public const int DefaultSeam = 4, MaxSeam = 32;
@@ -222,13 +230,6 @@ internal sealed record MotionLink(string Bone, Guid? Partner, string PartnerBone
     public ImmutableArray<string> Holds { get; init; } = Holds.IsDefault ? [] : Holds;
 }
 
-/// <summary>A side of the body, for the side a symmetry layer copies. Saved as numbers.</summary>
-internal enum MotionSide : byte
-{
-    Left,
-    Right,
-}
-
 /// <summary>
 /// How a bone's value goes from one key to the next. Saved as numbers, so new ways only ever go at
 /// the end. <see cref="Custom"/> is a key's own curve and never a layer's.
@@ -246,6 +247,8 @@ internal enum MotionInterpolation : byte
     EaseOut,
     /// <summary>The key's own <see cref="MotionCurve"/>.</summary>
     Custom,
+    /// <summary>Through the keys without stopping, by the bone's keys either side (<see cref="MotionFlow"/>).</summary>
+    Flow,
 }
 
 /// <summary>

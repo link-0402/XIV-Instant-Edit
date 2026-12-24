@@ -4,7 +4,6 @@ using InstantEdit.Models;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
-using InstantEdit.Ui;
 using InstantEdit.Ui.Pose;
 using InstantEdit.Ui.Timeline;
 
@@ -173,10 +172,6 @@ internal static class FromScratchFixture
             "starting from a still pose swaps the motion in and selects a pose layer over the whole clip");
         editor.Undo();
         check(ReferenceEquals(editor.Document, doc), "starting from a still pose is one undo step");
-        check(TimelineWindowViews.BlenderMotionLine(still) == "Still pose: frame 12 held for 100 frames.", "the header box's tooltip says which frame is held");
-        check(TimelineWindowViews.ReplacementBadge(still) == ("Still pose", "Frame 12") &&
-              TimelineWindowViews.ReplacementQuestion(still) == "Remove the still pose?",
-            "the header box names the still pose and its frame, and a click asks to remove it");
         editor.HoldStill(still);
         var held = editor.Document;
         check(editor.DropReplacement() && editor.Document.Replacement == null && editor.Document.Length == doc.Length &&

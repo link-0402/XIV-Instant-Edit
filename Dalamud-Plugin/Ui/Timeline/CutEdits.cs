@@ -225,7 +225,7 @@ internal static class CutEdits
         if (index < parts.Length)
         {
             var next = parts[index];
-            added.Add(!next.Blend && next.From == last.Part.To ? new MotionJoin(0, JoinPlacement.Centered) : split ? MotionJoin.ForCut : joins[index - 1]);
+            added.Add(!next.Blend && next.From == last.Part.To ? new MotionJoin(0, JoinPlacement.Centered, Clear: true) : split ? MotionJoin.ForCut : joins[index - 1]);
             joins = joins.RemoveAt(index - 1);
         }
         var repeated = cuts with
@@ -332,14 +332,19 @@ internal static class CutEdits
 
     /// <summary>
     /// Copies what plays in output frames <paramref name="from"/> up to <paramref name="to"/> on by <paramref name="offset"/>: the events
-    /// <see cref="TimelineEdits.Duplicate"/> can copy, and the keys of keyed bone layers. A layer wholly inside is duplicated;
+    /// <see cref="TimelineEdits.Duplicate"/> can copy, a sound with the lips made from it, and the keys of keyed bone layers. A layer wholly inside is duplicated;
     /// others take the keys and grow to cover them, as far as <see cref="MotionEvaluator.MaxKeys"/> allows. A key copied onto a frame
     /// that has one (the Motion keys layer keeps a key whose source plays before the frames copied in on a frame past them) merges into
     /// it, the key there winning.
     /// </summary>
     private static TimelineDocument CopyFrames(TimelineDocument doc, int from, int to, int offset)
     {
-        doc = TimelineEdits.Duplicate(doc, doc.Events.Where(ev => ev.Start >= from && ev.Start < to).Select(ev => ev.Key), offset, out _);
+        // The events Duplicate copies, so each copy stands at its original's place in the list.
+        var sources = doc.Events.Where(ev => ev.Start >= from && ev.Start < to && TimelineEdits.CanEdit(ev) && ev.LipsOf == null && ev.HitsOf == null)
+            .Select(ev => ev.Key).ToList();
+        doc = TimelineEdits.Duplicate(doc, sources, offset, out var created);
+        for (var i = 0; i < created.Length; i++)
+            doc = LipSyncLinks.CopyLips(doc, sources[i], created[i]);
         doc = CopyLayerFrames(doc, from, to, offset);
         // A bending prop's layers copy as the character's do, its list standing in for the document's; the keys a copy takes stay unique.
         foreach (var (set, entry) in doc.PropMotion)
@@ -404,7 +409,7 @@ internal static class CutEdits
 
     /// <summary>
     /// Makes part <paramref name="part"/> play a blend from the part before it into the part after it
-    /// (<paramref name="blend"/>), or its own motion again. Its frames and the length stay, unless a blend
+    /// (<paramref name="blend"/>), a natural one, or its own motion again. Its frames and the length stay, unless a blend
     /// longer than the source frames between its neighbours goes back: it gives up the frames that don't
     /// fit, and what follows moves up. Only a part <see cref="CanBlend"/> allows becomes one.
     /// </summary>
@@ -440,20 +445,35 @@ internal static class CutEdits
         // A blend plays at normal speed: it takes as many frames as the stretched part played, so the length stays.
         if (blend && p.Stretch != 1)
             p = p with { To = p.From + Math.Clamp((int)Math.Round(p.Frames * p.Stretch, MidpointRounding.AwayFromZero), 1, TimelineDocument.MaxLength), Stretch = 1 };
-        return With(doc, cuts with { Parts = cuts.Parts.SetItem(part, p with { Blend = blend }) });
+        return With(doc, cuts with { Parts = cuts.Parts.SetItem(part, p with { Blend = blend, Natural = blend, First = FirstStep.Auto }) });
+    }
+
+    /// <summary>
+    /// Makes blend part <paramref name="part"/> move as a person would (<paramref name="natural"/>), stepping with <paramref name="first"/>
+    /// first, or glide from pose to pose. Its length stays.
+    /// </summary>
+    public static TimelineDocument SetTransition(TimelineDocument doc, int part, bool natural, FirstStep first)
+    {
+        var cuts = CutsOf(doc);
+        if (!doc.HasClip || part < 0 || part >= cuts.Parts.Length || !cuts.Parts[part].Blend)
+            return doc;
+        var changed = cuts.Parts[part] with { Natural = natural, First = natural ? first : FirstStep.Auto };
+        return changed == cuts.Parts[part] ? doc : With(doc, cuts with { Parts = cuts.Parts.SetItem(part, changed) });
     }
 
     /// <summary>
     /// Makes blend part <paramref name="part"/> <paramref name="frames"/> output frames long, at least one,
-    /// growing or shrinking at its end; what follows moves with it and the length changes as much.
+    /// growing or shrinking at its end; what follows moves with it and the length changes as much. A stretched clip only has the lengths
+    /// its cut frames make: the nearest, or with <paramref name="atLeast"/> the next that isn't shorter.
     /// </summary>
-    public static TimelineDocument SetBlendLength(TimelineDocument doc, int part, int frames, out CutRemoval removed, MotionKeyPlan? keys = null)
+    public static TimelineDocument SetBlendLength(TimelineDocument doc, int part, int frames, out CutRemoval removed, MotionKeyPlan? keys = null, bool atLeast = false)
     {
         removed = default;
         var cuts = CutsOf(doc);
         if (!doc.HasClip || doc.Length <= 0 || part < 0 || part >= cuts.Parts.Length || !cuts.Parts[part].Blend)
             return doc;
-        var target = Math.Max(1, (int)Math.Round(ToSource(cuts, part, doc.Length, frames), MidpointRounding.AwayFromZero));
+        var exact = ToSource(cuts, part, doc.Length, frames);
+        var target = Math.Max(1, (int)(atLeast ? Math.Ceiling(exact - 1e-6) : Math.Round(exact, MidpointRounding.AwayFromZero)));
         return Resize(doc, cuts, part, false, target - cuts.Parts[part].Frames, out removed, keys);
     }
 
@@ -488,7 +508,7 @@ internal static class CutEdits
         var from = cuts.Parts[part - 1].To;
         var opened = cuts with
         {
-            Parts = cuts.Parts.Insert(part, new MotionPart(from, from + count, Blend: true)),
+            Parts = cuts.Parts.Insert(part, new MotionPart(from, from + count, Blend: true, Natural: true)),
             Joins = cuts.Joins.Insert(part, MotionJoin.ForCut),
         };
         var outFrames = Math.Max(1, (int)Math.Round(count * (double)doc.Length / cuts.Span, MidpointRounding.AwayFromZero));
@@ -1288,7 +1308,7 @@ internal static class CutEdits
         join == null ? null : join with { Frames = Math.Clamp(join.Frames, 0, MotionJoin.MaxFrames) };
 
     /// <summary>The layer with its fades fitting its new length and <paramref name="weights"/>, its points at their new frames, inside it.</summary>
-    private static MotionLayer Fit(MotionLayer layer, IEnumerable<MotionWeight> weights)
+    internal static MotionLayer Fit(MotionLayer layer, IEnumerable<MotionWeight> weights)
     {
         var span = Math.Max(0, layer.End - layer.Start);
         var fadeIn = Math.Clamp(layer.FadeIn, 0, span);

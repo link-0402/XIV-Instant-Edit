@@ -7,6 +7,12 @@ namespace InstantEdit.Services.PreviewMods;
 internal sealed record PreviewApplyResult(IReadOnlyList<string> WrittenMods, int ModFiles, string? FixMod, int GameFiles, IReadOnlyList<string> Warnings,
     int NewFiles = 0, int BackupDays = 7)
 {
+    /// <summary>
+    /// Whether the preview's mod is gone. When it isn't, the caller keeps the preview without its files, which are written now: applying or
+    /// discarding it again then only deletes the mod.
+    /// </summary>
+    public bool PreviewRemoved { get; init; } = true;
+
     /// <summary> "&lt;applied&gt;: wrote 2 files into A, B (backups kept for 7 days); put 1 game file in the mod X." </summary>
     public string Describe(string applied)
     {
@@ -20,7 +26,7 @@ internal sealed record PreviewApplyResult(IReadOnlyList<string> WrittenMods, int
             parts.Add($"wrote {ModFiles} file{(ModFiles == 1 ? "" : "s")} into {string.Join(", ", WrittenMods)} (backups kept for {BackupDays} days)");
         if (FixMod is not null)
             parts.Add($"put {GameFiles} game file{(GameFiles == 1 ? "" : "s")} in the mod {FixMod}");
-        return parts.Count == 0 ? "Nothing needed writing; the preview was removed." : applied + ": " + string.Join("; ", parts) + ".";
+        return parts.Count == 0 ? PreviewRemoved ? "Nothing needed writing; the preview was removed." : "The preview mod could not be deleted." : applied + ": " + string.Join("; ", parts) + ".";
     }
 }
 
@@ -65,8 +71,8 @@ internal sealed class PreviewModService(PreviewModWriter writer)
 
         var result = await WriteAsync(Writes(files), preview.ObjectIndex, fixModName, fixModDescription, fallbackName, recheck, note)
             .ConfigureAwait(false);
-        var (_, delete) = await writer.DeletePreviewModAsync(preview.ModDirectory, preview.ModIdentifier, preview.ObjectIndex).ConfigureAwait(false);
-        return delete is null ? result : result with { Warnings = [.. result.Warnings, delete] };
+        var (removed, delete) = await writer.DeletePreviewModAsync(preview.ModDirectory, preview.ModIdentifier, preview.ObjectIndex).ConfigureAwait(false);
+        return result with { PreviewRemoved = removed, Warnings = delete is null ? result.Warnings : [.. result.Warnings, delete] };
     }
 
     /// <summary>

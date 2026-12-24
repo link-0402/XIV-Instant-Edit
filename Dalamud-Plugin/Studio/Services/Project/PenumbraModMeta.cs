@@ -64,7 +64,7 @@ internal sealed record JsonStyle(char IndentChar, int Indentation, string NewLin
 ///
 /// Not thread-safe: the render thread owns it, and a build works on a <see cref="Clone"/>.
 /// </summary>
-internal sealed class PenumbraModMeta
+internal sealed partial class PenumbraModMeta
 {
     public const string FileName     = "meta.json";
     public const string BackupSuffix = ".instant-edit-backup";
@@ -76,12 +76,13 @@ internal sealed class PenumbraModMeta
     private readonly JsonStyle _style;
     private IReadOnlyList<ModGroupView>? _groups;
 
-    private PenumbraModMeta(JObject root, JsonStyle style, bool wasLegacy, IReadOnlyList<string> legacyFiles)
+    private PenumbraModMeta(JObject root, JsonStyle style, bool wasLegacy, IReadOnlyList<string> legacyFiles, IReadOnlyList<UnreadableFile> unreadable)
     {
-        Root        = root;
-        _style      = style;
-        WasLegacy   = wasLegacy;
-        LegacyFiles = legacyFiles;
+        Root            = root;
+        _style          = style;
+        WasLegacy       = wasLegacy;
+        LegacyFiles     = legacyFiles;
+        UnreadableFiles = unreadable;
     }
 
     /// <summary>The document itself. Edit it through the methods below, which keep the cached views current.</summary>
@@ -92,6 +93,28 @@ internal sealed class PenumbraModMeta
 
     /// <summary>The split-layout files merged in, renamed aside once the merged form has been written.</summary>
     public IReadOnlyList<string> LegacyFiles { get; private set; }
+
+    /// <summary>The split-layout files that can't be read or were never merged in: what they hold is missing here, so a file no option uses may still be used by them.</summary>
+    public IReadOnlyList<UnreadableFile> UnreadableFiles { get; }
+
+    /// <summary>
+    /// The file a JSON path of <see cref="Root"/> was read from, and the path inside it: a split file while the old layout
+    /// has not been saved over, else meta.json itself.
+    /// </summary>
+    public (string File, string Location) SourceOf(string location)
+    {
+        const string defaults = DefaultDataKey + ".", groups = GroupsKey + "[";
+        if (!WasLegacy)
+            return (FileName, location);
+        if (location.StartsWith(defaults, StringComparison.Ordinal))
+            return (LegacyMetaReader.DefaultModFile, location[defaults.Length..]);
+        var files = LegacyFiles.Where(file => file != LegacyMetaReader.DefaultModFile && UnreadableFiles.All(unreadable => unreadable.Name != file)).ToArray();
+        var end = location.IndexOf(']');
+        return location.StartsWith(groups, StringComparison.Ordinal) && end > 0
+            && int.TryParse(location[groups.Length..end], NumberStyles.None, CultureInfo.InvariantCulture, out var group) && group < files.Length
+            ? (files[group], location[(end + 1)..].TrimStart('.'))
+            : (FileName, location);
+    }
 
     /// <summary>Bumped on every edit, so views and the resource graph know to refresh.</summary>
     public int Revision { get; private set; }
@@ -116,32 +139,17 @@ internal sealed class PenumbraModMeta
 
         if (LegacyMetaReader.HasLegacyLayout(folder, root))
         {
-            var merged = LegacyMetaReader.Merge(folder, root, out var legacyFiles);
-            return new PenumbraModMeta(merged, style, true, legacyFiles);
+            var unreadable = new List<UnreadableFile>();
+            var merged = LegacyMetaReader.Merge(folder, root, out var legacyFiles, unreadable);
+            return new PenumbraModMeta(merged, style, true, legacyFiles, unreadable);
         }
 
-        return new PenumbraModMeta(root ?? new JObject(), style, false, Array.Empty<string>());
+        return new PenumbraModMeta(root ?? new JObject(), style, false, Array.Empty<string>(), LegacyMetaReader.LeftOut(folder, root));
     }
 
     /// <summary>Parses meta.json text without touching the disk (round-trip checks, tests).</summary>
-    public static PenumbraModMeta Parse(string json) => new(ParseObject(json), JsonStyle.Detect(json), false, Array.Empty<string>());
-
-    /// <summary>A brand-new mod's meta.json, laid out the way Penumbra writes one.</summary>
-    public static PenumbraModMeta CreateNew(Guid identifier, string name, string author, string version, string website, string description = "")
-    {
-        var root = new JObject
-        {
-            ["FileVersion"] = 4,
-            ["Identifier"]  = identifier.ToString(),
-            ["LastWrite"]   = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
-            ["Name"]        = name,
-        };
-        if (!string.IsNullOrWhiteSpace(author))      root["Author"]      = author;
-        if (!string.IsNullOrWhiteSpace(description)) root["Description"] = description;
-        if (!string.IsNullOrWhiteSpace(version))     root["Version"]     = version;
-        if (!string.IsNullOrWhiteSpace(website))     root["Website"]     = website;
-        return new PenumbraModMeta(root, JsonStyle.Penumbra, false, Array.Empty<string>());
-    }
+    public static PenumbraModMeta Parse(string json)
+        => new(ParseObject(json), JsonStyle.Detect(json), false, Array.Empty<string>(), Array.Empty<UnreadableFile>());
 
     /// <summary>
     /// Parses JSON the way it has to be kept: dates stay strings (so their spelling survives) and
@@ -219,8 +227,9 @@ internal sealed class PenumbraModMeta
         if (WasLegacy)
         {
             // The merged form now says everything the split files did; keep them aside rather than
-            // deleting them, so nothing is lost if something read them differently.
-            foreach (var file in LegacyFiles)
+            // deleting them, so nothing is lost if something read them differently. One that couldn't be
+            // read isn't in it: it stays under its name, where the check keeps finding it.
+            foreach (var file in LegacyFiles.Where(file => UnreadableFiles.All(unreadable => unreadable.Name != file)))
             {
                 var full = Path.Combine(folder, file);
                 try
@@ -236,7 +245,7 @@ internal sealed class PenumbraModMeta
     }
 
     public PenumbraModMeta Clone()
-        => new((JObject)Root.DeepClone(), _style, WasLegacy, LegacyFiles.ToList()) { Revision = Revision };
+        => new((JObject)Root.DeepClone(), _style, WasLegacy, LegacyFiles.ToList(), UnreadableFiles) { Revision = Revision };
 
     // ─────────────────────────────────────────────────────────────────────────
     // Descriptive fields
@@ -509,6 +518,53 @@ internal sealed class PenumbraModMeta
         }
     }
 
+    /// <summary>
+    /// What of the mod shows on a character only once redrawn: each file and swap <see cref="Models.Resources.ResourceKinds.NeedsRedraw"/>
+    /// says so of and each metadata entry, with the options that have it, the one that applies last (in the order of <see cref="Nodes.PlacePrecedence"/>).
+    /// Two documents with the same lines need no redraw between them. The options <paramref name="skip"/> says yes to are left out.
+    /// </summary>
+    public List<string> ShownOnRedraw(Func<OptionRef, bool>? skip = null)
+    {
+        var shown = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        AddOption(OptionRef.Default);
+        foreach (var group in Groups.OrderBy(g => GroupPriority(g.Id)))
+        {
+            if (group.Type == ModGroupType.Imc)
+            {
+                if (skip?.Invoke(OptionRef.Default) != true && ImcOf(group.Id) is { } imc)
+                    Add(IdentityOf(imc), $"{group.Id} {imc["Manipulation"]!["Entry"]!.ToString(Formatting.None)} {ImcFlag(group.Id, "AllVariants")} {ImcFlag(group.Id, "OnlyAttributes")} "
+                        + string.Join(",", group.Options.Where(o => PartsOf(group.Id, o.Index) != 0).Select(o => $"{o.Ref.Option}:{PartsOf(group.Id, o.Index)}").Order(StringComparer.Ordinal)));
+                continue;
+            }
+            // One option of any other group is on at a time, so their order says nothing.
+            var options = group.Type == ModGroupType.Multi
+                ? group.FileSets.OrderBy(o => OptionPriority(o.Ref)).ThenByDescending(o => o.Index)
+                : group.FileSets.OrderBy(o => o.Ref.Option, StringComparer.Ordinal);
+            foreach (var option in options)
+                AddOption(option.Ref);
+        }
+        return shown.Select(p => $"{p.Key}: {string.Join(" | ", p.Value)}").Order(StringComparer.Ordinal).ToList();
+
+        void AddOption(OptionRef option)
+        {
+            if (skip?.Invoke(option) == true)
+                return;
+            foreach (var (path, rel) in FilesOf(option).Where(f => Models.Resources.ResourceKinds.NeedsRedraw(f.GamePath)))
+                Add(PathNormalizer.GamePath(path), $"{option} {PathNormalizer.RelKey(rel)}");
+            foreach (var (path, target) in SwapsOf(option).Where(s => Models.Resources.ResourceKinds.NeedsRedraw(s.GamePath)))
+                Add(PathNormalizer.GamePath(path), $"{option} swap {PathNormalizer.GamePath(target)}");
+            foreach (var manipulation in Manipulations(option))
+                Add(IdentityOf(manipulation), $"{option} {manipulation.ToString(Formatting.None)}");
+        }
+
+        void Add(string what, string from)
+        {
+            if (!shown.TryGetValue(what, out var all))
+                shown[what] = all = [];
+            all.Add(from);
+        }
+    }
+
     public bool TryGetFile(OptionRef option, string gamePath, out string relPath)
     {
         relPath = string.Empty;
@@ -652,6 +708,7 @@ internal sealed class PenumbraModMeta
                 group["DefaultSettings"] = carried;
             existing.Replace(group);
         }
+        MendLinks();
         Touch();
     }
 
@@ -686,6 +743,7 @@ internal sealed class PenumbraModMeta
         if (existing == null)
             return false;
         existing.Remove();
+        MendLinks();
         Touch();
         return true;
     }
@@ -711,30 +769,18 @@ internal sealed class PenumbraModMeta
         ModGroupType.Single or ModGroupType.Multi when TakesOptions(group) => null,
         ModGroupType.Multi     => $"A multi-select group can have at most {MaxOptions(ModGroupType.Multi)} options.",
         ModGroupType.Imc       => "An IMC group switches attributes on and off; it carries no files.",
-        ModGroupType.Combining => "A combining group's files belong to option combinations — add options in Penumbra.",
+        ModGroupType.Combining => "A combining group's files belong to combinations of its options. Drop them on one of those.",
         _                      => "This group type is not recognised.",
     };
 
-    /// <summary>Adds an empty group at the end, laid out the way Penumbra writes one; returns its id.</summary>
+    /// <summary>Adds an empty group at the end, laid out the way Penumbra writes one; returns its id. An IMC group needs an item: <see cref="AddImcGroup"/>.</summary>
     public string AddGroup(string name, ModGroupType type)
     {
-        if (type is not (ModGroupType.Single or ModGroupType.Multi))
-            throw new ArgumentException("Only single- and multi-select groups can be created here.", nameof(type));
-        if (Root[GroupsKey] is not JArray groups)
-        {
-            groups = new JArray();
-            SetOrInsert(Root, GroupsKey, groups);
-        }
-
-        var id = Guid.NewGuid().ToString();
-        groups.Add(new JObject
-        {
-            ["Type"]    = type == ModGroupType.Single ? "Single" : "Multi",
-            ["Id"]      = id,
-            ["Name"]    = name,
-            ["Options"] = new JArray(),
-        });
-        Touch();
+        if (type is not (ModGroupType.Single or ModGroupType.Multi or ModGroupType.Combining))
+            throw new ArgumentException("Only single-select, multi-select and combining groups can be created here.", nameof(type));
+        var id = AddGroupObject(name, type.ToString());
+        if (type == ModGroupType.Combining)
+            Containers(FindGroupObject(id)!, 0);
         return id;
     }
 
@@ -765,6 +811,7 @@ internal sealed class PenumbraModMeta
         if (ids)
             option.AddFirst(new JProperty("Id", Guid.NewGuid().ToString()));
         options.Add(option);
+        MendLinks();
         Touch();
         return new OptionRef(view.Id, OptionId(option, options.Count - 1));
     }
@@ -802,13 +849,14 @@ internal sealed class PenumbraModMeta
     /// Makes a Single group Multi or the other way round, keeping the default pick Penumbra shows: a Single group's
     /// option index (the first option without one, the last for one past the options) becomes that option's bit; a
     /// Multi group's lowest picked bit becomes its index (the first option when that bit is past the options).
-    /// False with nothing changed for a group of another kind, one of that type already, or one <see cref="WhyNotMulti"/> keeps single.
+    /// False with nothing changed for a group of another kind, one of that type already, or one <see cref="WhyNotMulti"/> or
+    /// <see cref="WhyNotSingle"/> keeps as it is.
     /// </summary>
     public bool SetGroupType(string groupId, ModGroupType type)
     {
         if (type is not (ModGroupType.Single or ModGroupType.Multi) || FindGroupObject(groupId) is not { } group
             || FindGroupView(groupId) is not { Type: ModGroupType.Single or ModGroupType.Multi } view || view.Type == type
-            || type == ModGroupType.Multi && WhyNotMulti(view) != null)
+            || (type == ModGroupType.Multi ? WhyNotMulti(view) : WhyNotSingle(view)) != null)
             return false;
         SetOrInsert(group, "Type", type == ModGroupType.Single ? "Single" : "Multi", "Id", "Name");
         if (group["DefaultSettings"] is JValue { Type: JTokenType.Integer } value)
@@ -826,13 +874,37 @@ internal sealed class PenumbraModMeta
     }
 
     /// <summary>
-    /// Whether the option at <paramref name="index"/> of a Multi or Imc group is picked by default: sets or clears its bit of the
-    /// group's default picks. False with nothing changed for another kind of group, an option it lacks, or a bit already so.
+    /// Whether the option at <paramref name="index"/> of a group is picked by default, as Penumbra reads its default picks: one bit
+    /// per option, for a Single group the option's index (the first without one, the last past the end).
+    /// </summary>
+    public bool IsOptionDefault(ModGroupView group, int index)
+    {
+        long settings = FindGroupObject(group.Id)?["DefaultSettings"] is JValue { Type: JTokenType.Integer } value ? (long)value : 0;
+        return group.Type == ModGroupType.Single
+            ? index == Math.Clamp(settings, 0, Math.Max(0, group.Options.Count - 1))
+            : index is >= 0 and < 63 && (settings & (1L << index)) != 0;
+    }
+
+    /// <summary>
+    /// Whether the option at <paramref name="index"/> of a Multi, Combining or Imc group is picked by default: sets or clears its bit of
+    /// the group's default picks. In a Single group the option becomes the default pick; it can't be turned off, only another one on.
+    /// False with nothing changed for an unknown kind of group, an option it lacks, or one already so.
     /// </summary>
     public bool SetOptionDefault(string groupId, int index, bool on)
     {
-        if (FindGroupObject(groupId) is not { } group || FindGroupView(groupId) is not { Type: ModGroupType.Multi or ModGroupType.Imc } view
-            || index < 0 || index >= view.Options.Count || index >= 63)
+        if (FindGroupObject(groupId) is not { } group
+            || FindGroupView(groupId) is not { Type: ModGroupType.Single or ModGroupType.Multi or ModGroupType.Combining or ModGroupType.Imc } view
+            || index < 0 || index >= view.Options.Count)
+            return false;
+        if (view.Type == ModGroupType.Single)
+        {
+            if (!on || IsOptionDefault(view, index))
+                return false;
+            SetOrInsert(group, "DefaultSettings", index, "Options");
+            Touch();
+            return true;
+        }
+        if (index >= 63)
             return false;
         long settings = group["DefaultSettings"] is JValue { Type: JTokenType.Integer } value ? (long)value : 0;
         long now = on ? settings | (1L << index) : settings & ~(1L << index);
@@ -866,6 +938,32 @@ internal sealed class PenumbraModMeta
             return false;
         if (description.Length == 0 && carrier["Description"] != null) carrier.Remove("Description");
         else SetOrInsert(carrier, "Description", description, "Priority", "Files", "FileSwaps", "Manipulations");
+        Touch();
+        return true;
+    }
+
+    /// <summary>The description Penumbra shows for a group ("" for none).</summary>
+    public string GroupDescription(string groupId) => (string?)FindGroupObject(groupId)?["Description"] ?? string.Empty;
+
+    /// <summary>Sets a group's description. False with nothing changed when it has that one already or isn't there.</summary>
+    public bool SetGroupDescription(string groupId, string description)
+    {
+        if (FindGroupObject(groupId) is not { } group || GroupDescription(groupId) == description)
+            return false;
+        SetOrInsert(group, "Description", description, "Image", "Page", "Priority", "DefaultSettings", "Options");
+        Touch();
+        return true;
+    }
+
+    /// <summary>The page Penumbra lists a group on, from 0.</summary>
+    public int GroupPage(string groupId) => Check.JsonNumbers.GetInt(FindGroupObject(groupId)?["Page"], 0);
+
+    /// <summary>Sets the page a group is listed on. False with nothing changed when it is there already, for a negative one, or when it isn't there.</summary>
+    public bool SetGroupPage(string groupId, int page)
+    {
+        if (page < 0 || FindGroupObject(groupId) is not { } group || GroupPage(groupId) == page)
+            return false;
+        SetOrInsert(group, "Page", page, "Priority", "DefaultSettings", "Options");
         Touch();
         return true;
     }
@@ -919,6 +1017,7 @@ internal sealed class PenumbraModMeta
             options.RemoveAt(index);
             DropDefault(group, view.Type, index);
         });
+        MendLinks();
         Touch();
         return true;
     }
@@ -1023,6 +1122,7 @@ internal sealed class PenumbraModMeta
                 carrier.AddFirst(new JProperty("Id", Guid.NewGuid().ToString()));
             target.Add(carrier);
         });
+        MendLinks();
         Touch();
         return CarrierObjects().First(c => ReferenceEquals(c.Obj, carrier)).Ref;
     }
@@ -1035,6 +1135,7 @@ internal sealed class PenumbraModMeta
         if (existing == null)
             return false;
         moved = Moves(existing.Remove);
+        MendLinks();
         Touch();
         return true;
     }

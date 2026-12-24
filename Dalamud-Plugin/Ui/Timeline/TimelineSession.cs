@@ -65,7 +65,22 @@ internal sealed class TimelineSession
     /// </summary>
     public Func<CancellationToken, Task<ClipBodyMeasure>>? MeasureClipBody { get; set; }
 
-    /// <summary>The measures of your body running for the open clip's Fix clipping layers (<see cref="MeasureClipBody"/>).</summary>
+    /// <summary>
+    /// Measures the body of the GPose actor at an object index as <see cref="MeasureClipBody"/> does yours, with a spawned partner's
+    /// Customize+ profile, for a Fix clipping layer's partner. Set by the plugin, null without a game.
+    /// </summary>
+    public Func<ushort, Guid?, CancellationToken, Task<ClipBodyMeasure>>? MeasureClipPartner { get; set; }
+
+    /// <summary>The measure of a partner's body as it is drawn now, by its workspace's preset; null without a game or while it isn't there. Set by the workspace.</summary>
+    public Func<Guid?, Func<CancellationToken, Task<ClipBodyMeasure>>?> ClipPartnerRead { get; set; } = _ => null;
+
+    /// <summary>The partner a new Fix clipping layer of a document starts with (<see cref="ClipPartnerPick.Start"/>). Set by the workspace.</summary>
+    public Func<TimelineDocument, ClipPartner?> NewClipPartner { get; set; } = _ => null;
+
+    /// <summary>Whether a partner, by its workspace's preset, stands somewhere else in the scene than you; false while it isn't there. Set by the workspace.</summary>
+    public Func<Guid?, bool> PartnerElsewhere { get; set; } = _ => false;
+
+    /// <summary>The measures of your body and a partner's running for the open clip's Fix clipping layers (<see cref="MeasureClipBody"/>).</summary>
     public ClipMeasure ClipMeasure { get; } = new();
 
     /// <summary>
@@ -570,6 +585,9 @@ internal sealed class TimelineSession
     /// <summary>A link track of this workspace is being built or waits to be: a save or Preview start waits for it.</summary>
     public bool LinksBuilding { get; set; }
 
+    /// <summary>Whether what puts <paramref name="layers"/> into the motion waits: one bakes with a partner's body track (<see cref="MotionAppend.BakesPartner"/>), and tracks are being built.</summary>
+    public bool BakeWaits(IReadOnlyList<MotionLayer> layers) => LinksBuilding && MotionAppend.BakesPartner(layers);
+
     /// <summary>
     /// Whether a penetration layer's stroke hits aren't placed for the clip as it is now (<see cref="StrokeHitBuilds.Waits"/>): a save or
     /// Preview start waits for them as for a link track. Set by the workspace.
@@ -593,6 +611,9 @@ internal sealed class TimelineSession
 
     /// <summary>A link's partner as texts name it, by preset: "You" for null, the partner's name, null once its preset is gone. Set by the workspace.</summary>
     public Func<Guid?, string?> PartnerName { get; set; } = preset => preset == null ? "You" : null;
+
+    /// <summary>Opens Apply preset to a mod on the open clip's mod. Set by the workspace.</summary>
+    public Action? ApplyPresetToMod { get; set; }
 
     /// <summary>The expression library a save copies faces from several sets into, as texts name it. Set by the workspace.</summary>
     public Func<string> ExpressionLibraryName { get; set; } = () => FaceLibraryMod.AutoLibraryName;

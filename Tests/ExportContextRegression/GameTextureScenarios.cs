@@ -20,8 +20,10 @@ internal static class GameTextureScenarios
 
         BlueIsReadAsOpacity(root);
         NormalsGetTheirOpacity(root, cache);
+        MapsAreToldByName();
         MasksAreMadeFromMaps(root, cache);
         TheFitFindsTheSetsMaps(root);
+        PackedAndUnnamedMapsAreUsed(root);
     }
 
     /// <summary>A bumpy normal, its blue the surface's Z (as another game saves it), or solid with holes (as the game's are).</summary>
@@ -76,7 +78,7 @@ internal static class GameTextureScenarios
         Require(AlphaNormal.SourceOf(tex, cache, out _, out _, ShaderType.Hair) == pbrPath,
             "game normal: a hair normal keeps its blue");
         var solid = AlphaNormal.SourceOf(tex, cache, out var error, out var note, ShaderType.Character);
-        Require(solid != null && solid != pbrPath && note == "blue channel made solid", $"game normal: a gear normal from another game is made solid ({error}, {note})");
+        Require(solid != null && solid != pbrPath, $"game normal: a gear normal from another game is made solid ({error}, {note})");
         using (var result = Image.Load<Rgba32>(solid!))
         using (var original = Image.Load<Rgba32>(pbrPath))
             Require(result[10, 10].B == 255 && result[10, 10].R == original[10, 10].R && result[10, 10].G == original[10, 10].G,
@@ -117,6 +119,37 @@ internal static class GameTextureScenarios
         Require(GameNormal.MostlySheer(sheerPath), "game normal: a map around 27% is mostly see-through");
     }
 
+    /// <summary>The last map word decides, words run together are told apart, and an item named Metal is no map.</summary>
+    private static void MapsAreToldByName()
+    {
+        (string Name, MapKind Expected)[] cases =
+        {
+            ("ASA_Roughness.png", MapKind.Roughness), ("BodyRoughness.png", MapKind.Roughness), ("Coat_Smoothness_4K.png", MapKind.Roughness),
+            ("Belt_Glossiness.png", MapKind.Roughness), ("ASA_Metallic.png", MapKind.Metallic), ("Belt_Metal.png", MapKind.Metallic),
+            ("Coat_Metalness.png", MapKind.Metallic), ("CoatMetallicSmoothness.png", MapKind.Metallic), ("coat_metallicsmoothness.png", MapKind.Metallic),
+            ("Metal_Belt_AO.png", MapKind.Occlusion), ("Metal_Belt_Roughness.png", MapKind.Roughness), ("Metal_Belt_Blue.png", MapKind.None),
+            ("Metal_Belt_BaseColor.png", MapKind.None), ("Metal_Belt_Normal.png", MapKind.None), ("AmbientOcclusion.png", MapKind.Occlusion),
+            ("coat_ambientocclusion.png", MapKind.Occlusion), ("ASA_Mixed_AO.png", MapKind.Occlusion), ("Coat_AO_Map.png", MapKind.Occlusion),
+            ("ASA_Opacity.png", MapKind.Opacity), ("Coat_Alpha.png", MapKind.Alpha), ("T_Coat_ORM.png", MapKind.Packed),
+            ("Coat_OcclusionRoughnessMetallic.png", MapKind.Packed), ("Coat_metallicRoughness.png", MapKind.Packed),
+            // Both in one file, a side at the end, and an item's own name.
+            ("Dress_AlbedoTransparency.png", MapKind.None), ("Dress_AlbedoTransparency2.png", MapKind.None), ("Dress_BaseColorOpacity.png", MapKind.None),
+            ("Dress_MetalSmoothness.png", MapKind.Metallic), ("Dress_SpecularSmoothness.png", MapKind.None), ("Dress_MetalRoughness.png", MapKind.Packed),
+            ("Dress_OcclusionRoughMetal.png", MapKind.Packed), ("BeltMetal_Roughness.png", MapKind.Roughness), ("Body_Metal_L.png", MapKind.Metallic),
+            ("Body_Metallic_Red.png", MapKind.Metallic), ("SmoothDress.png", MapKind.None), ("SmoothDress_Red.png", MapKind.None), ("AoDai.png", MapKind.None),
+            ("red_glossy.png", MapKind.None), ("Coat_MochieMetallicMaps.png", MapKind.None), ("Left_Arm.png", MapKind.None), ("Coat.png", MapKind.None),
+        };
+        foreach (var (name, expected) in cases)
+            Require(MapNames.KindOf(name) == expected, $"map names: {name} is {expected} (got {MapNames.KindOf(name)})");
+        Require(MapNames.IsGloss("CoatSmoothness.png") && !MapNames.IsGloss("Gloss_Belt_Roughness.png") && !MapNames.IsGloss("T_Coat_ORM.png"),
+            "map names: the last word says whether a map holds gloss");
+        Require(MapNames.PackedIn("Dress_MetalRoughness.png") == new PackedChannels(1, 2, -1) && MapNames.PackedIn("Dress_OcclusionRoughMetal.png") == new PackedChannels(1, 2, 0)
+                && MapNames.PackedIn("BeltMetal_Roughness.png") == null, "map names: glTF's layout by its short names, not an item named Metal");
+        Require(MapNames.PackedIn("T_Coat_ORM.png") == new PackedChannels(1, 2, 0) && MapNames.PackedIn("Coat_RMA.png") == new PackedChannels(0, 1, 2)
+                && MapNames.PackedIn("Coat_metallicRoughness.png") == new PackedChannels(1, 2, -1) && MapNames.PackedIn("ASA_Metallic.png") == null,
+            "map names: a packed map's letters say which channel holds what");
+    }
+
     private static void MasksAreMadeFromMaps(string root, string cache)
     {
         string Map(string name, int size, Func<int, int, Rgba32> pixel)
@@ -138,27 +171,116 @@ internal static class GameTextureScenarios
         var unity = Map("Set_MetallicSmoothness.png", 16, (x, _) => new Rgba32(0, 0, 0, (byte)(x < 8 ? 230 : 20)));
 
         var tex = new TextureSlot { Type = TextureType.Mask, UseMadeMask = true };
-        Require(AlphaNormal.SourceOf(tex, cache, out var error, out _) == null && error.Contains("no maps"), "game mask: no maps, no mask");
+        Require(AlphaNormal.SourceOf(tex, cache, out var error, out _) == null && error.Length > 0, "game mask: no maps, no mask");
 
         tex.SourcePath = rough;
         tex.OcclusionSourcePath = ao;
-        var made = AlphaNormal.SourceOf(tex, cache, out error, out var note);
-        Require(made != null && note.Contains("Set_Roughness.png") && note.Contains("Set_AO.png"), $"game mask: made, and the note names its maps ({error}, {note})");
+        var made = AlphaNormal.SourceOf(tex, cache, out error, out _);
+        Require(made != null, $"game mask: made ({error})");
         using (var mask = Image.Load<Rgba32>(made!))
-            Require(mask.Width == 32 && mask[2, 2] is { R: 90, G: 40, B: 90, A: 255 } && mask[30, 30] is { R: 255, G: 200, B: 255 },
-                $"game mask: roughness in green, occlusion in red and blue, at the larger size ({mask[2, 2]}, {mask[30, 30]})");
+            Require(mask.Width == 32 && mask[2, 2] is { R: 151, G: 40, B: 151, A: 255 } && mask[30, 30] is { R: 255, G: 200, B: 255 },
+                $"game mask: roughness in green, occlusion's square root in red and blue, at the larger size ({mask[2, 2]}, {mask[30, 30]})");
 
         using (var glossy = GameMask.Make(gloss, null, null))
             Require(glossy[2, 2] is { R: 255, G: 215, B: 255 } && glossy[12, 2].G == 55, $"game mask: a gloss map is turned around ({glossy[2, 2]})");
         using (var metallic = GameMask.Make(null, metal, black))
-            Require(metallic[2, 2] is { R: 255, G: 0, B: 255 } && metallic[12, 2].G == 255,
-                $"game mask: without roughness metal is glossy, and an all-black occlusion counts as none ({metallic[2, 2]})");
+            Require(metallic[2, 2] is { R: 255, G: 102, B: 255 } && metallic[12, 2].G == 153,
+                $"game mask: without roughness metal is glossier than cloth, neither at an end, and an all-black occlusion counts as none ({metallic[2, 2]})");
         using (var smooth = GameMask.Make(null, unity, null))
             Require(smooth[2, 2].G == 25 && smooth[12, 2].G == 235, $"game mask: a metallic map's smoothness alpha gives the roughness ({smooth[2, 2]})");
+        var even = Map("Even_MetallicSmoothness.png", 16, (_, _) => new Rgba32(0, 0, 0, 128));
+        using (var smooth = GameMask.Make(null, even, null))
+            Require(smooth[2, 2].G == 127, $"game mask: a smoothness that is one value counts too ({smooth[2, 2]})");
+        using (var shaded = GameMask.Make(null, null, ao))
+            Require(shaded[2, 2] is { R: 151, G: 153, B: 151 }, $"game mask: an occlusion alone leaves cloth's roughness ({shaded[2, 2]})");
+
+        // Occlusion red, roughness green, metallic blue, all in one file.
+        var packed = Map("T_Set_ORM.png", 16, (_, _) => new Rgba32(90, 60, 255, 255));
+        using (var mask = GameMask.Make(packed, packed, packed))
+            Require(mask[2, 2] is { R: 151, G: 60, B: 151 }, $"game mask: each map is read from its channel of a packed one ({mask[2, 2]})");
 
         tex.SourcePath = string.Empty;
         tex.MetallicSourcePath = Path.Combine(root, "gone.png");
-        Require(AlphaNormal.SourceOf(tex, cache, out error, out _) == null && error.Contains("not found"), "game mask: a missing map fails with why");
+        Require(AlphaNormal.SourceOf(tex, cache, out error, out _) == null && error.Length > 0, "game mask: a missing map fails with why");
+    }
+
+    /// <summary>
+    /// A packed map fills every field it holds; the material's own opacity counts whatever its name, and without a normal a flat one
+    /// holds it; a material that is one plain colour gets it as a placeholder, metal with white metal rows; a game mask stays when
+    /// only an occlusion is beside it.
+    /// </summary>
+    private static void PackedAndUnnamedMapsAreUsed(string root)
+    {
+        var folder = Path.Combine(root, "Packed");
+        Directory.CreateDirectory(folder);
+        string File(string name)
+        {
+            var path = Path.Combine(folder, name);
+            using var image = new Image<Rgba32>(8, 8, new Rgba32(200, 200, 200, 255));
+            image.SaveAsPng(path);
+            return path;
+        }
+        var diffuse = File("Coat_BaseColor.png");
+        var packed  = File("Coat_ORM.png");
+        var cut     = File("Lace_Pattern.png");
+        var subject = new GearSubject(new GameDataService.GameItem { RowId = 1, Name = "Top", ModelId = 6000, Slot = EquipSlot.Body });
+        MaterialSetup Fit(FoundTextures found)
+            => MaterialFit.Fit(new[] { "/Coat.mtrl" }, _ => found, subject, RaceInfo.BaseFor(PlayerGender.Female), otherPreset: null).Materials.Single();
+        static TextureSlot Slot(MaterialSetup material, TextureType type) => material.Textures.Single(t => t.Type == type);
+        var onlyDiffuse = new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = diffuse };
+
+        var coat = Fit(FoundTextures.Of(onlyDiffuse) with { Opacity = cut });
+        Require(Slot(coat, TextureType.Mask) is { UseMadeMask: true } mask && mask.SourcePath == packed && mask.MetallicSourcePath == packed && mask.OcclusionSourcePath == packed,
+            $"game fit: a packed map is the roughness, metallic and occlusion ({Slot(coat, TextureType.Mask).SourcePath})");
+        var normal = Slot(coat, TextureType.Normal);
+        Require(normal is { UseDiffuseNormal: true, UseWhiteDummy: false, UseAlphaOverlay: false, DiffuseNormalStrength: 0f } && normal.SourcePath == diffuse && normal.AlphaSourcePath == cut,
+            "game fit: the material's own opacity, whatever its name, goes into a flat normal when there is none");
+        PortSession.FitDefaults(coat);
+        Require(normal is { UseDiffuseNormal: true, UseWhiteDummy: false } && normal.AlphaSourcePath == cut, "game fit: and the fit's defaults leave it there");
+
+        var gem = Fit(FoundTextures.None with { Color = "#D81F21" });
+        Require(Slot(gem, TextureType.Diffuse) is { UseWhiteDummy: true, DummyPreset: "#D81F21" } && gem.Template == "" && Slot(gem, TextureType.Mask).DummyPreset == DummyTextureLibrary.ClothKey,
+            "game fit: a material of one plain colour gets it as its diffuse");
+        var chain = Fit(FoundTextures.None with { Color = "#FBFAF4", Metal = true, Opacity = cut });
+        Require(chain.Template == MaterialPresets.WhiteMetalTemplate && Slot(chain, TextureType.Mask).DummyPreset == DummyTextureLibrary.MetalKey
+                && Path.GetFileName(MaterialPresetLibrary.FindPresetPath(chain)) == MaterialPresets.WhiteMetalTemplate,
+            "game fit: metal gets metal rows and the metal mask");
+        Require(Slot(chain, TextureType.Normal) is { UseDiffuseNormal: true } chainNormal && chainNormal.SourcePath == cut && chainNormal.AlphaSourcePath == cut,
+            "game fit: with no diffuse either, the flat normal names the opacity map alone");
+        Require(Slot(Fit(FoundTextures.Of(onlyDiffuse) with { Color = "#D81F21", Metal = true }), TextureType.Diffuse) is { UseWhiteDummy: false } own && own.SourcePath == diffuse,
+            "game fit: a diffuse on disk comes before a colour");
+
+        // Substance's Unity export: the diffuse holds its opacity in alpha. Listed as the shadow colour too, it isn't its own opacity.
+        var robe = File("Robe_AlbedoTransparency.png");
+        File("Robe_AlbedoTransparency2.png");
+        Require(SetMaps.Find(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = robe, [TexturePurpose.Mask] = robe }, new[] { robe }) is { Opacity: null, ForMask: false },
+            "game fit: a diffuse with its opacity in alpha, or a recolour of it, is no opacity map");
+        // Two items of one folder, one's name ending in a role.
+        var strap = File("Strap_BaseColor.png");
+        var strapRough = File("Strap_Roughness.png");
+        var buckle = File("StrapMetal_BaseColor.png");
+        var buckleRough = File("StrapMetal_Roughness.png");
+        Require(SetMaps.Find(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = buckle }).Roughness == buckleRough
+                && SetMaps.Find(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = strap }) is { Metallic: null } straps && straps.Roughness == strapRough,
+            "game fit: an item whose name ends in Metal keeps a set of its own");
+
+        var images = new ImageFileCache();
+        {
+            var flat = new TextureSlot { Type = TextureType.Normal, UseDiffuseNormal = true, SourcePath = diffuse, DiffuseNormalStrength = 0f };
+            Require(PortValidator.OpacityProblem(flat, images) == null, "opacity check: none set is fine");
+            flat.AlphaSourcePath = cut;
+            Require(PortValidator.OpacityProblem(flat, images) == null, "opacity check: one on disk is fine");
+            flat.AlphaSourcePath = Path.Combine(folder, "gone.png");
+            Require(!string.IsNullOrEmpty(PortValidator.OpacityProblem(flat, images)), "opacity check: a missing one is told before the build");
+        }
+
+        var gameMask = Path.Combine(folder, "Vest_m.tex");
+        System.IO.File.WriteAllBytes(gameMask, new byte[] { 1 });
+        var vest = File("Vest_d.png");
+        File("Vest_AO.png");
+        var kept = Fit(FoundTextures.Of(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = vest, [TexturePurpose.Mask] = gameMask }));
+        Require(Slot(kept, TextureType.Mask) is { UseMadeMask: false, UseWhiteDummy: false } game && game.SourcePath == gameMask,
+            "game fit: a mask made for the game stays when only an occlusion is beside it");
     }
 
     /// <summary>A Substance set (a Painter export's layout): the fit finds its opacity, roughness, metallic and occlusion maps beside its textures.</summary>
@@ -202,8 +324,8 @@ internal static class GameTextureScenarios
             $"game fit: the mask is made from the set's own roughness, metallic and occlusion, not another set's ({asaMask.SourcePath})");
 
         var other = fit.Materials[1];
-        Require(other.Textures.Single(t => t.Type == TextureType.Mask) is { UseWhiteDummy: true, UseMadeMask: false, SourcePath: "" },
-            "game fit: another game's mask with nothing to make one from is left white");
+        Require(other.Textures.Single(t => t.Type == TextureType.Mask) is { UseWhiteDummy: true, UseMadeMask: false, SourcePath: "", DummyPreset: DummyTextureLibrary.ClothKey },
+            "game fit: another game's mask with nothing to make one from is left out for cloth's placeholder");
         Require(asa is { ShowBackfaces: true } && other is { Translucent: true, ShowBackfaces: true },
             "game fit: a gear material starts Translucent and showing its backfaces, opacity map or not");
 

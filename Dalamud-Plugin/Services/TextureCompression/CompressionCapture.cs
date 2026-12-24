@@ -232,7 +232,7 @@ internal static class CompressionCapture
             };
     }
 
-    private static TextureRole RoleOf(uint sampler) => sampler switch
+    internal static TextureRole RoleOf(uint sampler) => sampler switch
     {
         TextureUse.NormalSampler => TextureRole.Normal,
         TextureUse.MaskSampler => TextureRole.Mask,

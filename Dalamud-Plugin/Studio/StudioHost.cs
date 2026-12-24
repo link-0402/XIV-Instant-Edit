@@ -5,6 +5,7 @@ using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
+using InstantEdit.Services;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
@@ -79,9 +80,15 @@ internal sealed class StudioHost : IDisposable
     /// <summary>Penumbra's mods for the library, and its mod events.</summary>
     public ModLibrary Library { get; }
 
+    /// <summary>The build window's modpacks put aside under a name.</summary>
+    public SavedPacks SavedPacks { get; }
+
+    /// <summary>What is done to a whole mod: a copy, a .pmp, turning it on or off.</summary>
+    public ModJobs Jobs { get; }
+
     public TextureThumbnailCache Thumbnails { get; }
 
-    /// <summary>What was last copied in a mod window (files, an option or a group), for pasting into any open mod.</summary>
+    /// <summary>What was last copied in a mod window (files, an option or a group), for pasting into any open mod or the build window's modpack.</summary>
     public ModClip? Clipboard { get; set; }
 
     /// <summary>Instant Edit's hand-offs (Blender, the texture editor) for the files of an open mod; set by the main window.</summary>
@@ -101,6 +108,15 @@ internal sealed class StudioHost : IDisposable
 
     /// <summary>The shortcut keys the build window's Undo and Redo read; set by the plugin, null until then.</summary>
     public global::InstantEdit.Ui.Timeline.ShortcutKeys? Keys { get; set; }
+
+    /// <summary>The save history and its shared undo, for a mod window's Undo; set by the plugin, null until then.</summary>
+    internal (global::InstantEdit.Services.History.HistoryLog Log, Func<global::InstantEdit.Services.History.HistoryUndoFlow?> Flow)? History { get; set; }
+
+    /// <summary>Puts an undone save history row back into the mod in a folder, for a mod window's Redo; the task gives its warnings. Set by the plugin.</summary>
+    internal Func<Services.Backups.BackupEntry, string, System.Threading.Tasks.Task<IReadOnlyList<string>>>? RedoRow { get; set; }
+
+    /// <summary>Shows the History tab; set by the plugin, null until then.</summary>
+    public Action? OpenHistory { get; set; }
 
     private readonly Func<string> _cacheRoot;
     private readonly Func<ushort?> _playerRace;
@@ -133,6 +149,9 @@ internal sealed class StudioHost : IDisposable
             ? new Services.Backups.ModBackupStore(configDirectory, readOnly: true)
             : new Services.Backups.ModBackupStore(backupJournalDirectory);
         Backups.Load();
+        if (Backups.LoadError.Length > 0)
+            StudioServices.Log.Warning("[Studio] {0}", Backups.LoadError);
+        Backups.MoveInOpenMod = MoveSetUpsBack;
         // Files clean-up couldn't delete last time, because something held them; no mod is open yet.
         if (settings.PendingCleanup.Count > 0)
             _ = System.Threading.Tasks.Task.Run(() => Services.CleanUp.PendingCleanup.RetryAsync(settings, _ => false, System.Threading.CancellationToken.None));
@@ -148,11 +167,13 @@ internal sealed class StudioHost : IDisposable
         PluginDirectory       = Path.Combine(pi.AssemblyLocation.DirectoryName ?? string.Empty, "Studio");
         MaterialTemplates     = new MaterialTemplates(GameData, PluginDirectory);
         TextureCacheDirectory = Path.Combine(configDirectory, "studio-texcache");
+        SavedPacks            = new SavedPacks(Path.Combine(configDirectory, "studio-modpacks"));
 
         Pack       = new PortSession(this, new DraftStore(Configuration, () => Builds!.ForgetReport()));   // Builds is assigned on the next line; the callback runs later
         Pack.KeepUndo();   // the build window's Undo and Redo, kept until the plugin unloads
         Builds     = new BuildController(this, Pack);
         Library    = new ModLibrary(this);
+        Jobs       = new ModJobs(this);
         Thumbnails = new TextureThumbnailCache();
         FileDrop.Initialize(StudioServices.DragDrop);
 
@@ -214,6 +235,11 @@ internal sealed class StudioHost : IDisposable
             error = "Still saving your last changes. Try again in a moment.";
             return false;
         }
+        if (Jobs.Deletes(folder))
+        {
+            error = "Still deleting the mod.";
+            return false;
+        }
         // A save history restore is writing the mod; an editor opened now would read it half restored.
         if (_restoreHolds.ContainsKey(folder))
         {
@@ -257,6 +283,14 @@ internal sealed class StudioHost : IDisposable
     public bool IsModOpen(string folder)
         => _open.Count > 0 && Key(folder) is { } key && _open.ContainsKey(key);
 
+    /// <summary>Why a build can't replace the mod in <paramref name="folder"/> now: its window is open, or something still writes it. Null when it can.</summary>
+    public string? WhyNotReplace(string folder)
+        => Key(folder) is not { } key ? "That is not a folder path."
+         : _open.ContainsKey(key) ? "Close the built mod's window first."
+         : _closing.Any(e => !e.Finished && string.Equals(Key(e.Project.FolderPath), key, StringComparison.OrdinalIgnoreCase)) ? "Still saving your last changes. Try again in a moment."
+         : _restoreHolds.ContainsKey(key) ? "Still restoring a backup. Try again in a moment."
+         : null;
+
     /// <summary>A folder's full path without a trailing separator, as open windows are keyed; null for a path that isn't one.</summary>
     private static string? Key(string folder)
     {
@@ -276,6 +310,12 @@ internal sealed class StudioHost : IDisposable
         _buildWindow.IsOpen = true;
         _buildWindow.BringToFront();
     }
+
+    /// <summary>Whether the build window is open, for the tours.</summary>
+    public bool BuildOpen => _buildWindow.IsOpen;
+
+    /// <summary>The build window's header buttons: the plugin adds its Tour button.</summary>
+    public List<LinkUi.HeaderAction> BuildHeaderActions => _buildWindow.HeaderActions;
 
     public void TogglePackageImport() => _importWindow.Toggle();
 
@@ -300,6 +340,19 @@ internal sealed class StudioHost : IDisposable
     }
 
     /// <summary>
+    /// After a restore put meta.json back in <paramref name="modFolder"/>: the set-ups in its open editor follow the options to the addresses
+    /// they had (see <see cref="ModSession.FollowRestore"/>), on the framework thread. Not open when no editor has the mod.
+    /// </summary>
+    private (bool Open, string? Error) MoveSetUpsBack(string modFolder, IReadOnlyDictionary<OptionRef, OptionRef> back)
+        => StudioServices.Framework.RunOnFrameworkThread(() =>
+        {
+            foreach (var window in OpenWindowsOf(modFolder))
+                if (window.Editor.IsOpen)
+                    return (true, window.Editor.Session.FollowRestore(back));
+            return (false, (string?)null);
+        }).GetAwaiter().GetResult();
+
+    /// <summary>
     /// Why the save history must not restore into the mod in <paramref name="modFolder"/> now, as its Backups list was greyed out: an open
     /// editor of it still writes into it, or one whose window closed hasn't finished. Null when none does. Framework thread.
     /// </summary>
@@ -312,14 +365,44 @@ internal sealed class StudioHost : IDisposable
         return OpenWindowsOf(modFolder).Select(w => w.Editor.RestoreBlock()).FirstOrDefault(reason => reason != null);
     }
 
+    /// <summary>Why the mod in <paramref name="modFolder"/> can't be copied or exported as it is on disk now: something still writes it. Null when nothing does.</summary>
+    public string? CopyBlockFor(string modFolder)
+    {
+        if (Key(modFolder) is not { } key)
+            return "That is not a folder path.";
+        if (Builds.IsWriting(key) || Scripted?.Builds.IsWriting(key) == true)
+            return "Still building. Try again when the build is done.";
+        if (_restoreHolds.ContainsKey(key))
+            return "Still restoring a backup. Try again in a moment.";
+        if (_closing.Any(e => !e.Finished && string.Equals(Key(e.Project.FolderPath), key, StringComparison.OrdinalIgnoreCase)))
+            return "Still saving your last changes. Try again in a moment.";
+        return OpenWindowsOf(modFolder).Select(w => w.Editor.CopyBlock()).FirstOrDefault(reason => reason != null);
+    }
+
+    /// <summary>Tells something in the window of the mod in <paramref name="modFolder"/>; false when it has none.</summary>
+    public bool NotifyIn(string modFolder, string text, Severity severity)
+    {
+        var windows = OpenWindowsOf(modFolder);
+        foreach (var window in windows)
+            window.Editor.Session.Notify(text, severity);
+        return windows.Count > 0;
+    }
+
+    /// <summary>Has the open editor of the mod in <paramref name="modFolder"/> ask Penumbra again how the mod is set.</summary>
+    public void RefreshSettingsOf(string modFolder)
+    {
+        foreach (var window in OpenWindowsOf(modFolder))
+            window.Editor.Settings.Refresh();
+    }
+
     // The checks a save history restore holds, by the mod folder it restores into.
     private readonly Dictionary<string, List<Services.Check.CheckSession>> _restoreHolds = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Holds every open editor of the mod in <paramref name="modFolder"/> for a save history restore, as its own Restore held it: nothing else
-    /// changes the mod until <see cref="ReleaseRestoreHold"/>. Why it can't (<see cref="RestoreBlockFor"/>, or another hold), or null once held. Framework thread.
+    /// changes the mod until <see cref="ReleaseRestoreHold"/>. Deleting the mod holds it too, as <paramref name="label"/>. Why it can't (<see cref="RestoreBlockFor"/>, or another hold), or null once held. Framework thread.
     /// </summary>
-    public string? HoldForRestore(string modFolder)
+    public string? HoldForRestore(string modFolder, string label = "Restoring")
     {
         if (RestoreBlockFor(modFolder) is { } reason)
             return reason;
@@ -330,7 +413,7 @@ internal sealed class StudioHost : IDisposable
         var held = new List<Services.Check.CheckSession>();
         foreach (var window in OpenWindowsOf(modFolder))
         {
-            if (!window.Editor.Check.Hold("Restoring"))
+            if (!window.Editor.Check.Hold(label))
             {
                 held.ForEach(check => check.Release());
                 return "Wait until the current change finishes.";
@@ -401,6 +484,7 @@ internal sealed class StudioHost : IDisposable
         Builds.Update();   // finishes a build even while the build window is closed
         Scripted?.Update();
         Library.Update();  // Penumbra's mod events and the library listing
+        Jobs.Update();
 
         if (_toAdd.Count > 0)
         {
@@ -429,10 +513,12 @@ internal sealed class StudioHost : IDisposable
                 _open.Remove(key);
                 if (_windows.Windows.Contains(window))
                     _windows.RemoveWindow(window);
+                // The window system says a window closed only when it draws next, which this one never does.
+                if (window.Editor.IsOpen)
+                    window.OnClose();
+                window.Dispose();
                 window.Editor.Close();
                 _closing.Add(window.Editor);
-                // What was written into the mod shows in the library's filters from here on.
-                Library.Changed(window.Editor.Project.FolderName);
                 continue;
             }
             window.Editor.Update();
@@ -446,6 +532,9 @@ internal sealed class StudioHost : IDisposable
                 continue;
             editor.Dispose();
             _closing.RemoveAt(i);
+            // What was written into the mod shows in the library and its filters from here on.
+            Library.Changed(editor.Project.FolderName);
+            Library.Reread(editor.Project.FolderPath);
         }
 
         // Edits also come from other windows (the stash), and while the build window is closed. The held item's id, not
@@ -463,28 +552,35 @@ internal sealed class StudioHost : IDisposable
         // Edits are saved in batches; write whatever is still pending before anything goes away. An
         // update of a mod under way is given a moment to finish (it saves its own ledger); changes
         // not yet written into their mod are written the next time it is opened, except files of the
-        // user's own not yet copied in, which are named then to be picked again.
+        // user's own not yet copied in, which are named then to be picked again. A mod that can't be
+        // written never keeps the others from being.
+        var steps = new UnloadSteps((error, message) => StudioServices.Log.Error(error, message), message => StudioServices.Log.Debug(message));
         Builds.Finished -= OnBuildFinished;
-        Pack.Flush();
-        Builds.Cancel();
-        Scripted?.Builds.Cancel();
+        steps.Run("modpack edits", () => Pack.Flush());
+        steps.Run("builds", () => Builds.Cancel());
+        steps.Run("scripted builds", () => Scripted?.Builds.Cancel());
         foreach (var window in _open.Values)
         {
-            window.Editor.Flush();
-            window.Editor.Dispose();
+            steps.Run("open mod edits", () => window.OnClose());
+            steps.Run("open mod window", () => window.Dispose());
+            steps.Run("open mod", () => window.Editor.Dispose());
         }
         foreach (var editor in _closing)
-            editor.Dispose();
+            steps.Run("closing mod", () => editor.Dispose());
         _open.Clear();
         _closing.Clear();
-        Library.Dispose();
-        if (Configuration.TakeSaveRequest())
-            Configuration.Save();
+        steps.Run("mod copy or export", () => Jobs.Dispose());
+        steps.Run("mod library", () => Library.Dispose());
+        steps.Run("Mod Browser settings", () =>
+        {
+            if (Configuration.TakeSaveRequest())
+                Configuration.Save();
+        });
 
-        _windows.RemoveAllWindows();
-        _buildWindow.Dispose();
-        _importWindow.Dispose();
-        PenumbraIpc.Dispose();
-        Thumbnails.Dispose();
+        steps.Run("Mod Browser windows", () => _windows.RemoveAllWindows());
+        steps.Run("build window", () => _buildWindow.Dispose());
+        steps.Run("import window", () => _importWindow.Dispose());
+        steps.Run("Mod Browser Penumbra", () => PenumbraIpc.Dispose());
+        steps.Run("thumbnails", () => Thumbnails.Dispose());
     }
 }

@@ -97,7 +97,8 @@ internal sealed record PlantedPath(ImmutableArray<PlantedStretch> Stretches, int
         var period = Samples - 1;
         int first = stretch.First % period, last = stretch.Last % period;
         sample %= period;
-        var inside = stretch.First > stretch.Last || first > last ? sample >= first || sample <= last : sample >= first && sample <= last;
+        // By the wrapped ends: a stretch from the last sample on starts on sample 0, so it doesn't run round the whole loop.
+        var inside = first > last ? sample >= first || sample <= last : sample >= first && sample <= last;
         if (inside || stretch.First == 0 && stretch.Last == Samples - 1)
             return 0;
         return Math.Min(((sample - last) % period + period) % period, ((first - sample) % period + period) % period);

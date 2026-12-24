@@ -17,8 +17,10 @@ internal enum JoinPlacement : byte { Before, Centered, After }
 /// or last part and never next to another one, and as it plays no source frames, only its count of
 /// frames matters: it may be longer than the source frames between its neighbours. <see cref="Stretch"/>
 /// is how many times as long the part plays: 1 normal, 3 at a third of the speed; a blend part's is always 1.
+/// A <see cref="Natural"/> blend part moves as a person would, stepping with <see cref="First"/> first (see
+/// <see cref="NaturalFill"/>); one without, as every one saved before there was a choice, glides from pose to pose.
 /// </summary>
-internal sealed record MotionPart(int From, int To, bool Blend = false, double Stretch = 1)
+internal sealed record MotionPart(int From, int To, bool Blend = false, double Stretch = 1, bool Natural = false, FirstStep First = FirstStep.Auto)
 {
     /// <summary>The shortest stretch: four times the speed.</summary>
     public const double MinStretch = 0.25;
@@ -30,14 +32,18 @@ internal sealed record MotionPart(int From, int To, bool Blend = false, double S
     public int Frames => To - From;
 }
 
-/// <summary>The blend where two parts meet, or where a loop's end runs back into its start: its length in frames and its side.</summary>
-internal sealed record MotionJoin(int Frames, JoinPlacement Placement)
+/// <summary>
+/// The blend where two parts meet, or where a loop's end runs back into its start: its length in frames and its side. A
+/// <see cref="Clear"/> one keeps the feet out of the floor and the arms out of the body (see <see cref="TransitionGround"/>), which
+/// joins saved before that don't, so they play as they did.
+/// </summary>
+internal sealed record MotionJoin(int Frames, JoinPlacement Placement, bool Clear = false)
 {
     /// <summary>The longest blend, in frames.</summary>
     public const int MaxFrames = 60;
 
     /// <summary>A new cut's blend: 12 frames, half each side.</summary>
-    public static MotionJoin ForCut { get; } = new(12, JoinPlacement.Centered);
+    public static MotionJoin ForCut { get; } = new(12, JoinPlacement.Centered, Clear: true);
 
     /// <summary>A loop seam's blend: 12 frames before the end, so the loop's first frames stay as they are.</summary>
     public static MotionJoin ForSeam { get; } = new(12, JoinPlacement.Before);
@@ -89,6 +95,7 @@ internal sealed record MotionCuts(int Source, ImmutableArray<MotionPart> Parts, 
             var part = Parts[i];
             // The range check also refuses a stretch that isn't a finite number.
             fits = part != null && part.From >= 0 && part.From < part.To && part.Stretch is >= MotionPart.MinStretch and <= MotionPart.MaxStretch &&
+                   Enum.IsDefined(part.First) &&
                    (part.Blend
                        ? i > 0 && i < Parts.Length - 1 && !Parts[i - 1].Blend && part.Frames <= TimelineDocument.MaxLength && part.Stretch == 1
                        : part.To <= Source);
@@ -106,6 +113,10 @@ internal sealed record MotionCuts(int Source, ImmutableArray<MotionPart> Parts, 
     /// <summary>Whether any part plays source frames again.</summary>
     [JsonIgnore]
     public bool HasRepeats => Enumerable.Range(0, Parts.Length).Any(Repeats);
+
+    /// <summary>Whether a blend part moves as a person would.</summary>
+    [JsonIgnore]
+    public bool BlendsNaturally => Parts.Any(p => p.Blend && p.Natural);
 
     private static bool Fits(MotionJoin? join) =>
         join is { Frames: >= 0 and <= MotionJoin.MaxFrames } && Enum.IsDefined(join.Placement);

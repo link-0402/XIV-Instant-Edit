@@ -13,7 +13,6 @@ python Blender-Addon/testing/worker_regression.py
 dotnet run --project Tests/ExportContextRegression -c Release -p:SkipDistributionPackage=true
 dotnet run --project Tests/BlenderStatusRegression -c Release -p:SkipDistributionPackage=true
 dotnet run --project Tests/AnimationRegression -c Release -p:SkipDistributionPackage=true
-dotnet run --project Tests/ChangelogRegression -c Release -p:SkipDistributionPackage=true
 dotnet build Dalamud-Plugin/InstantEdit.csproj -c Release -p:SkipDistributionPackage=true
 ```
 
@@ -22,14 +21,18 @@ PowerShell users should check `$LASTEXITCODE` after each command.
 The C# suites print `[PASS]` or `[FAIL]` for every check. A failed check doesn't
 stop the suite, and a scenario that throws is reported with its stack trace
 before the next one runs. Each suite ends with a summary of the failures and
-exits non-zero if there was one. `.github/workflows/csharp-regression.yml` runs
-the four C# suites in Debug on Windows with Dalamud's downloaded assemblies. It
+exits non-zero if there was one, with its slowest scenarios. After `--`, `--only Name[,Name]`
+runs the scenarios whose name holds one of these and `--list` names them. `--part 1/3`, `2/3` and `3/3`
+split a long suite into three runs that can go at once (build it first, then `dotnet run --no-build`).
+`HouseRuleScenarios` checks the plugin's source against the house rules.
+`.github/workflows/csharp-regression.yml` runs
+the three C# suites in Debug on Windows with Dalamud's downloaded assemblies. It
 has no game install, so the physics checks against vanilla files are skipped.
 
 `run_blender_suites.py` runs `bridge_regression`, `smoke_export`,
 `correctness_regression`, `animation_regression`, `skeleton_regression`,
 `character_regression`, `vertex_tools_regression`, `racial_scaling_regression`,
-`sizes_regression` and `split_by_material_menu_regression`, or the suite names and script paths you pass, as
+`sizes_regression`, or the suite names and script paths you pass, as
 `blender --background --factory-startup --python-exit-code 1 --python <script>`.
 Pass `--blender <path>` to test a Blender that is not on PATH. Each script gets
 a new temporary Blender user profile. The fixtures call
@@ -59,7 +62,9 @@ updates the distribution archives or extension repository index.
   isolated material previews, then the import/context/target-selection workflow.
   It checks the add-on's context field table against `TestSupport/context-protocol.json`,
   which `ExportContextRegression` and `BlenderStatusRegression` check the plugin's
-  context and import payload against.
+  context and import payload against. The same file lists the fields of the export
+  requests: `ExportContextRegression` checks the plugin's request types against it,
+  this suite, `sizes_regression.py` and `smoke_export.py` what the add-on sends.
 - `smoke_export.py`: UV seams, mesh IDs and naming, isolated Simple Import folder
   handling, Mesh Studio operations, combined rest rigs and visible mesh bindings,
   and actual MDL export/round-trip workflows (including newly weighted bones).
@@ -141,9 +146,9 @@ updates the distribution archives or extension repository index.
   and a collection's EST edits, the connect bone in skeleton file headers, merging
   partial skeletons, and the JSON the add-on reads.
   `PlaybackTraceFixture`: the Timeline playback trace, what it stores, calls from a job's thread, and its text read back.
-  `PlaybackRulesFixture`: the Timeline playback rules' state, the loop that carries their orders out, the port's call text, and the recorded traces replayed through the loop: phase 1's version 1 recordings (`Fixtures/Traces`), the same scenarios as version 2 (`Fixtures/Traces2`), which replay with nothing inferred, and every scenario recorded again on phase 3's rules in its second run in game (`Fixtures/Traces3`, no superseded lines). Its row cases reach the rows no recording does (`RowsOnly`). Set `IE_TRACE_COMPARE` to a folder of new recordings to compare them with `Fixtures/Traces3`.
-- `ChangelogRegression`: release catalog ordering and uniqueness, version-aware
-  auto-open behavior, and configuration persistence for the last-seen release.
+  `PlaybackRulesFixture`: the Timeline playback rules' state, the loop that carries their orders out, and the recorded traces (`Fixtures/Traces3`) replayed through the loop. Set `IE_TRACE_COMPARE` to a folder of new recordings to compare them with `Fixtures/Traces3`.
+  `ClippingFixture`: Fix clipping, with the spread of a measured body's points over its triangles, a partner's body at another size and moving, a palm deep in a body coming out on one side, the way out weighed over the contact, what an append, a still pose and Blender take of such a layer, a partner's link, look and pin on a corrected hand, and the clips layers saved before both gave, compared by hash.
+  `PosingLibraryFixture`: a recovery record and a cached skeleton written before the posing solvers moved to APE (`Fixtures/Posing`) load and are written back the same, and pin refusals keep their texts.
 
 ## Test design
 
@@ -160,7 +165,9 @@ an import request carries it, for `skeleton.parse_skeleton` and
 
 The automated suites check compilation, serialized contracts, validation,
 state transitions, export/import results, authorization, path safety, backup
-protection, and failure restoration. They mostly leave UI labels, tooltips,
-display formatting and icons alone, but many checks look for a phrase of a
-refusal reason, hint or summary, so grep `Tests/` for the old text before
-rewording a string. Live FFXIV/Penumbra integration is checked by hand.
+protection, and failure restoration. They leave UI wording, labels, tooltips, icons,
+colours, layout and menu order alone: a check must fail because of a code mistake that
+matters to the user, not because a text was reworded. Test the decision behind a text
+(allowed or refused, which file, which row), against a code, a constant or `null`. A few
+refusals have no code yet, so some checks still match their sentence; grep `Tests/` before
+rewording one. Live FFXIV/Penumbra integration is checked by hand.

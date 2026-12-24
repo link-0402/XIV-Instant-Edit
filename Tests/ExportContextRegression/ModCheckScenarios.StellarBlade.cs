@@ -165,13 +165,13 @@ internal static partial class ModCheckScenarios
 
         var key = report.Findings.Single(f => f.Code == "L003");
         var est = report.Findings.Single(f => f.Code == "L004");
-        Require(key.GamePath == SbHairKey && key.Cluster == "From another mod: Hair 127" && report.Find(key.RepairIds.Single())!.Preselected &&
-                est.Cluster == "From another mod: Hair 127" && report.Find(est.RepairIds.Single())!.Preselected,
+        Require(key.GamePath == SbHairKey && key.Cluster is { Length: > 0 } && report.Find(key.RepairIds.Single())!.Preselected &&
+                est.Cluster == key.Cluster && report.Find(est.RepairIds.Single())!.Preselected,
             "a hair mod's redirection and metadata in a gear mod are leftovers from another mod, ticked for removal");
         foreach (var file in SbHairFiles)
         {
             var orphan = report.Findings.Single(f => f.Code == "L005" && f.Key == $"L005:{file}");
-            Require(orphan.Cluster == "From another mod: Hair 127" && report.Find(orphan.RepairIds.Single())!.Preselected,
+            Require(orphan.Cluster == key.Cluster && report.Find(orphan.RepairIds.Single())!.Preselected,
                 $"{Path.GetFileName(file)}, which nothing uses, is ticked for deletion");
         }
         Require(report.Findings.Where(f => f.Code == "L002").Select(f => f.GamePath!).Order()

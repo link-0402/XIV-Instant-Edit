@@ -2,6 +2,7 @@ using InstantEdit.Services.Materials;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.Previews;
 using InstantEdit.Services.TextureEditor;
+using InstantEdit.Ui.TextureEditing;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary> The Texture Editor's adjustment stack, its document and the live-update debounce. </summary>
@@ -18,9 +19,15 @@ internal static class TextureEditorScenarios
         HueRotates();
         ComposeUntouchedChannelsIdentical();
         ComposePixelMatchesFull();
+        ComposeMatchesEachPixel();
         ComposeIntoReusesBuffer();
         PreviewLongEdge1024();
-        DocumentDirtyRevertReplace();
+        DocumentDirtyAndRevert();
+        SaveKeepsLayersAndHistory();
+        DirtyByContent();
+        RevertGoesToLastSave();
+        RevertRestoresLayerPaint();
+        SavesDoNotAddUp();
         SnapshotIsIndependent();
         ScheduleWaitsOneSecond();
         PathMatch();
@@ -41,6 +48,7 @@ internal static class TextureEditorScenarios
         FillContiguousStopsAtEdge();
         FillGlobalReachesApart();
         FillTolerance();
+        SaveNotes();
         FillLockedChannels();
         FillMask();
         FillBeforeTiles();
@@ -273,7 +281,7 @@ internal static class TextureEditorScenarios
         stroke.MoveTo(560, 30);
         var dirty = stroke.TakeDirty();
         layer.RefreshPreview(dirty);
-        history.RecordPaint(layer.Full, stroke.Before, dirty, layer);
+        history.RecordPaint(document, stroke.Before, dirty, layer);
         var after = (byte[])layer.Full.Pixels.Clone();
         var revision = document.Revision;
         var undone = history.Undo(document);
@@ -609,7 +617,7 @@ internal static class TextureEditorScenarios
         stroke.MoveTo(x + 5, 16);
         var dirty = stroke.TakeDirty();
         document.MarkPainted(dirty);
-        history.RecordPaint(document.Painted!, stroke.Before, dirty);
+        history.RecordPaint(document, stroke.Before, dirty);
     }
 
     private static void HistoryPaintUndoRedo()
@@ -634,7 +642,7 @@ internal static class TextureEditorScenarios
         var history = new EditHistory();
         var edit = FloodFill.Run(document.BeginPaint(), 1, 1, FillColour(), 0, contiguous: true);
         document.MarkPainted(edit.Dirty);
-        history.RecordPaint(document.Painted!, edit.Before, edit.Dirty);
+        history.RecordPaint(document, edit.Before, edit.After, edit.Dirty);
         history.Undo(document);
         Require(document.Painted!.Pixels.SequenceEqual(Split().Pixels), "history_fill_step: a fill is one undo step");
     }
@@ -734,6 +742,19 @@ internal static class TextureEditorScenarios
         FloodFill.Run(image, 1, 1, FillColour(), 0, contiguous: false);
         Require(At(image, 0, 0, 0) == 255 && At(image, 7, 1, 0) == 255 && At(image, 4, 1, 0) == 200,
             "fill_global_reaches_apart: a fill that isn't contiguous fills every matching texel");
+    }
+
+    /// <summary> The editor finds a save that needs a look by phrases in the services' status, so those must still say them. </summary>
+    private static void SaveNotes()
+    {
+        const string attention = "refresh needs attention: ", uncompressed = " (saved uncompressed: ";
+        var services = Path.Combine(ResultCodeScenarios.RepositoryRoot(), "Dalamud-Plugin", "Services");
+        Require(File.ReadAllText(Path.Combine(services, "PenumbraMods", "TextureModBackend.cs")).Contains(attention, StringComparison.Ordinal) &&
+                File.ReadAllText(Path.Combine(services, "TextureEditService.cs")).Contains(uncompressed, StringComparison.Ordinal),
+            "save_notes: the services still say what the editor looks for");
+        Require(TextureEditorStatus.SaveNote(attention).Length > 0 && TextureEditorStatus.SaveNote(uncompressed).Length > 0 &&
+                TextureEditorStatus.SaveNote("Texture saved and redrawn").Length == 0,
+            "save_notes: a save Penumbra couldn't show or that stayed uncompressed is passed on, a plain one isn't");
     }
 
     private static void FillTolerance()
@@ -969,14 +990,11 @@ internal static class TextureEditorScenarios
     private static void RevertDropsPaint()
     {
         var document = new TextureEditorDocument(RandomImage(16, 16));
-        new PaintStroke(document.BeginPaint(), document.Original, Brush(8, 1), PaintTool.Brush).MoveTo(8, 8);
-        document.MarkPainted(new PixelRect(0, 0, 16, 16));
+        Stroke(document, new EditHistory(), 8, 50);
         var dirty = document.Dirty;
         document.Revert();
-        var reverted = document.Painted is null && ReferenceEquals(document.BasePreview, document.Preview) && !document.Dirty;
-        document.BeginPaint();
-        document.ReplaceOriginal(RandomImage(16, 16));
-        Require(dirty && reverted && document.Painted is null, "revert_drops_paint: paint makes the document dirty; Revert and a save drop it");
+        Require(dirty && document.Painted is null && ReferenceEquals(document.BasePreview, document.Preview) && !document.Dirty,
+            "revert_drops_paint: paint makes the document dirty; Revert drops it when nothing was saved");
     }
 
     private static void SwapFollowing()
@@ -1107,6 +1125,101 @@ internal static class TextureEditorScenarios
             "compose_pixel_matches_full: one pixel composes the same as the whole image");
     }
 
+    /// <summary>
+    /// The whole image, a rect and a crop against <see cref="TextureCompose.ComposePixel"/>, which runs every card on its own texel: hand-picked
+    /// stacks, then seeded random ones over every kind of card.
+    /// </summary>
+    private static void ComposeMatchesEachPixel()
+    {
+        const int width = 23, height = 17;
+        var source = RandomImage(width, height);
+        // Every byte value turns up in every channel.
+        for (var i = 0; i < 256; i++)
+            for (var c = 0; c < 4; c++)
+                source.Pixels[i * 4 + c] = (byte)(i * (2 * c + 1) + c);
+        var layer = RandomImage(width, height);
+        LevelsAdjustment Levels(ChannelTarget target, float black, float white, float gamma) => new() { Target = target, Black = black, White = white, Gamma = gamma };
+        CopyChannelAdjustment Copy(Channel to, Channel from) => new() { Target = to, Source = from };
+        InvertAdjustment Invert(ChannelTarget target) => new() { Target = target };
+        var hue = new HueSaturationAdjustment { Hue = 77, Saturation = 1.3f, Brightness = .8f };
+
+        (string Name, TextureAdjustment[] Stack)[] cases =
+        [
+            ("an empty stack", []),
+            ("only disabled cards", [new InvertAdjustment { Target = ChannelTarget.Rgb, Enabled = false }, new HueSaturationAdjustment { Hue = 90, Enabled = false }]),
+            ("Levels on RGB", [Levels(ChannelTarget.Rgb, .1f, .8f, 1.7f)]),
+            ("Levels with Black above White", [Levels(ChannelTarget.Rgb, .7f, .2f, .6f)]),
+            ("a copy, then a card on the channel it was copied from", [Copy(Channel.A, Channel.R), Invert(ChannelTarget.R)]),
+            ("a copy, then a card on the copy", [Copy(Channel.A, Channel.R), Levels(ChannelTarget.A, .2f, .6f, 1)]),
+            ("a card, then a copy, then a card on both", [Levels(ChannelTarget.R, .2f, .9f, 1.4f), Copy(Channel.G, Channel.R), Invert(ChannelTarget.Rgb)]),
+            ("a chain of copies", [Copy(Channel.G, Channel.R), Copy(Channel.B, Channel.G), Copy(Channel.A, Channel.B)]),
+            ("red and blue swapped through alpha", [Copy(Channel.A, Channel.R), Copy(Channel.R, Channel.B), Copy(Channel.B, Channel.A)]),
+            ("a channel copied onto itself", [Copy(Channel.G, Channel.G), Invert(ChannelTarget.G)]),
+            ("a channel no project should hold, read as alpha", [Copy((Channel)9, Channel.R), Copy(Channel.G, (Channel)9), Invert((ChannelTarget)9)]),
+            ("cards after a hue card", [Levels(ChannelTarget.Rgb, .1f, .9f, 1.2f), hue, Invert(ChannelTarget.R), Copy(Channel.A, Channel.G)]),
+            ("an overlay after a card", [Invert(ChannelTarget.G), Overlay(layer, OverlayBlend.Multiply, .7f, ChannelMask.All, OverlayMirror.Both), Levels(ChannelTarget.A, 0, .5f, 1)]),
+        ];
+        foreach (var (name, stack) in cases)
+            Require(MatchesEachPixel(source, stack), $"compose_matches_each_pixel: {name}");
+
+        var random = new Random(20261222);
+        ChannelTarget Target() => (ChannelTarget)random.Next(5);
+        var wrong = new List<int>();
+        for (var run = 0; run < 200; run++)
+        {
+            var stack = new TextureAdjustment[random.Next(7)];
+            for (var i = 0; i < stack.Length; i++)
+            {
+                stack[i] = random.Next(8) switch
+                {
+                    0 or 1 => Levels(Target(), random.NextSingle(), random.NextSingle(), .2f + 3 * random.NextSingle()),
+                    2 => new ThresholdAdjustment { Target = Target(), Cut = random.NextSingle() },
+                    3 => Invert(Target()),
+                    4 => new FillAdjustment { Target = Target(), Value = 1.4f * random.NextSingle() - .2f },
+                    5 => Copy((Channel)random.Next(4), (Channel)random.Next(4)),
+                    6 => new HueSaturationAdjustment { Hue = 360 * random.NextSingle(), Saturation = 2 * random.NextSingle(), Brightness = 2 * random.NextSingle() },
+                    _ => Overlay(layer, (OverlayBlend)random.Next(3), random.NextSingle(), (ChannelMask)random.Next(16), (OverlayMirror)random.Next(3)),
+                };
+                stack[i].Enabled = random.Next(5) > 0;
+            }
+            if (!MatchesEachPixel(source, stack))
+                wrong.Add(run);
+        }
+        Require(wrong.Count == 0, $"compose_matches_each_pixel: 200 random stacks ({string.Join(", ", wrong)})");
+
+        // Composing an image over itself: a texel's channels are all read before any is written.
+        var onto = new RgbaImage(width, height, (byte[])source.Pixels.Clone());
+        TextureAdjustment[] swap = [Copy(Channel.A, Channel.R), Copy(Channel.R, Channel.B), Copy(Channel.B, Channel.A)];
+        TextureCompose.ComposeInto(onto, swap, onto);
+        Require(onto.Pixels.SequenceEqual(TextureCompose.Compose(source, swap).Pixels), "compose_matches_each_pixel: an image composed over itself");
+    }
+
+    /// <summary> Composing the image, a rect of it and a crop all give what <see cref="TextureCompose.ComposePixel"/> does, and write nothing else. </summary>
+    private static bool MatchesEachPixel(RgbaImage source, TextureAdjustment[] stack)
+    {
+        var (width, height) = (source.Width, source.Height);
+        var full = TextureCompose.Compose(source, stack);
+        var rect = new PixelRect(5, 4, 11, 9);
+        var inRect = new RgbaImage(width, height);
+        Array.Fill(inRect.Pixels, (byte)7);
+        TextureCompose.ComposeRectInto(source, stack, inRect, rect);
+        var cropRect = new PixelRect(3, 2, 12, 10);
+        var crop = new RgbaImage(cropRect.Width, cropRect.Height);
+        Array.Fill(crop.Pixels, (byte)7);
+        TextureCompose.ComposeCropInto(source, stack, crop, cropRect, rect);
+        (byte, byte, byte, byte) Texel(RgbaImage image, int x, int y) => (At(image, x, y, 0), At(image, x, y, 1), At(image, x, y, 2), At(image, x, y, 3));
+        var ok = true;
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+        {
+            var expected = TextureCompose.ComposePixel(source, stack, x, y);
+            ok &= Texel(full, x, y) == expected && Texel(inRect, x, y) == (rect.Contains(x, y) ? expected : (7, 7, 7, 7));
+            if (cropRect.Contains(x, y))
+                ok &= Texel(crop, x - cropRect.X, y - cropRect.Y) == (rect.Contains(x, y) ? expected : (7, 7, 7, 7));
+        }
+        return ok;
+    }
+
     private static void ComposeIntoReusesBuffer()
     {
         var source = Image((10, 20, 30, 40));
@@ -1126,24 +1239,225 @@ internal static class TextureEditorScenarios
             "preview_long_edge_1024: the preview fits 1024 on the long edge and keeps smaller images as they are");
     }
 
-    private static void DocumentDirtyRevertReplace()
+    private static void DocumentDirtyAndRevert()
     {
         var document = new TextureEditorDocument(RandomImage(8, 8));
         var cleanAtStart = !document.Dirty;
         document.Stack.Add(new InvertAdjustment { Target = ChannelTarget.A });
-        document.Touch();
         var dirtyAfterEdit = document.Dirty;
         document.Revert();
-        var revertCleared = document.Stack.Count == 0 && !document.Dirty;
-        document.Stack.Add(new InvertAdjustment { Target = ChannelTarget.A });
-        document.Touch();
-        var saved = RandomImage(8, 8);
-        document.ReplaceOriginal(saved);
-        Require(cleanAtStart && dirtyAfterEdit && revertCleared && ReferenceEquals(document.Original, saved)
-                && document.Stack.Count == 0 && !document.Dirty,
-            "document_dirty_revert_replace: edits make the document dirty, revert and replace make it clean");
+        Require(cleanAtStart && dirtyAfterEdit && document.Stack.Count == 0 && !document.Dirty,
+            "document_dirty_and_revert: an edit makes the document dirty, and Revert before any save clears it");
     }
 
+    // ---- What a save leaves ----
+
+    /// <summary> An adjustment added as one undo step. </summary>
+    private static void Add(TextureEditorDocument document, EditHistory history, TextureAdjustment adjustment)
+    {
+        var before = document.Snapshot();
+        document.Stack.Add(adjustment);
+        history.RecordStack(before, document.Stack);
+    }
+
+    /// <summary> What the document shows, at full size. </summary>
+    private static byte[] Shown(TextureEditorDocument document) => TextureCompose.Compose(document.Base, document.Snapshot()).Pixels;
+
+    /// <summary> The preview is what a full downscale of the painted copy gives. </summary>
+    private static bool PreviewFollows(TextureEditorDocument document)
+        => document.BasePreview.Pixels.SequenceEqual(TextureCompose.Downscale(document.Base, TextureEditorDocument.PreviewEdge).Pixels);
+
+    private static void SaveKeepsLayersAndHistory()
+    {
+        var original = RandomImage(200, 40);
+        var document = new TextureEditorDocument(original);
+        var history = new EditHistory();
+        Stroke(document, history, 20, 200);
+        Add(document, history, new InvertAdjustment { Target = ChannelTarget.R });
+        var shown = Shown(document);
+        document.MarkSaved(document.Snapshot());
+        Require(!document.Dirty && document.Stack is [InvertAdjustment] && document.Painted != null && ReferenceEquals(document.Original, original)
+                && Shown(document).SequenceEqual(shown),
+            "save_keeps_layers: after a save the original, the paint and the adjustments are still there, and nothing is left to save");
+        history.Undo(document);
+        var stepBack = document.Dirty;
+        history.Undo(document);
+        var further = document.Dirty;
+        history.Redo(document);
+        history.Redo(document);
+        Require(stepBack && further && !document.Dirty && Shown(document).SequenceEqual(shown),
+            "save_keeps_history: undoing past the save leaves something to save, and redoing up to it nothing");
+    }
+
+    private static void DirtyByContent()
+    {
+        var document = new TextureEditorDocument(RandomImage(200, 40));
+        var history = new EditHistory();
+        var levels = new LevelsAdjustment { Target = ChannelTarget.A, White = .8f };
+        document.Stack.Add(levels);
+        document.MarkSaved(document.Snapshot());
+        levels.White = .4f;
+        var changed = document.Dirty;
+        levels.White = .8f;
+        var back = !document.Dirty;
+        // The same dab twice: the second changes nothing.
+        Stroke(document, history, 20, 200);
+        document.MarkSaved(document.Snapshot());
+        Stroke(document, history, 20, 200);
+        var same = !document.Dirty;
+        Stroke(document, history, 100, 90);
+        var painted = document.Dirty;
+        history.Undo(document);
+        Require(changed && back && same && painted && !document.Dirty,
+            "dirty_by_content: only what differs from the last save counts as unsaved");
+        var overlay = new OverlayAdjustment(new OverlayLayer("Ring Mod overlay.png", new RgbaImage(200, 40)));
+        document.Stack.Add(overlay);
+        document.MarkSaved(document.Snapshot());
+        overlay.Layer = new OverlayLayer("Ring Mod overlay.png", new RgbaImage(200, 40));
+        Require(document.Dirty, "dirty_other_layer: another image in an overlay's card is something to save");
+
+        // What the model on screen says about the texture, for an overlay it may not matter to.
+        bool Differs(OverlayMirror mirror, ChannelMask paints, bool normal, bool shared)
+        {
+            overlay.Mirror = mirror;
+            overlay.Paints = paints;
+            overlay.NormalMap = overlay.MirrorShared = false;
+            document.MarkSaved(document.Snapshot());
+            overlay.NormalMap = normal;
+            overlay.MirrorShared = shared;
+            return document.Dirty;
+        }
+        Require(!Differs(OverlayMirror.Off, ChannelMask.All, true, true) && !Differs(OverlayMirror.Both, ChannelMask.G | ChannelMask.A, true, false),
+            "dirty_model_verdict: what the model says about a texture isn't an edit where it changes nothing an overlay shows");
+        Require(Differs(OverlayMirror.Both, ChannelMask.R, true, false) && Differs(OverlayMirror.Other, ChannelMask.All, false, true),
+            "dirty_model_verdict_shown: it is one where the overlay shows it");
+        overlay.MirrorShared = overlay.NormalMap = true;
+        overlay.Mirror = OverlayMirror.Both;
+        document.MarkSaved(document.Snapshot());
+        overlay.NormalMap = false;
+        Require(!document.Dirty, "dirty_model_verdict: nor on a texture both sides share, which is never mirrored");
+    }
+
+    private static void RevertGoesToLastSave()
+    {
+        // Larger than the preview, so it has one of its own.
+        var document = new TextureEditorDocument(RandomImage(2048, 40));
+        var history = new EditHistory();
+        Stroke(document, history, 20, 200);
+        var levels = new LevelsAdjustment { Target = ChannelTarget.A, White = .8f };
+        Add(document, history, levels);
+        var saved = Shown(document);
+        document.MarkSaved(document.Snapshot());
+        Stroke(document, history, 22, 90);
+        Stroke(document, history, 700, 90);
+        levels.White = .3f;
+        document.Stack.Add(new InvertAdjustment());
+        document.Revert();
+        history.Clear();
+        Require(!document.Dirty && document.Stack is [LevelsAdjustment { White: .8f }] && Shown(document).SequenceEqual(saved) && PreviewFollows(document),
+            "revert_goes_to_last_save: Revert brings back the paint and adjustments of the last save, its preview too");
+        document.Stack.Clear();
+        Require(document.Dirty, "revert_goes_to_last_save: the next edit counts as unsaved again");
+        document.Revert();
+        Require(Shown(document).SequenceEqual(saved), "revert_goes_to_last_save: a second Revert goes to the same save");
+
+        // Undone past the save, painted again, saved again.
+        Stroke(document, history, 300, 60);
+        Stroke(document, history, 305, 61);
+        saved = Shown(document);
+        document.MarkSaved(document.Snapshot());
+        history.Undo(document);
+        history.Undo(document);
+        Stroke(document, history, 310, 62);
+        document.Revert();
+        Require(Shown(document).SequenceEqual(saved) && PreviewFollows(document) && !document.Dirty,
+            "revert_after_undo_past_save: Revert goes to the last save also after undoing past it");
+
+        // Nothing was painted when it was saved.
+        document = new TextureEditorDocument(RandomImage(64, 64));
+        document.Stack.Add(new InvertAdjustment());
+        document.MarkSaved(document.Snapshot());
+        Stroke(document, new EditHistory(), 20, 200);
+        document.Revert();
+        Require(document.Painted is null && document.Stack.Count == 1 && !document.Dirty,
+            "revert_unpainted_save: paint since a save without any goes with Revert");
+    }
+
+    private static void RevertRestoresLayerPaint()
+    {
+        var document = new TextureEditorDocument(RandomImage(2048, 64));
+        var layer = new OverlayLayer("Ring Mod overlay.png", new RgbaImage(2048, 64));
+        document.Stack.Add(new OverlayAdjustment(layer));
+        var history = new EditHistory();
+        void Paint(float x)
+        {
+            var stroke = PaintStroke.OnLayer(layer.Full, new BrushSettings { Size = 20, Hardness = 1, Colour = (255, 0, 0, 255) }, PaintTool.Brush);
+            stroke.MoveTo(x, 30);
+            var dirty = stroke.TakeDirty();
+            layer.RefreshPreview(dirty);
+            history.RecordPaint(document, stroke.Before, dirty, layer);
+        }
+        Paint(500);
+        document.MarkSaved(document.Snapshot());
+        var saved = (byte[])layer.Full.Pixels.Clone();
+        Paint(505);
+        Paint(900);
+        var painted = document.Dirty;
+        history.Undo(document);
+        history.Undo(document);
+        var back = !document.Dirty;
+        history.Undo(document);
+        var past = document.Dirty;
+        Paint(1200);
+        document.Revert();
+        Require(painted && back && past && !document.Dirty && layer.Full.Pixels.SequenceEqual(saved)
+                && layer.Preview.Pixels.SequenceEqual(TextureCompose.Downscale(layer.Full, TextureEditorDocument.PreviewEdge, premultiplied: true).Pixels),
+            "revert_restores_layer_paint: paint on an overlay counts as unsaved, and Revert brings back the layer of the last save");
+        document.Stack.Clear();
+        document.Revert();
+        Require(document.Stack is [OverlayAdjustment { Layer: var held }] && held == layer, "revert_restores_layer_paint: a deleted overlay comes back with its layer");
+    }
+
+    /// <summary> What compression does to an image: every 4 x 4 block moves toward its first texel, so doing it again moves it further. </summary>
+    private static RgbaImage Compressed(RgbaImage image)
+    {
+        var result = new RgbaImage(image.Width, image.Height);
+        for (var i = 0; i < image.Pixels.Length; i++)
+        {
+            var (x, y) = (i / 4 % image.Width, i / 4 / image.Width);
+            result.Pixels[i] = (byte)((image.Pixels[i] * 3 + image.Pixels[((y & ~3) * image.Width + (x & ~3)) * 4 + i % 4]) / 4);
+        }
+        return result;
+    }
+
+    private static void SavesDoNotAddUp()
+    {
+        RgbaImage Save(TextureEditorDocument document)
+        {
+            var stack = document.Snapshot();
+            var image = new RgbaImage(document.Original.Width, document.Original.Height);
+            document.ComposeFullInto(stack, image);
+            document.MarkSaved(stack);
+            return Compressed(image);
+        }
+        var once = new TextureEditorDocument(RandomImage(256, 64));
+        once.Stack.Add(new InvertAdjustment { Target = ChannelTarget.R });
+        var single = Save(once);
+        var document = new TextureEditorDocument(RandomImage(256, 64));
+        document.Stack.Add(new InvertAdjustment { Target = ChannelTarget.R });
+        var history = new EditHistory();
+        var last = Save(document);
+        for (var i = 0; i < 4; i++)
+        {
+            Stroke(document, history, 10 + i, (byte)(50 + i));
+            last = Save(document);
+        }
+        var far = true;
+        for (var y = 0; y < 64; y++)
+            far &= last.Pixels.AsSpan((y * 256 + 64) * 4, 192 * 4).SequenceEqual(single.Pixels.AsSpan((y * 256 + 64) * 4, 192 * 4));
+        Require(far && !last.Pixels.SequenceEqual(single.Pixels),
+            "saves_do_not_add_up: after five saves with a small change each, the rest is as a single save leaves it");
+    }
     private static void ScheduleWaitsOneSecond()
     {
         var schedule = new LiveUpdateSchedule();

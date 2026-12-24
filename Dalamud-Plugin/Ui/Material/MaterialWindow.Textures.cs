@@ -6,6 +6,7 @@ using InstantEdit.Services;
 using InstantEdit.Services.Materials;
 using InstantEdit.Services.Materials.Presets;
 using InstantEdit.Services.PenumbraMods;
+using InstantEdit.Services.TextureCompression;
 using DroppedPaths = InstantEdit.Studio.Windows.UI.DroppedPaths;
 using FileDrop = InstantEdit.Studio.Windows.UI.FileDrop;
 
@@ -205,9 +206,15 @@ internal sealed partial class MaterialWindow
         var near = slot.Path.Length > 0 ? slot.Path : SuggestedPath(doc, slot.SamplerId);
         byte[]? made = null;
         var path = near;
+        var use = new TextureUse
+        {
+            Role = CompressionCapture.RoleOf(slot.SamplerId), ShaderPackage = doc.ShaderPackage,
+            AlphaThreshold = doc.Constant(TextureUse.AlphaThresholdConstant)?.Values.FirstOrDefault() ?? 0f,
+            Translucent = (doc.ShaderFlags & TextureUse.TranslucencyFlag) != 0,
+        };
         Run(() =>
         {
-            made = DroppedTexture(file);
+            made = DroppedTexture(file, use);
             path = MaterialSession.DroppedTexturePath(near, taken => TextureTaken(current, source, taken));
             return Task.FromResult<string?>(null);
         }, ignored =>
@@ -223,7 +230,7 @@ internal sealed partial class MaterialWindow
     }
 
     /// <summary>The dropped image as a texture file: png, jpeg and dds are converted, tga made uncompressed, a .tex taken as it is.</summary>
-    private static byte[] DroppedTexture(string file)
+    private static byte[] DroppedTexture(string file, TextureUse use)
     {
         var name = Path.GetFileName(file);
         var info = new FileInfo(file);
@@ -242,7 +249,7 @@ internal sealed partial class MaterialWindow
                 var bgra = (byte[])image.Pixels.Clone();
                 for (var i = 0; i < bgra.Length; i += 4)
                     (bgra[i], bgra[i + 2]) = (bgra[i + 2], bgra[i]);
-                tex = TextureFiles.BgraTexWithMips(bgra, image.Width, image.Height);
+                tex = TextureFiles.BgraTexWithMips(bgra, image.Width, image.Height, [use]);
                 break;
             default:
                 if (!InstantEdit.Studio.Services.TextureConverter.Convert(file, InstantEdit.Studio.Models.TextureCompression.None, out tex, out var error))

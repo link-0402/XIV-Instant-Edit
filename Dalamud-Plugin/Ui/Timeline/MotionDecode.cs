@@ -19,8 +19,12 @@ internal sealed class MotionDecode(TimelineSession session)
     private volatile string status = "Reading the motion";
     // Why the last read of this version of the clip failed; it is not read again until Live asks or the clip changes.
     private string? failedKey;
-    // The decoded motion as the document last cut or stretched it (see OutputMotion).
-    private (MotionClip Decoded, MotionCuts? Cuts, int Length, MotionClip Output)? outputMotion;
+    // The decoded motion as the document last cut or stretched it (see OutputMotion), and what its natural blends came out as.
+    private (MotionClip Decoded, MotionCuts? Cuts, int Length, TransitionGuides? Guides, MotionClip Output, List<TransitionResult> Blends)? outputMotion;
+    // The game's transitions the decoded motion's natural blends follow, read once one needs them (see GuidesFor).
+    private Task<TransitionGuides?>? guides;
+    // When to read them again after that failed.
+    private long guidesAgain;
     // A face's output motion held until its face event (see OutputMotion), for the output it was made from.
     private (MotionClip Output, int Anchor, MotionClip Delayed)? delayedMotion;
 
@@ -117,6 +121,8 @@ internal sealed class MotionDecode(TimelineSession session)
         cancel?.Dispose();
         cancel = null;
         task = null;
+        guides = null;
+        guidesAgain = 0;
         Decoded = null;
         Moved = null;
         DecodedKey = null;
@@ -134,9 +140,41 @@ internal sealed class MotionDecode(TimelineSession session)
         return null;
     }
 
+    /// <summary>The game's transitions are being read.</summary>
+    public bool ReadingGuides => guides is { IsCompleted: false };
+
+    /// <summary>The game's transitions for the natural blends of <paramref name="cuts"/> on the decoded motion; null without one and while they are read, which this starts.</summary>
+    public TransitionGuides? GuidesFor(MotionCuts? cuts)
+    {
+        if (cuts is not { BlendsNaturally: true })
+            return null;
+        if (guides is { IsCompleted: true, IsCompletedSuccessfully: false } failed)
+        {
+            // Seen here, so it isn't reported as an error nobody looked at.
+            _ = failed.Exception;
+            guides = null;
+            guidesAgain = Environment.TickCount64 + 10_000;
+        }
+        if (guides == null && Environment.TickCount64 >= guidesAgain && Decoded is { } decoded && cancel is { } running && session is { Animations: { } service, Source: { } source })
+        {
+            var loaded = session.Fresh(source).MotionTarget;
+            var race = loaded.Rebuild?.Model ?? AnimationBakeRules.SourceModel(loaded.MotionClip);
+            var token = running.Token;
+            guides = Task.Run(() => service.TransitionGuidesAsync(race, decoded.Skeleton, loaded.Capture, token));
+        }
+        return guides is { IsCompletedSuccessfully: true } done ? done.Result : null;
+    }
+
+    /// <summary>What the natural blend part <paramref name="part"/> came out as when the motion was last cut; null for another part.</summary>
+    public TransitionResult? Transition(TimelineEditor current, MotionClip clip, int part)
+    {
+        OutputMotion(current, clip);
+        return outputMotion?.Blends.FirstOrDefault(blend => blend.Part == part);
+    }
+
     /// <summary>
     /// <paramref name="clip"/> as the document's cuts and length play it, as Live and a save cut it before the
-    /// bone layers; the clip itself when neither changes it. During a drag the last cut stands until it ends. A face
+    /// bone layers; the clip itself when neither changes it. During a drag or a field edit the last cut stands until it ends. A face
     /// plays at its own length, not the canvas's, held at its first frame until its face event (<see cref="TimelineFace.Delayed"/>).
     /// </summary>
     public MotionClip OutputMotion(TimelineEditor current, MotionClip clip)
@@ -163,16 +201,25 @@ internal sealed class MotionDecode(TimelineSession session)
 
     private MotionClip Stretched(TimelineEditor current, MotionClip clip, TimelineDocument doc)
     {
+        // A held or typed number holds history open without a pointer gesture: solving a natural blend for each step would stutter.
+        var gesture = current.Gesture != TimelineGesture.None || current.History.InGesture;
         if (!doc.Cut && !doc.Stretched)
+        {
+            // The clip as it is counts as the last cut, so a drag or field edit from here doesn't show an older one.
+            if (!gesture && !ReferenceEquals(outputMotion?.Output, clip))
+                outputMotion = (clip, doc.Cuts, doc.Length, null, clip, []);
             return clip;
+        }
+        var follows = GuidesFor(doc.Cuts);
         if (outputMotion is { } cached && ReferenceEquals(cached.Decoded, clip) &&
-            (ReferenceEquals(cached.Cuts, doc.Cuts) && cached.Length == doc.Length || current.Gesture != TimelineGesture.None))
+            (ReferenceEquals(cached.Cuts, doc.Cuts) && cached.Length == doc.Length && ReferenceEquals(cached.Guides, follows) || gesture))
             return cached.Output;
         try
         {
             var whole = (int)TimelineDocument.Frames(clip.Duration);
-            var output = MotionCutter.Apply(clip, doc.Cuts ?? MotionCuts.WholeOf(whole), doc.Length);
-            outputMotion = (clip, doc.Cuts, doc.Length, output);
+            var blends = new List<TransitionResult>();
+            var output = MotionCutter.Apply(clip, doc.Cuts ?? MotionCuts.WholeOf(whole), doc.Length, guides: follows, results: blends);
+            outputMotion = (clip, doc.Cuts, doc.Length, follows, output, blends);
             return output;
         }
         catch (InvalidDataException)

@@ -683,7 +683,7 @@ public sealed partial class MaterialPreviewBundleBuilder
         const int lodSize = 60;
         const int extraLodSize = 20 * 2;
         const int meshSize = 36;
-        const int terrainShadowMeshSize = 24;
+        const int terrainShadowMeshSize = 20;
         const int submeshSize = 16;
         const int terrainShadowSubmeshSize = 12;
 

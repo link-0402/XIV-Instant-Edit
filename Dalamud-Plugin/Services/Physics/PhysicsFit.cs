@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Numerics;
+using InstantEdit.Services.Skeletons;
 
 namespace InstantEdit.Services.Physics;
 
@@ -120,12 +121,19 @@ internal static class PhysicsFit
     /// <summary>
     /// Fits <paramref name="file"/> to <paramref name="body"/>, measured with Customize+. <paramref name="unshaped"/>
     /// is the same body standing in the skeleton's rest pose without it, where physics places tips and balls;
-    /// without it, they are placed on <paramref name="body"/> and no skirt bone moves are named.
+    /// without it, they are placed on <paramref name="body"/> and no skirt bone moves are named. On a
+    /// <paramref name="race"/> whose chest and butt are never measured (<see cref="HairBodyFit.NeverMeasured"/>), those and the
+    /// groin keep what the file has, with one note.
     /// </summary>
-    public static PhysicsFitResult Measure(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, PhysicsBody? unshaped = null)
+    public static PhysicsFitResult Measure(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, PhysicsBody? unshaped = null, int race = 0)
     {
         var items = new List<PhysicsFitItem>();
         var notes = new List<string>();
+        var spared = HairBodyFit.NeverMeasured(race);
+        // Said once, for a file that moves one of them or a skirt, which could get balls on the butt.
+        if (spared && file.Simulators.Any(simulator => !simulator.Excluded && simulator.Chains.Any(chain =>
+                chain.Nodes.Count > 0 && PhysicsAreas.KindOf(chain.Nodes[0].Bone.Text) is { } moved && (Spared(moved.Part) || moved.Part == PhysicsPart.Skirt))))
+            notes.Add(SparedNote);
         var users = ShapeUsers(file);
         // Each accessory is named once per area kind it was measured for.
         var accessoryNotes = new HashSet<(string Kind, string Slot)>();
@@ -133,7 +141,7 @@ internal static class PhysicsFit
 
         foreach (var capsule in file.Collision.Capsules)
         {
-            if (!users.TryGetValue(capsule.Name.Text, out var use) || !use.Fits)
+            if (!users.TryGetValue(capsule.Name.Text, out var use) || !use.Fits || spared && (OnSpared(capsule.StartBone.Text) || OnSpared(capsule.EndBone.Text)))
                 continue;
             var label = PhysicsShapeNames.Label(file.Collision, capsule.Name.Text, skeleton);
             if (!body.Pose.TryGetValue(capsule.StartBone.Text, out var start) || !body.Pose.TryGetValue(capsule.EndBone.Text, out var end))
@@ -166,7 +174,8 @@ internal static class PhysicsFit
         foreach (var sphere in file.Collision.Spheres)
         {
             // The skirt's butt balls are measured on the butt below.
-            if (sphere.Name.Text.StartsWith(SkirtButtPrefix, StringComparison.Ordinal) || !users.TryGetValue(sphere.Name.Text, out var use) || !use.Fits)
+            if (sphere.Name.Text.StartsWith(SkirtButtPrefix, StringComparison.Ordinal) || !users.TryGetValue(sphere.Name.Text, out var use) || !use.Fits ||
+                spared && OnSpared(sphere.Bone.Text))
                 continue;
             if (!body.Pose.TryGetValue(sphere.Bone.Text, out var frame))
             {
@@ -194,7 +203,8 @@ internal static class PhysicsFit
         var waist = new List<PhysicsWaistMove>();
         if (skirt.Count > 0)
         {
-            Butts(file, body, skeleton, rest, users, skirt, items, notes);
+            if (!spared)
+                Butts(file, body, skeleton, rest, users, skirt, items, notes);
             if (unshaped != null)
                 Waist(file, body, unshaped, skeleton, skirt, waist);
         }
@@ -207,7 +217,7 @@ internal static class PhysicsFit
             for (var c = 0; c < simulator.Chains.Count; c++)
             {
                 var chain = simulator.Chains[c];
-                if (chain.Nodes.Count < 2 || PhysicsAreas.KindOf(chain.Nodes[0].Bone.Text) is not { Body: true } kind)
+                if (chain.Nodes.Count < 2 || PhysicsAreas.KindOf(chain.Nodes[0].Bone.Text) is not { Body: true } kind || spared && Spared(kind.Part))
                     continue;
                 var collides = CollidesOutside(simulator, chain);
                 var rule = RuleOf(kind);
@@ -317,10 +327,7 @@ internal static class PhysicsFit
                         continue;
                     var now = chain.Nodes.Skip(1).Take(tipIndex).Select(node => node.Radius).ToList();
                     var fitted = sizes.Select((found, n) => found is { } thickness ? Clamp(thickness) : now[n]).Append(tipSize ?? current).ToList();
-                    var tipLast = moved ?? fitted[^1];
-                    var each = string.Join(", ", fitted.Select((value, n) =>
-                        $"point {n + 2}: {Centimetres(now[n])} to {Centimetres(n == fitted.Count - 1 ? tipLast : value)} cm"));
-                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Points, root, s, c, $"{name}: point sizes", $"Fills the body part around each point. {each}.",
+                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Points, root, s, c, $"{name}: point sizes", PointsDetail(now, fitted, moved ?? fitted[^1]),
                         current, fitted[^1], FittedAtPlace: moved, Points: fitted, PointsNow: now));
                 }
                 else if (tipSize is { } size)
@@ -328,9 +335,17 @@ internal static class PhysicsFit
                         current, size, FittedAtPlace: moved));
             }
         }
-        Swings(file, body, skeleton, items, notes);
+        Swings(file, body, skeleton, spared, items, notes);
         return new PhysicsFitResult(items, notes, waist);
+
+        // Whether a shape's bone stands for a part that is never measured.
+        bool OnSpared(string bone) => PartBone(bone, skeleton) is { } part && PhysicsAreas.KindOf(part) is { } kind && Spared(kind.Part);
     }
+
+    internal const string SparedNote = "Chest, butt and groin are never measured on Lalafell or children, so their physics stays as it is.";
+
+    /// <summary> Whether a part is one <see cref="HairBodyFit.NeverMeasured"/> races never have measured: the chest, the butt or the groin. </summary>
+    private static bool Spared(PhysicsPart part) => part is PhysicsPart.Chest or PhysicsPart.Pecs or PhysicsPart.Butt or PhysicsPart.Groin;
 
     /// <summary>
     /// A ball on a body part's own bone (a breast's j_mune, or iv_c_mune under it) that other body areas bump into, such as the
@@ -661,6 +676,14 @@ internal static class PhysicsFit
 
     private static string Centimetres(float metres) => (metres * 100).ToString("0.0", CultureInfo.InvariantCulture);
 
+    /// <summary> What a point sizes row says: each moving point's size now and fitted, the last one's being <paramref name="tip"/>. </summary>
+    internal static string PointsDetail(IReadOnlyList<float> now, IReadOnlyList<float> fitted, float tip)
+    {
+        var each = string.Join(", ", fitted.Select((value, n) =>
+            $"point {n + 2}: {Centimetres(now[n])} to {Centimetres(n == fitted.Count - 1 ? tip : value)} cm"));
+        return $"Fills the body part around each point. {each}.";
+    }
+
     /// <summary>
     /// What a new tip length does to the jiggle. The solver moves the tip by distances, which turn the bone
     /// less the further out the tip sits, so the same settings swing a shorter tip more, by the lengths' ratio.
@@ -674,7 +697,7 @@ internal static class PhysicsFit
     }
 
     /// <summary> Body areas whose swing lets their skin sink into the torso get the swing that stays clear. </summary>
-    private static void Swings(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, List<PhysicsFitItem> items, List<string> notes)
+    private static void Swings(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, bool spared, List<PhysicsFitItem> items, List<string> notes)
     {
         PhysicsClearance.Torso? torso = null;
         for (var s = 0; s < file.Simulators.Count; s++)
@@ -686,7 +709,7 @@ internal static class PhysicsFit
             {
                 var chain = simulator.Chains[c];
                 if (chain.Nodes.Count < 2 || PhysicsAreas.KindOf(chain.Nodes[0].Bone.Text) is not { Body: true } kind ||
-                    kind.Part is not (PhysicsPart.Chest or PhysicsPart.Pecs or PhysicsPart.Butt or PhysicsPart.Belly or PhysicsPart.Thighs))
+                    kind.Part is not (PhysicsPart.Chest or PhysicsPart.Pecs or PhysicsPart.Butt or PhysicsPart.Belly or PhysicsPart.Thighs) || spared && Spared(kind.Part))
                     continue;
                 torso ??= PhysicsClearance.TorsoOf(body, skeleton);
                 if (PhysicsClearance.Degrees(body, skeleton, torso, simulator, c) is not { } clear)

@@ -83,7 +83,8 @@ internal static class CacheFolderRules
     private static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
 
     /// <summary>Why this base folder can't hold the cache, or null when it can.</summary>
-    public static string? Problem(string baseDirectory, IReadOnlyList<string> tempRoots, string? penumbraModDirectory)
+    /// <param name="currentCacheDirectory">The base folder of the cache a move would leave, when there is one to check against.</param>
+    public static string? Problem(string baseDirectory, IReadOnlyList<string> tempRoots, string? penumbraModDirectory, string? currentCacheDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(baseDirectory))
             return "Choose a folder.";
@@ -101,7 +102,25 @@ internal static class CacheFolderRules
             return "Temp folders get emptied. Choose another folder.";
         if (InsidePenumbra(root, penumbraModDirectory))
             return "Choose a folder outside Penumbra's mod folder.";
+        if (InsideCacheFolder(root, currentCacheDirectory))
+            return "Choose a folder outside the current cache's own folders.";
         return null;
+    }
+
+    /// <summary>
+    /// Whether this cache root lies inside one of the folders the current cache keeps its files in (backups and so on). A move never
+    /// merges a folder into itself, so that folder's files would stay behind.
+    /// </summary>
+    private static bool InsideCacheFolder(string cacheRoot, string? currentCacheDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(currentCacheDirectory))
+            return false;
+        string current;
+        try { current = LongPath(TextureFiles.CacheRootFor(currentCacheDirectory)); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException or IOException) { return false; }
+        var chosen = LongPath(cacheRoot);
+        return PathRules.IsPathWithin(chosen, current)
+               && TextureFiles.IsOwnedRootDirectory(Path.GetRelativePath(current, chosen).Split(Path.DirectorySeparatorChar)[0]);
     }
 
     /// <summary>Whether this cache root lies inside Penumbra's mod folder; false while that folder isn't known.</summary>

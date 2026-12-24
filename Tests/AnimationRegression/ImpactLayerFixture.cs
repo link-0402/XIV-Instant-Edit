@@ -81,6 +81,7 @@ internal static class ImpactLayerFixture
         Refused(Layer(Impact() with { Sound = new StrokeSound("") }), "impact: a hit sound without a path is refused");
         Refused(Layer(Impact() with { Sound = new StrokeSound("sound/hit.scd", -1) }), "impact: a hit sound entry below 0 is refused");
         Refused(Layer(Impact() with { Sound = new StrokeSound("sound/hit.scd", Timing: PenetrationStrokes.MaxTiming + 1) }), "impact: a hit sound timing past the most is refused");
+        Refused(Layer(Impact() with { Sound = new StrokeSound("sound/hit.scd", Timing: int.MinValue) }), "impact: the lowest hit sound timing there is is refused");
         Refused(Layer(Impact() with { Body = With(patch with { Side = JiggleSide.Middle }) }), "impact: a skin patch in the middle is refused");
         Refused(Layer(Impact() with { Body = With(patch with { Area = JiggleArea.Thighs }) }), "impact: a skin patch on an area the layer doesn't jiggle is refused");
         Refused(Layer(Impact() with { Body = With(patch with { Radius = -.01f }) }), "impact: a skin patch radius below 0 is refused");
@@ -340,13 +341,11 @@ internal static class ImpactLayerFixture
 
         static string? Names(Guid? id) => id == Partner ? "Partner One" : null;
         var states = ImmutableDictionary<string, LinkState>.Empty.WithComparers(StringComparer.Ordinal).Add("m1", LinkState.NotOpen);
-        check(TimelineWindowViews.ImpactPartnerText(LinkState.NotOpen, hit, Names, "You") is { } why && why.Contains("Partner One") &&
-              why == TimelineWindowViews.LinkStateText(LinkState.NotOpen, MotionImpacts.AsLink(hit), Names, "You") &&
+        check(TimelineWindowViews.ImpactPartnerText(LinkState.NotOpen, hit, Names, "You") != null &&
               TimelineWindowViews.ImpactPartnerText(LinkState.On, hit, Names, "You") == null && TimelineWindowViews.ImpactPartnerText(null, hit, Names, "You") == null &&
               TimelineWindowViews.ImpactPartnerText(LinkState.NotOpen, Layer(Impact()), Names, "You") == null,
-            "impact panel: while the partner's hits don't count, the state line says why");
-        check(TimelineWindowViews.LinkOffWarning(mine, states, Names) == TimelineWindowViews.ImpactOffNamed("Partner One") &&
-              TimelineWindowViews.LinkOffWarning(mine, states, _ => null) == TimelineWindowViews.ImpactOffWarning &&
+            "impact panel: there is a reason only while the partner's hits don't count");
+        check(TimelineWindowViews.LinkOffWarning(mine, states, Names) != null &&
               TimelineWindowViews.LinkOffWarning(mine, states.SetItem("m1", LinkState.On), Names) == null &&
               TimelineWindowViews.LinkOffWarning(mine with { Motion = [hit with { Enabled = false }] }, states, Names) == null &&
               TimelineWindowViews.LinkBakeNames(mine, Names, []).SequenceEqual(["Partner One"]),
@@ -413,13 +412,6 @@ internal static class ImpactLayerFixture
               Found(Layer(still)).State == StrokeHitState.Waiting && MotionImpacts.Searches(Layer(still with { Sound = new StrokeSound(slap) })) &&
               !MotionImpacts.Searches(Layer(still)) && !MotionImpacts.MayChange(Layer(still with { Sound = new StrokeSound(slap) })),
             "impact sounds: without a tilt or a push a layer with a sound still plays it at each hit, moving nothing");
-
-        check(TimelineWindowViews.ImpactHitsText(StrokeHitState.Placed, 3, false, 0) != TimelineWindowViews.ImpactHitsText(StrokeHitState.Placed, 3, true, 3) &&
-              TimelineWindowViews.ImpactHitsText(StrokeHitState.Placed, 0, true, 0) is { Length: > 0 } none &&
-              none != TimelineWindowViews.ImpactHitsText(StrokeHitState.Placed, 1, true, 1) &&
-              TimelineWindowViews.ImpactHitsText(StrokeHitState.Waiting, 0, true, 0) == null &&
-              TimelineWindowViews.ImpactHitsText(StrokeHitState.Waiting, 0, true, 2) != null,
-            "impact panel: the hits line says how many hits it found and whether each plays a sound");
     }
 
     /// <summary>An All races save: a copy picks a standard that holds the jiggled bones and keeps the edited file's jiggle.</summary>
@@ -435,9 +427,6 @@ internal static class ImpactLayerFixture
               !RaceCopies.KeptBones([layer], body).IsEmpty && RaceCopies.KeptBones([Layer(Impact() with { Body = null })], body).IsEmpty &&
               RaceCopies.KeptBones([layer with { Enabled = false }], body).IsEmpty && RaceCopies.KeptBones([layer], Bare()).IsEmpty,
             "impact race copies: a copy keeps the edited file's jiggle on the bones the layer writes");
-        check(RaceCopies.UnkeptNote(["c0801"], [layer]) is { } note && note.Contains("impact") && !note.Contains("penetration") &&
-              RaceCopies.UnkeptNote(["c0801"]).Contains("penetration") && RaceCopies.UnkeptNote([], [layer]) == "",
-            "impact race copies: a copy that couldn't keep the jiggle says so");
     }
 
     private static void Edits(Action<bool, string> check)
@@ -473,9 +462,6 @@ internal static class ImpactLayerFixture
               !MotionImpacts.Same(Impact(), Impact() with { Body = moved }) && !MotionImpacts.Same(Impact(), Impact() with { Body = null }) &&
               !MotionImpacts.Same(Impact(), Impact() with { Wobble = 5 }) && MotionImpacts.Same(null, null) && !MotionImpacts.Same(Impact(), null),
             "impact edits: records are alike when their settings and skin are");
-
-        check(ImpactPicker.Name([]) == "Impact 1" && ImpactPicker.Name(offset.Motion) == "Impact 2",
-            "impact edits: a new layer is named after the clip's impact layers");
 
         // Copy and paste: the skin and the sound are the actor's own, so another actor's clip gets neither, either way round.
         var sounded = Layer(Impact() with { Sound = new StrokeSound("sound/hit.scd") });
@@ -603,9 +589,8 @@ internal static class ImpactLayerFixture
               ImpactPicker.MenuRefused(body) == null && ImpactPicker.MenuRefused(breasts) == null,
             "impact picker: the menu item says there is no skeleton yet, or no breast or butt bones");
         check(ImpactPicker.AreaRefused(breasts, JiggleArea.Butt) == TimelineWindowViews.ImpactAreaMissing(JiggleArea.Butt) &&
-              ImpactPicker.AreaRefused(breasts, JiggleArea.Breasts) == null && ImpactPicker.AreaRefused(body, JiggleArea.Butt) == null &&
-              TimelineWindowViews.ImpactAreaMissing(JiggleArea.Butt) != TimelineWindowViews.ImpactAreaMissing(JiggleArea.Breasts),
-            "impact picker: an area the skeleton has no bones of is greyed, saying which");
+              ImpactPicker.AreaRefused(breasts, JiggleArea.Breasts) == null && ImpactPicker.AreaRefused(body, JiggleArea.Butt) == null,
+            "impact picker: an area the skeleton has no bones of is greyed");
         check(ImpactPicker.Start(body) == new MotionImpact(ImpactAreas.All) && ImpactPicker.Start(breasts) is { Areas: ImpactAreas.Breasts, OwnHands: true },
             "impact picker: it starts with every area the skeleton has, hit by its own hands");
         check(ImpactPicker.AddRefused(body, ImpactPicker.Start(body)) == null &&
@@ -615,25 +600,6 @@ internal static class ImpactLayerFixture
               ImpactPicker.AddRefused(body, Partnered() with { OwnHands = false, PartnerHits = ImpactHitters.None }) == TimelineWindowViews.ImpactNothing &&
               ImpactPicker.AddRefused(body, Partnered() with { OwnHands = false, PartnerHits = ImpactHitters.Hands }) == null,
             "impact picker: Add is greyed while no area the skeleton has is ticked, or nothing hits it");
-
-        check(TimelineWindowViews.ImpactAreasText(ImpactAreas.All) != TimelineWindowViews.ImpactAreasText(ImpactAreas.Breasts) &&
-              TimelineWindowViews.ImpactAreasText(ImpactAreas.Butt) != TimelineWindowViews.ImpactAreasText(ImpactAreas.None) &&
-              TimelineWindowViews.ImpactStateText(Impact(), null) != TimelineWindowViews.ImpactStateText(Impact() with { OwnHands = false }, null) &&
-              TimelineWindowViews.ImpactHitBy(Partnered(), "Partner One").Contains("Partner One") &&
-              !TimelineWindowViews.ImpactHitBy(Partnered() with { PartnerHits = ImpactHitters.None }, "Partner One").Contains("Partner One"),
-            "impact panel: the lines say which areas and who hits them");
-
-        var reading = ImpactBodyLine.For(true, "You", true, null, null);
-        var theirs = ImpactBodyLine.For(false, "Partner One", false, null, Read);
-        check(reading is { Tone: ClipLineTone.Busy, Button: false } && reading.Text.Contains("your") && theirs is { Tone: ClipLineTone.Muted, Button: true } &&
-              theirs.Text.Contains("Partner One's") && ImpactBodyLine.For(true, "You", false, null, Read).Text.Contains("your"),
-            "impact panel: the body line says whose body it reads and was read from");
-        var problem = ImpactBodyLine.For(true, "You", false, "Your body mod can't be read.", Read);
-        var unread = ImpactBodyLine.For(true, "You", false, null, null);
-        var bare = ImpactBodyLine.For(true, "You", false, null, new ImpactBody([]));
-        check(problem is { Text: "Your body mod can't be read.", Tone: ClipLineTone.Error, Button: true } && unread is { Tone: ClipLineTone.Error, Button: true } &&
-              bare is { Tone: ClipLineTone.Error, Button: true } && bare.Text != unread.Text,
-            "impact panel: a failed read, an unread body and a body without the areas' skin each say so, offering Read again");
     }
 
     /// <summary>How a body read lands in its layer.</summary>

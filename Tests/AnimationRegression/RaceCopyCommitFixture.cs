@@ -37,6 +37,7 @@ internal static class RaceCopyCommitFixture
             TwinOptionFollows(parent, reversed: false, check);
             TwinOptionFollows(parent, reversed: true, check);
             NewMod(check);
+            FaceInAnotherMod(parent, check);
         }
         finally
         {
@@ -50,6 +51,68 @@ internal static class RaceCopyCommitFixture
         var capture = new AnimationCapture("a", 7, 1, Guid.NewGuid(), "Test", "Wave", clip, null, [Edited], [], DateTime.UtcNow, true);
         return new(Guid.NewGuid(), capture, destination, destination == AnimationDestination.NewMod ? "New" : "", false, AnimationOperation.EditTimeline,
             Timeline: new AnimationTimelineEdit(false, 0, null) { RaceCopies = [.. copies] });
+    }
+
+    /// <summary>
+    /// An expression saved in place for every race, its timeline in one mod and its face file in another: the face's copy goes beside the
+    /// face, in the face's mod, and an added sound beside the timeline, in the timeline's.
+    /// </summary>
+    private static void FaceInAnotherMod(string parent, Action<bool, string> check)
+    {
+        const string timeline = "chara/action/facial/joy.tmb", face = "chara/human/c0101/animation/f0001/nonresident/joy.pap";
+        const string faceCopy = "chara/human/c0801/animation/f0001/nonresident/joy.pap", sound = "sound/voice/joy.scd";
+        var home = Path.Combine(parent, "TwoMods");
+        AnimationResource Mod(string name, string gamePath, string relative, byte[] bytes)
+        {
+            var root = Path.Combine(home, name);
+            Directory.CreateDirectory(Path.Combine(root, "files"));
+            var path = Path.GetFullPath(Path.Combine(root, relative));
+            File.WriteAllBytes(path, bytes);
+            File.WriteAllText(Path.Combine(root, "meta.json"), ModMetadata.CreateV4ModMetadata(name, "Author", "Description", "1.0", new JsonObject
+            {
+                ["Files"] = new JsonObject { [gamePath] = relative }, ["FileSwaps"] = new JsonObject(), ["Manipulations"] = new JsonArray(),
+            }).ToJsonString());
+            return new(gamePath, path, AnimationPap.Hash(bytes), name, root, relative);
+        }
+        var timelineFile = Mod("Timeline Mod", timeline, "files/joy.tmb", TmbFileFixture.Sample());
+        var faceFile = Mod("Face Mod", face, "files/joy.pap", SharedBytes);
+        var config = Path.Combine(home, "Config");
+        var store = new AnimationJournalStore(config);
+        var commits = new AnimationCommitService(null!, null!, new ModelBackupStore(config), store);
+        AnimationEditJournal? journal = null;
+        var refused = "";
+        try
+        {
+            journal = commits.PrepareAsync(Request(AnimationDestination.InPlace, faceCopy),
+                new AnimationDependencyManifest([timelineFile, faceFile], ImmutableDictionary<string, byte[]>.Empty),
+                ImmutableDictionary<string, byte[]>.Empty.Add(timeline, TmbFileFixture.Sample()).Add(face, EditedBytes), CancellationToken.None,
+                (timeline, new Dictionary<string, byte[]> { [sound] = [1, 2], [faceCopy] = AddedCopy },
+                    new Dictionary<string, string> { [faceCopy] = face }, null, null)).GetAwaiter().GetResult();
+        }
+        catch (InvalidDataException e) { refused = e.Message; }
+        var copy = journal?.Files.Single(f => f.GamePath == faceCopy);
+        var added = journal?.Files.Single(f => f.GamePath == sound);
+        var renamed = journal?.Files.Single(f => f.GamePath == face);
+        check(copy is { ModDirectory: "Face Mod", RaceCopy: true, AddedFor: face } && copy.AddedForFile == renamed!.RelativePath,
+            $"a face's copy for another race goes beside the face, in the face's mod{refused}");
+        check(added is { ModDirectory: "Timeline Mod", AddedFor: timeline, AddedForFile: null }, "a sound added with it goes beside the timeline, in the timeline's mod");
+        if (journal == null)
+            return;
+        var valid = true;
+        foreach (var file in store.Load().Single(j => j.Id == journal.Id).Files)
+            try { commits.ValidateTarget(journal, file); }
+            catch (InvalidDataException) { valid = false; }
+        check(valid, "recovery accepts the files of both mods");
+        foreach (var file in journal.Files.Where(f => f.AddedFor == null))
+        {
+            AnimationJournalStore.WriteAtomic(file.Target, File.ReadAllBytes(file.Staged));
+            AnimationCommitService.FinishRename(file, journal.Files);
+        }
+        AnimationCommitService.WriteAdded(copy!, journal.Files, inPlace: true);
+        AnimationCommitService.WriteAdded(added!, journal.Files, inPlace: true);
+        check(ModMetadata.AnimationMappedFiles(faceFile.ModRoot!, faceCopy).SequenceEqual([copy!.RelativePath]) && !ModMetadata.ModMapsGamePath(faceFile.ModRoot!, sound) &&
+              ModMetadata.AnimationMappedFiles(timelineFile.ModRoot!, sound).SequenceEqual([added!.RelativePath]) && !ModMetadata.ModMapsGamePath(timelineFile.ModRoot!, faceCopy),
+            "each mod maps its own added file");
     }
 
     private static void Paths(Action<bool, string> check)

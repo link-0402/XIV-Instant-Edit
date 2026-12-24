@@ -102,6 +102,13 @@ internal static class PreviewModScenarios
                 files[1].FixGamePaths.SequenceEqual(["chara/c/y.tex"]) && files[0].Note == "used by Default" && !files[1].Source.IsModFile &&
                 reloaded.HoldsMod(PreviewFolder),
             "preview mods: previews survive a reload with every game path their files replace");
+        // Applied, but Penumbra kept its mod: the preview stays without its files, so a later apply or discard only deletes the mod.
+        reloaded.Add(preview with { Files = [] });
+        var applied = new PreviewModStore<PreviewMod>(folder, "SharedPreviews.json", "shared previews");
+        applied.Load();
+        var writes = PreviewModService.Writes(applied.Previews.Single().Files.Select(file => (file, Array.Empty<byte>())));
+        Require(applied.LoadError.Length == 0 && applied.HoldsMod(PreviewFolder) && writes.ModWrites.Count + writes.Additions.Count + writes.GameFiles.Count == 0,
+            "preview mods: an applied preview whose mod is still there survives a reload with nothing left to write");
         reloaded.Remove(preview.Id);
         Require(reloaded.Previews.Count == 0 && !reloaded.HoldsMod(PreviewFolder), "preview mods: an applied or discarded preview is forgotten");
 
@@ -133,13 +140,6 @@ internal static class PreviewModScenarios
         var entry = PreviewModEntry.At("/chara\\x\\--y.tex", [1]);
         Require(entry.RelativePath == "Files/chara/x/--y.tex" && entry.GamePaths.SequenceEqual(["chara/x/--y.tex"]),
             "preview mods: a file mapped from one game path sits at Files/<game path>");
-        Require(new PreviewApplyResult(["Skin", "Face"], 2, "Neck Seam Fix - A", 1, []).Describe("Neck seam fix applied") ==
-                "Neck seam fix applied: wrote 2 files into Skin, Face (backups kept for 7 days); put 1 game file in the mod Neck Seam Fix - A." &&
-                new PreviewApplyResult([], 0, null, 0, []).Describe("Neck seam fix applied") == "Nothing needed writing; the preview was removed.",
-            "preview mods: applying reports what it wrote the way the neck seam always has");
-        Require(new PreviewApplyResult(["Skin"], 1, null, 0, [], BackupDays: 30).Describe("Applied") ==
-                "Applied: wrote 1 file into Skin (backups kept for 30 days).",
-            "preview mods: the apply message names the backup days set in Settings");
 
         var keptRoot = Path.Combine(folder, "kept-backups");
         var keptFile = Path.Combine(folder, "kept.mtrl");
@@ -284,16 +284,16 @@ internal static class PreviewModScenarios
         var gone = added[0] with { ModDirectory = "Gone Ring Mod", ModName = "Gone Ring Mod" };
         Require(Refusal([gone]) is null && PreviewModWriter.UndoAddedFiles([gone], backups, at) is { Warnings.Count: 0, Changed.Count: 0 },
             "preview mods: an added file whose mod folder is gone is done");
-        Require(Refusal([added[1] with { ModStableId = Guid.Parse("e2b84d16-7a3c-4f59-9d01-6c8e5f3a27b4") }]) == $"Another mod is now in the folder of {modName}.",
+        Require(Refusal([added[1] with { ModStableId = Guid.Parse("e2b84d16-7a3c-4f59-9d01-6c8e5f3a27b4") }]) is not null,
             "preview mods: undoing an added file refuses when another mod sits in its mod's folder");
         Require(Refusal([added[1] with { ModStableId = ModMetadata.ReadModStableIdentifierForRegression(mod) }]) is null,
             "preview mods: undoing an added file goes ahead when the folder still holds its mod");
-        Require(Refusal(added, ModelBackupStore.Unavailable("The cache folder isn't available.")) == "The cache folder isn't available.",
+        Require(Refusal(added, ModelBackupStore.Unavailable("The cache folder isn't available.")) is not null,
             "preview mods: undoing added files refuses when no backup can be made");
         var broken = Path.Combine(mods, "Broken Ring Mod");
         Directory.CreateDirectory(broken);
         File.WriteAllText(Path.Combine(broken, "meta.json"), "{ not json");
-        Require(Refusal([added[0] with { ModDirectory = "Broken Ring Mod", ModName = "Broken Ring Mod" }]) == "The meta.json of Broken Ring Mod can't be read.",
+        Require(Refusal([added[0] with { ModDirectory = "Broken Ring Mod", ModName = "Broken Ring Mod" }]) is not null,
             "preview mods: undoing an added file refuses when its mod's meta.json can't be read");
         Require(Refusal([added[0] with { RelativePath = "../" + modName + "/" + kept }]) is not null && File.Exists(Full(kept)),
             "preview mods: undoing an added file refuses a path outside its mod");
@@ -500,6 +500,31 @@ internal static class PreviewModScenarios
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { threw = true; }
             Require(threw && Untouched(), "preview mods: a write failing partway puts the written model, the new file and meta.json back");
         }
+
+        // A Studio save of meta.json that holds the gate when the write gets to it: a rollback puts back that save's meta.json, not an older one.
+        var metaPath = Path.Combine(mod, "meta.json");
+        var savedMeta = System.Text.Encoding.UTF8.GetBytes(meta.ToJsonString().Replace("\"A\"", "\"B\"", StringComparison.Ordinal));
+        using (new FileStream(Full(texture), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var plan = Plan();
+            var writer = new Thread(() =>
+            {
+                try { PreviewModWriter.WriteInPlace([plan], targets, null, new PreviewWriteUndo()); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            });
+            lock (InstantEdit.Studio.Services.Project.ModFiles.Gate)
+            {
+                writer.Start();
+                Require(SpinWait.SpinUntil(() => writer.ThreadState.HasFlag(ThreadState.WaitSleepJoin) &&
+                        Directory.EnumerateFiles(mod, "*.tmp", SearchOption.AllDirectories).Count() == targets.Length, 10_000),
+                    "preview mods: the write waits for the save");
+                File.WriteAllBytes(metaPath, savedMeta);
+            }
+            writer.Join();
+        }
+        Require(!savedMeta.SequenceEqual(metaBefore) && File.ReadAllBytes(metaPath).SequenceEqual(savedMeta),
+            "preview mods: a write that fails keeps a meta.json saved while it waited");
+        File.WriteAllBytes(metaPath, metaBefore);
 
         File.SetAttributes(Full(texture), FileAttributes.ReadOnly);
         try

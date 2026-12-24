@@ -24,6 +24,8 @@ internal static class SkeletonRepairFixture
             "a clip plays on an actor only when every track's bone and float slot is inside the actor's skeleton");
         check(!AnimationSkeleton.TracksFit([], 153, 106) && AnimationSkeleton.TracksFit([], 153, 153) && AnimationSkeleton.TracksFit([], 0, 0),
             "an empty track map binds track i to bone i, so it fits only a skeleton with as many bones as tracks");
+        check(!AnimationSkeleton.TracksFit([0, -1], 2, 3) && !AnimationSkeleton.TracksFit([0, 1], 3, 3),
+            "a track before the first bone, or past the end of the track map, doesn't fit");
         reject(() => AnimationSkeleton.Validate(S("bad", B("root", -1), B("root", 0))), "duplicate skeleton names are rejected");
         reject(() => AnimationSkeleton.Validate(S("bad", B("root", 0))), "cyclic skeleton ancestry is rejected");
         var retarget = new AnimationRetarget(source, target, channels);

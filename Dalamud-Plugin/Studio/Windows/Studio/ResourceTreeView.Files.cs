@@ -128,9 +128,8 @@ internal sealed partial class ResourceTreeView
     /// <summary>Why an unused file can't be removed now, in Check's words for its Apply; null when it can.</summary>
     private string? UnusedRemoveBlock()
         => _editor.Check.Busy ? "Wait until the current check or operation finishes."
-            : _editor.IsMoving ? ModEditor.MovingReason
+            : _editor.EntriesBlock is { } entries ? entries
             : _editor.Sync.Busy ? RepairApplier.BusyReason
-            : _editor.IsReplacing ? ModEditor.ReplacingReason
             : !_host.PenumbraIpc.IsAvailable ? "Penumbra is not available."
             : null;
 
@@ -157,6 +156,7 @@ internal sealed partial class ResourceTreeView
             return;
         }
 
+        var key = Confirm.Keys();
         ImGui.TextUnformatted($"Delete {Path.GetFileName(file.RelPath)} from the mod folder?");
         ImGui.TextColored(Theme.Muted, file.RelPath);
         ImGui.Spacing();
@@ -179,7 +179,7 @@ internal sealed partial class ResourceTreeView
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)) || key == DialogKey.Cancel)
         {
             _removeUnused = null;
             ImGui.CloseCurrentPopup();
@@ -216,6 +216,8 @@ internal sealed partial class ResourceTreeView
                 : result.Deleted > 0 ? ($"Removed {name} from the mod.", Severity.Info)
                 : result.Pending > 0 ? ($"{name} is locked and will be removed later.", Severity.Warning)
                 : ($"{name} has changed and was not removed.", Severity.Warning);
+            if (result.Unrecorded)
+                (text, severity) = ($"{text} {ModBackupStore.NotSaved}", Severity.Warning);
             await CheckView.OnFramework(() => session.Notify(text, severity)).ConfigureAwait(false);
             return (result.Ok, result.Message);
         }, checkAfter: true);

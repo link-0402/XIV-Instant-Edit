@@ -11,6 +11,7 @@ using InstantEdit.Studio.Windows.Nodes;
 using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
 using InstantEdit.Ui;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Studio.Windows.Build;
 
@@ -40,11 +41,14 @@ internal sealed class DraftPage : IScreenPage
     private readonly DyeableFitPopup _fitPopup;
     private readonly TextureSlotEditor _textures;
     private readonly DraftFilesView _files;
+    private readonly SavedPacksMenu _saved;
 
     private int _validatedRevision = -1;
     private readonly Stopwatch _sinceValidated = new();
     private bool _penumbraAvailable;
     private bool _openReset;
+    private BuildBlock _block;
+    private string _blockReason = string.Empty;
 
     public DraftPage(StudioHost host, TextureThumbnailCache thumbnails)
     {
@@ -55,7 +59,7 @@ internal sealed class DraftPage : IScreenPage
         var textures = _textures = new TextureSlotEditor(_session, thumbnails);
         _editor    = new PortEditor(host, _session);
         var nodes  = new SetupNodes(host, _session, thumbnails, textures, _editor);
-        _structure = new PackStructureView(_session, nodes);
+        _structure = new PackStructureView(_session, nodes, host.GameData);
         var contents = new DraftContentsActions(host, _session, _editor, _structure, thumbnails);
         _contents  = new PackContents(contents);
         _overview  = new PackOverview(_session, contents, new DraftDetails(_session, host.Configuration));
@@ -73,6 +77,7 @@ internal sealed class DraftPage : IScreenPage
         _animation = new AnimationSetupView(_session, _editor);
         _fitPopup  = new DyeableFitPopup(_session, thumbnails);
         _files     = new DraftFilesView(host, _session);
+        _saved     = new SavedPacksMenu(_session, host.SavedPacks);
     }
 
     public PortSession Session => _session;
@@ -99,15 +104,16 @@ internal sealed class DraftPage : IScreenPage
         _session.ApplyFinishedFit();
         Revalidate();
         HandleUndoKeys();
+        _block = _builds.Blocked(out _blockReason);
         return true;
     }
 
     /// <summary>
-    /// Undo and Redo wait while a build, a fit or Find masks runs, a fit's choices are open, or a file dialog is: what those
-    /// hand back later would go to the set-up the undo replaced.
+    /// Undo and Redo wait while a build, a fit or Find masks runs, a picked effect is read, a fit's choices are open, or a file
+    /// dialog is: what those hand back later would go to the set-up the undo replaced.
     /// </summary>
     private bool UndoBlocked => _builds.IsRunning || _session.AnyFitRunning || _session.PendingDyeableFit != null
-                                || _textures.FindingMasks || LocalWidgets.DialogOpen;
+                                || _textures.FindingMasks || _editor.ReadingEffect || LocalWidgets.DialogOpen;
 
     private void StepUndo(bool undo)
     {
@@ -144,13 +150,20 @@ internal sealed class DraftPage : IScreenPage
         _session.Issues = PortValidator.Validate(_session, _host.GameData, _host.MaterialTemplates, _host.ModelFiles, _host.ImageFiles, _penumbraAvailable);
     }
 
-    public void Flush() => _session.Flush();
+    public void Flush()
+    {
+        _session.Flush();
+        _textures.ReleaseUnusedParts();
+    }
 
     public void DrawPopups()
     {
+        _textures.ReleaseUnusedParts();
         _editor.DrawPopups();
         _structure.DrawPopups();
         DrawResetPopup();
+        _saved.DrawPopups();
+        _buildView.DrawPopups();
         IssueList.DrawPopup(_session.Issues, _session.Focus);
         _fitPopup.Draw();   // a fit with materials to make dyeable, found by ApplyFinishedFit in BeginFrame
     }
@@ -167,7 +180,8 @@ internal sealed class DraftPage : IScreenPage
     public float ToolbarButtonsWidth
         => Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.FileImport, "File Stash")
          + Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.File, "Start over")
-         + ImGui.GetFrameHeight() * 3 + ImGui.GetStyle().ItemSpacing.X * 4;
+         + Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.FolderOpen, "Modpacks")
+         + ImGui.GetFrameHeight() * 3 + ImGui.GetStyle().ItemSpacing.X * 5;
 
     public void DrawToolbarButtons()
     {
@@ -184,7 +198,14 @@ internal sealed class DraftPage : IScreenPage
             _host.TogglePackageImport();
 
         ImGui.SameLine();
-        bool empty = _session.Items.Count == 0 && string.IsNullOrWhiteSpace(_session.ModName);
+        using (Lu.Disabled(blocked))
+        {
+            if (Lu.IconTextButton(FontAwesomeIcon.FolderOpen, "Modpacks", "Save this modpack, or open a saved one."))
+                _saved.Open();
+        }
+
+        ImGui.SameLine();
+        bool empty = _session.IsBlank;
         using (Lu.Disabled(empty || _builds.IsRunning))
         {
             if (Lu.IconTextButton(FontAwesomeIcon.File, "Start over",
@@ -192,6 +213,7 @@ internal sealed class DraftPage : IScreenPage
                         ? "The modpack is already empty."
                         : "Start an empty modpack. Any previously built mod stays in Penumbra."))
                 _openReset = true;
+            TourTargets.Mark(TourTargetIds.BuildStartOver);
         }
         ImGui.SameLine();
         if (Lu.IconButton("Settings", FontAwesomeIcon.Cog, "Settings"))
@@ -208,9 +230,9 @@ internal sealed class DraftPage : IScreenPage
 
         Confirm.Modal(ConfirmResetId, () =>
         {
-            ImGui.TextUnformatted($"Remove all {_session.Items.Count} item(s) and start a new mod?");
-            ImGui.TextColored(Theme.Muted, "The name and description will be cleared. Any built mod stays in Penumbra.");
-            ImGui.TextColored(Theme.Muted, "Undo brings them back.");
+            ImGui.TextUnformatted(_session.Items.Count > 0 ? $"Remove all {_session.Items.Count} item(s) and start a new mod?" : "Clear the modpack and start a new mod?");
+            ImGui.TextColored(Theme.Muted, "Every set-up, the options, added files, the name and the description will be cleared.");
+            ImGui.TextColored(Theme.Muted, "Undo brings them back. Any built mod stays in Penumbra.");
         }, "Start over", () => _session.ResetModpack(), danger: true);
     }
 
@@ -284,16 +306,17 @@ internal sealed class DraftPage : IScreenPage
     public string PenumbraOffHint => "You can browse items, but building needs Penumbra.";
     public IReadOnlyList<PortIssue> Issues => _session.Issues;
 
-    public string IssueSummary(int errors, int warnings)
-        => _session.Items.Count == 0 ? "Nothing in the modpack"
-         : !_session.Items.Exists(i => i.HasWork) ? "Nothing set up yet"
-         : errors + warnings == 0 ? "Ready to build"
-         : $"{errors} error(s), {warnings} warning(s)";
+    public string IssueSummary(int errors, int warnings) => BuildAdvice.Summary(_block, errors, warnings);
+    public bool NotReady => _block != BuildBlock.None;
 
-    public void DrawStatusIndicators() { }
+    public void DrawStatusIndicators()
+    {
+        if (_session.LiveStatus == null)
+            ModJobItems.CancelButton(_host);
+    }
 
     public (string Text, Vector4 Color)? StatusLine
-        => _session.LiveStatus is { } status ? (status.Text, LocalWidgets.SeverityColor(status.Severity)) : null;
+        => (_session.LiveStatus ?? _host.Jobs.Status) is { } status ? (status.Text, LocalWidgets.SeverityColor(status.Severity)) : null;
 
     public float StatusRightWidth => Theme.S(150);
 
@@ -305,17 +328,19 @@ internal sealed class DraftPage : IScreenPage
         if (job != null)
         {
             ImGui.ProgressBar(job.Progress.Fraction, new Vector2(buildW, 0), "Building");
+            TourTargets.Mark(TourTargetIds.BuildButton);
             Lu.Tooltip(job.Progress.Current);
             return;
         }
 
-        bool can = _builds.CanBuild(out var reason);
+        bool can = _block == BuildBlock.None;
         using (Lu.Disabled(!can))
         {
             bool buildClicked = Lu.PrimaryButton("Build mod", FontAwesomeIcon.Hammer, width: buildW);
-            Lu.Tooltip(can ? "Build the mod into Penumbra's mod folder." : reason);
+            TourTargets.Mark(TourTargetIds.BuildButton);
+            Lu.Tooltip(can ? "Build the mod into Penumbra's mod folder." : _blockReason);
             if (buildClicked)
-                _builds.Start();
+                _buildView.AskBuild();
         }
     }
 }

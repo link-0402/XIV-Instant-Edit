@@ -157,13 +157,15 @@ internal static unsafe class AnimationSkeleton
     /// <summary>
     /// Whether every one of <paramref name="tracks"/> tracks lands on one of a skeleton's <paramref name="count"/> bones or
     /// float slots; an empty <paramref name="map"/> is Havok's implicit one, track i on channel i. The game samples a track
-    /// past them into memory beyond the pose, and the damage crashes it later in an unrelated call.
+    /// outside them into memory beyond the pose, and the damage crashes it later in an unrelated call. A map shorter than the tracks
+    /// says nothing about the rest, so it doesn't fit.
     /// </summary>
     public static bool TracksFit(ReadOnlySpan<short> map, int tracks, int count)
     {
         if (map.IsEmpty) return tracks <= count;
+        if (map.Length < tracks) return false;
         foreach (var i in map)
-            if (i >= count) return false;
+            if (i < 0 || i >= count) return false;
         return true;
     }
 

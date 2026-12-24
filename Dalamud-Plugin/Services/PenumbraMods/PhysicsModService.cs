@@ -145,6 +145,7 @@ internal sealed class PhysicsModService
                 var target = Path.GetFullPath(Path.Combine(root, modDirectory));
                 if (!IsPathWithin(target, root))
                     throw new IOException("The new mod folder is outside Penumbra's mod folder.");
+                LeftoverTemps.SweepOnce(root);
                 var staging = Path.Combine(root, $".instant-edit-{kind.Folder}-{Guid.NewGuid():N}.tmp");
                 try
                 {
@@ -552,10 +553,7 @@ internal sealed class PhysicsModService
         lock (Studio.Services.Project.ModFiles.Gate)
         {
             var meta = LoadV4ModMetadata(folder);
-            var users = EstEntryService.EstContainers(meta)
-                .Where(container => container.Data["Files"] is JsonObject files && files.Any(pair => JsonString(pair.Value) is { } value &&
-                    string.Equals(ModRelative(value), model, StringComparison.OrdinalIgnoreCase)))
-                .ToList();
+            var users = FileContainers(meta).Where(container => MapsFile(container.Data, model)).ToList();
             if (users.Count == 0)
                 throw new IOException(OwnerChanged);
             var relative = HairSkeletonFiles.ContentPath(gamePath, bytes);
@@ -622,7 +620,7 @@ internal sealed class PhysicsModService
                 files[key] = ModRelative(edit.OldRelative).Replace('/', '\\');
             TouchV4ModMetadata(meta);
             WriteJsonAtomic(Path.Combine(folder, "meta.json"), meta);
-            if (!edit.CreatedFile || MappedRelativePaths(meta).Contains(ModRelative(edit.NewRelative)) ||
+            if (!edit.CreatedFile || MappedModFiles(meta).Contains(ModRelative(edit.NewRelative)) ||
                 InFolder(folder, edit.NewRelative) is not { } added)
                 return;
             DeleteCreated(folder, added);
@@ -646,7 +644,7 @@ internal sealed class PhysicsModService
         byte[]? restore = null;
         if (!string.Equals(HashOf(old), oldHash, StringComparison.OrdinalIgnoreCase))
             restore = (FindBackup(oldHash, backupFolder, edit.OldBackup) ?? throw new IOException("The previous version's backup is gone.")).Bytes;
-        var created = restore != null && !File.Exists(old);
+        var replaced = restore != null && File.Exists(old) ? File.ReadAllBytes(old) : null;
         try
         {
             if (restore != null)
@@ -659,7 +657,9 @@ internal sealed class PhysicsModService
         catch
         {
             // Nothing maps the restored file without the new meta.json.
-            if (created)
+            if (replaced != null)
+                WriteModFile(ModFileKind.Physics, folder, ModRelative(edit.OldRelative), replaced);
+            else if (restore != null)
                 DeleteCreated(folder, old);
             throw;
         }
@@ -703,10 +703,16 @@ internal sealed class PhysicsModService
     private static void UndoHairModEdit(string folder, PhysicsOwnerEdit edit, IReadOnlyList<PhysicsHairMapping> set)
     {
         var meta = LoadV4ModMetadata(folder);
-        var containers = EstEntryService.EstContainers(meta).ToDictionary(container => container.Key, StringComparer.Ordinal);
+        var containers = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+        foreach (var (key, place, data) in FileContainers(meta))
+        {
+            containers.TryAdd(key, data);
+            // Penumbra may have given the option an Id since.
+            containers.TryAdd(place, data);
+        }
         var wanted = ModRelative(edit.NewRelative);
         var still = set.Where(mapping => containers.TryGetValue(mapping.Container, out var container) &&
-                                         container.Data["Files"] is JsonObject files && JsonString(files[mapping.Key]) is { } value &&
+                                         container["Files"] is JsonObject files && JsonString(files[mapping.Key]) is { } value &&
                                          string.Equals(ModRelative(value), wanted, StringComparison.OrdinalIgnoreCase)).ToList();
         if (still.Count == 0)
             throw new IOException(OwnerChanged);
@@ -714,7 +720,7 @@ internal sealed class PhysicsModService
             throw new IOException("The previous file is missing.");
         foreach (var mapping in still)
         {
-            var files = (JsonObject)containers[mapping.Container].Data["Files"]!;
+            var files = (JsonObject)containers[mapping.Container]["Files"]!;
             if (mapping.Old is { } old)
                 files[mapping.Key] = old;
             else
@@ -722,46 +728,62 @@ internal sealed class PhysicsModService
         }
         TouchV4ModMetadata(meta);
         WriteJsonAtomic(Path.Combine(folder, "meta.json"), meta);
-        if (edit.CreatedFile && !MappedRelativePaths(meta).Contains(wanted) && InFolder(folder, edit.NewRelative) is { } added)
+        if (edit.CreatedFile && !MappedModFiles(meta).Contains(wanted) && InFolder(folder, edit.NewRelative) is { } added)
             DeleteCreated(folder, added);
-    }
-
-    /// <summary>
-    /// Deletes a file a save created in the mod at <paramref name="folder"/>, and the folders between it and the mod's folder
-    /// that are empty then. The mod's folder itself stays.
-    /// </summary>
-    private static void DeleteCreated(string folder, string path)
-    {
-        var root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        try
-        {
-            if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
-                File.Delete(path);
-            for (var current = Path.GetDirectoryName(path); current != null && IsPathWithin(current, root) &&
-                 !string.Equals(current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), root, StringComparison.OrdinalIgnoreCase);
-                 current = Path.GetDirectoryName(current))
-            {
-                if (!Directory.Exists(current) || (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0 ||
-                    Directory.EnumerateFileSystemEntries(current).Any())
-                    break;
-                Directory.Delete(current);
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // The game may still read it; nothing maps it, so it only takes space.
-        }
     }
 
     /// <summary> The options' file maps and keys that map <paramref name="gamePath"/> to <paramref name="relative"/>. </summary>
     private static List<(JsonObject Files, string Key)> OwnerMappings(JsonObject meta, string gamePath, string relative)
     {
         var wanted = ModRelative(relative);
-        return EstEntryService.EstContainers(meta).Select(container => container.Data["Files"]).OfType<JsonObject>()
+        return FileContainers(meta).Select(container => container.Data["Files"]).OfType<JsonObject>()
             .SelectMany(files => files.Where(pair => SameGamePath(pair.Key, gamePath) && JsonString(pair.Value) is { } value &&
                                                      string.Equals(ModRelative(value), wanted, StringComparison.OrdinalIgnoreCase))
                 .Select(pair => (Files: files, pair.Key)))
             .ToList();
+    }
+
+    /// <summary>
+    /// The mod's default data and every option and combination, as <see cref="EstEntryService.EstContainers"/> keys them, and those of a group
+    /// or option without an Id (an older mod's) too: they are keyed by their place in the mod, which each also has.
+    /// </summary>
+    private static IEnumerable<(string Key, string Place, JsonObject Data)> FileContainers(JsonObject meta)
+    {
+        if (meta["DefaultData"] is JsonObject defaultData)
+            yield return ("default", "default", defaultData);
+        var groups = meta["Groups"] as JsonArray ?? [];
+        for (var g = 0; g < groups.Count; g++)
+        {
+            if (groups[g] is not JsonObject group)
+                continue;
+            var groupId = ReadGuid(group["Id"]);
+            var options = group["Options"] as JsonArray ?? [];
+            for (var o = 0; o < options.Count; o++)
+                if (options[o] is JsonObject option)
+                {
+                    var place = $"option-at:{g}:{o}";
+                    yield return (groupId is { } id && ReadGuid(option["Id"]) is { } optionId ? $"option:{id:D}:{optionId:D}" : place, place, option);
+                }
+            var containers = group["Containers"] as JsonArray ?? [];
+            for (var c = 0; c < containers.Count; c++)
+                if (containers[c] is JsonObject container)
+                {
+                    var place = $"container-at:{g}:{c}";
+                    yield return (groupId is { } id ? $"container:{id:D}:{c}" : place, place, container);
+                }
+        }
+    }
+
+    /// <summary> Whether the option's files map <paramref name="relative"/> (<see cref="ModRelative"/>) at any game path. </summary>
+    private static bool MapsFile(JsonObject container, string relative)
+        => container["Files"] is JsonObject files && files.Any(pair => JsonString(pair.Value) is { } value &&
+            string.Equals(ModRelative(value), relative, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary> Whether some option of the mod maps the hair model, so <see cref="WriteIntoHairMod"/> has an option to save into. </summary>
+    internal static bool HairMaps(string folder, string modelRelative)
+    {
+        var model = ModRelative(modelRelative);
+        return FileContainers(LoadV4ModMetadata(folder)).Any(container => MapsFile(container.Data, model));
     }
 
     /// <summary> A mod-relative file with forward slashes and no leading one. </summary>
@@ -777,7 +799,7 @@ internal sealed class PhysicsModService
     /// <summary> Deletes the kind's files among <paramref name="values"/> (relative paths a mapping held) that nothing maps any more. </summary>
     private static void DeleteUnmapped(ModFileKind kind, string folder, JsonObject meta, IEnumerable<string?> values)
     {
-        var mapped = MappedRelativePaths(meta);
+        var mapped = MappedModFiles(meta);
         foreach (var value in values)
         {
             if (value is null)
@@ -790,7 +812,7 @@ internal sealed class PhysicsModService
             try
             {
                 if (IsPathWithin(file, folder) && File.Exists(file) && (File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
-                    File.Delete(file);
+                    ModFileWrite.Delete(file);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -821,29 +843,6 @@ internal sealed class PhysicsModService
         return IsPathWithin(file, folder) && File.Exists(file) ? file : null;
     }
 
-    private static HashSet<string> MappedRelativePaths(JsonObject meta)
-    {
-        var mapped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void Visit(JsonNode? node)
-        {
-            if (node is JsonObject entry && entry["Files"] is JsonObject map)
-                foreach (var (_, value) in map)
-                    if (JsonString(value) is { } text)
-                        mapped.Add(text.Replace('\\', '/').TrimStart('/'));
-        }
-        Visit(meta["DefaultData"]);
-        if (meta["Groups"] is JsonArray groups)
-            foreach (var group in groups.OfType<JsonObject>())
-                foreach (var key in new[] { "Options", "Containers" })
-                    if (group[key] is JsonArray list)
-                        foreach (var entry in list)
-                            Visit(entry);
-        return mapped;
-    }
-
-    /// <summary> "physics/phy_c0801b0001.3.phyb": the file's name with a version number. </summary>
-    internal static string PhysicsRelativePath(string gamePath, int version) => RelativePath(ModFileKind.Physics, gamePath, version);
-
     /// <summary> "skeleton/skl_c0801b0001.2.skp" for skeleton parameters: the file's name with a version number. </summary>
     internal static string RelativePath(ModFileKind kind, string gamePath, int version)
         => $"{kind.Folder}/{Path.GetFileNameWithoutExtension(gamePath)}.{version.ToString(CultureInfo.InvariantCulture)}{kind.Extension}";
@@ -856,17 +855,7 @@ internal sealed class PhysicsModService
             File.Exists(target) && (File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0)
             throw new IOException($"The {kind.Noun} file path is outside the mod folder.");
         Directory.CreateDirectory(parent);
-        var temporary = Path.Combine(parent, $".instant-edit-{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllBytes(temporary, bytes);
-            File.Move(temporary, target, true);
-        }
-        finally
-        {
-            if (File.Exists(temporary))
-                File.Delete(temporary);
-        }
+        ModFileWrite.Replace(target, bytes);
     }
 
     /// <summary> The physics mod's folder now: <paramref name="directory"/>, the folder it was renamed to, or null when it's gone. </summary>

@@ -15,6 +15,47 @@ namespace InstantEdit.Studio.Services.CleanUp;
 /// <summary>Files with the same content, one of which is kept; <see cref="Others"/> are mapped to it and deleted.</summary>
 internal sealed record DuplicateSet(string Keeper, IReadOnlyList<string> Others, long BytesFreed);
 
+/// <summary>The duplicates a scan found and which sets are ticked (all, to begin with), added up when a tick changes.</summary>
+internal sealed class DuplicateList
+{
+    private readonly HashSet<DuplicateSet> _unticked = new(ReferenceEqualityComparer.Instance);
+
+    public DuplicateList(IReadOnlyList<DuplicateSet> sets, int skipped)
+    {
+        Sets    = sets;
+        Skipped = skipped;
+        Ticked  = sets;
+        AddUp();
+    }
+
+    public IReadOnlyList<DuplicateSet> Sets { get; }
+
+    /// <summary>How many files couldn't be opened, so weren't compared.</summary>
+    public int Skipped { get; }
+
+    public IReadOnlyList<DuplicateSet> Ticked { get; private set; }
+
+    /// <summary>How many files the ticked sets lose, and how many bytes.</summary>
+    public int Copies { get; private set; }
+    public long BytesFreed { get; private set; }
+
+    public bool IsTicked(DuplicateSet set) => !_unticked.Contains(set);
+
+    public void Tick(DuplicateSet set, bool ticked)
+    {
+        if (ticked ? !_unticked.Remove(set) : !_unticked.Add(set))
+            return;
+        Ticked = Sets.Where(IsTicked).ToArray();
+        AddUp();
+    }
+
+    private void AddUp()
+    {
+        Copies     = Ticked.Sum(set => set.Others.Count);
+        BytesFreed = Ticked.Sum(set => set.BytesFreed);
+    }
+}
+
 /// <summary>
 /// Files a mod carries more than once: the same size, the same SHA-256, the same bytes. Every
 /// mapping of a copy is pointed at the one kept (the shortest path), and the copies are deleted.
@@ -23,7 +64,17 @@ internal sealed record DuplicateSet(string Keeper, IReadOnlyList<string> Others,
 /// </summary>
 internal static class DuplicateFiles
 {
-    public static IReadOnlyList<DuplicateSet> Scan(PenumbraModMeta meta, string folder, IReadOnlySet<string> ledgerRelKeys, CancellationToken token)
+    /// <summary><see cref="Scan"/>'s sets as a list to tick, with the number of files it skipped.</summary>
+    public static DuplicateList Find(PenumbraModMeta meta, string folder, IReadOnlySet<string> ledgerRelKeys, CancellationToken token)
+    {
+        var skipped = 0;
+        var sets = Scan(meta, folder, ledgerRelKeys, token, _ => skipped++);
+        return new DuplicateList(sets, skipped);
+    }
+
+    /// <param name="skipped">Hears of each file that couldn't be opened; it is left out.</param>
+    public static IReadOnlyList<DuplicateSet> Scan(PenumbraModMeta meta, string folder, IReadOnlySet<string> ledgerRelKeys, CancellationToken token,
+        Action<string>? skipped = null)
     {
         var model = CheckModel.Build(meta, folder);
         var usable = model.Mappings.GroupBy(m => m.RelPath, StringComparer.OrdinalIgnoreCase)
@@ -53,8 +104,15 @@ internal static class DuplicateFiles
             foreach (var file in sizeGroup)
             {
                 token.ThrowIfCancellationRequested();
-                using var stream = new FileStream(file.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                hashed.Add((Convert.ToHexString(SHA256.HashData(stream)), file.Path, file.RelPath));
+                try
+                {
+                    using var stream = new FileStream(file.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    hashed.Add((Convert.ToHexString(SHA256.HashData(stream)), file.Path, file.RelPath));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    skipped?.Invoke(file.RelPath);
+                }
             }
             foreach (var hashGroup in hashed.GroupBy(h => h.Hash).Where(g => g.Count() > 1))
             {
@@ -62,7 +120,8 @@ internal static class DuplicateFiles
                 while (pending.Count > 1)
                 {
                     var first = pending[0];
-                    var equal = pending.Where(item => SameBytes(first.Path, item.Path)).ToList();
+                    // The first is always taken off the list, also when it was opened by another program just now.
+                    var equal = pending.Where(item => item == first || SharedEntries.SameBytesOrFalse(first.Path, item.Path)).ToList();
                     pending.RemoveAll(equal.Contains);
                     if (equal.Count < 2)
                         continue;
@@ -113,7 +172,7 @@ internal static class DuplicateFiles
                 foreach (var other in set.Others)
                 {
                     var path = ModPaths.Resolve(folder, other);
-                    if (!usages.TryGetValue(other, out var uses) || uses.Any(m => m.Key.StartsWith("ui/", StringComparison.Ordinal)) || !File.Exists(path) || !SameBytes(keeper, path))
+                    if (!usages.TryGetValue(other, out var uses) || uses.Any(m => m.Key.StartsWith("ui/", StringComparison.Ordinal)) || !File.Exists(path) || !FileLocations.SameBytes(keeper, path))
                         throw new IOException($"{other} changed since the duplicates were found.");
                     replacement[other] = set.Keeper;
                 }
@@ -138,7 +197,7 @@ internal static class DuplicateFiles
                 foreach (var file in meta.AllFiles().ToArray())
                     if (replacement.TryGetValue(file.RelPath.Replace('\\', '/'), out var keeper))
                         meta.SetFile(file.Option, file.GamePath, file.RelPath.Contains('\\') ? keeper.Replace('/', '\\') : keeper);
-            })).ConfigureAwait(false);
+            }, looksSame: true)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
@@ -147,6 +206,7 @@ internal static class DuplicateFiles
 
         // meta.json is written: from here on it goes to the end, and what changed is in the backups whatever happens.
         var keep = true;
+        CleanUpResult? result = null;
         try
         {
             if (!penumbra.Reload(name) || !penumbra.IsPresent(name))
@@ -183,12 +243,12 @@ internal static class DuplicateFiles
                 pending++;
             }
             FileRetry.DeleteEmptyDirectories(folder);
-            return new CleanUpResult(replacement.Count - kept, 0, Array.Empty<string>(), pending, freed);
+            return result = new CleanUpResult(replacement.Count - kept, 0, Array.Empty<string>(), pending, freed);
         }
         finally
         {
-            if (keep)
-                operation.Commit();
+            if (keep && operation.CommitDone() is not null && result is not null)
+                result.Unrecorded = true;
         }
     }
 
@@ -204,26 +264,5 @@ internal static class DuplicateFiles
             catch (ArgumentException) { }
         }
         return paths;
-    }
-
-    private static bool SameBytes(string first, string second)
-    {
-        var a = new FileInfo(first);
-        var b = new FileInfo(second);
-        if (a.Length != b.Length)
-            return false;
-        using var left = new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var right = new FileStream(second, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        Span<byte> lb = stackalloc byte[4096];
-        Span<byte> rb = stackalloc byte[4096];
-        while (true)
-        {
-            var lc = left.ReadAtLeast(lb, lb.Length, throwOnEndOfStream: false);
-            var rc = right.ReadAtLeast(rb, rb.Length, throwOnEndOfStream: false);
-            if (lc != rc || !lb[..lc].SequenceEqual(rb[..rc]))
-                return false;
-            if (lc < lb.Length)
-                return true;
-        }
     }
 }

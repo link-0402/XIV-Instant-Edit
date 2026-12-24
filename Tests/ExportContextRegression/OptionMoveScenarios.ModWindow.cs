@@ -62,6 +62,9 @@ internal static partial class OptionMoveScenarios
         var dwnOriginal = new OptionRef(DwnId, DwnId[..^1] + "1");
         Require(joined.Count == 1 && joined.TryGetValue(DwnLess, out var into) && into == TopLess && result.Gone.Contains(dwnOriginal),
             "mod window join: the moved option joined the target; its group's other option went nowhere");
+        Require(!InstantEdit.Studio.Models.ModSession.PicksMayShift(plan, result, penumbraAvailable: true)
+                && InstantEdit.Studio.Models.ModSession.PicksMayShift(plan, result, penumbraAvailable: false),
+            "mod window join: picks can shift only while Penumbra isn't there to put them back by name");
         var file = Plan(meta, mod, new MoveSource(DwnLess, DwnMaterial), TopLess);
         Require(file.RemovesOption && OptionMove.Joined(file, OptionMove.Apply(meta.Clone(), file, replaceClashes: true)).Count == 0,
             "mod window join: an option a file move empties joined nothing");

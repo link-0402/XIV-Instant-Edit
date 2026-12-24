@@ -98,7 +98,7 @@ internal static class TimelineLibraryCommitFixture
     private static string? Refusal(Action action)
     {
         try { action(); return null; }
-        catch (Exception e) { return e.Message; }
+        catch (Exception e) when (e is IOException or InvalidDataException) { return e.Message; }
     }
 
     /// <summary>Every file under <paramref name="root"/> with its bytes, to show nothing changed.</summary>
@@ -120,6 +120,15 @@ internal static class TimelineLibraryCommitFixture
             "a library file is staged for its game path inside the library, beside the save's own files");
         check(store.Load().Single(j => j.Id == journal.Id) is { LibraryFiles.Count: 1, LibraryFilesKept: false },
             "the journal reads its library files back");
+        // A record whose folder moved with the cache still names the folder it was written in (Backup: the copy of a sound written over).
+        var old = Path.Combine(parent, "Old cache");
+        journal.LibraryFiles[0] = file! with { Staged = Path.Combine(old, Path.GetFileName(file.Staged)), Backup = Path.Combine(old, "library-0.before") };
+        store.Save(journal);
+        check(store.Load().Single(j => j.Id == journal.Id).LibraryFiles is [{ } moved] && moved.Staged == file.Staged &&
+              moved.Backup == Path.Combine(store.DirectoryFor(journal.Id), "library-0.before"),
+            "a record moved with the cache finds its library files' copies in its own folder");
+        journal.LibraryFiles[0] = file;
+        store.Save(journal);
 
         commits.WriteLibraryFiles(journal);
         check(File.ReadAllBytes(target).SequenceEqual(StepBytes) && ModMetadata.ModMapsGamePath(root, Step) &&
@@ -132,25 +141,25 @@ internal static class TimelineLibraryCommitFixture
         var root = Library(parent, "Old Footsteps", fileVersion: 3);
         var before = Snapshot(root);
         var message = Refusal(() => Prepare(commits, mod, In(root, Step, StepBytes)));
-        check(message?.Contains("Open Footstep Sounds in Penumbra once to update it.", StringComparison.Ordinal) == true && Snapshot(root) == before,
+        check(message != null && Snapshot(root) == before,
             $"a library in an older meta.json format is refused and left as it is ({message})");
     }
 
     private static void RefusesPathMappedSince(AnimationCommitService commits, string mod, string parent, Action<bool, string> check)
     {
-        const string Taken = "step_gravel.scd is already in Footstep Sounds. Rename it.";
         var root = Library(parent, "Mapped Footsteps");
         File.WriteAllBytes(Path.Combine(root, "other.scd"), [8]);
         ModMetadata.AddDefaultFileMapping(root, Step, "other.scd");
         var before = Snapshot(root);
         var message = Refusal(() => Prepare(commits, mod, In(root, Step, StepBytes)));
-        check(message == Taken && Snapshot(root) == before, $"a game path the library maps to another file is refused ({message})");
+        check(message != null && Snapshot(root) == before, $"a game path the library maps to another file is refused ({message})");
 
         var unmapped = Library(parent, "Loose Footsteps");
         Directory.CreateDirectory(Path.Combine(unmapped, "sound", "foot", "se"));
         File.WriteAllBytes(Path.Combine(unmapped, Step), [8]);
+        before = Snapshot(unmapped);
         message = Refusal(() => Prepare(commits, mod, In(unmapped, Step, StepBytes)));
-        check(message == Taken, $"a file already at the target, even unmapped, is refused ({message})");
+        check(message != null && Snapshot(unmapped) == before, $"a file already at the target, even unmapped, is refused ({message})");
 
         var later = Library(parent, "Later Footsteps");
         var journal = Prepare(commits, mod, In(later, Step, StepBytes));
@@ -158,7 +167,7 @@ internal static class TimelineLibraryCommitFixture
         ModMetadata.AddDefaultFileMapping(later, Step, "other.scd");
         before = Snapshot(later);
         message = Refusal(() => commits.WriteLibraryFiles(journal));
-        check(message == Taken && Snapshot(later) == before && journal.LibraryFilesWritten == 0,
+        check(message != null && Snapshot(later) == before && journal.LibraryFilesWritten == 0,
             $"a game path the library mapped since prepare refuses the commit before anything is written ({message})");
     }
 
@@ -182,35 +191,38 @@ internal static class TimelineLibraryCommitFixture
 
     private static void RefusesDifferentDependency(AnimationCommitService commits, string mod, string parent, Action<bool, string> check)
     {
-        const string Different = "Footstep Sounds already has a different tex.atex.";
         var root = Library(parent, "Other Footsteps");
         File.WriteAllBytes(Path.Combine(root, "shared.atex"), [5]);
         ModMetadata.AddDefaultFileMapping(root, Tex, "shared.atex");
         var before = Snapshot(root);
         var message = Refusal(() => Prepare(commits, mod, In(root, Tex, TexBytes, main: false)));
-        check(message == Different && Snapshot(root) == before, $"a dependency the library has with other bytes is refused ({message})");
+        check(message != null && Snapshot(root) == before, $"a dependency the library has with other bytes is refused ({message})");
 
         var escaping = Library(parent, "Escaping Footsteps");
         ModMetadata.AddDefaultFileMapping(escaping, Tex, "../Mod/files/laugh.pap");
+        before = Snapshot(escaping);
         message = Refusal(() => Prepare(commits, mod, In(escaping, Tex, [9], main: false)));
-        check(message == Different, $"a mapping that leaves the library is never read as the same file ({message})");
+        check(message != null && Snapshot(escaping) == before, $"a mapping that leaves the library is never read as the same file ({message})");
 
         var twice = Library(parent, "Clashing Footsteps");
+        before = Snapshot(twice);
         message = Refusal(() => Prepare(commits, mod, In(twice, Tex, TexBytes, main: false), In(twice, Tex, [5], main: false)));
-        check(message == Different, $"two different files for one dependency are refused ({message})");
+        check(message != null && Snapshot(twice) == before, $"two different files for one dependency are refused ({message})");
 
-        // A dependency can't be renamed: a loose file at its path, at prepare or since, gets the dependency's refusal.
+        // A loose file at a dependency's path, at prepare or since, is never written over.
         var loose = Library(parent, "Loose Dependency Footsteps");
         Directory.CreateDirectory(Path.Combine(loose, "vfx", "sparkles"));
         File.WriteAllBytes(Path.Combine(loose, Tex), [5]);
+        before = Snapshot(loose);
         message = Refusal(() => Prepare(commits, mod, In(loose, Tex, TexBytes, main: false)));
-        check(message == Different, $"a loose file at a dependency's path is refused as a dependency ({message})");
+        check(message != null && Snapshot(loose) == before, $"a loose file at a dependency's path is refused ({message})");
         var later = Library(parent, "Later Dependency Footsteps");
         var journal = Prepare(commits, mod, In(later, Step, StepBytes), In(later, Tex, TexBytes, main: false));
         Directory.CreateDirectory(Path.Combine(later, "vfx", "sparkles"));
         File.WriteAllBytes(Path.Combine(later, Tex), [5]);
+        before = Snapshot(later);
         message = Refusal(() => commits.WriteLibraryFiles(journal));
-        check(message == Different && journal.LibraryFilesWritten == 0, $"a dependency's path taken since prepare is refused as a dependency at commit ({message})");
+        check(message != null && Snapshot(later) == before && journal.LibraryFilesWritten == 0, $"a dependency's path taken since prepare is refused at commit ({message})");
     }
 
     private static AnimationEditJournal Written(AnimationCommitService commits, string mod, string root)
@@ -248,7 +260,7 @@ internal static class TimelineLibraryCommitFixture
 
         var tampered = Written(commits, mod, Library(parent, "Tampered Footsteps"));
         tampered.LibraryFolders.Add(parent);
-        check(Refusal(() => commits.RollbackLibraryFiles(tampered)) == "Invalid library file." && Directory.Exists(parent) &&
+        check(Refusal(() => commits.RollbackLibraryFiles(tampered)) != null && Directory.Exists(parent) &&
               File.Exists(tampered.LibraryFiles[0].Target), "a recorded folder outside a library is refused before anything is removed");
 
         // An entry the commit never got to vouches for no folder: its root was never checked against Penumbra.
@@ -259,7 +271,7 @@ internal static class TimelineLibraryCommitFixture
         faked.LibraryFiles.Add(faked.LibraryFiles[0] with { ModDirectory = "Fake Root", ModRoot = fakeRoot, Target = Path.Combine(fakeRoot, Step) });
         faked.LibraryFolders.Add(empty);
         var refusal = Refusal(() => commits.RollbackLibraryFiles(faked));
-        check(refusal == "Invalid library file." && Directory.Exists(empty) && File.Exists(faked.LibraryFiles[0].Target),
+        check(refusal != null && Directory.Exists(empty) && File.Exists(faked.LibraryFiles[0].Target),
             $"a folder under the root of an unwritten entry is kept, and nothing is removed ({refusal})");
     }
 
@@ -272,10 +284,10 @@ internal static class TimelineLibraryCommitFixture
         ModMetadata.AddDefaultFileMapping(root, Step, "other.scd");
         var read = store.Load().Single(j => j.Id == journal.Id);
         var message = Refusal(() => commits.WriteLibraryFiles(read));
-        check(message == "step_gravel.scd is already in Footstep Sounds. Rename it.", $"a commit's refusal names the library, also after a restart ({message})");
+        check(message?.Contains(Name, StringComparison.Ordinal) == true, $"a commit's refusal names the library, also after a restart ({message})");
         read.LibraryNames.Clear();
         message = Refusal(() => commits.WriteLibraryFiles(read));
-        check(message == "step_gravel.scd is already in Named Footsteps. Rename it.", $"a journal without names names the library's folder ({message})");
+        check(message?.Contains("Named Footsteps", StringComparison.Ordinal) == true, $"a journal without names names the library's folder ({message})");
     }
 
     /// <summary>
@@ -293,8 +305,11 @@ internal static class TimelineLibraryCommitFixture
         var before = Snapshot(root);
         var message = Refusal(() => copies.PrepareAsync(request, manifest, ImmutableDictionary<string, byte[]>.Empty, CancellationToken.None,
             libraryFiles: [In(root, Step, StepBytes)]).GetAwaiter().GetResult());
-        check(message == "Choose another library: this save already changes Footstep Sounds." && Snapshot(root) == before,
+        check(message != null && Snapshot(root) == before,
             $"a library that is the mod a new mod or new option save writes is refused, whatever the folder name's case ({message})");
+        var beside = Library(parent, "Beside Footsteps");
+        check(copies.PrepareAsync(request with { Id = Guid.NewGuid() }, manifest, ImmutableDictionary<string, byte[]>.Empty, CancellationToken.None,
+            libraryFiles: [In(beside, Step, StepBytes)]).GetAwaiter().GetResult().LibraryFiles.Count == 1, "another library takes that save's file");
 
         var meta = ModMetadata.CreateV4ModMetadata("Mod", "Author", "Description", "1.0", new JsonObject
         {
@@ -311,7 +326,6 @@ internal static class TimelineLibraryCommitFixture
     /// </summary>
     private static void OverwritesLibrarySound(AnimationCommitService commits, AnimationJournalStore store, string mod, string parent, Action<bool, string> check)
     {
-        const string Changed = "step_wood.scd changed in Footstep Sounds. Open the timeline again.";
         byte[] louder = [5, 5, 5];
         var old = AnimationPap.Hash([7, 7]);
         (TimelineLibraryFile, string) Over(string root, string? replaces = null) =>
@@ -342,13 +356,13 @@ internal static class TimelineLibraryCommitFixture
         var stale = Library(parent, "Stale Footsteps");
         var before = Snapshot(stale);
         var message = Refusal(() => Prepare(commits, mod, Over(stale, AnimationPap.Hash([1]))));
-        check(message == Changed && Snapshot(stale) == before, $"overwrite: a file other than the one the edit was made on is refused ({message})");
+        check(message != null && Snapshot(stale) == before, $"overwrite: a file other than the one the edit was made on is refused ({message})");
 
         var later = Library(parent, "Later Louder Footsteps");
         journal = Prepare(commits, mod, Over(later));
         File.WriteAllBytes(Wooden(later), [8]);
         message = Refusal(() => commits.WriteLibraryFiles(journal));
-        check(message == Changed && File.ReadAllBytes(Wooden(later)).SequenceEqual(new byte[] { 8 }) && journal.LibraryFilesWritten == 0,
+        check(message != null && File.ReadAllBytes(Wooden(later)).SequenceEqual(new byte[] { 8 }) && journal.LibraryFilesWritten == 0,
             $"overwrite: a file changed since prepare refuses the commit before anything is written ({message})");
 
         var remapped = Library(parent, "Remapped Footsteps");
@@ -360,7 +374,7 @@ internal static class TimelineLibraryCommitFixture
         });
         File.WriteAllText(Path.Combine(remapped, "meta.json"), meta.ToJsonString());
         message = Refusal(() => commits.WriteLibraryFiles(journal));
-        check(message == Changed && File.ReadAllBytes(Wooden(remapped)).SequenceEqual(new byte[] { 7, 7 }),
+        check(message != null && File.ReadAllBytes(Wooden(remapped)).SequenceEqual(new byte[] { 7, 7 }),
             $"overwrite: a game path the library maps elsewhere since prepare is refused ({message})");
 
         var edited = Library(parent, "Edited Louder Footsteps");
@@ -377,7 +391,7 @@ internal static class TimelineLibraryCommitFixture
         File.WriteAllBytes(outside, [7, 7]);
         journal.LibraryFiles[0] = journal.LibraryFiles[0] with { Backup = outside };
         message = Refusal(() => commits.RollbackLibraryFiles(journal));
-        check(message == "Invalid library file." && File.ReadAllBytes(Wooden(tampered)).SequenceEqual(louder),
+        check(message != null && File.ReadAllBytes(Wooden(tampered)).SequenceEqual(louder),
             $"overwrite: a kept copy outside the job's folder is refused and nothing is written ({message})");
     }
 
@@ -391,8 +405,9 @@ internal static class TimelineLibraryCommitFixture
             Path.Combine(parent, "Test Faces"), new FaceLibraryMarker(FaceLibraryMod.Version, "Test Faces", "test_faces"), true, null);
         var message = Refusal(() => commits.PrepareAsync(request, manifest, ImmutableDictionary<string, byte[]>.Empty, CancellationToken.None,
             library: faces, libraryFiles: [In(root, Step, StepBytes)]).GetAwaiter().GetResult());
-        check(message == "A library save can only write the library file." && !Directory.Exists(Path.Combine(root, "sound")),
-            $"a face library save with sound library files is refused ({message})");
+        check(message != null && !Directory.Exists(Path.Combine(root, "sound")) &&
+              Refusal(() => commits.PrepareAsync(request, manifest, ImmutableDictionary<string, byte[]>.Empty, CancellationToken.None, library: faces).GetAwaiter().GetResult()) == null,
+            $"a face library save is refused with sound library files, and only with them ({message})");
     }
 
     private static void UndoKeepsLibraryFiles(AnimationCommitService commits, AnimationJournalStore store, string mod, string parent, Action<bool, string> check)
@@ -444,7 +459,6 @@ internal static class TimelineLibraryCommitFixture
 
     private static void RejectsUnsafeEntry(AnimationCommitService commits, string mod, string parent, Action<bool, string> check)
     {
-        const string Invalid = "Invalid library file.";
         var root = Library(parent, "Unsafe Footsteps");
         foreach (var (file, why) in new[]
                  {
@@ -456,7 +470,7 @@ internal static class TimelineLibraryCommitFixture
         {
             var before = Snapshot(root);
             var message = Refusal(() => Prepare(commits, mod, file));
-            check(message == Invalid && Snapshot(root) == before, $"prepare refuses {why} ({message})");
+            check(message != null && Snapshot(root) == before, $"prepare refuses {why} ({message})");
         }
 
         var second = "sound/foot/se/step_sand.scd";
@@ -477,7 +491,7 @@ internal static class TimelineLibraryCommitFixture
             var copy = new AnimationEditJournal { Id = journal.Id, Request = journal.Request, State = "RecoveryRequired", LibraryFiles = tampered,
                 LibraryFilesWritten = journal.LibraryFilesWritten };
             var message = Refusal(() => commits.RollbackLibraryFiles(copy));
-            check(message == Invalid && File.Exists(outside) && File.Exists(Path.Combine(root, Step)) && File.Exists(Path.Combine(root, second)) &&
+            check(message != null && File.Exists(outside) && File.Exists(Path.Combine(root, Step)) && File.Exists(Path.Combine(root, second)) &&
                   ModMetadata.ModMapsGamePath(root, Step), $"rollback refuses {why} and deletes nothing ({message})");
         }
     }

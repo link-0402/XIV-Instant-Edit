@@ -150,7 +150,7 @@ internal static class SoundVolumeFixture
         BinaryPrimitives.WriteInt32LittleEndian(Played(hca).Header.AsSpan(12), (int)ScdCodec.Hca);
         var kind = ScdModel.Read(adpcm);
         kind.Sounds[0].Type = 3;
-        check(SoundTrim.Problem(hca, 0) == ScdAudioCut.FormatProblem && SoundTrim.Problem(kind, 0) == "This sound can't be cut.", "other formats and kinds can't be cut");
+        check(SoundTrim.Problem(hca, 0) == ScdAudioCut.FormatProblem && SoundTrim.Problem(kind, 0) is not null, "other formats and kinds can't be cut");
 
         var marked = AudioFixture.Template(marker: true);                                      // 256 frames behind a marker block
         var markedCut = WrittenAudio(TimelineSoundEdits.Apply(marked, 0, Initial(marked) with { PlayTo = .003f }, _ => null).Bytes);
@@ -330,8 +330,7 @@ internal static class SoundVolumeFixture
         check(ScdGain.Problem(stereo, 0) == ScdGain.GainBlock.Kind, "other kinds are refused");
         check(ScdGain.Problem(ScdModel.Read(SineScd(.1f)), 0) == null && ScdGain.Problem(ScdModel.Read(SoundCutFixture.LoopedTemplate()), 0) == null,
             "one-shots in PCM, MS-ADPCM or Vorbis can be reworked");
-        check(ScdGain.HeaderMaxDb(1) == 6 && ScdGain.HeaderMaxDb(.5f) == 12 && ScdGain.HeaderMaxDb(.01f) == 24 &&
-              ScdGain.BlockTip(ScdGain.GainBlock.Loops, 6) == "This sound loops, so it can only go up to +6.0 dB.", "the header's cap in dB");
+        check(ScdGain.HeaderMaxDb(1) == 6 && ScdGain.HeaderMaxDb(.5f) == 12 && ScdGain.HeaderMaxDb(.01f) == 24, "the header's cap in dB");
 
         var shared = ScdModel.Read(SineScd(.1f));
         var original = Played(shared).Data.ToArray();

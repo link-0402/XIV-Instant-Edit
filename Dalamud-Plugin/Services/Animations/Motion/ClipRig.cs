@@ -128,10 +128,19 @@ internal sealed class ClipRig
     /// </summary>
     public static ClipRig? For(SkeletonDescription skeleton, ClipBody body)
     {
+        var index = Index(skeleton);
+        return Arms.All(index.ContainsKey) ? new ClipRig(skeleton, index, body) : null;
+    }
+
+    /// <summary>The rig of <paramref name="body"/> on <paramref name="skeleton"/>, whatever bones it has: a partner's, whose arms are only in the way.</summary>
+    public static ClipRig On(SkeletonDescription skeleton, ClipBody body) => new(skeleton, Index(skeleton), body);
+
+    private static Dictionary<string, int> Index(SkeletonDescription skeleton)
+    {
         var index = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var b = 0; b < skeleton.Bones.Length; b++)
             index.TryAdd(skeleton.Bones[b].Name, b);
-        return Arms.All(index.ContainsKey) ? new ClipRig(skeleton, index, body) : null;
+        return index;
     }
 
     /// <summary>How many of the measured points lie on <paramref name="part"/>.</summary>

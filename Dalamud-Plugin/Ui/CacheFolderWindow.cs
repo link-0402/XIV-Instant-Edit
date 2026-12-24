@@ -136,7 +136,7 @@ public sealed class CacheFolderWindow : LinkUi.ToolWindow
     private void SetPath(string path)
     {
         _path = path.Trim().Trim('"');
-        _problem = CacheFolderRules.Problem(_path, _tempRoots, _modDirectory.Directory);
+        _problem = CacheFolderRules.Problem(_path, _tempRoots, _modDirectory.Directory, _config.TextureCacheDirectory);
     }
 
     private void Move()

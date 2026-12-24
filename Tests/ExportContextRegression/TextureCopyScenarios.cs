@@ -16,10 +16,39 @@ internal static class TextureCopyScenarios
     private const string MaterialPath = "chara/equipment/e0001/material/v0001/mt_c0101e0001_top_a.mtrl";
     private const string MaterialFile = "top/mt_c0101e0001_top_a.mtrl";
 
+    /// <summary>
+    /// The materials of a model whose string table keeps a removed mesh's material come from its offset table, which also has to be
+    /// found behind terrain shadow meshes (20 bytes each).
+    /// </summary>
+    private static void CheckModelMaterials()
+    {
+        const string removed = "/mt_removed.mtrl\0", used = "/mt_used.mtrl\0";
+        const int meshHeader = 76 + 17 + 14, shadowMeshes = 2;
+        var strings = System.Text.Encoding.UTF8.GetBytes(removed + used);
+        // File header 68, string header 8, the strings, mesh header 56, three LODs of 60, one mesh of 36, the shadow meshes, one offset.
+        var model = new byte[76 + strings.Length + 56 + 3 * 60 + 36 + shadowMeshes * 20 + 4];
+        BinaryPrimitives.WriteUInt32LittleEndian(model, 0x01000006);
+        BinaryPrimitives.WriteUInt16LittleEndian(model.AsSpan(14), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(model.AsSpan(68), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(model.AsSpan(72), (uint)strings.Length);
+        strings.CopyTo(model, 76);
+        BinaryPrimitives.WriteUInt16LittleEndian(model.AsSpan(meshHeader + 4), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(model.AsSpan(meshHeader + 10), 1);
+        model[meshHeader + 26] = shadowMeshes;
+        BinaryPrimitives.WriteUInt32LittleEndian(model.AsSpan(model.Length - 4), (uint)removed.Length);
+        try
+        {
+            var materials = MaterialPreviewBundleBuilder.ReadModelMaterials(model);
+            Require(strings.Length == 31 && materials.SequenceEqual(["/mt_used.mtrl"]), $"model materials: read past the terrain shadow meshes ({string.Join(", ", materials)})");
+        }
+        catch (InvalidDataException e) { Fail($"model materials: read past the terrain shadow meshes ({e.Message})"); }
+    }
+
     public static void Run(string testRoot)
     {
         var root = Path.Combine(testRoot, "TextureCopies");
         Directory.CreateDirectory(root);
+        CheckModelMaterials();
         var id = Guid.Parse("1a2b3c4d-0000-0000-0000-000000000000");
         var material = NeckSeamScenarios.Material([Diffuse, Shared], [], []);
 

@@ -518,7 +518,7 @@ internal sealed class SetupNodes
             {
                 var from = slot.IsShared || slot.UseWhiteDummy ? null
                     : variantFile != null ? variantFile
-                    : slot.UseVariants && slot.VariantPaths.Count > 0 ? string.Join(", ", PortSession.VariantNames(slot.VariantPaths))
+                    : slot.UseVariants && slot.VariantPaths.Count > 0 ? string.Join(", ", PortSession.VariantNames(slot.VariantPaths, slot.VariantNames))
                     : string.IsNullOrWhiteSpace(slot.SourcePath) ? null : slot.SourcePath;
                 return new NodeSpec
                 {
@@ -687,10 +687,10 @@ internal sealed class SetupNodes
                 continue;
             }
             bool pressed = ImGui.MenuItem(SetupActions.Label(entry, _session.CopiedMaterial?.Name), string.Empty, false, entry.Enabled);
-            if (entry.Action == SetupAction.PasteMaterialIntoOption && scene.Viewed is { } viewed)
-                Lu.Tooltip(_session.WhyNoPasteInto(viewed) ?? "Pastes a separate copy used only when this option is enabled.");
-            else if (!entry.Enabled)
-                Lu.Tooltip("Copy a material first.");
+            if (entry.Why != null)
+                Lu.Tooltip(entry.Why);
+            else if (entry.Action == SetupAction.PasteMaterialIntoOption)
+                Lu.Tooltip("Pastes a separate copy used only when this option is enabled.");
             if (!pressed)
                 continue;
             switch (entry.Action)
@@ -760,12 +760,12 @@ internal sealed class SetupNodes
                     continue;
             }
 
-            // A place that takes no effect greys the entries that would set one, and says why.
+            // Every greyed entry says why. The page greys two itself: an effect where the place takes none, and a race once none is left.
             var refusal = entry.Action is SetupAction.ChooseEffect or SetupAction.AddEffect && EffectItemOf(card) is { } effectItem
                 ? _session.EffectRefusal(effectItem)
-                : null;
-            bool enabled = entry.Enabled && refusal == null
-                           && (entry.Action != SetupAction.AddRace || item != null && _session.AddableRaces(item).Count > 0);
+                : entry.Action == SetupAction.AddRace && (item == null || _session.AddableRaces(item).Count == 0) ? SetupActions.NoRaceLeft
+                : entry.Why;
+            bool enabled = entry.Enabled && refusal == null;
             if (entry.Danger)
                 ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
             bool pressed = ImGui.MenuItem(SetupActions.Label(entry, _session.CopiedMaterial?.Name), string.Empty, false, enabled);

@@ -131,11 +131,8 @@ def run(result, replace, package):
                 if linked and replace else
                 "Another copy of the add-on is installed from \"{}\".".format(copies[0]["repository"]))
             return
-        for copy in copies:
-            if not _succeeded(bpy.ops.extensions.package_uninstall(repo_directory=copy["directory"], pkg_id=package)):
-                raise RuntimeError("Blender could not remove the add-on installed from \"{}\".".format(copy["repository"]))
-        result["replaced"] = [copy["repository"] for copy in copies]
 
+    # Installed before the other copies go, so a failed install leaves the user's working add-on.
     if not _succeeded(bpy.ops.extensions.package_install(
             repo_directory=repo.directory, pkg_id=package, enable_on_install=False)):
         raise RuntimeError("Blender could not install the add-on from GitHub.")
@@ -143,6 +140,12 @@ def run(result, replace, package):
     if not os.path.isdir(folder):
         raise RuntimeError("Blender reported the install, but the add-on folder is missing.")
     result["installedVersion"] = _manifest_version(folder)
+
+    for copy in copies:
+        if not _succeeded(bpy.ops.extensions.package_uninstall(repo_directory=copy["directory"], pkg_id=package)):
+            raise RuntimeError("Blender could not remove the add-on installed from \"{}\".".format(copy["repository"]))
+    if copies:
+        result["replaced"] = [copy["repository"] for copy in copies]
 
     # Enabled here rather than by the install operator, whose context has no scene. When
     # registering fails in this windowless session (another Blender holding the add-on's

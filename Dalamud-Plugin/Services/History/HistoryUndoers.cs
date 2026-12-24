@@ -3,8 +3,10 @@ using InstantEdit.Models;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.PreviewMods;
 using InstantEdit.Services.TextureCompression;
+using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services.Backups;
 using InstantEdit.Studio.Services.Check;
+using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Services.History;
 
@@ -14,10 +16,10 @@ namespace InstantEdit.Services.History;
 /// </summary>
 internal static class HistoryUndoers
 {
-    /// <remarks>Without <paramref name="heels"/> a Heels row goes back as a plain preview save.</remarks>
+    /// <remarks>Without <paramref name="heels"/> a Heels row goes back as a plain preview save, and so do body parts without <paramref name="bodyParts"/>.</remarks>
     public static IReadOnlyDictionary<HistorySource, IHistoryUndoer> Build(PreviewUndoer preview, ModelUndoer model, TextureSessionUndoer textureSession,
         CompressionUndoer compression, RefitUndoer refit, AnimationUndoer animation, ModBrowserUndoer modBrowser, SoundLibraryUndoer soundLibrary,
-        PhysicsUndoer physics, HeelsUndoer? heels = null)
+        PhysicsUndoer physics, HeelsUndoer? heels = null, BodyPartsUndoer? bodyParts = null)
         => new Dictionary<HistorySource, IHistoryUndoer>
     {
         [HistorySource.TextureSession] = textureSession,
@@ -39,6 +41,7 @@ internal static class HistoryUndoers
         [HistorySource.ImportedBackup] = new ImportedUndoer(preview, model),
         [HistorySource.SoundLibrary] = soundLibrary,
         [HistorySource.Physics] = physics,
+        [HistorySource.BodyParts] = (IHistoryUndoer?)bodyParts ?? preview,
     };
 
     /// <summary>The Mod Browser's own Restore put back operation <paramref name="entryId"/>: its history row is undone too.</summary>
@@ -137,6 +140,7 @@ internal sealed class PreviewUndoer(Func<IReadOnlyList<(PreviewSource Source, Ma
                 RelativePath = file.RelativePath.Replace('\\', '/'),
                 ModStableId = file.ModStableId,
                 Sha256 = hashOf(file.FullPath),
+                BackupSha256 = file.BeforeHash,
             };
             pairs.Add((source, new ManagedBackup(file.BackupTargetId, file.BackupName, at)));
         }
@@ -178,10 +182,46 @@ internal sealed class HeelsUndoer(PreviewUndoer files, Func<string?> busy,
     }
 }
 
+/// <summary>
+/// Added body parts: the models are put back as a preview save is, then the on/off options the save gave their mods go
+/// (<paramref name="removeToggles"/>, given the row's record; it returns warnings). The service is told around it as <see cref="HeelsUndoer"/>'s is.
+/// </summary>
+internal sealed class BodyPartsUndoer(PreviewUndoer files, Func<string?> busy, Func<HistoryEntry, Action<bool, IReadOnlyList<string>>> starting,
+    Func<string, Task<IReadOnlyList<string>>> removeToggles) : IHistoryUndoer
+{
+    public Task CheckAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token)
+    {
+        if (busy() is { } reason)
+            throw new InvalidOperationException(reason);
+        return files.CheckFilesAsync(entry.Files, entry.LastAt);
+    }
+
+    public async Task UndoAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token, ICollection<string>? warnings = null)
+    {
+        var ended = starting(entry);
+        var restored = new List<string>();
+        var undone = false;
+        try
+        {
+            await files.RestoreFilesAsync(entry.Files, entry.LastAt, restored).ConfigureAwait(false);
+            undone = true;
+            // Options without their parts do nothing, so one that stays is a warning, not a failed undo.
+            if (entry.Record.Length > 0)
+                restored.AddRange(await removeToggles(entry.Record).ConfigureAwait(false));
+        }
+        finally
+        {
+            ended(undone, restored);
+            HistoryUndoers.Warn(warnings, restored);
+        }
+    }
+}
+
 /// <summary>What <see cref="ModelUndoer"/> hands the model backup restore for one file.</summary>
 /// <param name="ModFolder">The mod's own folder, which the restore takes as the source mod's root.</param>
+/// <param name="BackupHash">What the backup must still hash to; "" when the history doesn't know.</param>
 internal sealed record ModelRestore(string ModDirectory, string FilePath, string ModFolder, string RelativePath, string GamePath, string BackupName,
-    string BackupTargetId, Guid? ModStableId);
+    string BackupTargetId, Guid? ModStableId, string BackupHash = "");
 
 /// <summary>
 /// Model exports (Blender imports, race and sizes exports, imported model backups): each backed-up file through the model backup restore,
@@ -233,7 +273,7 @@ internal sealed class ModelUndoer(Func<ModelRestore, ICollection<string>?, Task<
             if (source == HistorySource.ImportedBackup && file.GamePath.Length == 0)
                 throw new InvalidOperationException("Use Blender's Backups panel to restore this.");
             restores.Add(new ModelRestore(file.ModDirectory, file.FullPath, Path.Combine(file.ModRoot, file.ModDirectory), file.RelativePath, file.GamePath,
-                file.BackupName, file.BackupTargetId, file.ModStableId));
+                file.BackupName, file.BackupTargetId, file.ModStableId, file.BeforeHash));
         }
         return restores;
     }
@@ -554,21 +594,37 @@ internal interface IGameThread
 /// the mod still writes into it (<paramref name="busy"/>, given the mod's folder: why, or null when none does), at the check and again right before the restore.
 /// With <paramref name="hold"/> the restore holds the mod's editors instead of that second look (why it can't, or null once held), until
 /// <paramref name="release"/>, so nothing else writes into the mod while it runs. Once Penumbra renamed the mod's folder, the restore goes
-/// where the history found the mod by its id (<see cref="HistoryUndo"/> hands over the row with its files there).
+/// where the history found the mod by its id (<see cref="HistoryUndo"/> hands over the row with its files there). A folder that holds another
+/// mod by now is refused, and so is an operation one of whose kept copies is damaged. <paramref name="redraw"/> redraws the player once at the
+/// end of a run or a redo that put back something only a redraw shows.
 /// </summary>
 internal sealed class ModBrowserUndoer(ModBackupStore store, Func<string> cacheRoot, IModReloader reloader, Action<string> flush, Action<string> recheck,
-    Func<string, string?>? busy = null, Func<string, string?>? hold = null, Action<string>? release = null) : IHistoryUndoer
+    Func<string, string?>? busy = null, Func<string, string?>? hold = null, Action<string>? release = null, Action? redraw = null) : IHistoryUndoer, IHistoryRunScope
 {
+    private int _redrawOwed;
+
+    public void RunStarts() { }
+
+    public void RunEnds()
+    {
+        if (Interlocked.Exchange(ref _redrawOwed, 0) != 0)
+            redraw?.Invoke();
+    }
+
     public Task CheckAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token)
     {
         if (store.ReadOnly)
             throw new IOException(CacheFolderRules.UnavailableMessage);
-        var folder = Folder(Operation(entry), entry);
+        var operation = Operation(entry);
+        var folder = Folder(operation, entry);
         // A restore into a folder that is gone would make it again.
         if (!Directory.Exists(folder))
             throw new IOException("The mod folder is missing.");
-        _ = CacheRoot();
+        RefuseOtherMod(operation, folder);
+        var cache = CacheRoot();
         RefuseWhileBusy(folder);
+        if (ModBackupStore.DamagedCopy(operation, folder, cache) is { } damaged)
+            throw new IOException($"The backup of {Path.GetFileName(damaged.RelPath)} is damaged.");
         return Task.CompletedTask;
     }
 
@@ -576,7 +632,54 @@ internal sealed class ModBrowserUndoer(ModBackupStore store, Func<string> cacheR
     {
         var operation = Operation(entry);
         var folder = Folder(operation, entry);
+        RefuseOtherMod(operation, folder);
         var cache = CacheRoot();
+        Finish(Held(operation, folder, () =>
+        {
+            var kept = store.KeepForRedo(operation, folder, cache);
+            var result = store.Restore(operation.Id, folder, cache, reloader, overwrite, fromHistory: true);
+            if (result is { Restored: > 0, Skipped.Count: 0 })
+                store.NoteUndone(operation, kept);
+            return result;
+        }), warnings);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Does an undone operation again from what its undo kept (<see cref="ModBackupStore.Undone"/>), into the mod in <paramref name="folder"/>.
+    /// Throws with the reason when it can't, or when only part of it could.
+    /// </summary>
+    public void Redo(BackupEntry redo, string folder, ICollection<string>? warnings = null)
+    {
+        if (store.ReadOnly)
+            throw new IOException(CacheFolderRules.UnavailableMessage);
+        if (!Directory.Exists(folder))
+            throw new IOException("The mod folder is missing.");
+        RefuseOtherMod(redo, folder);
+        var cache = CacheRoot();
+        if (ModBackupStore.DamagedCopy(redo, folder, cache) is { } damaged)
+            throw new IOException($"The backup of {Path.GetFileName(damaged.RelPath)} is damaged.");
+        try { Finish(Held(redo, folder, () => store.Redo(redo, folder, cache, reloader)), warnings); }
+        finally { RunEnds(); }
+    }
+
+    /// <summary>What <see cref="PenumbraModMeta.ShownOnRedraw"/> says of the mod now, and the files at such paths; nothing when meta.json can't be read.</summary>
+    private static (List<string> Shown, HashSet<string> Files) Drawn(string folder)
+    {
+        try
+        {
+            var meta = PenumbraModMeta.Load(folder);
+            return (meta.ShownOnRedraw(), meta.AllFiles().Where(f => ResourceKinds.NeedsRedraw(f.GamePath)).Select(f => PathNormalizer.RelKey(f.RelPath)).ToHashSet());
+        }
+        catch (Exception)
+        {
+            return ([], []);   // never in the way of the restore
+        }
+    }
+
+    /// <summary>Restores with the mod's editors saved and held, and has the mod checked again.</summary>
+    private RestoreResult Held(BackupEntry operation, string folder, Func<RestoreResult> restore)
+    {
         flush(folder);
         if (hold is null)
             RefuseWhileBusy(folder);
@@ -585,7 +688,12 @@ internal sealed class ModBrowserUndoer(ModBackupStore store, Func<string> cacheR
         RestoreResult result;
         try
         {
-            result = store.Restore(operation.Id, folder, cache, reloader, overwrite, fromHistory: true);
+            var before = Drawn(folder);
+            result = restore();
+            var after = Drawn(folder);
+            if (result.Restored > 0 && (!before.Shown.SequenceEqual(after.Shown) || operation.Files.Where(f => !result.Skipped.Contains(f.RelPath))
+                    .Select(f => PathNormalizer.RelKey(f.RelPath)).Any(rel => before.Files.Contains(rel) || after.Files.Contains(rel))))
+                Interlocked.Exchange(ref _redrawOwed, 1);
         }
         finally
         {
@@ -593,11 +701,19 @@ internal sealed class ModBrowserUndoer(ModBackupStore store, Func<string> cacheR
                 release?.Invoke(folder);
         }
         recheck(folder);
+        return result;
+    }
+
+    private static void Finish(RestoreResult result, ICollection<string>? warnings)
+    {
+        if (result.RecordError is not null)
+            HistoryUndoers.Warn(warnings, ["The backup list couldn't be saved."]);
         if (result.Skipped.Count > 0)
             throw new IOException($"{Path.GetFileName(result.Skipped[0])} couldn't be restored.");
         if (result.Restored == 0)
             throw new IOException("Nothing was restored.");
-        return Task.CompletedTask;
+        if (result.SetUpsError is { } error)
+            throw new IOException($"The files are restored, but the mod's set-ups couldn't be saved: {error}");
     }
 
     private BackupEntry Operation(HistoryEntry entry)
@@ -610,6 +726,13 @@ internal sealed class ModBrowserUndoer(ModBackupStore store, Func<string> cacheR
         => Directory.Exists(operation.ModFolder) || entry.Files.Count == 0
             ? operation.ModFolder
             : Path.Combine(entry.Files[0].ModRoot, entry.Files[0].ModDirectory);
+
+    /// <summary>The folder's name can have gone to another mod since (reinstalled, or renamed): that one never gets this one's files.</summary>
+    private static void RefuseOtherMod(BackupEntry operation, string folder)
+    {
+        if (operation.ModId != Guid.Empty && ModBackupStore.IdOf(folder) is var now && now != Guid.Empty && now != operation.ModId)
+            throw new IOException("This folder now holds another mod.");
+    }
 
     private string CacheRoot() => BackupFolder.TryResolve(cacheRoot, out var problem) ?? throw new IOException(problem);
 

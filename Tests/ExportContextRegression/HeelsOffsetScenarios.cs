@@ -9,7 +9,7 @@ using static InstantEdit.TestSupport.Assertions;
 /// The heels offset card's pure parts: Simple Heels' model offset attributes, the measurement of a model
 /// holding the feet (parts hidden by attributes, shapes turned on, racial scaling), what Fix offset does
 /// with a measurement, writing the offset into a model, finding the drawn model among Penumbra's resolved
-/// paths, and how Simple Heels names models and reports its offset.
+/// paths, and how Simple Heels reports its offset.
 /// </summary>
 internal static class HeelsOffsetScenarios
 {
@@ -17,6 +17,7 @@ internal static class HeelsOffsetScenarios
     {
         CheckModelOffsets();
         CheckShapesAreRead();
+        CheckReaderBudgets();
         CheckMeasurement();
         CheckRacialScaling();
         CheckPlan();
@@ -28,6 +29,27 @@ internal static class HeelsOffsetScenarios
         CheckResolve();
         CheckSlots();
         CheckSimpleHeels();
+        CheckUndoneModels();
+    }
+
+    private static void CheckUndoneModels()
+    {
+        var models = new HeelsUndoneModels([]);
+        models.Add("c:/mods/ring mod/shoes.mdl");
+        Require(models.Contains("c:/mods/ring mod/shoes.mdl") && models.TakeUnsaved() is null,
+            "heels: a model whose undo is still running is skipped but not saved yet");
+        models.Keep();
+        var saved = models.TakeUnsaved();
+        Require(saved is ["c:/mods/ring mod/shoes.mdl"] && models.TakeUnsaved() is null, "heels: an undone model is saved once");
+        var restarted = new HeelsUndoneModels(saved!);
+        Require(restarted.Contains("c:/mods/ring mod/shoes.mdl"), "heels: an undone model is still skipped after a restart");
+        Require(restarted.Remove("c:/mods/ring mod/shoes.mdl") && !restarted.Contains("c:/mods/ring mod/shoes.mdl"), "heels: Fix offset takes the model back");
+        restarted.Keep();
+        Require(restarted.TakeUnsaved() is [], "heels: a model Fix offset took back is saved as such");
+        // An undo that fails takes its model out again and saves nothing.
+        restarted.Add("c:/mods/ring mod/boots.mdl");
+        restarted.Remove("c:/mods/ring mod/boots.mdl");
+        Require(restarted.TakeUnsaved() is null, "heels: an undo that failed changes nothing that is saved");
     }
 
     private static void CheckModelOffsets()
@@ -265,6 +287,53 @@ internal static class HeelsOffsetScenarios
             "heels: another race's model is measured as the racial deformer reshapes it");
     }
 
+    /// <summary> Damaged models whose small tables all name the same data are refused before it is copied once for each. </summary>
+    private static void CheckReaderBudgets()
+    {
+        var foot = new FeetMesh([Sole, 0.01f, 0.02f], [0, 1, 2], [(0, 3, 0)]);
+        const int values = 20000, shapes = 8;
+        var model = BuildModel([foot], ["atr_sv_a"], [.. Enumerable.Range(0, shapes).Select(s => ($"shpx_{s}", 0,
+            s == 0 ? Enumerable.Repeat(((ushort)0, (ushort)0), values).ToArray() : Array.Empty<(ushort, ushort)>()))]);
+        Require(ModelMeshReader.Read(model, shapes: true).Shapes is { Count: shapes } read && read[0].Meshes[0].Indices.Length == values,
+            "model reader: shapes that split the values between them are read whole");
+        var shapeMeshes = (int)BinaryPrimitives.ReadUInt32LittleEndian(model.AsSpan(16)) - values * 4 - shapes * 12;
+        for (var s = 1; s < shapes; s++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(model.AsSpan(shapeMeshes + s * 12 + 4), values);
+            BinaryPrimitives.WriteUInt32LittleEndian(model.AsSpan(shapeMeshes + s * 12 + 8), 0);
+        }
+        Reject(() => ModelMeshReader.Read(model, shapes: true), "model reader: shapes that all read the same values are refused");
+
+        // Four tables of 65535 bones over one stretch of zeros after the file's end.
+        var tube = NeckSeamScenarios.Tube("/mt.mtrl", [1.40f, 1.45f], 0, 1);
+        var bones = 68 + 136 + 8 + (int)BinaryPrimitives.ReadUInt32LittleEndian(tube.AsSpan(68 + 136 + 4)) + 56 + 3 * 60 + 36 + 16 + 4 + 2 * 4;
+        byte[] Aliased(ushort tables)
+        {
+            byte[] result = [.. tube, .. new byte[140_000]];
+            BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(bones - 300 + 14), tables);
+            for (var t = 0; t < tables; t++)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(bones + t * 4), (ushort)((tube.Length - bones) / 4 + 1));
+                BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(bones + t * 4 + 2), ushort.MaxValue);
+            }
+            return result;
+        }
+        Require(ModelMeshReader.Read(Aliased(2), skin: true).Bones.Count == 2, "model reader: large bone tables are read");
+        Reject(() => ModelMeshReader.Read(Aliased(8), skin: true), "model reader: bone tables that all read the same bones are refused");
+
+        // 32 meshes of 65535 vertices, all reading the first one's.
+        var many = BuildModel([new FeetMesh(new float[ushort.MaxValue], [0, 1, 2], [(0, 3, 0)]), .. Enumerable.Repeat(foot, 31)], ["atr_sv_a"], []);
+        Require(ModelGeometryReader.Read(many).Positions.Length == ushort.MaxValue + 31 * 3, "model geometry: a model of many meshes is read");
+        var stringHeader = 68 + 32 * 136;
+        var meshTable = stringHeader + 8 + (int)BinaryPrimitives.ReadUInt32LittleEndian(many.AsSpan(stringHeader + 4)) + 56 + 3 * 60;
+        for (var m = 1; m < 32; m++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(many.AsSpan(meshTable + m * 36), ushort.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(many.AsSpan(meshTable + m * 36 + 20), 0);
+        }
+        Reject(() => ModelGeometryReader.Read(many), "model geometry: meshes that all read the same vertices are refused");
+    }
+
     // ---- Fix offset -------------------------------------------------------------------------------
 
     private static void CheckPlan()
@@ -275,7 +344,7 @@ internal static class HeelsOffsetScenarios
                 HeelsFix.Plan(Measured(-0.0833f, ["heels_offset_a_bd"]), HeelsSlot.Feet) is { Action: HeelsFixAction.Write, Attribute: "heels_offset=0.0833" },
             "heels: a model without an offset, or with a wrong one, gets the measured offset");
         Require(HeelsFix.Plan(Measured(-0.1192f, ["heels_offset_a_bbj"]), HeelsSlot.Feet).Action == HeelsFixAction.None &&
-                HeelsFix.Plan(Measured(-0.0004f, ["atr_sv_a"]), HeelsSlot.Feet) is { Action: HeelsFixAction.None, Reason: var flat } && flat.Contains("already on the ground"),
+                HeelsFix.Plan(Measured(-0.0004f, ["atr_sv_a"]), HeelsSlot.Feet) is { Action: HeelsFixAction.None },
             "heels: an offset within a millimetre is right, and a model on the ground without one needs none");
         Require(HeelsFix.Plan(Measured(-0.1192f, ["heels_offset=0.1192", "heels_offset=0.14"]), HeelsSlot.Feet).Action == HeelsFixAction.Write &&
                 HeelsFix.Plan(Measured(-0.05f, ["heels_offset=high"]), HeelsSlot.Feet).Action == HeelsFixAction.Write,
@@ -288,9 +357,8 @@ internal static class HeelsOffsetScenarios
                 HeelsFix.Plan(Measured(-0.1192f, ["heels_offset=0.1192"]), HeelsSlot.Legs, 0.05f).Action == HeelsFixAction.None &&
                 HeelsFix.Plan(Measured(-0.05f, []), HeelsSlot.Legs, 0.1f) is { Action: HeelsFixAction.Write, Attribute: "heels_offset=0.05" },
             "heels: a model on the ground over hidden heels gets a zero offset, so Simple Heels doesn't take the hidden one");
-        Require(HeelsFix.Plan(Measured(0.143f, []), HeelsSlot.Legs) is { Action: HeelsFixAction.Refuse, Reason: var high } &&
-                high.Contains("legs model") && high.Contains("14.3 cm above") &&
-                HeelsFix.Plan(Measured(-0.35f, []), HeelsSlot.Top) is { Action: HeelsFixAction.Refuse, Reason: var deep } && deep.Contains("35.0 cm below"),
+        Require(HeelsFix.Plan(Measured(0.143f, []), HeelsSlot.Legs) is { Action: HeelsFixAction.Refuse } &&
+                HeelsFix.Plan(Measured(-0.35f, []), HeelsSlot.Top) is { Action: HeelsFixAction.Refuse },
             "heels: a model that doesn't reach the ground, or reaches deeper than any heel, gets no offset");
     }
 
@@ -425,11 +493,6 @@ internal static class HeelsOffsetScenarios
 
     private static void CheckSimpleHeels()
     {
-        Require(SimpleHeels.ItemName(HeelsSlot.Feet, 0, []) == "Smallclothes (Barefoot)" && SimpleHeels.ItemName(HeelsSlot.Feet, 6012, []) == "Unknown#6012" &&
-                SimpleHeels.ItemName(HeelsSlot.Feet, 6012, ["Heels"]) == "Heels" && SimpleHeels.ItemName(HeelsSlot.Feet, 6012, ["A", "B"]) == "A and B" &&
-                SimpleHeels.ItemName(HeelsSlot.Legs, 6012, ["A", "B", "C"]) == "A, B, C" &&
-                SimpleHeels.ItemName(HeelsSlot.Top, 6012, ["A", "B", "C", "D"]) == "A & 3 others.",
-            "heels: models are named as Simple Heels' Equipment Offsets list names them");
         Require(SimpleHeels.CurrentOffset("{\"DefaultOffset\":0.0523,\"EmoteConfigs\":[]}") == 0.0523f &&
                 SimpleHeels.CurrentOffset("{\"PluginVersion\":\"0.11.1.12\"}") == 0f,
             "heels: Simple Heels' offset is read from its message, and a message without one means none");

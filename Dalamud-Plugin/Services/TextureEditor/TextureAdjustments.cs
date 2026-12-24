@@ -179,13 +179,11 @@ internal static class TextureCompose
         rect = rect.Intersect(new PixelRect(0, 0, source.Width, source.Height));
         if (rect.IsEmpty)
             return;
+        var prepared = new Prepared(stack);
         Parallel.For(rect.Y, rect.Bottom, y =>
         {
-            var src = source.Pixels;
-            var dst = output.Pixels;
             var i = (y * source.Width + rect.X) * 4;
-            for (var x = rect.X; x < rect.Right; x++, i += 4)
-                Write(Run(src, i, stack, x, y, source.Width, source.Height), dst, i);
+            prepared.Row(source.Pixels.AsSpan(i, rect.Width * 4), output.Pixels.AsSpan(i, rect.Width * 4), rect.X, y, source.Width, source.Height);
         });
     }
 
@@ -200,14 +198,12 @@ internal static class TextureCompose
         rect = rect.Intersect(cropRect).Intersect(new PixelRect(0, 0, source.Width, source.Height));
         if (rect.IsEmpty)
             return;
+        var prepared = new Prepared(stack);
         Parallel.For(rect.Y, rect.Bottom, y =>
         {
-            var src = source.Pixels;
-            var dst = crop.Pixels;
             var o = ((y - cropRect.Y) * crop.Width + rect.X - cropRect.X) * 4;
             var i = (y * source.Width + rect.X) * 4;
-            for (var x = rect.X; x < rect.Right; x++, i += 4, o += 4)
-                Write(Run(src, i, stack, x, y, source.Width, source.Height), dst, o);
+            prepared.Row(source.Pixels.AsSpan(i, rect.Width * 4), crop.Pixels.AsSpan(o, rect.Width * 4), rect.X, y, source.Width, source.Height);
         });
     }
 
@@ -218,6 +214,7 @@ internal static class TextureCompose
         return output;
     }
 
+    /// <summary> One texel, every card run on it: what composing an image must give there too. </summary>
     public static (byte R, byte G, byte B, byte A) ComposePixel(RgbaImage source, IReadOnlyList<TextureAdjustment> stack, int x, int y)
     {
         var pixel = Run(source.Pixels, (y * source.Width + x) * 4, stack, x, y, source.Width, source.Height);
@@ -312,13 +309,96 @@ internal static class TextureCompose
         return pixel;
     }
 
-    private static void Write(TexturePixel pixel, byte[] pixels, int index)
-    {
-        pixels[index] = ToByte(pixel.R);
-        pixels[index + 1] = ToByte(pixel.G);
-        pixels[index + 2] = ToByte(pixel.B);
-        pixels[index + 3] = ToByte(pixel.A);
-    }
-
     private static byte ToByte(float value) => (byte)MathF.Round(Math.Clamp(value, 0, 1) * 255);
+
+    /// <summary>
+    /// A stack ready to run over an image. The cards before the first one that mixes channels or looks at where a texel is give each output
+    /// channel from one source byte, so they become a table of 256 values per channel, filled by the cards themselves.
+    /// </summary>
+    private sealed class Prepared
+    {
+        private readonly float[][] _tables = new float[4][];
+        /// <summary> The source channel each output channel's table is looked up with: copy cards change it. </summary>
+        private readonly int[] _from = [0, 1, 2, 3];
+        /// <summary> The cards that run on each texel after the tables. </summary>
+        private readonly TextureAdjustment[] _rest;
+        /// <summary> The tables as bytes, when they are the whole stack. </summary>
+        private readonly byte[][]? _bytes;
+        private readonly bool _unchanged;
+
+        public Prepared(IReadOnlyList<TextureAdjustment> stack)
+        {
+            var active = stack.Where(card => card.Enabled).ToArray();
+            _unchanged = active.Length == 0;
+            for (var c = 0; c < 4; c++)
+            {
+                _tables[c] = new float[256];
+                for (var i = 0; i < 256; i++)
+                    _tables[c][i] = i / 255f;
+            }
+            var first = 0;
+            for (; first < active.Length; first++)
+            {
+                if (active[first] is CopyChannelAdjustment copy)
+                {
+                    // A copy of the table: a later card may change one of the two channels only.
+                    _tables[IndexOf(copy.Target)] = (float[])_tables[IndexOf(copy.Source)].Clone();
+                    _from[IndexOf(copy.Target)] = _from[IndexOf(copy.Source)];
+                }
+                else if (active[first] is ChannelAdjustment card)
+                {
+                    for (var i = 0; i < 256; i++)
+                    {
+                        var pixel = new TexturePixel { R = _tables[0][i], G = _tables[1][i], B = _tables[2][i], A = _tables[3][i] };
+                        card.Apply(ref pixel);
+                        (_tables[0][i], _tables[1][i], _tables[2][i], _tables[3][i]) = (pixel.R, pixel.G, pixel.B, pixel.A);
+                    }
+                }
+                else
+                    break;
+            }
+            _rest = active[first..];
+            if (_rest.Length == 0)
+                _bytes = Array.ConvertAll(_tables, table => Array.ConvertAll(table, ToByte));
+        }
+
+        /// <summary> Runs the stack over texels in a row, the first at (<paramref name="x"/>, <paramref name="y"/>) of an image <paramref name="width"/> × <paramref name="height"/>. </summary>
+        public void Row(ReadOnlySpan<byte> source, Span<byte> output, int x, int y, int width, int height)
+        {
+            if (_unchanged)
+            {
+                source.CopyTo(output);
+                return;
+            }
+            int fromR = _from[0], fromG = _from[1], fromB = _from[2], fromA = _from[3];
+            if (_bytes is not null)
+            {
+                byte[] red = _bytes[0], green = _bytes[1], blue = _bytes[2], alpha = _bytes[3];
+                for (var i = 0; i < source.Length; i += 4)
+                    // All four are read before the first is written: the output can be the source.
+                    (output[i], output[i + 1], output[i + 2], output[i + 3]) =
+                        (red[source[i + fromR]], green[source[i + fromG]], blue[source[i + fromB]], alpha[source[i + fromA]]);
+                return;
+            }
+            for (var i = 0; i < source.Length; i += 4, x++)
+            {
+                var pixel = new TexturePixel
+                {
+                    R = _tables[0][source[i + fromR]],
+                    G = _tables[1][source[i + fromG]],
+                    B = _tables[2][source[i + fromB]],
+                    A = _tables[3][source[i + fromA]],
+                };
+                foreach (var card in _rest)
+                    card.Apply(ref pixel, x, y, width, height);
+                output[i] = ToByte(pixel.R);
+                output[i + 1] = ToByte(pixel.G);
+                output[i + 2] = ToByte(pixel.B);
+                output[i + 3] = ToByte(pixel.A);
+            }
+        }
+
+        /// <summary> The channel's place in a texel; anything unknown is alpha, as <see cref="TexturePixel"/> reads it. </summary>
+        private static int IndexOf(Channel channel) => channel switch { Channel.R => 0, Channel.G => 1, Channel.B => 2, _ => 3 };
+    }
 }

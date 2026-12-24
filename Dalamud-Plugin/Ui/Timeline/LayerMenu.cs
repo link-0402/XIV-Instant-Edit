@@ -97,6 +97,11 @@ internal sealed class LayerMenu(TimelineSession session, LivePosePanel livePose,
         var face = current.Document.Face;
         var prop = current.Document.Prop != null;
         foreach (var item in Items(face != null, prop))
+        {
+            // A body clip's entries are marked for the guided tours from where each starts: once open, a submenu is the window drawing.
+            var tour = Tours.TourTargets.Active && face == null && !prop ? TourTarget(item) : null;
+            var at = tour != null ? ImGui.GetCursorScreenPos() : default;
+            var width = tour != null ? ImGui.GetContentRegionAvail().X : 0;
             switch (item)
             {
                 case LayerMenuItem.Separator:
@@ -181,7 +186,38 @@ internal sealed class LayerMenu(TimelineSession session, LivePosePanel livePose,
                         DrawKind(current, kind, readOnly, face);
                     break;
             }
+            // An entry a missing picker leaves out takes no room.
+            if (tour != null && ImGui.GetCursorScreenPos().Y > at.Y)
+                Tours.TourTargets.MarkMenuItem(tour, at, at + new System.Numerics.Vector2(width, ImGui.GetTextLineHeight()));
+        }
     }
+
+    /// <summary>The guided tours' id of a body clip's entry (<see cref="Tours.TourTargetIds.LayerMenu"/>); null for one they don't point at.</summary>
+    public static string? TourTarget(LayerMenuItem item) => item switch
+    {
+        LayerMenuItem.Pose => Tours.TourTargetIds.MenuLayerPose,
+        LayerMenuItem.Offset => Tours.TourTargetIds.MenuOffsetLayer,
+        LayerMenuItem.LookAt => Tours.TourTargetIds.MenuLayerLookAt,
+        LayerMenuItem.HandShape => Tours.TourTargetIds.MenuLayerHandShape,
+        LayerMenuItem.Pin => Tours.TourTargetIds.MenuLayerPin,
+        LayerMenuItem.Balance => Tours.TourTargetIds.MenuLayerBalance,
+        LayerMenuItem.MotionKeys => Tours.TourTargetIds.MenuLayerMotionKeys,
+        LayerMenuItem.Amplitude => Tours.TourTargetIds.MenuLayerAmplitude,
+        LayerMenuItem.Smooth => Tours.TourTargetIds.MenuLayerSmooth,
+        LayerMenuItem.Swing => Tours.TourTargetIds.MenuLayerSwing,
+        LayerMenuItem.Noise => Tours.TourTargetIds.MenuLayerNoise,
+        LayerMenuItem.Jiggle => Tours.TourTargetIds.MenuLayerJiggle,
+        LayerMenuItem.Tail => Tours.TourTargetIds.MenuLayerTail,
+        LayerMenuItem.Repeat => Tours.TourTargetIds.MenuLayerRepeat,
+        LayerMenuItem.Idle => Tours.TourTargetIds.MenuLayerIdle,
+        LayerMenuItem.CopyMotion => Tours.TourTargetIds.MenuLayerCopyMotion,
+        LayerMenuItem.Symmetry => Tours.TourTargetIds.MenuLayerSymmetry,
+        LayerMenuItem.Link => Tours.TourTargetIds.MenuLayerLink,
+        LayerMenuItem.Penetration => Tours.TourTargetIds.MenuLayerPenetration,
+        LayerMenuItem.Impact => Tours.TourTargetIds.MenuLayerImpact,
+        LayerMenuItem.Fix => Tours.TourTargetIds.MenuLayerFix,
+        _ => null,
+    };
 
     /// <summary>A layer kind's item: the layer over the whole clip, or over the whole face for a face.</summary>
     private static void DrawKind(TimelineEditor current, MotionLayerKind kind, bool readOnly, TimelineFace? face)

@@ -94,9 +94,9 @@ internal static class LayerStrip
     }
 
     /// <summary>The playhead to the layer's key at <paramref name="frame"/>, the key selected.</summary>
-    private static void GoToKey(TimelineEditor current, MotionLayer layer, int frame, Action pause)
+    internal static void GoToKey(TimelineEditor current, MotionLayer layer, int frame, Action pause)
     {
-        current.Playhead = frame;
+        current.MoveTo(frame);
         current.SelectLayer(layer.Key, keyFrame: frame);
         pause();
     }
@@ -171,13 +171,13 @@ internal static class LayerStrip
                     GoToKey(current, layer, key, pause);
                 else
                 {
-                    current.Playhead = frame;
+                    current.MoveTo(frame);
                     pause();
                 }
             }
             else if (ImGui.IsMouseDragging(ImGuiMouseButton.Left) && frame != current.Playhead)
             {
-                current.Playhead = frame;
+                current.MoveTo(frame);
                 pause();
             }
         }

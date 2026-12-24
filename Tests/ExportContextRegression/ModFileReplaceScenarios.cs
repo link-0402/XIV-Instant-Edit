@@ -63,6 +63,17 @@ internal static class ModFileReplaceScenarios
         Require(ModFileReplace.Target(meta, repointed, null, OptionRef.Default, Model, Free) is { Adds: false, RelPath: "files/dwn.mdl" },
             "an entry the sync pointed elsewhere: the mod's original file is replaced");
 
+        // The same once a set-up here stands in for the shared file: replacing it in place would change the other entry too.
+        var overShared = new WriteLedger();
+        overShared.Files.Add(new LedgerFile { GamePath = Index, RelPath = "instant_edit/index.tex", OriginalRelPath = "files/white.tex" });
+        sharing.SetFile(OptionRef.Default, Index, "instant_edit/index.tex");
+        Require(ModFileReplace.Target(sharing, overShared, null, OptionRef.Default, Index, Free) is null,
+            "an entry whose set-up stands in for a file another entry shares stays with that set-up");
+        overShared.Files.Add(new LedgerFile { GamePath = Mask, RelPath = "instant_edit/mask.tex", OriginalRelPath = "files/white.tex" });
+        sharing.SetFile(OptionRef.Default, Mask, "instant_edit/mask.tex");
+        Require(ModFileReplace.Target(sharing, overShared, null, OptionRef.Default, Index, Free) is null,
+            "so does one whose original another set-up goes back to");
+
         var addedHere = new WriteLedger();
         addedHere.Files.Add(new LedgerFile { GamePath = Texture, RelPath = Texture });
         Require(ModFileReplace.Target(meta, addedHere, null, OptionRef.Default, Texture, Free) == null

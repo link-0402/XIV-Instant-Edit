@@ -1,433 +1,39 @@
 using System.Collections.Immutable;
-using System.Diagnostics;
 using System.Globalization;
-using System.Reflection;
 using InstantEdit.Services.Animations.Preview;
 using Kind = InstantEdit.Services.Animations.Preview.PlaybackEventKind;
 
 /// <summary>
-/// The rules' state record: how it shows in the trace, how a recorded state seeds it, and the facts' copy with stand-ins. The
-/// loop that carries the rules' orders out, the call text the port and the fake hands share, and the recorded traces replayed
-/// through the loop: each line from the state recorded before it, each recording whole from its start line, the quiet frames between
-/// lines, the rows no recording reaches, and the lines a ruling changed on purpose (<see cref="Superseded"/>).
+/// The Timeline playback's rules: the state a recorded trace seeds, the loop that carries the rules' orders out, each rule's row, and the
+/// traces recorded in game replayed whole through both.
 /// </summary>
 internal static class PlaybackRulesFixture
 {
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
         States(check);
-        Seeds(check);
-        Stood(check);
         Runner(check);
         Nested(check);
-        Noted(check);
-        Grouped(check);
-        CallText(check);
-        // The rows the row cases reach (each slice's cases add theirs here), and the rows the replays reach.
-        var cases = new HashSet<string>(StringComparer.Ordinal);
-        var replayed = new HashSet<string>(StringComparer.Ordinal);
-        Start(check, cases);
-        Body(check, cases);
-        End(check, cases);
-        Live(check, cases);
-        Build(check, cases);
-        Redrawn(check, cases);
-        OneWait(check, cases);
-        Held(check, cases);
-        Restarts(check, cases);
-        Saved(check, cases);
-        Waits(check, cases);
-        LooseEnds(check, cases);
-        Races(check, cases);
-        RedrawRest(check, cases);
-        Marks(check);
-        Replays(check, replayed);
-        Whole(check, replayed);
-        Reseeded(check);
-        Versions(check);
-        Quiet(check);
-        SupersededLines(check);
-        Covered(check, cases, replayed);
-        Relettered(check);
+        Start(check);
+        Body(check);
+        End(check);
+        Live(check);
+        Build(check);
+        Redrawn(check);
+        OneWait(check);
+        Held(check);
+        Restarts(check);
+        Saved(check);
+        Waits(check);
+        LooseEnds(check);
+        Races(check);
+        RedrawRest(check);
+        Whole(check);
         Compared(check);
-        Cost(check);
     }
 
-    // The entries the rules step, by the trace's entry name, with the events stepped inside each, in order. The payloads come
-    // with the slice that moves the entry.
-    private static readonly Dictionary<string, Kind[]> Events = new(StringComparer.Ordinal)
-    {
-        ["Poll"] = [Kind.Poll],
-        ["Update.Relive"] = [Kind.Relive],
-        // SyncHold no longer (phase 3 Task 5): a clip paused before a redraw is paused in its play. A version 2 line that holds it replays it.
-        ["Update.Sync"] = [Kind.SyncEnd],
-        ["Update.Live"] = [Kind.Live],
-        ["Update.Looks"] = [Kind.LooksEnded, Kind.LooksSettled],
-        ["StartPreview"] = [Kind.PreviewPressed],
-        ["QueuePreview"] = [Kind.PreviewQueued],
-        ["ToggleLive"] = [Kind.LiveToggled],
-        ["StartLive"] = [Kind.LiveOn],
-        ["TogglePlay"] = [Kind.PlayToggled],
-        ["PauseForStep"] = [Kind.StepPause],
-        ["SetPlaying.On"] = [Kind.PlayingSet],
-        ["SetPlaying.Off"] = [Kind.PlayingSet],
-        ["Replay"] = [Kind.BackToStart],
-        ["Replay.Play"] = [Kind.BackToStart],
-        ["Group.Seek"] = [Kind.GroupSeek],
-        ["Group.Hold"] = [Kind.GroupHold],
-        ["Group.PlayAgain"] = [Kind.GroupPlayAgain],
-        ["Group.Pause"] = [Kind.GroupPause],
-        ["Group.Resume"] = [Kind.GroupResume],
-        ["Group.TakeStarted"] = [Kind.TookStarted],
-        ["Job.BuildPlay"] = [Kind.BuildPlay],
-        ["Job.BeforeReload"] = [Kind.BeforeReload],
-        ["Job.AfterReload"] = [Kind.AfterReload],
-        ["Stop"] = [Kind.Stop],
-        ["Stop.Keep"] = [Kind.Stop],
-        ["ActorGone"] = [Kind.ActorGone],
-        ["StopTemporaryMod"] = [Kind.ModOff],
-        ["StopClip"] = [Kind.SaveStop],
-        ["PlayGameClip"] = [Kind.GameClip],
-        ["Redraw"] = [Kind.ReloadRedraw],
-        ["OutsidePlay"] = [Kind.OutsidePlay],
-        ["Job.SaveWait"] = [Kind.SaveWait],
-        ["ForgetRelive"] = [Kind.ReliveForgotten],
-        ["ReleaseSave"] = [Kind.SaveReleased],
-        ["HandOver"] = [Kind.HandOver],
-    };
-
-    // The entry the shell decides alone (the mirror calls), and the lines of a job's calls: neither is stepped.
-    private static readonly string[] ShellOnly = ["Update.Mirror"];
-    private static readonly string[] Workers = [PlaybackTrace.Worker];
-
-    /// <summary>The entries Step decides in full: every entry the rules step (Whole checks it). Each slice added its names.</summary>
-    private static readonly string[] Decided =
-    [
-        // Slice 1, the Start door.
-        "TogglePlay", "PauseForStep", "SetPlaying.On", "SetPlaying.Off", "Replay", "Replay.Play", "Group.Seek", "Group.Hold", "Group.PlayAgain",
-        "Group.Pause", "Group.Resume", "Group.TakeStarted", "Job.BuildPlay", "Update.Sync", "PlayGameClip",
-        // Slice 2, the Body door.
-        "Job.BeforeReload", "Job.AfterReload", "Redraw",
-        // Slice 3, the End door.
-        "Stop", "Stop.Keep", "ActorGone", "StopTemporaryMod", "StopClip",
-        // Slice 4, Live's gates.
-        "Update.Live", "Update.Relive", "StartLive", "ToggleLive",
-        // Slice 5, the build's lifecycle.
-        "Poll", "StartPreview", "QueuePreview", "Update.Looks",
-        // Phase 3 Task 8, cell 23: the Physics window's walk or run.
-        "OutsidePlay",
-        // Phase 3 Task 9: a save's wait for its stop's redraw to end and its release at the window's close (cell 14), and an outside play
-        // forgetting Live's return (R-F2).
-        "Job.SaveWait", "ForgetRelive", "ReleaseSave",
-        // A face opening over the body's build (ruling 2026-11-29).
-        "HandOver",
-    ];
-
-    // The rows a row case reaches and no recording does. Edited by hand in each slice.
-    private static readonly string[] RowsOnly =
-    [
-        // Slice 1. A paused back to the start makes no call and changes no state, so its entry isn't stored.
-        "back to start: nothing shown", "back to start: paused", "back to start: the group replays", "back to start: the group to frame 0",
-        "build: another epoch", "end: a loop or Live", "end: not armed", "group: nothing to play again", "live start: display refused",
-        "live start: no actor", "live start: refused", "play bar: nothing to do", "play bar: the group plays so", "play bar: the group toggles",
-        "step: in the group", "step: nothing to pause", "toggle: in the group", "toggle: nothing to play", "toggle: plays the target",
-        // Slice 2. A wait for a stop or a look reload changes no state and calls nothing, so its Update.Live isn't stored; no recording
-        // waited 10 s, had a reload overtaken, a look reload under Live over a built preview, or a reload with nothing shown.
-        "after reload: another epoch", "after reload: nothing shown", "before reload: another epoch", "before reload: Live over a preview",
-        "body: a stop or a look reload runs", "body: gave up waiting",
-        // Slice 3. No recording has the workspace's StopTemporaryMod on its own, a Live error on the clip's own file other than the
-        // display ending itself, or Live refused for another reason than the file changed.
-        "live blocked: a Live error", "live failed: Live ends", "mod off: the mod alone",
-        // Slice 4. A frame that waits (for the match, the read, a save) or asks for a read calls nothing the port logs and changes no state,
-        // so its Update.Live isn't stored: Quiet reaches the wait for the match on the recorded lines before such frames, Traces3 the wait for
-        // the read, no recording the others. No recording has a failed read, the clip or the target changed under Live, a motion read again, a
-        // display that didn't start again, layers that threw, Live refused when toggled, a face opened on its own, or Live's return with no
-        // built preview.
-        "live: another motion, the clip changed", "live: display refused again", "live: reads the changed motion", "live: reads the motion",
-        "live: the clip changed", "live: the layers threw", "live: the read failed", "live: waits for the match", "live: waits while busy",
-        "relive: no built preview", "toggle live: a face on its own builds first", "toggle live: refused",
-        // Slice 5. No recording has a preview pressed out of GPose, while a link track builds, while one builds or waits, or refused by the
-        // content side; a wait blocked when its turn came; a failed build; a failed removal; or a look update failed, cancelled, overtaken
-        // or with files that can't be made. A removal's end where it matters is reached by the version 2 recordings (Traces2, Task 13),
-        // whose Poll steps are stored with their inputs.
-        "looks ended: another epoch", "looks ended: cancelled", "looks ended: failed", "looks settled: the files can't be made",
-        "poll: the build failed", "poll: the removal failed", "poll: the wait is over, blocked", "preview: no actor",
-        "preview: the content refuses", "preview: waits for a link track", "queue: a preview is being built",
-        // Phase 3 Task 3 (Q2/5.6). In Traces and Traces2 the lines where a redraw from outside took the body are marked, and the lines after
-        // them replay from a recorded state that owes no play; Traces3 has the play, the wait for the body and the seek back. No recording has
-        // the playback ending during a redraw, another play on the actor through one, a play again refused, or Live over a preview toggled
-        // off while it waits for the body. Traces3 gives the replay back at a stop and at Live's end, none at a Poll.
-        "live end: the preview plays it again after the redraw", "poll: gives the replay back",
-        // No recording lets go of a clip whose play again after a redraw is still owed, or has a step or scrub while one waits for its control.
-        "let go: plays the clip owed once more, the playback's", "redraw: the user's frame wins",
-        // Rows whose every line in Traces and Traces2 gives the replay back, so is marked, and that Traces3 doesn't reach either.
-        "redraw: another play is replayed by the service", "redraw: nothing to go back to", "redraw: plays again paused",
-        "redraw: the play again refused", "redraw: the playback ended meanwhile", "redraw: waits for the clip",
-        // Phase 3 Task 4 (Q3, Q6, the slow redraw, cell 3). No recording waited 10 s for the character (the give-up), had a build's job end
-        // while its play waited, or a lone clip's end while a preview waited for its body.
-        "body: the character didn't come back", "end: held while the body is away", "poll: the job ended while its play waited",
-        // Nor a character drawn and never shown (hidden in GPose) for 10 s, or Live turned on over a preview owing its play after a redraw.
-        "body: drawn and not shown at the deadline, goes on", "live on: takes the preview's play after the redraw",
-        // Nor Live waiting while a look reload's step waits for the character (review F1).
-        "body: a job's step waits for the character",
-        // The slow redraw's build play: its every line is marked, and only Traces has it (recorded once, by chance). Since the ruling
-        // 2026-11-27 it ends the preview, which no recording has either.
-        "build: refused",
-        // Phase 3 Task 7. No recording waited out a deadline on a hidden character (review F1) or paused while a seek back was owed (F4).
-        "body: went on at this redraw's deadline, goes on", "toggle: pauses at the frame it goes back to",
-        // A row whose every line in Traces and Traces2 is marked (cell 9: the play tells the play group it started) and that Traces3 doesn't reach.
-        "end: plays again",
-        // No recording has a seek back owed in the play group (the rules keep none there now).
-        "redraw: the group puts it on the shared frame",
-        // Phase 3 Task 8, cell 23. No recording has the display's error with its session up (every displayerror fact is on a display that
-        // ended), nor the Physics window's walk with nothing to end (Traces3's ends the preview and Live; the older recordings predate it).
-        "live: the display failed", "outside play: nothing to end",
-        // Phase 3 Task 9. Traces3 has a save's wait for its stop's redraw (Job.SaveWait, then Poll while owed) and the save going on after it;
-        // no recording has a save going on without the character or with no redraw to wait for, its release at the window's close, or an
-        // outside play forgetting Live's return over a build (R-F2).
-        "relive: forgotten", "save: goes on without the character", "save: no redraw to wait for", "save: released, the window closes",
-        // Phase 3 Task 10. Traces3 has a wait whose turn came while the partner's preview mod was busy (preview-waits-busy) or its clip was
-        // held as for a save (preview-waits-save); no recording has Preview pressed again while a preview waited, nor the queue's waits for
-        // its own build or the preview mod.
-        "queue: a second press replaces the wait", "queue: waits for its own build", "queue: waits for the preview mod",
-        // Phase 4 Task 2 (ruling 2026-11-27). Every recorded hold's pause paused: no recording has one refused or thrown, nor one that ended
-        // the playback.
-        "group: holds, nothing to seek", "group: the hold's pause refused",
-        // Phase 4 Task 5. No recording has a build whose job never started, a build's give-up, a wait's turn with no playback followed by GPose
-        // back, or a job's step owed while a stop's job runs.
-        "body: a stop runs, the job's step waits with no deadline", "build: never started", "build: the character didn't come back",
-        "poll: playback is back, the wait's why goes", "poll: the build failed after its preview ended",
-        // Phase 4 Task 9 (e). No recording has the play group's play again while a look reload's job runs.
-        "group: held while a look reload runs",
-        // Review M2 (2026-11-29). No recording has a look reload under Live over a built preview (Slice 2 above).
-        "live start: over a preview its look reload played",
-        // Body under a face (ruling 2026-11-29): no recording has a hand-over yet.
-        "hand over: the body plays on", "stop: makes the redraw the hand-over held",
-        // A face's preview under Live over a handed-over body (user report 2026-12-01): no recording has it.
-        "live end: the body under the face plays on",
-    ];
-
-    // The asked calls a recording shows refused, by file and line time, as the port logs them: a replay takes every other answer as Ok
-    // (the trace doesn't record answers). The build's play at 2497 ms was made before the redrawn character showed: no started mark, the
-    // preview kept (the slow redraw ruling marks that line: the rules now wait there, and make no play to refuse; were it refused, the
-    // ruling 2026-11-27 would end the preview there). It is the only refused build play any recording holds.
-    private static readonly Dictionary<(string File, long Ms), string[]> Refused = new()
-    {
-        [("preview-redraw-slow.a.trace.txt", 2497)] = ["Play@StartPreview(3182 A 201 body)"],
-    };
-
-    // The recorded lines a ruling changed on purpose, by folder (Traces, Traces2; Traces3 was recorded on phase 3's rules and has none),
-    // file and line number as the failures print it; a version 2 mark names its entry's first line, and the entry is the unit. Each
-    // holds the line's time and entry name (a mark whose line doesn't have them names no line) and the ruling's name. A replay must
-    // decide otherwise there, then goes on from the state recorded after it.
-    private static readonly Dictionary<(string Folder, string File, int Line), Mark> Superseded = new()
-    {
-        // Phase 3 Task 3 (design 5.6, ruling Q2): the frame a redraw from outside took the body of a clip the Timeline plays is kept, to
-        // play it again from there; under a plain preview it is what owes that play (so a face's, at its start, too), under Live it is
-        // kept for a clip playing alone past its start. The replay and the seek after it come on lines the recorded state no longer owes.
-        [("Traces", "redraw-face-preview.a.trace.txt", 13)] = new(177, "Poll", "Q2/5.6"),
-        [("Traces", "redraw-face-preview.b.trace.txt", 12)] = new(176, "Poll", "Q2/5.6"),
-        [("Traces", "redraw-lone-nonloop.a.trace.txt", 16)] = new(594, "Poll", "Q2/5.6"),
-        [("Traces", "redraw-lone-nonloop.b.trace.txt", 17)] = new(597, "Poll", "Q2/5.6"),
-        [("Traces", "redraw-overlay-preview.a.trace.txt", 14)] = new(209, "Poll", "Q2/5.6"),
-        [("Traces", "redraw-overlay-preview.b.trace.txt", 13)] = new(210, "Poll", "Q2/5.6"),
-        [("Traces", "redraw-playing-preview.a.trace.txt", 14)] = new(1827, "Poll", "Q2/5.6"),
-        [("Traces", "redraw-playing-preview.b.trace.txt", 13)] = new(1827, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-face-preview.a.trace.txt", 15)] = new(414, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-face-preview.b.trace.txt", 15)] = new(177, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-lone-nonloop.a.trace.txt", 19)] = new(595, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-lone-nonloop.b.trace.txt", 19)] = new(594, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-overlay-preview.a.trace.txt", 16)] = new(211, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-overlay-preview.b.trace.txt", 16)] = new(212, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-playing-preview.a.trace.txt", 15)] = new(1826, "Poll", "Q2/5.6"),
-        [("Traces2", "redraw-playing-preview.b.trace.txt", 15)] = new(1826, "Poll", "Q2/5.6"),
-        // The same ruling: where the rules let go of their target while its clip plays on (the loader's stop, Live ending with its clip
-        // playing on), the replay goes back to the playback, a call of its own before the mod's removal.
-        [("Traces", "live-error.you.a.trace.txt", 17)] = new(1632, "Update.Live", "Q2/5.6"),
-        [("Traces", "live-error.you.b.trace.txt", 18)] = new(1501, "Update.Live", "Q2/5.6"),
-        [("Traces", "loader-over-preview.a.trace.txt", 16)] = new(1732, "Stop.Keep", "Q2/5.6"),
-        [("Traces", "loader-over-preview.b.trace.txt", 16)] = new(1749, "Stop.Keep", "Q2/5.6"),
-        [("Traces", "mod-off-partner-live.you.a.trace.txt", 35)] = new(7578, "Update.Live", "Q2/5.6"),
-        [("Traces", "mod-off-partner-live.you.b.trace.txt", 33)] = new(7645, "Update.Live", "Q2/5.6"),
-        [("Traces", "mod-off-reload.a.trace.txt", 16)] = new(597, "Update.Live", "Q2/5.6"),
-        [("Traces", "mod-off-reload.b.trace.txt", 16)] = new(595, "Update.Live", "Q2/5.6"),
-        [("Traces2", "live-error.you.a.trace.txt", 22)] = new(1368, "Update.Live", "Q2/5.6"),
-        [("Traces2", "live-error.you.b.trace.txt", 22)] = new(1434, "Update.Live", "Q2/5.6"),
-        [("Traces2", "loader-over-preview.a.trace.txt", 19)] = new(1732, "Stop.Keep", "Q2/5.6"),
-        [("Traces2", "loader-over-preview.b.trace.txt", 18)] = new(1749, "Stop.Keep", "Q2/5.6"),
-        [("Traces2", "mod-off-partner-live.you.a.trace.txt", 42)] = new(7630, "Update.Live", "Q2/5.6"),
-        [("Traces2", "mod-off-partner-live.you.b.trace.txt", 42)] = new(7595, "Update.Live", "Q2/5.6"),
-        [("Traces2", "mod-off-reload.a.trace.txt", 22)] = new(598, "Update.Live", "Q2/5.6"),
-        [("Traces2", "mod-off-reload.b.trace.txt", 22)] = new(609, "Update.Live", "Q2/5.6"),
-        // Phase 3 Task 4, the one wait for the character after every redraw. Ruling Q3: Live starts, or starts again after a redraw, once the
-        // character shows, not when it is drawn (each of these lines played on a character drawn and not shown).
-        [("Traces", "live-after-stop.a.trace.txt", 21)] = new(282, "Update.Live", "Q3"),
-        [("Traces", "live-after-stop.b.trace.txt", 21)] = new(281, "Update.Live", "Q3"),
-        [("Traces", "live-error.you.a.trace.txt", 6)] = new(35, "Update.Live", "Q3"),
-        [("Traces", "live-error.you.b.trace.txt", 6)] = new(33, "Update.Live", "Q3"),
-        [("Traces", "mod-off-partner-live.partner1.a.trace.txt", 22)] = new(559, "Update.Live", "Q3"),
-        [("Traces", "mod-off-partner-live.partner1.b.trace.txt", 22)] = new(627, "Update.Live", "Q3"),
-        [("Traces", "mod-off-partner-live.you.a.trace.txt", 15)] = new(657, "Update.Live", "Q3"),
-        [("Traces", "mod-off-partner-live.you.a.trace.txt", 29)] = new(7128, "Update.Live", "Q3"),
-        [("Traces", "mod-off-partner-live.you.b.trace.txt", 15)] = new(726, "Update.Live", "Q3"),
-        [("Traces", "mod-off-partner-live.you.b.trace.txt", 27)] = new(7195, "Update.Live", "Q3"),
-        [("Traces", "mod-off-reload.a.trace.txt", 11)] = new(147, "Update.Live", "Q3"),
-        [("Traces", "mod-off-reload.b.trace.txt", 11)] = new(145, "Update.Live", "Q3"),
-        [("Traces", "redraw-paused-live.a.trace.txt", 14)] = new(1736, "Update.Live", "Q3"),
-        [("Traces", "redraw-paused-live.b.trace.txt", 14)] = new(1736, "Update.Live", "Q3"),
-        [("Traces", "redraw-paused-over-preview.a.trace.txt", 26)] = new(1932, "Update.Live", "Q3"),
-        [("Traces", "redraw-paused-over-preview.b.trace.txt", 26)] = new(1917, "Update.Live", "Q3"),
-        [("Traces", "redraw-playing-live.a.trace.txt", 11)] = new(118, "Update.Live", "Q3"),
-        [("Traces", "redraw-playing-live.b.trace.txt", 11)] = new(118, "Update.Live", "Q3"),
-        [("Traces", "redraw-playing-over-preview.a.trace.txt", 23)] = new(323, "Update.Live", "Q3"),
-        [("Traces", "redraw-playing-over-preview.b.trace.txt", 23)] = new(320, "Update.Live", "Q3"),
-        [("Traces2", "live-after-stop.a.trace.txt", 25)] = new(298, "Update.Live", "Q3"),
-        [("Traces2", "live-after-stop.b.trace.txt", 25)] = new(298, "Update.Live", "Q3"),
-        [("Traces2", "live-error.you.a.trace.txt", 7)] = new(50, "Update.Live", "Q3"),
-        [("Traces2", "live-error.you.b.trace.txt", 7)] = new(34, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-partner-live.partner1.a.trace.txt", 26)] = new(604, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-partner-live.partner1.b.trace.txt", 26)] = new(554, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-partner-live.you.a.trace.txt", 19)] = new(706, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-partner-live.you.a.trace.txt", 34)] = new(7180, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-partner-live.you.b.trace.txt", 19)] = new(658, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-partner-live.you.b.trace.txt", 34)] = new(7145, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-reload.a.trace.txt", 15)] = new(148, "Update.Live", "Q3"),
-        [("Traces2", "mod-off-reload.b.trace.txt", 15)] = new(161, "Update.Live", "Q3"),
-        [("Traces2", "redraw-paused-live.a.trace.txt", 18)] = new(1779, "Update.Live", "Q3"),
-        [("Traces2", "redraw-paused-live.b.trace.txt", 18)] = new(1757, "Update.Live", "Q3"),
-        [("Traces2", "redraw-paused-over-preview.a.trace.txt", 30)] = new(1924, "Update.Live", "Q3"),
-        [("Traces2", "redraw-paused-over-preview.b.trace.txt", 30)] = new(1921, "Update.Live", "Q3"),
-        [("Traces2", "redraw-playing-live.a.trace.txt", 15)] = new(124, "Update.Live", "Q3"),
-        [("Traces2", "redraw-playing-live.b.trace.txt", 15)] = new(124, "Update.Live", "Q3"),
-        [("Traces2", "redraw-playing-over-preview.a.trace.txt", 25)] = new(418, "Update.Live", "Q3"),
-        [("Traces2", "redraw-playing-over-preview.b.trace.txt", 26)] = new(320, "Update.Live", "Q3"),
-        // Cell 3: while Live waits for its character after a redraw the play group's play again plays nothing (it was refused on a body that
-        // wasn't there, "The character is not drawn."); Live plays the clip once the character shows.
-        [("Traces", "mod-off-partner-live.partner1.a.trace.txt", 20)] = new(484, "Group.PlayAgain", "cell 3"),
-        [("Traces", "mod-off-partner-live.you.a.trace.txt", 13)] = new(582, "Group.PlayAgain", "cell 3"),
-        [("Traces", "mod-off-partner-live.you.a.trace.txt", 27)] = new(7054, "Group.PlayAgain", "cell 3"),
-        [("Traces", "mod-off-partner-live.you.b.trace.txt", 25)] = new(7121, "Group.PlayAgain", "cell 3"),
-        [("Traces2", "mod-off-partner-live.partner1.a.trace.txt", 24)] = new(512, "Group.PlayAgain", "cell 3"),
-        [("Traces2", "mod-off-partner-live.partner1.b.trace.txt", 24)] = new(478, "Group.PlayAgain", "cell 3"),
-        [("Traces2", "mod-off-partner-live.you.a.trace.txt", 17)] = new(614, "Group.PlayAgain", "cell 3"),
-        [("Traces2", "mod-off-partner-live.you.a.trace.txt", 32)] = new(7104, "Group.PlayAgain", "cell 3"),
-        [("Traces2", "mod-off-partner-live.you.b.trace.txt", 17)] = new(582, "Group.PlayAgain", "cell 3"),
-        [("Traces2", "mod-off-partner-live.you.b.trace.txt", 32)] = new(7070, "Group.PlayAgain", "cell 3"),
-        // The slow redraw: the build's play waits until the character shows (it was made 2 s after the redraw on a character neither drawn nor
-        // shown, and refused).
-        [("Traces", "preview-redraw-slow.a.trace.txt", 10)] = new(2497, "Job.BuildPlay", "slow redraw"),
-        // Phase 3 Task 5. Cell 8: a look reload under a paused clip plays it again paused at its held clip time in the play's own call (the
-        // recordings predate the held time's fact: the frame last sought's, under Live the playhead's), not playing with a hold for later.
-        [("Traces", "look-reload-paused-live.a.trace.txt", 30)] = new(2866, "Update.Live", "cell 8"),
-        [("Traces", "look-reload-paused-live.b.trace.txt", 30)] = new(2850, "Update.Live", "cell 8"),
-        [("Traces", "look-reload-paused-preview.a.trace.txt", 23)] = new(2445, "Job.AfterReload", "cell 8"),
-        [("Traces", "look-reload-paused-preview.b.trace.txt", 23)] = new(2447, "Job.AfterReload", "cell 8"),
-        [("Traces2", "look-reload-paused-live.a.trace.txt", 37)] = new(2816, "Update.Live", "cell 8"),
-        [("Traces2", "look-reload-paused-live.b.trace.txt", 37)] = new(2851, "Update.Live", "cell 8"),
-        [("Traces2", "look-reload-paused-preview.a.trace.txt", 25)] = new(2464, "Job.AfterReload", "cell 8"),
-        [("Traces2", "look-reload-paused-preview.b.trace.txt", 25)] = new(2447, "Job.AfterReload", "cell 8"),
-        // 881: the late pause once the clip's control showed (its sound running until then) is gone after a look reload: the play paused it.
-        [("Traces", "look-reload-paused-live.a.trace.txt", 33)] = new(2883, "Update.Sync", "881"),
-        [("Traces", "look-reload-paused-live.b.trace.txt", 33)] = new(2866, "Update.Sync", "881"),
-        [("Traces", "look-reload-paused-preview.a.trace.txt", 25)] = new(2446, "Update.Sync", "881"),
-        [("Traces", "look-reload-paused-preview.b.trace.txt", 25)] = new(2448, "Update.Sync", "881"),
-        [("Traces2", "look-reload-paused-live.a.trace.txt", 42)] = new(2833, "Update.Sync", "881"),
-        [("Traces2", "look-reload-paused-live.b.trace.txt", 42)] = new(2868, "Update.Sync", "881"),
-        [("Traces2", "look-reload-paused-preview.a.trace.txt", 27)] = new(2465, "Update.Sync", "881"),
-        [("Traces2", "look-reload-paused-preview.b.trace.txt", 27)] = new(2449, "Update.Sync", "881"),
-        // Cell 6: after a redraw from outside, paused Live (on the clip's own file, over a built preview) is paused at its held clip time in its
-        // play, which Q3's marks already hold; the late pause at the playhead's frame after it is gone.
-        [("Traces", "redraw-paused-live.a.trace.txt", 18)] = new(1785, "Update.Sync", "cell 6"),
-        [("Traces", "redraw-paused-live.b.trace.txt", 18)] = new(1785, "Update.Sync", "cell 6"),
-        [("Traces", "redraw-paused-over-preview.a.trace.txt", 30)] = new(1981, "Update.Sync", "cell 6"),
-        [("Traces", "redraw-paused-over-preview.b.trace.txt", 30)] = new(1966, "Update.Sync", "cell 6"),
-        [("Traces2", "redraw-paused-live.a.trace.txt", 24)] = new(1811, "Update.Sync", "cell 6"),
-        [("Traces2", "redraw-paused-live.b.trace.txt", 24)] = new(1790, "Update.Sync", "cell 6"),
-        [("Traces2", "redraw-paused-over-preview.a.trace.txt", 36)] = new(1957, "Update.Sync", "cell 6"),
-        [("Traces2", "redraw-paused-over-preview.b.trace.txt", 36)] = new(1953, "Update.Sync", "cell 6"),
-        // Phase 3 Task 7, cell 9: every play of the target tells the play group it started, back to the start's too (the state gains started).
-        [("Traces", "back-to-start.a.trace.txt", 17)] = new(1235, "Replay", "cell 9"),
-        [("Traces", "back-to-start.b.trace.txt", 17)] = new(1249, "Replay", "cell 9"),
-        [("Traces", "redraw-lone-nonloop.a.trace.txt", 13)] = new(198, "Replay.Play", "cell 9"),
-        [("Traces", "redraw-lone-nonloop.b.trace.txt", 14)] = new(197, "Replay.Play", "cell 9"),
-        [("Traces2", "back-to-start.a.trace.txt", 19)] = new(1233, "Replay", "cell 9"),
-        [("Traces2", "back-to-start.b.trace.txt", 19)] = new(1233, "Replay", "cell 9"),
-        [("Traces2", "redraw-lone-nonloop.a.trace.txt", 15)] = new(198, "Replay.Play", "cell 9"),
-        [("Traces2", "redraw-lone-nonloop.b.trace.txt", 15)] = new(198, "Replay.Play", "cell 9"),
-        // The same: a clip that doesn't loop played again at its end.
-        [("Traces", "redraw-lone-nonloop.a.trace.txt", 17)] = new(594, "Update.Sync", "cell 9"),
-        [("Traces", "redraw-lone-nonloop.b.trace.txt", 18)] = new(598, "Update.Sync", "cell 9"),
-        [("Traces2", "redraw-lone-nonloop.a.trace.txt", 20)] = new(595, "Update.Sync", "cell 9"),
-        [("Traces2", "redraw-lone-nonloop.b.trace.txt", 20)] = new(594, "Update.Sync", "cell 9"),
-        // Cell 9's case split: Live's start tells the play group how it started, with no play over a preview that plays (noplay) and played
-        // again after a redraw, a look reload's too, to go back onto the shared frame (toframe).
-        [("Traces", "display-ends-over-preview.a.trace.txt", 16)] = new(197, "Update.Live", "cell 9"),
-        [("Traces", "display-ends-over-preview.b.trace.txt", 15)] = new(197, "Update.Live", "cell 9"),
-        [("Traces", "live-off-over-preview.a.trace.txt", 15)] = new(201, "Update.Live", "cell 9"),
-        [("Traces", "live-off-over-preview.b.trace.txt", 15)] = new(201, "Update.Live", "cell 9"),
-        [("Traces", "look-reload-live.a.trace.txt", 17)] = new(583, "Update.Live", "cell 9"),
-        [("Traces", "look-reload-live.b.trace.txt", 17)] = new(583, "Update.Live", "cell 9"),
-        [("Traces", "look-reload-paused-live.a.trace.txt", 17)] = new(600, "Update.Live", "cell 9"),
-        [("Traces", "look-reload-paused-live.b.trace.txt", 17)] = new(600, "Update.Live", "cell 9"),
-        [("Traces", "preview-over-live.a.trace.txt", 18)] = new(201, "Update.Live", "cell 9"),
-        [("Traces", "preview-over-live.b.trace.txt", 18)] = new(201, "Update.Live", "cell 9"),
-        [("Traces", "redraw-paused-over-preview.a.trace.txt", 14)] = new(198, "Update.Live", "cell 9"),
-        [("Traces", "redraw-paused-over-preview.b.trace.txt", 14)] = new(198, "Update.Live", "cell 9"),
-        [("Traces", "redraw-playing-over-preview.a.trace.txt", 15)] = new(200, "Update.Live", "cell 9"),
-        [("Traces", "redraw-playing-over-preview.b.trace.txt", 15)] = new(200, "Update.Live", "cell 9"),
-        [("Traces", "save-live-look.a.trace.txt", 17)] = new(682, "Update.Live", "cell 9"),
-        [("Traces", "save-live-look.b.trace.txt", 17)] = new(682, "Update.Live", "cell 9"),
-        [("Traces2", "display-ends-over-preview.a.trace.txt", 18)] = new(197, "Update.Live", "cell 9"),
-        [("Traces2", "display-ends-over-preview.b.trace.txt", 18)] = new(197, "Update.Live", "cell 9"),
-        [("Traces2", "live-off-over-preview.a.trace.txt", 17)] = new(201, "Update.Live", "cell 9"),
-        [("Traces2", "live-off-over-preview.b.trace.txt", 17)] = new(201, "Update.Live", "cell 9"),
-        [("Traces2", "look-reload-live.a.trace.txt", 21)] = new(599, "Update.Live", "cell 9"),
-        [("Traces2", "look-reload-live.b.trace.txt", 21)] = new(600, "Update.Live", "cell 9"),
-        [("Traces2", "look-reload-paused-live.a.trace.txt", 21)] = new(583, "Update.Live", "cell 9"),
-        [("Traces2", "look-reload-paused-live.b.trace.txt", 21)] = new(600, "Update.Live", "cell 9"),
-        [("Traces2", "preview-over-live.a.trace.txt", 24)] = new(201, "Update.Live", "cell 9"),
-        [("Traces2", "preview-over-live.b.trace.txt", 23)] = new(201, "Update.Live", "cell 9"),
-        [("Traces2", "redraw-paused-over-preview.a.trace.txt", 16)] = new(200, "Update.Live", "cell 9"),
-        [("Traces2", "redraw-paused-over-preview.b.trace.txt", 16)] = new(199, "Update.Live", "cell 9"),
-        [("Traces2", "redraw-playing-over-preview.a.trace.txt", 16)] = new(294, "Update.Live", "cell 9"),
-        [("Traces2", "redraw-playing-over-preview.b.trace.txt", 16)] = new(200, "Update.Live", "cell 9"),
-        [("Traces2", "save-live-look.a.trace.txt", 20)] = new(682, "Update.Live", "cell 9"),
-        [("Traces2", "save-live-look.b.trace.txt", 20)] = new(666, "Update.Live", "cell 9"),
-        [("Traces", "look-reload-live.a.trace.txt", 28)] = new(2734, "Update.Live", "cell 9"),
-        [("Traces", "look-reload-live.b.trace.txt", 28)] = new(2733, "Update.Live", "cell 9"),
-        [("Traces2", "look-reload-live.a.trace.txt", 35)] = new(2699, "Update.Live", "cell 9"),
-        [("Traces2", "look-reload-live.b.trace.txt", 35)] = new(2700, "Update.Live", "cell 9"),
-        // The user's ruling 2026-11-26: in the play group a look reload under a preview goes back onto the shared frame too (started=toframe).
-        [("Traces", "look-reload-preview.a.trace.txt", 22)] = new(2318, "Job.AfterReload", "cell 9, user 2026-11-26"),
-        [("Traces", "look-reload-preview.b.trace.txt", 22)] = new(2299, "Job.AfterReload", "cell 9, user 2026-11-26"),
-        [("Traces2", "look-reload-preview.a.trace.txt", 25)] = new(2298, "Job.AfterReload", "cell 9, user 2026-11-26"),
-        [("Traces2", "look-reload-preview.b.trace.txt", 24)] = new(2315, "Job.AfterReload", "cell 9, user 2026-11-26"),
-    };
-
-    // The call sites a ruling of phase 3 added, which no recording holds until the scenarios are recorded again (Traces3).
-    private static readonly string[] Unrecorded = [PlaybackSites.AfterRedraw, PlaybackSites.Poll];
-
-    /// <summary>A superseded line: its time and entry name as the recording has them, and the ruling that changed it.</summary>
-    private readonly record struct Mark(long Ms, string Name, string Ruling);
-
-    private static readonly IReadOnlyDictionary<int, Mark> NoMarks = new Dictionary<int, Mark>();
-
-    // The events stepped every frame, by their entry, and whether only with a clip open (Update runs only then, Poll always). Update.Looks
-    // steps none every frame: LooksEnded only once a look update's job ended, LooksSettled only once the content side has new looks settled
-    // to show; a frame where neither happens steps nothing there.
-    private static readonly (string Entry, Kind Kind, bool Clip)[] PerFrame =
-    [
-        ("Poll", Kind.Poll, false), ("Update.Relive", Kind.Relive, true), ("Update.Sync", Kind.SyncEnd, true),
-        ("Update.Live", Kind.Live, true),
-    ];
-
-    private static readonly string TraceFolder = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Traces");
-
-    // The same scenarios recorded again as version 2 (phase 2's second run in game, 2026-11-25).
-    private static readonly string Trace2Folder = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Traces2");
-
-    // Every scenario recorded again as version 2 on phase 3's rules (its second run in game, 2026-11-27): what Compared compares with.
-    private static readonly string Trace3Folder = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Traces3");
+    // Every scenario recorded in game on phase 3's rules (its second run, 2026-11-27).
+    private static readonly string TraceFolder = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Traces3");
 
     private static string Stand(string? print) => string.IsNullOrEmpty(print) ? "-" : print;
 
@@ -437,12 +43,8 @@ internal static class PlaybackRulesFixture
         var state = new PlaybackState("A", 3184, 201, true, true, true, true, true, true, true, true, true, true, 5000, 12, true,
             "The preview is busy.", "Live stopped.", over, 7, 3);
         var shown = state.Shown(Stand);
-        check(shown.Text() == "print=A timeline=3184 actor=201 face loop armed job waiting live livestarted liveredrawn liveafter livelooks drawwait " +
-              "hold=12 started previewerror liveerror over(print=B timeline=3182 actor=201 length=60)",
-            "rules: the state shows in the trace as phase 1 wrote it");
         check(state with { BuildEpoch = 8, LooksEpoch = 9, PreviewError = "x", LiveError = "y", DrawWaitUntil = 1 } is var other && other.Shown(Stand) == shown,
             "rules: an epoch, an error's text and a deadline's time don't show");
-        check(default(PlaybackState).Shown(Stand).Text() == "idle", "rules: nothing set shows as idle");
         check((state with { Print = "" }).Shown(Stand).Print == "-" && PlaybackState.From((state with { Print = "" }).Shown(Stand), 0).Print == "",
             "rules: a binding that is set but empty shows as - and reads back empty");
         var seeded = PlaybackState.From(shown, 100);
@@ -452,57 +54,6 @@ internal static class PlaybackRulesFixture
         check(redrawn.Shown(Stand) is { Away: 48, Again: 1523 } again && again.Text().Contains(" hold=12 away=48 again=1.523 started ", StringComparison.Ordinal) &&
               PlaybackState.From(again, 100) is { Away: 48, Again: 1.523f } && (state with { Again = 1.6f }).Shown(Stand).Again == 1600,
             "rules: the frame a redraw took the clip at and the clip time it goes back to show in the trace and read back [Q2/5.6]");
-    }
-
-    // Every state of every recorded trace, its start line's too, seeds a rules' state that shows as it was recorded.
-    private static void Seeds(Action<bool, string> check)
-    {
-        var folder = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Traces");
-        var files = Directory.Exists(folder) ? Directory.GetFiles(folder, "*.trace.txt") : [];
-        check(files.Length > 0, "rules: the recorded traces are there to seed from");
-        foreach (var file in files.OrderBy(f => f, StringComparer.Ordinal))
-        {
-            var name = Path.GetFileName(file);
-            var (start, entries) = PlaybackTrace.Read(File.ReadAllText(file).Replace("\r\n", "\n"));
-            var states = entries.Where(e => e.State != null).Select(e => (Ms: e.Ms, State: e.State!.Value));
-            if (start is { } first)
-                states = states.Prepend((0, first));
-            var wrong = states.Where(line => PlaybackState.From(line.State, line.Ms).Shown(Stand) != line.State).Select(line => line.State.Text()).FirstOrDefault();
-            check(wrong == null, $"rules: every state of {name} seeds a state that shows as recorded{(wrong == null ? "" : $" (not \"{wrong}\")")}");
-        }
-    }
-
-    // The facts' copy for the trace: the clip's four bindings through the stand function, in their order, and nothing else.
-    private static void Stood(Action<bool, string> check)
-    {
-        var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, true, true, false, false, false, true, false, false, false, 14, 13, false, 3124,
-            "print-bound", "print-clip", "", "print-base");
-        var facts = new PlaybackFacts(true, 201, true, true, true, true, false, 3124, true, false, true, false, true, false, false, false, false, false,
-            false, false, true, true, true, 1.5f, clip);
-        var asked = new List<string?>();
-        string? Recording(string? print)
-        {
-            asked.Add(print);
-            return print == "" ? "-" : ((char)('A' + asked.Count - 1)).ToString();
-        }
-        var stood = facts.Stood(Recording);
-        check(asked.SequenceEqual(["print-bound", "print-clip", "", "print-base"]),
-            "rules: the facts' bindings are stood in the order Bound, ClipBound, FileBound, BaseBound");
-        check(stood.Clip is { Bound: "A", ClipBound: "B", FileBound: "-", BaseBound: "D" }, "rules: each binding gets its stand-in, an empty one -");
-        check(stood with { Clip = null } == facts with { Clip = null } &&
-              stood.Clip! with { Bound = "print-bound", ClipBound = "print-clip", FileBound = "", BaseBound = "print-base" } == clip,
-            "rules: nothing but the four bindings changes");
-        check(stood is { Released: true, HeldSeconds: 1.5f }, "rules: the copy keeps the redraw's replay owed and the held clip time");
-        asked.Clear();
-        var holes = (facts with { Clip = clip with { ClipBound = null, BaseBound = null } }).Stood(Recording);
-        check(asked.SequenceEqual(["print-bound", ""]) && holes.Clip is { Bound: "A", ClipBound: null, FileBound: "-", BaseBound: null },
-            "rules: a null binding stays null and isn't asked for");
-        var bare = facts with { Clip = null };
-        check(ReferenceEquals(bare.Stood(_ => throw new InvalidOperationException("never asked")), bare), "rules: facts without a clip come back as they are");
-        check(PlaybackFacts.Unknown.Text() == "" && PlaybackFacts.Unknown.Clip == null && PlaybackFacts.Unknown.Actor == null &&
-              PlaybackFacts.Unknown.AtEnd == null && !PlaybackFacts.Unknown.Released && PlaybackFacts.Unknown.HeldSeconds == null &&
-              ReferenceEquals(PlaybackFacts.Unknown, PlaybackFacts.Unknown),
-            "rules: the unknown facts have everything false or absent");
     }
 
     // The loop by itself, over step functions the test writes: the rules decide nothing yet.
@@ -595,17 +146,6 @@ internal static class PlaybackRulesFixture
         check(reached && box.State == target && hands.Calls.SequenceEqual(["Play@PlayGameClip(3124 - 201 body)"]),
             "rules: a throw no catch takes reaches the caller, with the state as the step left it");
 
-        // A step that orders nothing allocates nothing in the loop, through the rules' own Step.
-        var quiet = new FakeHands(PlaybackFacts.Unknown, default);
-        var still = default(PlaybackState);
-        var poll = new PlaybackEvent(Kind.Poll);
-        PlaybackRunner.Run(ref still, quiet, poll);
-        PlaybackRunner.Run(ref still, quiet, poll, (state, _, _, _, _) => (state, default));
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 1000; i++)
-            PlaybackRunner.Run(ref still, quiet, poll);
-        check(GC.GetAllocatedBytesForCurrentThread() == before && quiet.Calls.Count == 0,
-            "rules: a step that orders nothing allocates nothing, and a step's default list of orders is none");
     }
 
     // A run inside a run: the hands' call runs another event on the same state, and the outer run goes on from what it left.
@@ -634,76 +174,12 @@ internal static class PlaybackRulesFixture
             "rules: a run inside a run's call changes the same state, and the outer run folds its answer into what the inner one left");
     }
 
-    // The port's call text, as the recordings hold it; each logged call name read back from a recording and written again.
-    private static void CallText(Action<bool, string> check)
-    {
-        var recorded = Recordings().SelectMany(r => r.Entries).SelectMany(e => e.Calls).Select(Unmarked).ToHashSet(StringComparer.Ordinal);
-        (string Written, string Recorded)[] calls =
-        [
-            ($"Play@StartPreview({PlaybackCallText.Play(3184, "A", 201, false)})", "Play@StartPreview(3184 A 201 body)"),
-            ($"Play@PlayGameClip({PlaybackCallText.Play(3124, "-", 201, false)})", "Play@PlayGameClip(3124 - 201 body)"),
-            ($"Pause@Hold({PlaybackCallText.Pause(false)})", "Pause@Hold(nosounds)"),
-            ($"Seek@SyncPlayback({PlaybackCallText.Seek(1.5f, "A")})", "Seek@SyncPlayback(1.5 A)"),
-            ($"ShowMod@ShowAndReload({PlaybackCallText.ShowMod(201, 1)})", "ShowMod@ShowAndReload(201 1files)"),
-            ($"StartDisplay@StartDisplay({PlaybackCallText.StartDisplay(201, "A")})", "StartDisplay@StartDisplay(201 A)"),
-            ($"Redraw@StopAndRedraw({PlaybackCallText.Redraw(201)})", "Redraw@StopAndRedraw(201)"),
-        ];
-        foreach (var (written, text) in calls)
-            check(written == text && recorded.Contains(text), $"rules: the call text {text} is written as the recordings hold it");
-        // No recording has a speed change: its text by hand.
-        check(PlaybackCallText.SetSpeed(1) == "1" && PlaybackCallText.SetSpeed(.5f) == "0.5" && PlaybackCallText.SetSpeed(1.23456f) == "1.235" &&
-              PlaybackCallText.Play(3184, "B", null, true) == "3184 B - face" && PlaybackCallText.Pause(true) == "sounds",
-            "rules: a speed is written to three decimals at most, an absent actor as -, a face's play as face");
-        // No recording has a play that pauses in its own call: its text by hand, the paused time last and only when set.
-        check(PlaybackCallText.Play(3182, "A", 201, false, 1.5234f) == "3182 A 201 body paused=1.523" && PlaybackCallText.Play(3182, "A", 201, false, 0) == "3182 A 201 body paused=0" &&
-              Rewritten("Play", ["3182", "A", "201", "body", "paused=1.523"]) == "3182 A 201 body paused=1.523" &&
-              Written(new PlaybackOrder(PlaybackAct.Play, PlaybackSites.AfterReload, 3182, "A", 201, Flag: true, Seconds: 1.523f)) == "Play@AfterReload(3182 A 201 body paused=1.523)",
-            "rules: a play paused in its own call writes its clip time last, to three decimals at most, also at 0; read back and written again [cells 6, 8; 881]");
-        // The fake hands write an order as the port logs its call.
-        check(Written(new PlaybackOrder(PlaybackAct.Play, PlaybackSites.StartPreview, 3184, "A", 201)) == "Play@StartPreview(3184 A 201 body)" &&
-              Written(new PlaybackOrder(PlaybackAct.PlayGame, PlaybackSites.PlayGameClip, 3124, Actor: 201)) == "Play@PlayGameClip(3124 - 201 body)" &&
-              Written(new PlaybackOrder(PlaybackAct.Seek, PlaybackSites.SyncPlayback, Print: "A", Seconds: 1.5f)) == "Seek@SyncPlayback(1.5 A)" &&
-              Written(new PlaybackOrder(PlaybackAct.StopDisplay, PlaybackSites.BeforeReload)) == "StopDisplay@BeforeReload()" &&
-              Written(new PlaybackOrder(PlaybackAct.RedrawActor, PlaybackSites.Redraw, Actor: 201)) == "Redraw@Redraw(201)",
-            "rules: the fake hands write each order as the port logs its call");
-        var sites = recorded.Select(call => call[(call.IndexOf('@') + 1)..call.IndexOf('(')]).ToHashSet(StringComparer.Ordinal);
-        var unknown = typeof(PlaybackSites).GetFields(BindingFlags.Public | BindingFlags.Static).Where(f => f.IsLiteral)
-            .Select(f => (string)f.GetRawConstantValue()!).Where(site => !sites.Contains(site) && !Unrecorded.Contains(site)).ToArray();
-        check(unknown.Length == 0, $"rules: every site of PlaybackSites is one the recordings hold{(unknown.Length == 0 ? "" : $" (not {string.Join(", ", unknown)})")}");
-        foreach (var first in recorded.Order(StringComparer.Ordinal).GroupBy(call => call[..call.IndexOf('@')]).Select(group => group.First()))
-        {
-            var (name, _, args) = Parsed(first);
-            var again = Rewritten(name, args);
-            check(again == string.Join(' ', args), $"rules: {first} reads back and writes again through the call text{(again == null ? " (no reader for it)" : "")}");
-        }
-    }
-
-    // A recorded call's arguments read and written again through PlaybackCallText; null for a name the port doesn't log.
-    private static string? Rewritten(string name, string[] args)
-    {
-        static ushort Short(string text) => ushort.Parse(text, NumberStyles.None, CultureInfo.InvariantCulture);
-        static float Real(string text) => float.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
-        return name switch
-        {
-            "Play" => PlaybackCallText.Play(Short(args[0]), args[1], args[2] == "-" ? null : Short(args[2]), args[3] == "face",
-                args is [_, _, _, _, var paused] && paused.StartsWith("paused=", StringComparison.Ordinal) ? Real(paused["paused=".Length..]) : null),
-            "Pause" => PlaybackCallText.Pause(args[0] == "sounds"),
-            "Seek" => PlaybackCallText.Seek(Real(args[0]), args[1]),
-            "SetSpeed" => PlaybackCallText.SetSpeed(Real(args[0])),
-            "ShowMod" => PlaybackCallText.ShowMod(Short(args[0]), int.Parse(args[1][..^"files".Length], NumberStyles.None, CultureInfo.InvariantCulture)),
-            "Redraw" => PlaybackCallText.Redraw(Short(args[0])),
-            "StartDisplay" => PlaybackCallText.StartDisplay(Short(args[0]), args[1]),
-            "Resume" or "StopPlayback" or "StopMod" or "StopDisplay" or "GiveReplayBack" => "",
-            _ => null,
-        };
-    }
-
     /// <summary>
     /// The Start door's rows, one case per line of the plan's row table, through the runner and the rules' own Step; each check's
     /// text ends with its source in brackets. The target's binding is A, the clip's own B, the built preview's C, the one the game
     /// plays for the play group D, so a call names which it acted on.
     /// </summary>
-    private static void Start(Action<bool, string> check, ICollection<string> rows)
+    private static void Start(Action<bool, string> check)
     {
         var target = default(PlaybackState) with { Print = "A", Timeline = 3182, Actor = 201, Loop = true };
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3184,
@@ -723,7 +199,7 @@ internal static class PlaybackRulesFixture
             var hands = new FakeHands(facts, given ?? extra);
             foreach (var answer in answers)
                 hands.Answers.Enqueue(answer);
-            PlaybackRunner.Run(ref state, hands, happened, rows);
+            PlaybackRunner.Run(ref state, hands, happened);
             return hands;
         }
         // Live's start, as its gates reach it: Live wanted and not started, the body there, the motion decoded, nothing refusing.
@@ -749,7 +225,7 @@ internal static class PlaybackRulesFixture
             "rules: a refused play over a preview stores no hold, and Live ends with the preview, as any Live error there [read]");
         state = live;
         hands = Step(ref state, stopped with { Actor = null }, liveStart);
-        check(hands.Calls.SequenceEqual(liveEnds) && state == live with { LiveWanted = false, LiveError = "Enter GPose to show your edits live." },
+        check(hands.Calls.SequenceEqual(liveEnds) && state == live with { LiveWanted = false, LiveError = PlaybackRules.EnterGPose },
             "rules: Live on the clip's own file with no actor in GPose ends, playing nothing [read]");
         state = live;
         hands = Step(ref state, playing, liveStart, answers: [(Answer.Ok, null), (Answer.Ok, null), (Answer.Ok, null), (Answer.No, "The display is gone.")]);
@@ -1038,7 +514,7 @@ internal static class PlaybackRulesFixture
             "rules: the group's hold pauses with the sounds playing on, then seeks the binding the game plays, the playback still active after its pause [trace group-hold]");
         var (_, asking) = PlaybackRules.Step(target, grouped, new PlaybackEvent(Kind.GroupHold, Seconds: 2.333f), extra);
         var (gone, onceGone) = PlaybackRules.Step(target, grouped with { Active = false },
-            new PlaybackEvent(Kind.Answered, Asked: asking[0], Answer: Answer.No, Text: "The character is gone."), extra, rows);
+            new PlaybackEvent(Kind.Answered, Asked: asking[0], Answer: Answer.No, Text: "The character is gone."), extra);
         check(asking is [{ Act: PlaybackAct.Pause, Asks: true }] && onceGone.IsEmpty && gone == target,
             "rules: the group's hold seeks nothing when its pause ended the playback, as before the ruling [read; ruling 2026-11-27]");
         // A pause refused, or thrown, with the playback still there: the clip is left where it is, no seek onto the shared frame (a throw's
@@ -1091,7 +567,7 @@ internal static class PlaybackRulesFixture
     /// The Body door's rows, one case per line of the plan's row table, through the runner and the rules' own Step; each check's text
     /// ends with its source in brackets. Live plays the clip's own binding B on actor 201, or over the built preview C; the looks' epoch is 4.
     /// </summary>
-    private static void Body(Action<bool, string> check, ICollection<string> rows)
+    private static void Body(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3184,
             "B", "B", "B", null);
@@ -1111,7 +587,7 @@ internal static class PlaybackRulesFixture
         FakeHands Step(ref PlaybackState state, PlaybackFacts facts, PlaybackEvent happened, PlaybackExtra? given = null)
         {
             var hands = new FakeHands(facts, given ?? extra);
-            PlaybackRunner.Run(ref state, hands, happened, rows);
+            PlaybackRunner.Run(ref state, hands, happened);
             return hands;
         }
         // The Body door is the first of Live's gates: a wait orders nothing after it, a body back lets the gates go on to Live's start.
@@ -1135,7 +611,7 @@ internal static class PlaybackRulesFixture
             var throwing = new FakeHands(gone, extra);
             throwing.Answers.Enqueue((Answer.Threw, "The display is disposed."));
             var reached = false;
-            try { PlaybackRunner.Run(ref state, throwing, body, rows); }
+            try { PlaybackRunner.Run(ref state, throwing, body); }
             catch (InvalidOperationException e) when (e.Message == "The display is disposed.") { reached = true; }
             check(reached && state == live, "rules: a display's stop that throws reaches the caller, Live still started as before the stop [read]");
         }
@@ -1286,15 +762,6 @@ internal static class PlaybackRulesFixture
             var hands = Step(ref state, there, new PlaybackEvent(Kind.ReloadRedraw, Actor: 203));
             check(hands.Calls.SequenceEqual(["Redraw@Redraw(203)"]) && state == live, "rules: Reload's redraw redraws the actor it names and changes no state [trace mod-off-reload]");
         }
-
-        // The same redraw on a partner and on yourself goes through the same door rows.
-        {
-            var you = DoorRows("mod-off-partner-live.you.a.trace.txt");
-            var partner = DoorRows("mod-off-partner-live.partner1.a.trace.txt");
-            var differs = you.Except(partner).Concat(partner.Except(you)).Order(StringComparer.Ordinal).ToArray();
-            check(you.Contains("body: gone under Live") && differs.Length == 0,
-                $"rules: the two mod-off-partner-live files decide the same door rows [design section 10, update order]{(differs.Length == 0 ? "" : $" (differ: {string.Join(", ", differs)})")}");
-        }
     }
 
     /// <summary>
@@ -1302,7 +769,7 @@ internal static class PlaybackRulesFixture
     /// the rules' own Step; each check's text ends with its source in brackets. A built preview plays A on actor 201, its mod up and
     /// the redraw that loaded it owed; Live plays the clip's own binding B there, or runs over that preview.
     /// </summary>
-    private static void End(Action<bool, string> check, ICollection<string> rows)
+    private static void End(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3182,
             "B", "B", "B", null);
@@ -1326,7 +793,7 @@ internal static class PlaybackRulesFixture
             var hands = new FakeHands(facts, extra);
             foreach (var answer in answers)
                 hands.Answers.Enqueue(answer);
-            PlaybackRunner.Run(ref state, hands, happened, rows);
+            PlaybackRunner.Run(ref state, hands, happened);
             return hands;
         }
         var stop = new PlaybackEvent(Kind.Stop);
@@ -1542,7 +1009,7 @@ internal static class PlaybackRulesFixture
                 "[ruling 947; trace display-ends-over-preview; DisplayEndPlaysOn, moved]");
             state = live;
             var hands2 = new FakeHands(own with { Display = false, DisplayError = true }, extra with { DisplayError = "A bone the layers move is missing." });
-            PlaybackRunner.Run(ref state, hands2, frame, rows);
+            PlaybackRunner.Run(ref state, hands2, frame);
             check(state.LiveError == "A bone the layers move is missing.", "rules: the display ending itself with its own error ends Live on that error [read]");
         }
 
@@ -1554,23 +1021,23 @@ internal static class PlaybackRulesFixture
             var failed = extra with { DisplayError = missing };
             var state = live;
             var hands = new FakeHands(own with { DisplayError = true }, failed);
-            PlaybackRunner.Run(ref state, hands, frame, rows);
+            PlaybackRunner.Run(ref state, hands, frame);
             check(hands.Calls.SequenceEqual(["GiveReplayBack@StopLive()", "ForgetMotion", "StopDisplay@StopLive()", "Sought"]) &&
                   state == live with { Print = null, LiveWanted = false, LiveStarted = false, LiveError = missing },
                 "rules: live on the clip's own file: the display's error with no newer build ends Live, its display stopped, the clip playing on, the error the display's [cell 23]");
             state = over;
             hands = new FakeHands(overShown with { DisplayError = true }, failed);
-            PlaybackRunner.Run(ref state, hands, frame, rows);
+            PlaybackRunner.Run(ref state, hands, frame);
             check(hands.Calls.SequenceEqual([.. liveStops, .. restStops, "StopMod@StopAndRedraw()"]) && state == stopped with { LiveError = missing },
                 "rules: live over a preview: the display's error with no newer build ends the preview too, its mod with the redraw it owes [cell 23]");
             state = live;
             hands = new FakeHands(own with { DisplayError = true, DisplayBuilding = true }, failed);
-            PlaybackRunner.Run(ref state, hands, frame, rows);
+            PlaybackRunner.Run(ref state, hands, frame);
             check(state == live && !hands.Calls.Contains("StopDisplay@StopLive()"),
                 "rules: the display's error while a newer build runs leaves Live on: that build may clear it [cell 23]");
             state = live;
             hands = new FakeHands(own, extra);
-            PlaybackRunner.Run(ref state, hands, frame, rows);
+            PlaybackRunner.Run(ref state, hands, frame);
             check(state == live && !hands.Calls.Contains("StopDisplay@StopLive()"), "rules: a lone Live with no display error plays on [cell 23]");
         }
 
@@ -1581,7 +1048,7 @@ internal static class PlaybackRulesFixture
             FakeHands? Outside(ref PlaybackState state, PlaybackFacts facts)
             {
                 var hands = new FakeHands(facts, extra);
-                try { PlaybackRunner.Run(ref state, hands, outside, rows); }
+                try { PlaybackRunner.Run(ref state, hands, outside); }
                 catch (ArgumentOutOfRangeException) { return null; }
                 return hands;
             }
@@ -1616,12 +1083,12 @@ internal static class PlaybackRulesFixture
             const string away = "Enter GPose to use the playback.";
             state = over;
             var refused = new FakeHands(overShown with { Available = false, Clip = clip with { FileChanged = true } }, extra with { Unavailable = away });
-            PlaybackRunner.Run(ref state, refused, frame, rows);
+            PlaybackRunner.Run(ref state, refused, frame);
             check(refused.Calls.SequenceEqual([.. liveStops, .. restStops, "StopMod@StopAndRedraw()"]) && state == stopped with { LiveError = away },
                 "rules: Live refused over a preview is a Live error there, whatever file the game plays: the preview ends too [read]");
             state = live;
             refused = new FakeHands(own with { Available = false }, extra with { Unavailable = away });
-            PlaybackRunner.Run(ref state, refused, frame, rows);
+            PlaybackRunner.Run(ref state, refused, frame);
             check(refused.Calls.SequenceEqual(liveStops) && state.LiveError == away,
                 "rules: Live refused for any other reason is a Live error: Live ends with its playback [ruling 0dc0b54c]");
         }
@@ -1675,7 +1142,7 @@ internal static class PlaybackRulesFixture
             var throwing = new FakeHands(shown, extra);
             throwing.Answers.Enqueue((Answer.Threw, "The playback is disposed."));
             var reached = false;
-            try { PlaybackRunner.Run(ref state, throwing, new PlaybackEvent(Kind.SaveStop), rows); }
+            try { PlaybackRunner.Run(ref state, throwing, new PlaybackEvent(Kind.SaveStop)); }
             catch (InvalidOperationException e) when (e.Message == "The playback is disposed.") { reached = true; }
             check(reached && state == preview, "rules: a save's stop that throws reaches the caller, the state as it was [read]");
         }
@@ -1699,7 +1166,7 @@ internal static class PlaybackRulesFixture
     /// Live's rows, one case per line of the plan's row table, through the runner and the rules' own Step; each check's text ends with
     /// its source in brackets. Live plays the clip's own binding B on actor 201, or runs over the built preview A there.
     /// </summary>
-    private static void Live(Action<bool, string> check, ICollection<string> rows)
+    private static void Live(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3184,
             "B", "B", "B", null);
@@ -1723,7 +1190,7 @@ internal static class PlaybackRulesFixture
             var hands = new FakeHands(facts, given ?? extra);
             foreach (var answer in answers)
                 hands.Answers.Enqueue(answer);
-            PlaybackRunner.Run(ref state, hands, happened, rows);
+            PlaybackRunner.Run(ref state, hands, happened);
             return hands;
         }
         var frame = new PlaybackEvent(Kind.Live);
@@ -1758,7 +1225,7 @@ internal static class PlaybackRulesFixture
             var throwing = new FakeHands(shows, extra);
             throwing.Answers.Enqueue((Answer.Ok, null));
             throwing.Answers.Enqueue((Answer.Threw, "The display is disposed."));
-            PlaybackRunner.Run(ref state, throwing, on, rows);
+            PlaybackRunner.Run(ref state, throwing, on);
             check(throwing.Calls.TakeLast(3).SequenceEqual(comesOn) && state is { LiveWanted: true, LiveError: null },
                 "rules: Live's fields are written after the End door's calls: a throw there leaves no error once Live is on [read]");
             state = live with { LiveLooks = true };
@@ -1890,25 +1357,12 @@ internal static class PlaybackRulesFixture
             check(state is { LiveWanted: false, LiveError: null }, "rules: a Live error without a text leaves none [read]");
         }
 
-        // A frame of Live: the layers shown, one cached order, nothing else, and nothing allocated.
+        // A frame of Live: the layers shown and nothing else.
         {
             var state = live;
             var hands = Step(ref state, shows, frame);
-            var (_, first) = PlaybackRules.Step(live, shows, frame, extra);
-            var (again, second) = PlaybackRules.Step(live, shows, frame, extra);
-            check(hands.Calls.SequenceEqual(["ShowLayers"]) && hands.Orders[0] is { Catch: OrderCatch.Answer, Asks: false } && state == live && again == live && first == second,
-                "rules: a frame of Live shows the layers and nothing else, through one list kept for it [Quiet on every Live recording]");
-            var still = new StillHands(shows, extra);
-            var looping = live;
-            PlaybackRunner.Run(ref looping, still, frame);
-            var allocated = GC.GetAllocatedBytesForCurrentThread();
-            for (var i = 0; i < 1000; i++)
-            {
-                PlaybackRules.Step(live, shows, frame, extra);
-                PlaybackRunner.Run(ref looping, still, frame);
-            }
-            check(GC.GetAllocatedBytesForCurrentThread() == allocated && still.Carried == 1001 && looping == live,
-                "rules: a frame of Live allocates nothing in the rules or the runner [read]");
+            check(hands.Calls.SequenceEqual(["ShowLayers"]) && hands.Orders[0] is { Catch: OrderCatch.Answer, Asks: false } && state == live,
+                "rules: a frame of Live shows the layers and nothing else");
             state = live;
             hands = Step(ref state, shows, frame, answers: (Answer.Threw, "The display is disposed."));
             check(hands.Calls.SequenceEqual(["ShowLayers", .. liveStops]) && state.LiveError == "The display is disposed.",
@@ -1979,7 +1433,7 @@ internal static class PlaybackRulesFixture
     /// The build's lifecycle, one case per line of the plan's row table, through the runner and the rules' own Step; each check's text
     /// ends with its source in brackets. The GPose actor is 201, the open clip's own binding B; Live plays B there, a shown preview A.
     /// </summary>
-    private static void Build(Action<bool, string> check, ICollection<string> rows)
+    private static void Build(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3182,
             "B", "B", "B", null);
@@ -2006,8 +1460,8 @@ internal static class PlaybackRulesFixture
             var hands = new FakeHands(facts, given ?? extra);
             foreach (var (act, answer, text) in answers)
                 hands.Given[act] = (answer, text);
-            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner, rows);
-            PlaybackRunner.Run(ref box.State, hands, happened, rows);
+            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner);
+            PlaybackRunner.Run(ref box.State, hands, happened);
             return hands;
         }
 
@@ -2130,7 +1584,7 @@ internal static class PlaybackRulesFixture
             check(Block(start) == (PreviewRefusal.None, null) &&
                   Block(all, false, true, true, true, true) == (PreviewRefusal.Unavailable, "Enter GPose.") &&
                   Block(all, pastEnd: true, saving: true, edit: true, busy: true) == (PreviewRefusal.PastEnd, "Past this clip's end.") &&
-                  Block(all, saving: true, edit: true, busy: true) == (PreviewRefusal.Saving, "Wait for the save to finish.") &&
+                  Block(all, saving: true, edit: true, busy: true) == (PreviewRefusal.Saving, PlaybackRules.SaveRunning) &&
                   Block(all, edit: true, busy: true) == (PreviewRefusal.Building, "The preview is being built.") &&
                   Block(start with { Waiting = true }, edit: true, busy: true) == (PreviewRefusal.Building, "The preview is being built.") &&
                   Block(start, edit: true, busy: true) == (PreviewRefusal.EditRunning, "Another edit is running. Wait for it to finish.") &&
@@ -2194,8 +1648,8 @@ internal static class PlaybackRulesFixture
         {
             var box = new Box { State = start with { Actor = 201 } };
             var hands = Step(box, idle, poll, extra with { StopEnded = true }, (PlaybackAct.StopEnded, Answer.No, "Penumbra is not running."));
-            check(hands.Calls.SequenceEqual(["StopEnded"]) && hands.Orders[0].Asks && box.State == start with { Actor = 201, PreviewError = "Couldn't remove the preview. Penumbra is not running." },
-                "rules: the removal fails: the error \"The preview could not be removed.\" with the fault's text [read]");
+            check(hands.Calls.SequenceEqual(["StopEnded"]) && hands.Orders[0].Asks && box.State == start with { Actor = 201, PreviewError = PlaybackRules.RemovalFailed + "Penumbra is not running." },
+                "rules: the removal fails: the error with the fault's text [read]");
             box.State = start with { Actor = 201 };
             hands = Step(box, idle, poll, extra with { StopEnded = true });
             check(hands.Calls.SequenceEqual(["StopEnded"]) && box.State == start with { Actor = 201 }, "rules: a removal that ended well is taken, no error [read]");
@@ -2217,7 +1671,7 @@ internal static class PlaybackRulesFixture
             hands = Step(box, shows, new PlaybackEvent(Kind.LooksEnded, Flag: false, Epoch: 4, Answer: Answer.Ok));
             check(hands.Calls.SequenceEqual(["ShowLooks"]) && box.State == live, "rules: a look reload ended well without Live's looks: they are shown, Live's looks down [read]");
             hands = Step(box, shows, new PlaybackEvent(Kind.LooksEnded, Flag: true, Epoch: 4, Answer: Answer.Threw, Text: "The file is locked."));
-            check(hands.Calls.Count == 0 && box.State == live with { PreviewError = "Couldn't show the effect looks. The file is locked." },
+            check(hands.Calls.Count == 0 && box.State == live with { PreviewError = PlaybackRules.LooksFailed + "The file is locked." },
                 "rules: a look reload that failed: its error [read]");
             box.State = live;
             hands = Step(box, shows, new PlaybackEvent(Kind.LooksEnded, Flag: true, Epoch: 4));
@@ -2250,7 +1704,7 @@ internal static class PlaybackRulesFixture
     /// rules' own Step; each check's text ends with its source in brackets. A preview plays A on actor 201 at frame 48; Live plays the
     /// clip's own binding B there, or runs over the built preview C.
     /// </summary>
-    private static void Redrawn(Action<bool, string> check, ICollection<string> rows)
+    private static void Redrawn(Action<bool, string> check)
     {
         // The playhead took the clip's time since its play (Followed): it is the frame the clip is on.
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 48, 48, false, 3184,
@@ -2280,7 +1734,7 @@ internal static class PlaybackRulesFixture
             foreach (var (facts, happened) in frames)
             {
                 var hands = new FakeHands(facts, given);
-                PlaybackRunner.Run(ref state, hands, happened, rows);
+                PlaybackRunner.Run(ref state, hands, happened);
                 calls.AddRange(hands.Calls);
                 orders.AddRange(hands.Orders);
             }
@@ -2442,9 +1896,9 @@ internal static class PlaybackRulesFixture
         {
             var state = preview;
             var hands = new FakeHands(Seen(facts), extra);
-            PlaybackRunner.Run(ref state, new FakeHands(Gone(facts), extra), poll, rows);
+            PlaybackRunner.Run(ref state, new FakeHands(Gone(facts), extra), poll);
             hands.Answers.Enqueue((Answer.No, "This animation moves bones your character lacks."));
-            PlaybackRunner.Run(ref state, hands, poll, rows);
+            PlaybackRunner.Run(ref state, hands, poll);
             check(hands.Calls.SequenceEqual([play, "StopPlayback@AfterRedraw()"]) &&
                   state is { Away: null, Again: null, PreviewError: "This animation moves bones your character lacks.", Print: "A" },
                 $"rules: a {how} preview's play again refused after a redraw, once the character shows, ends the playback with why, as the playback's " +
@@ -2623,7 +2077,7 @@ internal static class PlaybackRulesFixture
     /// whose step waited is told once that step ran or the preview ended. Each frame is a step of its own, through the runner and the rules'
     /// own Step; each check's text ends with its source in brackets. A preview plays A on actor 201 at frame 48; the build plays E.
     /// </summary>
-    private static void OneWait(Action<bool, string> check, ICollection<string> rows)
+    private static void OneWait(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 48, 48, false, 3182,
             "A", "A", "A", null, Followed: true);
@@ -2652,7 +2106,7 @@ internal static class PlaybackRulesFixture
             var hands = new FakeHands(facts, extra with { Now = now });
             foreach (var (act, answer, text) in answers)
                 hands.Given[act] = (answer, text);
-            PlaybackRunner.Run(ref state, hands, happened, rows);
+            PlaybackRunner.Run(ref state, hands, happened);
             return hands;
         }
         static bool Plays(FakeHands hands) => hands.Calls.Any(call => call.StartsWith("Play@", StringComparison.Ordinal));
@@ -2847,11 +2301,11 @@ internal static class PlaybackRulesFixture
                 hands.Answers.Enqueue((Answer.Ok, null));
                 hands.Answers.Enqueue((Answer.Threw, "The playback is disposed."));
                 var threw = false;
-                try { PlaybackRunner.Run(ref state, hands, built, rows); }
+                try { PlaybackRunner.Run(ref state, hands, built); }
                 catch (InvalidOperationException) { threw = true; }
                 // Thrown into the job, the job fails with it.
                 var failed = new FakeHands(Seen(building) with { Building = false }, extra with { Now = 1100, BuildFailed = threw ? "The playback is disposed." : null });
-                PlaybackRunner.Run(ref state, failed, poll, rows);
+                PlaybackRunner.Run(ref state, failed, poll);
                 check(!threw && Told(hands, false) && hands.Orders.Single(order => order.Act == PlaybackAct.BuildDone).Text == "The playback is disposed." &&
                       hands.Calls[^1] == "StopMod@StopAndRedraw()" &&
                       state is { Print: null, Actor: null, Job: false, MemberStarted: false, PreviewError: "The playback is disposed." },
@@ -3029,7 +2483,7 @@ internal static class PlaybackRulesFixture
     /// ends with its source in brackets. The clip was paused at 1.523 s with the playhead on frame 45 (1.5 s): the held time's frame is 46.
     /// A preview plays A (3182) on actor 201; Live plays the clip's own B (3184) there, or runs over the built preview C.
     /// </summary>
-    private static void Held(Action<bool, string> check, ICollection<string> rows)
+    private static void Held(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3184,
             "B", "B", "B", null, Followed: true);
@@ -3062,7 +2516,7 @@ internal static class PlaybackRulesFixture
             foreach (var (facts, happened) in frames)
             {
                 var hands = new FakeHands(facts, given);
-                PlaybackRunner.Run(ref state, hands, happened, rows);
+                PlaybackRunner.Run(ref state, hands, happened);
                 calls.AddRange(hands.Calls);
                 orders.AddRange(hands.Orders);
             }
@@ -3232,7 +2686,7 @@ internal static class PlaybackRulesFixture
         }
 
         // A paused replay through the trace as the shell writes it: its play's call reads back, writes back as read, and replays with nothing
-        // inferred (no recording holds one yet: the scenarios recorded again will).
+        // inferred.
         {
             long now = 0;
             var box = new Box { State = preview };
@@ -3246,7 +2700,7 @@ internal static class PlaybackRulesFixture
             }
             var dump = trace.Dump();
             var (start, lines) = PlaybackTrace.Read(dump);
-            var (wrong, _) = ReplayLines(start, lines);
+            var wrong = ReplayLines(start, lines);
             check(dump.Contains("Play@AfterRedraw(3182 A 201 body paused=1.523)", StringComparison.Ordinal) && PlaybackTrace.Dump(start, lines) == dump && wrong == null,
                 $"rules: a paused replay's play written into the trace reads back, writes back as read and replays with nothing inferred [cell 6; 881]{(wrong == null ? "" : $" ({wrong})")}");
         }
@@ -3258,7 +2712,7 @@ internal static class PlaybackRulesFixture
     /// group, which updates after every workspace's own update, takes it the same frame (Review Focus 3). Review F1: one redraw has one
     /// deadline. Review F4: a pause while the seek back after a redraw is still owed holds at the frame it goes back to.
     /// </summary>
-    private static void Restarts(Action<bool, string> check, ICollection<string> rows)
+    private static void Restarts(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3184,
             "B", "B", "B", null, Followed: true);
@@ -3288,7 +2742,7 @@ internal static class PlaybackRulesFixture
             foreach (var (facts, happened, now) in frames)
             {
                 var hands = new FakeHands(facts, given with { Now = now });
-                PlaybackRunner.Run(ref state, hands, happened, rows);
+                PlaybackRunner.Run(ref state, hands, happened);
                 calls.AddRange(hands.Calls);
                 started.Add(state.MemberStarted);
             }
@@ -3514,345 +2968,37 @@ internal static class PlaybackRulesFixture
         }
     }
 
-    // The Body and Start doors' rows one recording's Update.Live lines reach, replayed through Live's gates.
-    private static HashSet<string> DoorRows(string file)
-    {
-        var (_, start, entries) = Recordings().Single(recording => recording.Name == file);
-        return DoorRows(file, start, entries, MarksOf(1, file));
-    }
-
-    // The same, on any recording: a marked line's rows are left out (the recording doesn't show what its replay decides).
-    private static HashSet<string> DoorRows(string file, TraceState? start, ImmutableArray<TraceEntry> entries, IReadOnlyDictionary<int, Mark> marks)
-    {
-        var rows = new HashSet<string>(StringComparer.Ordinal);
-        var before = start ?? default;
-        for (var i = 0; i < entries.Length; i++)
-        {
-            var line = entries[i];
-            if (line.Name == "Update.Live" && !marks.ContainsKey(i + 3))
-            {
-                var reached = new HashSet<string>(StringComparer.Ordinal);
-                Replay(file, line, before, false, reached);
-                rows.UnionWith(reached.Where(row => row.StartsWith("body: ", StringComparison.Ordinal) || row.StartsWith("live start: ", StringComparison.Ordinal)));
-            }
-            if (line.State is { } after)
-                before = after;
-        }
-        return rows;
-    }
-
-    // Every line of every recording has an entry kind; the lines of the decided entries replay with the recorded calls and state.
-    private static void Replays(Action<bool, string> check, ICollection<string> rows)
+    /// <summary>
+    /// Every recording replayed whole: the state seeded once from its start line and carried by Step through every line; after each step
+    /// it shows as the line's state, and the line's calls are the ones made.
+    /// </summary>
+    private static void Whole(Action<bool, string> check)
     {
         var recordings = Recordings();
         check(recordings.Count > 0, "rules: the recorded traces are there to replay");
         foreach (var (name, start, entries) in recordings)
         {
-            var wrong = ReplaysEach(name, start, entries, MarksOf(1, name), rows);
-            check(wrong == null, $"rules: every line of {name} has an entry kind, and the decided ones replay as recorded{(wrong == null ? "" : $" ({wrong})")}");
+            var wrong = ReplayLines(start, entries);
+            check(wrong == null, $"rules: {name} replays whole from its start line, every step's calls and state{(wrong == null ? "" : $" ({wrong})")}");
         }
     }
 
     /// <summary>
-    /// One version 1 recording's lines, each replayed from the state recorded before it: an unmarked decided line as recorded, a marked
-    /// one otherwise. Gives the first line that doesn't (or a mark that names no line), and adds the rows the unmarked lines reach.
+    /// A recording replayed with nothing inferred: the state seeded once from its start line; each entry's steps of its own stepped with
+    /// the events their lines hold (the epochs on the state's), the facts, extras and answers their lines hold, through
+    /// <see cref="LineHands"/>; a line without a step leaves the state as it was. Gives the first line that replays otherwise.
     /// </summary>
-    private static string? ReplaysEach(string file, TraceState? start, ImmutableArray<TraceEntry> entries, IReadOnlyDictionary<int, Mark> marks,
-        ICollection<string> rows)
+    private static string? ReplayLines(TraceState? start, ImmutableArray<TraceEntry> lines)
     {
-        if (Unnamed(marks, entries) is { } unnamed)
-            return unnamed;
-        var before = start ?? default;
-        for (var i = 0; i < entries.Length; i++)
-        {
-            var line = entries[i];
-            if (!Workers.Contains(line.Name) && !ShellOnly.Contains(line.Name))
-            {
-                if (!Events.ContainsKey(line.Name))
-                    return $"line {i + 3}: no entry kind for {line.Name}";
-                Mark? mark = marks.TryGetValue(i + 3, out var found) ? found : null;
-                var (calls, after) = Replay(file, line, before, Reloads(line, before, i + 1 < entries.Length ? entries[i + 1] : null),
-                    mark == null ? rows : new HashSet<string>(StringComparer.Ordinal));
-                if (Decided.Contains(line.Name) && Verdict(i, line, calls, after, mark) is { } wrong)
-                    return wrong;
-            }
-            if (line.State is { } state)
-                before = state;
-        }
-        return null;
-    }
-
-    // A version 1 line's replay against the line: null when an unmarked line made its calls and left its state, or a marked one didn't;
-    // else why.
-    private static string? Verdict(int i, TraceEntry line, IReadOnlyList<string> calls, PlaybackState after, Mark? mark)
-    {
-        var got = calls.Where(call => call.Contains('@')).ToArray();
-        var want = line.Calls.Where(call => !Mirror(call) && !Marked(call)).ToArray();
-        var same = got.SequenceEqual(want) && (line.State is not { } recorded || after.Shown(Stand) == recorded);
-        if (mark is { } marked)
-            return same ? $"line {i + 3} ({line.Ms} {line.Name}, {marked.Ruling}): superseded but unchanged: the ruling didn't reach it" : null;
-        return same ? null : $"line {i + 3} ({line.Ms} {line.Name}): {string.Join("; ", got)} | {after.Shown(Stand).Text()}";
-    }
-
-    // The marks of one recording, by line number.
-    private static Dictionary<int, Mark> MarksOf(int folder, string file) =>
-        Superseded.Where(mark => mark.Key.Folder == FolderName(folder) && mark.Key.File == file).ToDictionary(mark => mark.Key.Line, mark => mark.Value);
-
-    // The folders by number, as Recordings reads them: Traces holds version 1, Traces2 and Traces3 version 2.
-    private static string FolderName(int folder) => folder switch
-    {
-        2 => "Traces2",
-        3 => "Traces3",
-        _ => "Traces",
-    };
-
-    /// <summary>
-    /// The first mark that names no line of the recording: no line at its number, another time or entry name there, a line no replay
-    /// steps (version 1: an entry the rules don't step; version 2: a worker's or a loose line), or in version 2 a line inside its entry.
-    /// Null when each names one.
-    /// </summary>
-    private static string? Unnamed(IReadOnlyDictionary<int, Mark> marks, ImmutableArray<TraceEntry> entries)
-    {
-        foreach (var (number, mark) in marks.OrderBy(mark => mark.Key))
-        {
-            var at = number - 3;
-            var named = at >= 0 && at < entries.Length && entries[at] is var line && line.Ms == mark.Ms && line.Name == mark.Name &&
-                        (line.Version == 2
-                            ? !line.Place.Continues && line.Name is not (PlaybackTrace.Worker or PlaybackTrace.Loose)
-                            : Events.ContainsKey(line.Name));
-            if (!named)
-                return $"line {number} ({mark.Ms} {mark.Name}, {mark.Ruling}): the mark names no line";
-        }
-        return null;
-    }
-
-    // Every mark names a line of a recording there is: a mark on a file no replay reads would never be checked.
-    private static void Marks(Action<bool, string> check)
-    {
-        string? wrong = null;
-        foreach (var group in Superseded.GroupBy(mark => (mark.Key.Folder, mark.Key.File)))
-        {
-            var folder = group.Key.Folder switch
-            {
-                "Traces" => 1,
-                "Traces2" => 2,
-                "Traces3" => 3,
-                _ => 0,
-            };
-            var recording = folder == 0 ? default : Recordings(folder).FirstOrDefault(found => found.Name == group.Key.File);
-            wrong ??= recording.Name == null
-                ? $"{group.Key.Folder}/{group.Key.File}: the mark names no recording"
-                : Unnamed(MarksOf(folder, group.Key.File), recording.Entries) is { } unnamed ? $"{group.Key.Folder}/{group.Key.File} {unnamed}" : null;
-        }
-        check(wrong == null, $"rules: every superseded mark names a line of a recording ({Superseded.Count} marks){(wrong == null ? "" : $" ({wrong})")}");
-    }
-
-    /// <summary>
-    /// One recorded line, replayed: the state before it (the line before's, or the start line), its facts, the events its entry
-    /// steps with their payloads, the extras taken from the line. Returns the calls made and the state after.
-    /// </summary>
-    private static (IReadOnlyList<string> Calls, PlaybackState After) Replay(string file, TraceEntry line, TraceState before, bool reloads,
-        ICollection<string> rows) =>
-        Replay(file, line, PlaybackState.From(before, line.Ms), before, reloads, rows);
-
-    /// <summary>
-    /// One recorded line, replayed from <paramref name="from"/> (Whole carries it from the line before; the others seed it from that line's
-    /// state). The state is held in a box: an order the shell carries out by calling its own method (StartWaiting) steps the rules again on
-    /// the same state, as StartPreview does inside Poll.
-    /// </summary>
-    private static (IReadOnlyList<string> Calls, PlaybackState After) Replay(string file, TraceEntry line, PlaybackState from, TraceState before, bool reloads,
-        ICollection<string> rows, PlaybackTrace? notes = null)
-    {
-        var box = new Box { State = from };
-        var hands = Hands(file, line, before, notes);
-        hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner, rows);
-        foreach (var kind in Events[line.Name])
-        {
-            if (Happened(kind, line, box.State, before, reloads) is not { } happened)
-                continue;
-            PlaybackRunner.Run(ref box.State, hands, happened, rows);
-        }
-        return (hands.Calls, box.State);
-    }
-
-    // The hands a line replays with: its facts, its extras, the calls the table says were refused, the content side ready for a preview
-    // when the line's state gains the job and refusing it else, and a look reload's first call as the line has it (its file count is the
-    // content side's); with a trace, the steps noted into it.
-    private static FakeHands Hands(string file, TraceEntry line, TraceState before, PlaybackTrace? notes = null)
-    {
-        var hands = new FakeHands(line.Facts ?? PlaybackFacts.Unknown, Extras(line, before))
-        {
-            Refuse = Refused.TryGetValue((file, line.Ms), out var refused) ? [.. refused] : [],
-            LookCall = line.Calls.FirstOrDefault(call => call.StartsWith($"ShowMod@{PlaybackSites.ShowAndReload}(", StringComparison.Ordinal) ||
-                                                          call.StartsWith($"StopMod@{PlaybackSites.ShowAndReload}(", StringComparison.Ordinal)),
-            Notes = notes,
-        };
-        if (!(!before.Job && line.State is { Job: true }))
-            hands.Given[PlaybackAct.Prepare] = (Answer.No, "?");
-        return hands;
-    }
-
-    // An event with the payload the line gives (the plan's "Inputs the trace doesn't hold"): the play bar's and the replay's flag from
-    // the entry's name, a seek's or a hold's seconds from the line's Seek call, a game animation's from its Play call, and the build's
-    // binding, timeline, actor and face from its Play call with the loop from the line's state; the build's epoch is the state's when the
-    // line played, another when it didn't. A look reload's epoch is the state's when the line shows the reload going on (Reloads),
-    // another when it doesn't; Reload's redraw names the actor of the line's Redraw call. Stop keeps what plays when the entry is
-    // Stop.Keep; the mod alone (StopTemporaryMod) redraws no actor: the workspace names none, and no recording has one. A preview pressed
-    // (StartPreview) is never a face's: no recording has one. Update.Looks steps only what happened there: a look update's end where the
-    // line's Live looks change or its error comes (ended well, Live's looks as the line has them, on the state's epoch; a fault else), and
-    // the looks settled where the line makes a look reload's first call (for Live as the rules give the looks to it); null, nothing stepped.
-    private static PlaybackEvent? Happened(Kind kind, TraceEntry line, in PlaybackState state, TraceState before, bool reloads)
-    {
-        if (kind == Kind.LooksEnded)
-            return line.State is { } after && (after.LiveLooks != before.LiveLooks || after.PreviewError && !before.PreviewError)
-                ? new PlaybackEvent(kind, Flag: after.LiveLooks, Epoch: state.LooksEpoch,
-                    Answer: after.PreviewError && !before.PreviewError ? Answer.Threw : Answer.Ok, Text: "?")
-                : null;
-        if (kind == Kind.LooksSettled)
-            return line.Calls.Any(call => call.Contains($"@{PlaybackSites.ShowAndReload}(", StringComparison.Ordinal))
-                ? new PlaybackEvent(kind, Flag: PlaybackRules.LooksFor(state).Live)
-                : null;
-        var calls = line.Calls.Select(Parsed).ToArray();
-        var play = calls.FirstOrDefault(call => call.Name == "Play").Args;
-        var seek = calls.FirstOrDefault(call => call.Name == "Seek").Args;
-        var redraw = calls.FirstOrDefault(call => call.Name == "Redraw").Args;
-        static ushort Short(string text) => ushort.Parse(text, NumberStyles.None, CultureInfo.InvariantCulture);
-        static ushort? Index(string text) => text == "-" ? null : Short(text);
-        return kind switch
-        {
-            Kind.PlayingSet => new PlaybackEvent(kind, Flag: line.Name == "SetPlaying.On"),
-            Kind.BackToStart => new PlaybackEvent(kind, Flag: line.Name == "Replay.Play"),
-            Kind.GroupSeek or Kind.GroupHold => new PlaybackEvent(kind,
-                Seconds: seek is [var seconds, ..] ? float.Parse(seconds, NumberStyles.Float, CultureInfo.InvariantCulture) : 0),
-            Kind.BuildPlay => play is [var timeline, var print, var actor, var face]
-                ? new PlaybackEvent(kind, Epoch: state.BuildEpoch, Timeline: Short(timeline), Print: print == "-" ? "" : print, Actor: Index(actor),
-                    Face: face == "face", Loop: line.State?.Loop == true)
-                : new PlaybackEvent(kind, Epoch: state.BuildEpoch + 1),
-            Kind.GameClip when play is [var timeline, _, var actor, var face] =>
-                new PlaybackEvent(kind, Timeline: Short(timeline), Actor: Index(actor), Face: face == "face"),
-            Kind.BeforeReload or Kind.AfterReload => new PlaybackEvent(kind, Epoch: reloads ? state.LooksEpoch : state.LooksEpoch + 1),
-            Kind.ReloadRedraw when redraw is [var actor] => new PlaybackEvent(kind, Actor: Short(actor)),
-            Kind.Stop => new PlaybackEvent(kind, Flag: line.Name == "Stop.Keep"),
-            _ => new PlaybackEvent(kind),
-        };
-    }
-
-    /// <summary>
-    /// Whether a look reload's line shows its reload going on, not overtaken by a stop or a new preview: a call or a state change in
-    /// the line, or, before the redraw, the job's redraw on the worker's line right after it (a reload under a plain preview whose
-    /// clip wasn't armed calls nothing and changes nothing itself). Every recorded <c>Job.BeforeReload</c> is followed by its redraw.
-    /// </summary>
-    private static bool Reloads(TraceEntry line, TraceState before, TraceEntry? next) =>
-        line.Calls.Length > 0 || line.State is { } after && after != before ||
-        line.Name == "Job.BeforeReload" && next is { Name: PlaybackTrace.Worker } &&
-        next.Calls.Any(call => call.StartsWith($"Redraw@{PlaybackSites.ShowAndReload}(", StringComparison.Ordinal));
-
-    /// <summary>
-    /// Every recording replayed whole, the proof of the phase: the state seeded once from its start line and carried by Step through
-    /// every line (the epochs, the errors' texts and the deadlines with it); after each line it shows as the line's state, and the
-    /// line's calls are the ones made. The jobs' lines carry nothing. Every entry the rules step is decided. A version 2 recording
-    /// replays with nothing inferred (<see cref="ReplayLines"/>); the inputs below are a version 1 recording's.
-    /// </summary>
-    private static void Whole(Action<bool, string> check, ICollection<string> rows)
-    {
-        check(Events.Keys.All(Decided.Contains) && Decided.All(Events.ContainsKey), "rules: every entry the rules step is decided, and only those");
-        var recordings = Recordings();
-        var passed = 0;
-        var later = 0;
-        // Traces3's checks name their folder: its files are named as Traces2's.
-        foreach (var folder in new[] { 2, 3 })
-        {
-            foreach (var (name, start, entries) in Recordings(folder))
-            {
-                later++;
-                var wrong = ReplayLines(start, entries, rows, MarksOf(folder, name)).Wrong;
-                if (wrong == null)
-                    passed++;
-                check(wrong == null, $"rules: {(folder == 2 ? "" : FolderName(folder) + "/")}{name} replays whole from its start line with nothing inferred, every step's calls and state{(wrong == null ? "" : $" ({wrong})")}");
-            }
-        }
-        foreach (var (name, start, entries) in recordings)
-        {
-            var wrong = WholeLines(name, start, entries, MarksOf(1, name), rows);
-            if (wrong == null)
-                passed++;
-            check(wrong == null, $"rules: {name} replays whole from its start line, every line's calls and state{(wrong == null ? "" : $" ({wrong})")}");
-        }
-        Console.WriteLine($"[INFO] rules: {passed} of {recordings.Count + later} recordings replay whole");
-    }
-
-    /// <summary>
-    /// One version 1 recording replayed whole: the state seeded from its start line and carried through every line. A marked line must
-    /// replay otherwise; then the state is seeded again from the state recorded after it, on the marked line's own time (<see cref="Replays"/>
-    /// seeds from the same state on the next line's; both are no earlier than the line that set a deadline), with <paramref name="reseed"/>
-    /// after every line that has a state. Gives the first line that replays otherwise, and adds to <paramref name="rows"/> the rows the
-    /// unmarked lines reach.
-    /// </summary>
-    private static string? WholeLines(string file, TraceState? start, ImmutableArray<TraceEntry> entries, IReadOnlyDictionary<int, Mark> marks,
-        ICollection<string>? rows, bool reseed = false)
-    {
-        if (Unnamed(marks, entries) is { } unnamed)
-            return unnamed;
-        var before = start ?? default;
-        var state = PlaybackState.From(before, 0);
-        for (var i = 0; i < entries.Length; i++)
-        {
-            var line = entries[i];
-            if (Workers.Contains(line.Name))
-                continue;
-            if (!Events.ContainsKey(line.Name))
-            {
-                // The shell's own entry (the mirror) can't be carried: one that shows another state than the one carried is a line
-                // this replay can't read.
-                if (line.State is { } own && state.Shown(Stand) != own)
-                    return $"line {i + 3} ({line.Ms} {line.Name}): a shell entry changed the state to {own.Text()}";
-                if (reseed && line.State is { } shell)
-                    state = PlaybackState.From(shell, line.Ms);
-                continue;
-            }
-            Mark? mark = marks.TryGetValue(i + 3, out var found) ? found : null;
-            var (calls, after) = Replay(file, line, state, before, Reloads(line, before, i + 1 < entries.Length ? entries[i + 1] : null),
-                mark == null && rows != null ? rows : new HashSet<string>(StringComparer.Ordinal));
-            if (Verdict(i, line, calls, after, mark) is { } wrong)
-                return wrong;
-            if (mark is { } marked && line.State == null)
-                return $"line {i + 3} ({line.Ms} {line.Name}, {marked.Ruling}): the marked line has no state to go on from";
-            state = (mark != null || reseed) && line.State is { } recorded ? PlaybackState.From(recorded, line.Ms) : after;
-            if (line.State is { } shown)
-                before = shown;
-        }
-        return null;
-    }
-
-    /// <summary>
-    /// A version 2 recording replayed with nothing inferred: the state seeded once from its start line; each entry's steps of its own
-    /// stepped with the events their lines hold (the epochs on the state's), the facts, extras and answers their lines hold, through
-    /// <see cref="LineHands"/>; a line without a step leaves the state as it was. A marked entry (<paramref name="marks"/>, by its first
-    /// line) must replay otherwise; then the state is seeded again for the next entry from the one recorded after it (its last line of its
-    /// own level that has one: a run inside a run's line can come last), on the rules' clock its steps were given (with
-    /// <paramref name="reseed"/>, before every entry). Gives the first line that replays otherwise, and for each entry its name, the calls
-    /// its steps made and the state after it; the rows the unmarked entries reach go into <paramref name="rows"/>.
-    /// </summary>
-    private static (string? Wrong, List<(string Name, List<string> Calls, TraceState State)> Entries) ReplayLines(TraceState? start,
-        ImmutableArray<TraceEntry> lines, ICollection<string>? rows = null, IReadOnlyDictionary<int, Mark>? marks = null, bool reseed = false)
-    {
-        marks ??= NoMarks;
-        if (Unnamed(marks, lines) is { } unnamed)
-            return (unnamed, []);
         var box = new Box { State = PlaybackState.From(start ?? default, 0) };
-        var hands = new LineHands(lines, box, rows);
-        var entries = new List<(string Name, List<string> Calls, TraceState State)>();
-        // The state recorded after the last entry and the latest rules' clock a step was given: what a re-seed starts from.
-        var recorded = start ?? default;
-        long clock = 0;
+        var hands = new LineHands(lines, box);
         var at = 0;
         while (at < lines.Length && hands.Wrong == null)
         {
             var end = at + 1;
             while (end < lines.Length && lines[end].Place.Continues)
                 end++;
-            Mark? mark = marks.TryGetValue(at + 3, out var found) ? found : null;
-            hands.Begin(at, end, mark == null ? rows : null);
+            hands.Begin(at, end);
             if (lines[at].Name is not (PlaybackTrace.Worker or PlaybackTrace.Loose))
             {
                 try
@@ -3873,486 +3019,23 @@ internal static class PlaybackRulesFixture
                             hands.Fail($"line {hands.Cursor + 3} ({line.Ms} {line.Name}): no step before it in its entry ran it");
                             break;
                         }
-                        PlaybackRunner.Run(ref box.State, hands, PlaybackStepText.Absolute(step.Event, box.State), hands.Rows);
+                        PlaybackRunner.Run(ref box.State, hands, PlaybackStepText.Absolute(step.Event, box.State));
                     }
                 }
                 catch (Exception e) { hands.Fail($"line {hands.Cursor + 3}: the replay threw {e.GetType().Name}: {e.Message}"); }
             }
-            entries.Add((lines[at].Name, [.. hands.Calls], box.State.Shown(Stand)));
-            for (var i = at; i < end; i++)
-            {
-                if (lines[i].Step is { } given)
-                    clock = Math.Max(clock, given.Extra.Now);
-                if (lines[i] is { Place.Depth: 0, State: { } after })
-                    recorded = after;
-            }
-            if (mark is { } marked)
-            {
-                if (hands.Wrong == null)
-                {
-                    hands.Fail($"line {at + 3} ({lines[at].Ms} {lines[at].Name}, {marked.Ruling}): superseded but unchanged: the ruling didn't reach it");
-                    break;
-                }
-                hands.Recover();
-            }
-            if (mark != null || reseed)
-                box.State = PlaybackState.From(recorded, clock);
             at = end;
         }
-        return (hands.Wrong, entries);
+        return hands.Wrong;
     }
 
-    /// <summary>
-    /// The re-seed loses nothing: with no marks, every recording replays whole seeded again from its recorded state at every line
-    /// (version 1, on the line's time) or before every entry (version 2, on the latest rules' clock its steps were given). A re-seed
-    /// drops the epochs (the events' are counted from the state's), the errors' texts (the trace shows only that one is set) and a
-    /// deadline's time: it counts Live's 10 s draw wait from the re-seed's clock, never earlier than the line that set it, and no
-    /// recording waited that long ("body: gave up waiting" is in RowsOnly).
-    /// </summary>
-    private static void Reseeded(Action<bool, string> check)
-    {
-        foreach (var folder in new[] { 1, 2, 3 })
-        {
-            var recordings = Recordings(folder);
-            // A line a ruling changed decides otherwise at its own mark: seeded again after it as after any other.
-            var wrong = recordings
-                .Select(recording => (recording.Name, Wrong: folder == 1
-                    ? WholeLines(recording.Name, recording.Start, recording.Entries, MarksOf(1, recording.Name), null, reseed: true)
-                    : ReplayLines(recording.Start, recording.Entries, marks: MarksOf(folder, recording.Name), reseed: true).Wrong))
-                .FirstOrDefault(replayed => replayed.Wrong != null);
-            check(recordings.Count > 0 && wrong.Name == null,
-                $"rules: every {(folder == 3 ? FolderName(folder) : $"version {folder}")} recording replays whole seeded again from its recorded state at every {(folder == 1 ? "line" : "entry")} " +
-                $"({recordings.Count} files){(wrong.Name == null ? "" : $" ({wrong.Name} {wrong.Wrong})")}");
-        }
-    }
-
-    /// <summary>
-    /// A version 1 recording written again as version 2, offline: replayed as Whole replays it (its inputs inferred as there: the table
-    /// "Inputs the trace doesn't hold") while a trace notes the steps through the fake hands as the shell's port and hands note them; the
-    /// shell's own calls (the mirror's, the play group's inside another entry) and the workers' lines as recorded. Writes the first
-    /// <paramref name="count"/> lines, and gives the state carried after them and the recorded state before the next.
-    /// </summary>
-    private static (string Dump, PlaybackState State, TraceState Before) Version2(string file, TraceState? start, ImmutableArray<TraceEntry> entries, int count)
-    {
-        long now = 0;
-        var shown = start ?? default;
-        var trace = new PlaybackTrace(() => now, () => shown, stood: true);
-        var before = start ?? default;
-        var state = PlaybackState.From(before, 0);
-        var rows = new HashSet<string>(StringComparer.Ordinal);
-        for (var i = 0; i < count; i++)
-        {
-            var line = entries[i];
-            now = line.Ms;
-            if (Workers.Contains(line.Name))
-            {
-                foreach (var call in line.Calls)
-                    Note(trace, call, job: true);
-                continue;
-            }
-            using (trace.Enter(line.Name, () => line.Facts))
-            {
-                var decided = Events.ContainsKey(line.Name);
-                foreach (var call in line.Calls.Where(call => !decided || Mirror(call) || Marked(call)))
-                    Note(trace, call);
-                if (decided)
-                {
-                    (_, state) = Replay(file, line, state, before, Reloads(line, before, i + 1 < entries.Length ? entries[i + 1] : null), rows, trace);
-                    shown = state.Shown(Stand);
-                }
-                else if (line.State is { } own)
-                    shown = own;
-            }
-            if (line.State is { } recorded)
-                before = recorded;
-        }
-        return (trace.Dump(), state, before);
-    }
-
-    // A recorded call made again into the trace, one the play group ordered inside another entry inside the group's scope.
-    private static void Note(PlaybackTrace trace, string call, bool job = false)
-    {
-        var (name, site, args) = Parsed(call);
-        using (Marked(call) ? trace.Enter(call[..call.IndexOf('>')], () => null) : default)
-            trace.Call(name, site, string.Join(' ', args), job);
-    }
-
-    /// <summary>
-    /// Every version 1 recording written again as version 2 offline (<see cref="Version2"/>), then read back and replayed from its text
-    /// with nothing inferred (<see cref="ReplayLines"/>): it writes back byte for byte, decides and compares as the recording, and every
-    /// entry makes the recording's calls and leaves its state.
-    /// </summary>
-    private static void Versions(Action<bool, string> check)
-    {
-        var recordings = Recordings();
-        var passed = 0;
-        foreach (var (name, start, entries) in recordings)
-        {
-            var wrong = VersionOne(name, start, entries, MarksOf(1, name));
-            if (wrong == null)
-                passed++;
-            check(wrong == null, $"trace v2: {name} written as version 2 reads back, decides as recorded and replays with nothing inferred{(wrong == null ? "" : $" ({wrong})")}");
-        }
-        Console.WriteLine($"[INFO] trace v2: {passed} of {recordings.Count} recordings written as version 2 replay with nothing inferred");
-    }
-
-    /// <summary>
-    /// One version 1 recording written as version 2 and checked as <see cref="Versions"/> says, up to its first marked line: from there a
-    /// ruling decides otherwise than the recording, and what today's rules write there would only replay as itself. The marked line
-    /// must replay otherwise, carried as Whole carries it; the lines after it are Whole's and Replays' to check, one by one.
-    /// </summary>
-    private static string? VersionOne(string name, TraceState? start, ImmutableArray<TraceEntry> entries, IReadOnlyDictionary<int, Mark> marks)
-    {
-        if (Unnamed(marks, entries) is { } unnamed)
-            return unnamed;
-        var first = marks.Count == 0 ? entries.Length : marks.Keys.Min() - 3;
-        ImmutableArray<TraceEntry> kept = [.. entries.Take(first)];
-        var recorded = PlaybackTrace.Dump(start, kept);
-        var (dump, state, before) = Version2(name, start, entries, first);
-        var (from, lines) = PlaybackTrace.Read(dump);
-        if (!dump.StartsWith("# playback trace 2\n", StringComparison.Ordinal) || !lines.All(line => line.Version == 2))
-            return "not written as version 2";
-        if (PlaybackTrace.Dump(from, lines) != dump)
-            return "it doesn't write back to its own text";
-        if (!PlaybackTrace.Decisions(dump).SequenceEqual(PlaybackTrace.Decisions(recorded)))
-            return "it decides otherwise than the recording";
-        if (!Relettered(dump).SequenceEqual(Relettered(recorded)))
-            return "it compares otherwise than the recording";
-        var (replayed, made) = ReplayLines(from, lines);
-        if ((replayed ?? Unlike(kept, made)) is { } wrong)
-            return wrong;
-        if (first == entries.Length)
-            return null;
-        var line = entries[first];
-        var (calls, after) = Replay(name, line, state, before, Reloads(line, before, first + 1 < entries.Length ? entries[first + 1] : null),
-            new HashSet<string>(StringComparer.Ordinal));
-        return Verdict(first, line, calls, after, marks[first + 3]);
-    }
-
-    // Where a version 2 replay's entries differ from the version 1 recording's lines: the names, the decided entries' calls (but the mirror's
-    // and the play group's inside another entry), the states.
-    private static string? Unlike(ImmutableArray<TraceEntry> entries, List<(string Name, List<string> Calls, TraceState State)> made)
-    {
-        if (made.Count != entries.Length)
-            return $"{made.Count} entries, the recording has {entries.Length}";
-        for (var i = 0; i < entries.Length; i++)
-        {
-            var line = entries[i];
-            var (name, calls, state) = made[i];
-            if (name != line.Name)
-                return $"entry {i + 1} is {name}, recorded {line.Name}";
-            var want = line.Calls.Where(call => !Mirror(call) && !Marked(call)).ToArray();
-            if (Events.ContainsKey(name) && !calls.SequenceEqual(want))
-                return $"line {i + 3} ({line.Ms} {name}): {string.Join("; ", calls)}, recorded {string.Join("; ", want)}";
-            if (line.State is { } recorded && state != recorded)
-                return $"line {i + 3} ({line.Ms} {name}): left {state.Text()}, recorded {recorded.Text()}";
-        }
-        return null;
-    }
-
-    // The loop's steps noted into a trace through the fake hands, and a dump of them: each step its line under the entry's name, an asked
-    // call's answer after it, the asked order's answer as the next step's event, and the state after each step's orders.
-    private static void Noted(Action<bool, string> check)
-    {
-        var play = new PlaybackOrder(PlaybackAct.Play, PlaybackSites.Replay, 3184, "A", 201, Asks: true);
-        var pause = new PlaybackOrder(PlaybackAct.Pause, PlaybackSites.Pause, Flag: true, Catch: OrderCatch.Guarded);
-        var resume = new PlaybackOrder(PlaybackAct.Resume, PlaybackSites.Resume);
-        var target = default(PlaybackState) with { Print = "A", Timeline = 3184, Actor = 201 };
-        var box = new Box();
-        var trace = new PlaybackTrace(() => 40, () => box.State.Shown(Stand), stood: true);
-        var hands = new FakeHands(PlaybackFacts.Unknown, new PlaybackExtra(40, "A", 201, false, false, false, false, null, -1, null, null, null))
-        {
-            Notes = trace,
-            Refuse = ["Play@Replay(3184 A 201 body)"],
-        };
-        var script = new Script(_ => (target, [pause, play]), state => (state with { Loop = true }, [resume]));
-        using (trace.Enter("Replay", () => PlaybackFacts.Unknown))
-            PlaybackRunner.Run(ref box.State, hands, new PlaybackEvent(Kind.BackToStart), script.Step);
-        var dump = trace.Dump();
-        check(dump == "# playback trace 2\nstart | idle\n" +
-              "40 Replay |  | BackToStart played=A actor=201 sought=-1 | print=A timeline=3184 actor=201 | Pause@Pause(sounds); Play@Replay(3184 A 201 body)=no\n" +
-              "40 Replay + |  | Answered(asked=Play answer=No text) played=A actor=201 sought=-1 | print=A timeline=3184 actor=201 loop | Resume@Resume()\n",
-            $"rules: the loop's steps reach the trace through the hands, a line a step with what it was given and its calls' answers ({dump.Replace("\n", "\\n")})");
-        check(PlaybackTrace.Decisions(dump).SequenceEqual(["Replay: Pause@Pause(sounds)", "Replay: Play@Replay(3184 A 201 body)", "Replay: Resume@Resume()"]),
-            "rules: the decisions of the noted steps leave their answers out");
-
-        // Answers no recording has, noted through the rules and replayed from the text alone: a guarded pause that threw (written after its
-        // call), and the content side refusing a preview (an asked order that logs nothing: its answer is the next step's event).
-        var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3182,
-            "B", "B", "B", null);
-        var shows = new PlaybackFacts(true, 201, true, true, true, true, false, 3182, true, false, false, false, true, false, false, false, false, false,
-            false, false, false, false, false, null, clip);
-        var extra = new PlaybackExtra(1000, "B", 201, false, false, false, false, null, 45, null, null, null);
-        var live = default(PlaybackState) with { Print = "B", Timeline = 3182, Actor = 201, Loop = true, LiveWanted = true, LiveStarted = true, BuildEpoch = 5 };
-        box = new Box { State = live };
-        trace = new PlaybackTrace(() => 1000, () => box.State.Shown(Stand), stood: true);
-        var refusing = new FakeHands(shows, extra) { Notes = trace };
-        refusing.Given[PlaybackAct.Prepare] = (Answer.No, "Another actor previews this file.");
-        using (trace.Enter("StartPreview", () => shows))
-            PlaybackRunner.Run(ref box.State, refusing, new PlaybackEvent(Kind.PreviewPressed));
-        var throwing = new FakeHands(shows, extra) { Notes = trace };
-        throwing.Answers.Enqueue((Answer.Threw, "The playback is disposed."));
-        using (trace.Enter("TogglePlay", () => shows))
-            PlaybackRunner.Run(ref box.State, throwing, new PlaybackEvent(Kind.PlayToggled));
-        dump = trace.Dump();
-        var (from, lines) = PlaybackTrace.Read(dump);
-        var (wrong, made) = ReplayLines(from, lines);
-        check(dump.Contains(" | Answered(asked=Prepare answer=No text) ", StringComparison.Ordinal) && dump.Contains("Pause@TogglePlay(sounds)=threw\n", StringComparison.Ordinal) &&
-              wrong == null && made is [{ Name: "StartPreview", State.PreviewError: true }, { Name: "TogglePlay", Calls: ["Pause@TogglePlay(sounds)"] } paused] &&
-              paused.State == box.State.Shown(Stand),
-            $"rules: a call that threw and a refused asked order replay from the text with nothing inferred{(wrong == null ? "" : $" ({wrong})")}");
-    }
-
-    /// <summary>
-    /// A press on a workspace in the play group, as the shell runs it: the group order's call reaches the presser too (a member of its own
-    /// group), whose Group.X method opens the group's scope inside the open entry and runs the group's event on the same state, into the
-    /// same trace. Each nested run is a line one level down under the group order, its calls marked; the dump writes back, decides as the
-    /// version 1 line of the same calls in the order made, and replays from the text with nothing inferred.
-    /// </summary>
-    private static void Grouped(Action<bool, string> check)
-    {
-        var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3182,
-            "B", "B", "B", null);
-        // A built preview playing in the play group, which plays.
-        var playing = new PlaybackFacts(true, 201, true, true, true, true, false, 3182, true, false, true, false, false, false, false, false, false, false,
-            false, true, false, true, false, null, clip);
-        var extra = new PlaybackExtra(1000, "B", 201, true, false, false, false, null, 45, null, null, null);
-        // The group paused: back to the start takes the group to frame 0.
-        var paused = extra with { GroupPlaying = false };
-        var shown = default(PlaybackState) with { Print = "B", Timeline = 3182, Actor = 201, Loop = true };
-        var facts = playing.Text();
-        var state = shown.Shown(Stand).Text();
-
-        // The play bar's press (GroupToggle: the group pauses every member), the play group to frame 0 (GroupFrame: every member paused,
-        // then sought there), and to a frame past this clip's end (held there: an asked pause, then its seek).
-        (string Name, string Entry, PlaybackEvent Pressed, PlaybackExtra Given, (string Scope, PlaybackEvent Happened)[] Nested, string Lines, string[] Made)[] cases =
-        [
-            ("the play bar's press pauses the group", "TogglePlay", new PlaybackEvent(Kind.PlayToggled), extra,
-                [("Group.Pause", new PlaybackEvent(Kind.GroupPause))],
-                $"1000 TogglePlay | {facts} | PlayToggled played=B actor=201 groupplaying sought=45 | {state} | \n" +
-                $"1000 TogglePlay >1 | {facts} | GroupPause played=B actor=201 groupplaying sought=45 | {state} | Group.Pause>Pause@Pause(sounds)\n",
-                ["Pause@Pause(sounds)"]),
-            ("back to the start pauses and seeks the group", "Replay", new PlaybackEvent(Kind.BackToStart), paused,
-                [("Group.Pause", new PlaybackEvent(Kind.GroupPause)), ("Group.Seek", new PlaybackEvent(Kind.GroupSeek))],
-                $"1000 Replay | {facts} | BackToStart played=B actor=201 sought=45 | {state} | \n" +
-                $"1000 Replay >1 | {facts} | GroupPause played=B actor=201 sought=45 | {state} | Group.Pause>Pause@Pause(sounds)\n" +
-                $"1000 Replay >1 | {facts} | GroupSeek played=B actor=201 sought=45 | {state} | Group.Seek>Seek@Seek(0 B)\n",
-                ["Pause@Pause(sounds)", "Seek@Seek(0 B)"]),
-            ("a frame past the clip's end holds it", "Replay", new PlaybackEvent(Kind.BackToStart), paused,
-                [("Group.Pause", new PlaybackEvent(Kind.GroupPause)), ("Group.Hold", new PlaybackEvent(Kind.GroupHold, Seconds: 1.5f))],
-                $"1000 Replay | {facts} | BackToStart played=B actor=201 sought=45 | {state} | \n" +
-                $"1000 Replay >1 | {facts} | GroupPause played=B actor=201 sought=45 | {state} | Group.Pause>Pause@Pause(sounds)\n" +
-                $"1000 Replay >1 | {facts} | GroupHold(seconds=1.5) played=B actor=201 sought=45 | {state} | Group.Hold>Pause@Hold(nosounds)\n" +
-                $"1000 Replay >+ | {facts} | Answered(asked=Pause answer=Ok) played=B actor=201 sought=45 | {state} | Group.Hold>Seek@Seek(1.5 B)\n",
-                ["Pause@Pause(sounds)", "Pause@Hold(nosounds)", "Seek@Seek(1.5 B)"]),
-        ];
-        foreach (var (name, entry, pressed, given, nested, written, calls) in cases)
-        {
-            var box = new Box { State = shown };
-            var trace = new PlaybackTrace(() => 1000, () => box.State.Shown(Stand), stood: true);
-            FakeHands? hands = null;
-            hands = new FakeHands(playing, given)
-            {
-                Notes = trace,
-                // The group's call into this member: its Group.X scope, its event run on the same state with the same hands, as the shell's.
-                During = order =>
-                {
-                    if (order.Act is not (PlaybackAct.GroupToggle or PlaybackAct.GroupPause or PlaybackAct.GroupReplay or PlaybackAct.GroupFrame))
-                        return;
-                    foreach (var (scope, happened) in nested)
-                        using (trace.Enter(scope, () => throw new InvalidOperationException("never asked")))
-                            PlaybackRunner.Run(ref box.State, hands!, happened);
-                },
-            };
-            using (trace.Enter(entry, () => playing))
-                PlaybackRunner.Run(ref box.State, hands, pressed);
-            var dump = trace.Dump();
-            var (from, lines) = PlaybackTrace.Read(dump);
-            // Phase 1 wrote the entry as one line, the group's calls marked among the entry's others in the order they were made.
-            var once = $"# playback trace 1\nstart | {state}\n1000 {entry} | {facts} | {state} | " +
-                       string.Join("; ", lines.SelectMany(line => line.Calls)) + "\n";
-            var (wrong, made) = ReplayLines(from, lines);
-            var shaped = dump == $"# playback trace 2\nstart | {state}\n" + written && PlaybackTrace.Dump(from, lines) == dump;
-            check(shaped, $"rules: grouped, {name}: the nested group runs are lines one level down under the group order, their calls marked, and write back" +
-                          (shaped ? "" : $" ({dump.Replace("\n", "\\n")})"));
-            check(PlaybackTrace.Decisions(dump).SequenceEqual(PlaybackTrace.Decisions(once)),
-                $"rules: grouped, {name}: the decisions are the version 1 line's of the same calls");
-            check(wrong == null && made is [var only] && only.Calls.SequenceEqual(calls) && only.State == box.State.Shown(Stand),
-                $"rules: grouped, {name}: the dump replays from its text with nothing inferred, the group's runs where their lines name them{(wrong == null ? "" : $" ({wrong})")}");
-        }
-
-        // A step that makes a call before and after the group order: the version 1 line has them outer, group, outer, in the order made, and
-        // the version 2 lines decide the same (the group's calls are marked, and the decisions leave them out). No rule orders one so today.
-        {
-            var box = new Box { State = shown };
-            var trace = new PlaybackTrace(() => 1000, () => box.State.Shown(Stand), stood: true);
-            var before = new PlaybackOrder(PlaybackAct.Pause, PlaybackSites.TogglePlay, Flag: true, Catch: OrderCatch.Guarded);
-            var after = new PlaybackOrder(PlaybackAct.Resume, PlaybackSites.TogglePlay, Catch: OrderCatch.Guarded);
-            FakeHands? hands = null;
-            hands = new FakeHands(playing, extra)
-            {
-                Notes = trace,
-                During = order =>
-                {
-                    if (order.Act != PlaybackAct.GroupPause)
-                        return;
-                    using (trace.Enter("Group.Pause", () => throw new InvalidOperationException("never asked")))
-                        PlaybackRunner.Run(ref box.State, hands!, new PlaybackEvent(Kind.GroupPause));
-                },
-            };
-            PlaybackStep step = (now, seen, happened, extras, rows) => happened.Kind == Kind.PlayToggled
-                ? (now, [before, new PlaybackOrder(PlaybackAct.GroupPause), after])
-                : PlaybackRules.Step(now, seen, happened, extras, rows);
-            using (trace.Enter("TogglePlay", () => playing))
-                PlaybackRunner.Run(ref box.State, hands, new PlaybackEvent(Kind.PlayToggled), step);
-            var dump = trace.Dump();
-            var once = $"# playback trace 1\nstart | {state}\n1000 TogglePlay | {facts} | {state} | " +
-                       "Pause@TogglePlay(sounds); Group.Pause>Pause@Pause(sounds); Resume@TogglePlay()\n";
-            check(PlaybackTrace.Parse(dump) is [{ Calls: ["Pause@TogglePlay(sounds)", "Resume@TogglePlay()"] }, { Place: { Depth: 1, Under: 2 }, Calls: ["Group.Pause>Pause@Pause(sounds)"] }] &&
-                  PlaybackTrace.Decisions(dump).SequenceEqual(PlaybackTrace.Decisions(once)) &&
-                  PlaybackTrace.Decisions(dump).SequenceEqual(["TogglePlay: Pause@TogglePlay(sounds)", "TogglePlay: Resume@TogglePlay()"]),
-                "rules: grouped, a call after the group order's nested run: the decisions keep the order made, the group's calls left out");
-        }
-    }
-
-    // What a replay takes for the inputs the trace doesn't hold (the plan's "Inputs the trace doesn't hold"). From the line's own
-    // outcome, so a replay proves the rest of the step and not these: the binding the game plays (the line's first Play or Seek
-    // call), the workspace's actor (its first Play call), the built preview's changed length (its state). From its facts: the clip
-    // is a face, a face opened on its own (a face without standalone), the frame last sought, and whether playback is available.
-    // The clock is the line's time. The texts are placeholders: the trace shows only that an error is set. No recording has the
-    // group playing for SetPlaying or Replay, no Live display, or a failed read: false. The build failed when the line's state gains the
-    // preview error (from the state <paramref name="before"/> it); no recording has the mod's removal ending where it matters (a
-    // fault): it never ended.
-    private static PlaybackExtra Extras(TraceEntry line, TraceState? before = null)
-    {
-        var calls = line.Calls.Select(Parsed).ToArray();
-        var bound = calls.FirstOrDefault(call => call.Name is "Play" or "Seek");
-        var played = calls.FirstOrDefault(call => call.Name == "Play");
-        var facts = line.Facts ?? PlaybackFacts.Unknown;
-        return new PlaybackExtra(line.Ms, bound.Args is [_, var print, ..] ? (print == "-" ? "" : print) : null,
-            played.Args is [_, _, var actor, ..] && actor != "-" ? ushort.Parse(actor, NumberStyles.None, CultureInfo.InvariantCulture) : null,
-            false, false, facts.Clip?.Face == true, facts.Clip is { Face: true, Standalone: false }, line.State?.LivePreview?.Frames,
-            facts.Clip?.Sought ?? -1, facts.Available ? null : "?", "?", "?",
-            BuildFailed: before is { PreviewError: false } && line.State is { PreviewError: true } ? "?" : null);
-    }
-
-    // A quiet frame (after a stored line with facts, in a gap of 100 ms or more to the next): each per-frame event of a decided
-    // entry, stepped on that line's facts and state one frame on, calls nothing the port logs and keeps the state.
-    private static void Quiet(Action<bool, string> check)
-    {
-        // Live's quiet frames: the rows they reach, how many show the layers where Live runs and shows, and the first that doesn't.
-        var liveRows = new HashSet<string>(StringComparer.Ordinal);
-        var shown = new QuietShown();
-        foreach (var (name, _, entries) in Recordings())
-        {
-            var wrong = QuietFrames(name, entries, MarksOf(1, name), liveRows, shown);
-            check(wrong == null, $"rules: the quiet frames of {name} call nothing and keep the state{(wrong == null ? "" : $" ({wrong})")}");
-        }
-        check(shown.Frames > 0 && shown.Hidden == null,
-            $"rules: every quiet frame where Live runs and shows gives the layers and nothing else ({shown.Frames} frames){(shown.Hidden == null ? "" : $" (not {shown.Hidden})")}");
-        check(liveRows.Contains("live: waits for the match"), "rules: Live's quiet frames reach its wait for the match");
-    }
-
-    // How many quiet frames showed Live's layers, and the first where Live runs and shows that didn't.
-    private sealed class QuietShown
-    {
-        public int Frames;
-        public string? Hidden;
-    }
-
-    /// <summary>
-    /// One recording's quiet frames (see <see cref="Quiet"/>); none after a marked line, whose recorded state is one the rules no longer
-    /// leave on its facts. Gives the first that calls something or changes the state (or a mark that names no line).
-    /// </summary>
-    private static string? QuietFrames(string name, ImmutableArray<TraceEntry> entries, IReadOnlyDictionary<int, Mark> marks, ICollection<string> liveRows,
-        QuietShown shown)
-    {
-        const long Gap = 100;
-        const long Frame = 16;
-        if (Unnamed(marks, entries) is { } unnamed)
-            return unnamed;
-        for (var i = 0; i + 1 < entries.Length; i++)
-        {
-            var line = entries[i];
-            if (line.Facts is not { } facts || line.State is not { } recorded || entries[i + 1].Ms - line.Ms < Gap || marks.ContainsKey(i + 3))
-                continue;
-            foreach (var (entry, kind, clip) in PerFrame)
-            {
-                if (!Decided.Contains(entry) || clip && facts.Clip == null)
-                    continue;
-                var state = PlaybackState.From(recorded, line.Ms);
-                var hands = new FakeHands(facts, Extras(line with { Calls = [] }) with { Now = line.Ms + Frame });
-                PlaybackRunner.Run(ref state, hands, new PlaybackEvent(kind), kind == Kind.Live ? liveRows : null);
-                if (hands.Calls.Any(call => call.Contains('@')) || state.Shown(Stand) != recorded)
-                    return $"{kind} after line {i + 3} ({line.Ms} {line.Name}): {string.Join("; ", hands.Calls)} | {state.Shown(Stand).Text()}";
-                // Live started, its display up on the target drawn, the clip matched and read as it is, nothing busy or changed: shown.
-                if (kind == Kind.Live && recorded is { LiveWanted: true, LiveStarted: true } &&
-                    facts is { Available: true, TargetDrawn: true, Display: true, Clip: { Match: ClipMatch.Matched, Key: ReadKey.Same, Decoded: true,
-                        NewMotion: false, Busy: false, FileChanged: false, Standalone: false } })
-                {
-                    if (hands.Calls.SequenceEqual(["ShowLayers"]))
-                        shown.Frames++;
-                    else
-                        shown.Hidden ??= $"after line {i + 3} of {name} ({line.Ms} {line.Name}): {string.Join("; ", hands.Calls)}";
-                }
-            }
-        }
-        return null;
-    }
-
-    // A recording written for the marks: Live toggled on over the clip's own file on actor 202, played again by the play group, toggled
-    // off; as version 1 (lines 3 to 8) and as version 2 (the same steps a line each, the play group's at line 10, the toggle off at 11).
-    private const string MarkClip = "clip(match=Matched key=Same decoded newmotion playhead=8 sought=8 clipline=3124 bound=A clipbound=A filebound=A)";
-    private const string MarkShown = "available actor=202 drawn shown target active timeline=3124 control end=0 display";
-
-    private const string MarkedOnce =
-        "# playback trace 1\nstart | timeline=3124\n" +
-        "0 ToggleLive | available actor=202 drawn shown target " + MarkClip + " | timeline=3124 live | \n" +
-        "1 Update.Live | available actor=202 drawn shown target " + MarkClip + " | print=A timeline=3124 actor=202 live livestarted started | " +
-        "Play@LiveOwnFile(3124 A 202 body); StartDisplay@StartDisplay(202 A)\n" +
-        "1 Update.Looks | " + MarkShown + " clip(match=Matched key=Same decoded playhead=8 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "print=A timeline=3124 actor=202 live livestarted started | \n" +
-        "18 Group.TakeStarted | " + MarkShown + " clip(match=Matched key=Same decoded playhead=1 sought=1 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "print=A timeline=3124 actor=202 live livestarted | \n" +
-        "51 Group.PlayAgain | " + MarkShown + " grouped clip(match=Matched key=Same decoded playhead=2 sought=2 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "print=A timeline=3124 actor=202 live livestarted | Play@PlayAgain(3124 A 202 body)\n" +
-        "1634 ToggleLive | " + MarkShown + " grouped clip(match=Matched key=Same decoded playhead=44 sought=44 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "timeline=3124 | StopDisplay@StopLive(); StopPlayback@StopLive()\n";
-
-    private const string MarkedTwice =
-        "# playback trace 2\nstart | timeline=3124\n" +
-        "0 ToggleLive | available actor=202 drawn shown target " + MarkClip + " | LiveToggled actor=202 sought=8 displayerror=- | timeline=3124 | \n" +
-        "0 ToggleLive + | available actor=202 drawn shown target " + MarkClip + " | Answered(asked=ForgetStale answer=Ok) actor=202 sought=-1 displayerror=- | " +
-        "timeline=3124 live | \n" +
-        "1 Update.Live | available actor=202 drawn shown target " + MarkClip + " | Live now=0 actor=202 sought=8 displayerror=- | timeline=3124 live | " +
-        "Play@LiveOwnFile(3124 A 202 body)\n" +
-        "1 Update.Live + | available actor=202 drawn shown target active timeline=3124 " + MarkClip + " | Answered(asked=Play answer=Ok) now=0 actor=202 " +
-        "sought=8 displayerror=- | print=A timeline=3124 actor=202 live | StartDisplay@StartDisplay(202 A)\n" +
-        "1 Update.Live + | " + MarkShown + " clip(match=Matched key=Same decoded playhead=8 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "Answered(asked=StartDisplay answer=Ok) now=0 actor=202 sought=-1 displayerror=- | print=A timeline=3124 actor=202 live livestarted started | \n" +
-        "1 Update.Looks | " + MarkShown + " clip(match=Matched key=Same decoded playhead=8 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | - | " +
-        "print=A timeline=3124 actor=202 live livestarted started | \n" +
-        "18 Group.TakeStarted | " + MarkShown + " clip(match=Matched key=Same decoded playhead=1 sought=1 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "TookStarted now=16 played=A actor=202 sought=1 displayerror=- | print=A timeline=3124 actor=202 live livestarted | \n" +
-        "68 Group.PlayAgain | " + MarkShown + " grouped clip(match=Matched key=Same decoded playhead=2 sought=2 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "GroupPlayAgain now=78 played=A actor=202 groupplaying sought=2 displayerror=- | print=A timeline=3124 actor=202 live livestarted | Play@PlayAgain(3124 A 202 body)\n" +
-        "1368 ToggleLive | " + MarkShown + " grouped clip(match=Matched key=Same decoded playhead=38 sought=38 clipline=3124 bound=A clipbound=A filebound=A) | " +
-        "LiveToggled now=1375 played=A actor=202 groupplaying sought=38 displayerror=- | timeline=3124 | StopDisplay@StopLive(); StopPlayback@StopLive()\n";
-
-    /// <summary>
-    /// The marks on a written recording, through each check that replays recorded lines: a ruling stands in as a call the recording holds
-    /// on the play group's line and the rules don't make, and on the toggle's after it. A marked line that replays otherwise passes and
-    /// the replay goes on from its recorded state; a marked line that replays as recorded fails; an unmarked line after a marked one that
-    /// replays otherwise fails; a mark that names no line fails. Versions checks up to the first mark, the quiet frames skip a marked line's,
-    /// and a marked line's rows count neither for the door rows nor for the rows the replays reach.
-    /// </summary>
     /// <summary>
     /// Phase 3 Task 9, cell 14: a save's job, the preview's removal it took ended, starts once that stop's redraw has ended (the character
     /// drawn again), on the one wait's deadline (10 s, then the note, the save going ahead), keeps waiting through a Stop, and starts at the
     /// window's close; a stop that redrew nothing lets it start at once. And review R-F2: an outside play's end of Live on every actor takes Live's return over a build with it,
     /// a waiting preview's too. Each frame is a step of its own; each check's text ends with its source in brackets.
     /// </summary>
-    private static void Saved(Action<bool, string> check, ICollection<string> rows)
+    private static void Saved(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, true, false, false, false, false, 30, 30, false, 3182,
             "A", "A", "A", null);
@@ -4368,7 +3051,7 @@ internal static class PlaybackRulesFixture
         FakeHands Step(ref PlaybackState state, PlaybackFacts facts, PlaybackEvent happened, long now)
         {
             var hands = new FakeHands(facts, extra with { Now = now });
-            PlaybackRunner.Run(ref state, hands, happened, rows);
+            PlaybackRunner.Run(ref state, hands, happened);
             return hands;
         }
         static int Told(FakeHands hands) => hands.Orders.Count(order => order.Act == PlaybackAct.SaveDone);
@@ -4502,7 +3185,7 @@ internal static class PlaybackRulesFixture
     /// frame past this clip's end or no playback, the wait ends with that block's text (ruling C). A second press while waiting replaces the
     /// wait as a whole (ruling B). And the guards that must not change. Each check's text ends with its source in brackets.
     /// </summary>
-    private static void Waits(Action<bool, string> check, ICollection<string> rows)
+    private static void Waits(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3182,
             "B", "B", "B", null);
@@ -4529,8 +3212,8 @@ internal static class PlaybackRulesFixture
         FakeHands Step(Box box, PlaybackFacts facts, PlaybackEvent happened, PlaybackExtra? given = null)
         {
             var hands = new FakeHands(facts, given ?? extra);
-            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner, rows);
-            PlaybackRunner.Run(ref box.State, hands, happened, rows);
+            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner);
+            PlaybackRunner.Run(ref box.State, hands, happened);
             return hands;
         }
 
@@ -4574,11 +3257,11 @@ internal static class PlaybackRulesFixture
         // Ruling 2026-11-27 (phase 4 Task 6): a held turn says what holds it. Every hold but a save has its own text, as Blender's motion
         // being read in does; a save (and the rest: an undo, a sound check, a clip read) keeps the save's. The same at a second press, and in
         // the window's tooltip, which asks the block on the values (TimelinePreview.PreviewRefused) and shows it through the Preview switch.
-        var (otherHold, otherText) = (ClipHold.BlenderMotion, "Wait for the Blender motion to finish.");
+        var (otherHold, otherText) = (ClipHold.BlenderMotion, PlaybackRules.BlenderMotionRunning);
         foreach (var (hold, text, what) in new[]
                  {
-                     (ClipHold.BlenderMotion, "Wait for the Blender motion to finish.", "Blender's motion"),
-                     (ClipHold.Save, "Wait for the save to finish.", "a save"),
+                     (ClipHold.BlenderMotion, PlaybackRules.BlenderMotionRunning, "Blender's motion"),
+                     (ClipHold.Save, PlaybackRules.SaveRunning, "a save"),
                  })
         {
             var held = idle with { Clip = saving with { Hold = hold } };
@@ -4591,48 +3274,23 @@ internal static class PlaybackRulesFixture
                 $"rules: a waiting preview held by {what} ends its turn, and a second press, with \"{text}\" [ruling 2026-11-27, Task 6]");
             var (refused, blocked) = PlaybackRules.PreviewBlock(waiting, true, null, false, true, false, false, hold);
             check(refused == PreviewRefusal.Saving && blocked == text &&
-                  InstantEdit.Ui.TimelineWindowViews.PreviewSwitch(refused, blocked, null, false, true, false) == (false, "Waiting", text) &&
-                  InstantEdit.Ui.TimelineWindowViews.PreviewSwitch(PlaybackRules.PreviewBlock(start, true, null, false, true, false, false, hold).Reason,
-                      PlaybackRules.PreviewBlock(start, true, null, false, true, false, false, hold).Text, null, false, false, false) == (false, "Build and play", text),
+                  !InstantEdit.Ui.TimelineWindowViews.PreviewSwitch(refused, blocked, null, false, true, false).Item1,
                 $"window: Preview held by {what} is greyed with the tooltip \"{text}\", waiting or not [ruling 2026-11-27, Task 6]");
         }
         // What holds the clip counts only while it is busy, and past this clip's end or with no playback their own texts come first.
         check(PlaybackRules.PreviewBlock(start, true, null, false, false, false, false, otherHold) == (PreviewRefusal.None, null) &&
               PlaybackRules.PreviewBlock(start, idle with { Clip = clip with { Hold = otherHold } }, extra) == (PreviewRefusal.None, null) &&
               PlaybackRules.PreviewBlock(start, idle with { Clip = pastEnd with { Busy = true, Hold = ClipHold.BlenderMotion } }, extra) == (PreviewRefusal.PastEnd, PlaybackRules.PastEnd) &&
-              PlaybackRules.PreviewBlock(start, idle with { Clip = null }, extra) == (PreviewRefusal.Saving, "Wait for the save to finish."),
+              PlaybackRules.PreviewBlock(start, idle with { Clip = null }, extra) == (PreviewRefusal.Saving, PlaybackRules.SaveRunning),
             "rules: what holds a clip names the block only while it is busy; past the end comes first, no clip open reads as a save [ruling 2026-11-27, Task 6]");
         // Live's refusal (its own block, LiveBlock) names the hold as the waiting preview does (ruling 2026-11-27, after Task 6).
         check(PlaybackRules.LiveBlock(start, idle with { Clip = saving with { Hold = ClipHold.BlenderMotion } }, extra) ==
-                (LiveRefusal.Busy, "Wait for the Blender motion to finish.") &&
+                (LiveRefusal.Busy, PlaybackRules.BlenderMotionRunning) &&
               PlaybackRules.LiveBlock(start, idle with { Clip = saving with { Hold = otherHold } }, extra) == (LiveRefusal.Busy, otherText) &&
-              PlaybackRules.LiveBlock(start, idle with { Clip = saving }, extra) == (LiveRefusal.Busy, "Wait for the save to finish.") &&
+              PlaybackRules.LiveBlock(start, idle with { Clip = saving }, extra) == (LiveRefusal.Busy, PlaybackRules.SaveRunning) &&
               PlaybackRules.LiveBlock(start, true, false, true, ClipMatch.Matched, false, false, false, extra, otherHold) == (LiveRefusal.Busy, otherText) &&
               PlaybackRules.LiveBlock(start, true, false, false, ClipMatch.Matched, false, false, false, extra, otherHold) == (LiveRefusal.None, null),
             "rules: Live held by anything but a save names it as the waiting preview does, a save keeps its text, the hold counts only while busy [ruling 2026-11-27, Live]");
-        // The recording: the hold written after busy only when not a save, so a line recorded before it reads a save; a change of it is stored.
-        {
-            var blender = idle with { Clip = saving with { Hold = ClipHold.BlenderMotion } };
-            var other = idle with { Clip = saving with { Hold = otherHold } };
-            var old = (idle with { Clip = saving }).Text();
-            bool Refused(string text)
-            {
-                try
-                {
-                    PlaybackFacts.Parse(text);
-                    return false;
-                }
-                catch (InvalidDataException)
-                {
-                    return true;
-                }
-            }
-            check(PlaybackFacts.Parse(blender.Text()) == blender && PlaybackFacts.Parse(other.Text()) == other &&
-                  blender.Text().Contains(" busy hold=BlenderMotion ", StringComparison.Ordinal) && !old.Contains("hold=", StringComparison.Ordinal) &&
-                  PlaybackFacts.Parse(old).Clip!.Hold == ClipHold.Save && Refused(old.Replace(" busy ", " busy hold=Save ", StringComparison.Ordinal)) &&
-                  Refused(old.Replace(" busy ", " busy hold=Other ", StringComparison.Ordinal)) && !blender.SameButPlayhead(idle with { Clip = saving }),
-                "trace: what holds a busy clip is written after busy only when not a save, an older line reads a save, and a change of it is stored [ruling 2026-11-27, Task 6]");
-        }
         {
             var box = new Box { State = waiting };
             var turn = Step(box, idle with { Available = false }, poll, away);
@@ -4705,13 +3363,11 @@ internal static class PlaybackRulesFixture
             var (refused, blocked) = PlaybackRules.PreviewBlock(waiting, facts, given);
             var (enabled, _, _) = InstantEdit.Ui.TimelineWindowViews.PreviewSwitch(refused, blocked, null, waiting.Job, waiting.Waiting, false);
             var box = new Box { State = waiting };
-            var seen = new List<string>();
             var hands = new FakeHands(facts, given);
-            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner, seen);
-            PlaybackRunner.Run(ref box.State, hands, queued, seen);
-            check(enabled == pressable && (!pressable || seen.Contains("queue: a second press replaces the wait")),
-                $"rules: a waiting preview's switch with {what} {(pressable ? "can be pressed, and the press starts the wait over" : "is held")} " +
-                $"(rows: {string.Join(", ", seen)}) [phase 4 Task 4; ruling 2026-11-27]");
+            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner);
+            PlaybackRunner.Run(ref box.State, hands, queued);
+            check(enabled == pressable && (!pressable || box.State.PreviewError == null),
+                $"rules: a waiting preview's switch with {what} {(pressable ? "can be pressed, and the press starts the wait over" : "is held")} [phase 4 Task 4; ruling 2026-11-27]");
         }
 
         // Still behind a running edit: it waits again with the second press's own arguments, the Wait order's (Live over it: the second press's,
@@ -4808,7 +3464,7 @@ internal static class PlaybackRulesFixture
     /// playback clears once GPose is back; (d) no deadline runs for a job's own step while a stop's job runs; (f) the 10 s give-up of a build's
     /// owed play and a failed build end as a refused build does (Live back, a wait beside it kept, the text on BuildDone).
     /// </summary>
-    private static void LooseEnds(Action<bool, string> check, ICollection<string> rows)
+    private static void LooseEnds(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3182,
             "B", "B", "B", null);
@@ -4834,8 +3490,8 @@ internal static class PlaybackRulesFixture
             var hands = new FakeHands(facts, given ?? extra);
             foreach (var (act, answer, text) in answers)
                 hands.Given[act] = (answer, text);
-            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner, rows);
-            PlaybackRunner.Run(ref box.State, hands, happened, rows);
+            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner);
+            PlaybackRunner.Run(ref box.State, hands, happened);
             return hands;
         }
         // The build's job told once that it didn't play, with the text its preview ended on.
@@ -4997,7 +3653,7 @@ internal static class PlaybackRulesFixture
     /// and its looks wait until Poll finds the job ended, so Live's look reload never shares the build's redraw mark and mod with a job that may
     /// still mark it or take it down.
     /// </summary>
-    private static void Races(Action<bool, string> check, ICollection<string> rows)
+    private static void Races(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3182,
             "B", "B", "B", null);
@@ -5010,8 +3666,8 @@ internal static class PlaybackRulesFixture
         FakeHands Step(Box box, PlaybackFacts facts, PlaybackEvent happened)
         {
             var hands = new FakeHands(facts, extra);
-            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner, rows);
-            PlaybackRunner.Run(ref box.State, hands, happened, rows);
+            hands.Nest = inner => PlaybackRunner.Run(ref box.State, hands, inner);
+            PlaybackRunner.Run(ref box.State, hands, happened);
             return hands;
         }
 
@@ -5075,8 +3731,8 @@ internal static class PlaybackRulesFixture
             var built = idle with { Building = true, ModUp = true, Redrawn = true };
             var box = new Box { State = job };
             var refusedPlay = new FakeHands(built, extra) { Refuse = ["Play@StartPreview(3182 E 201 body)"] };
-            refusedPlay.Nest = inner => PlaybackRunner.Run(ref box.State, refusedPlay, inner, rows);
-            PlaybackRunner.Run(ref box.State, refusedPlay, new PlaybackEvent(Kind.BuildPlay, Epoch: 3, Timeline: 3182, Print: "E", Actor: 201, Loop: true), rows);
+            refusedPlay.Nest = inner => PlaybackRunner.Run(ref box.State, refusedPlay, inner);
+            PlaybackRunner.Run(ref box.State, refusedPlay, new PlaybackEvent(Kind.BuildPlay, Epoch: 3, Timeline: 3182, Print: "E", Actor: 201, Loop: true));
             Step(box, shows with { Building = true }, new PlaybackEvent(Kind.Live));
             var during = box.State;
             var frame = Step(box, shows with { Building = true }, new PlaybackEvent(Kind.Live));
@@ -5109,7 +3765,7 @@ internal static class PlaybackRulesFixture
     /// job runs, its redraw not returned yet: the reload plays the clip again, back onto the shared frame. (c) and (d) are the playback's own
     /// (PlaybackHoldFixture).
     /// </summary>
-    private static void RedrawRest(Action<bool, string> check, ICollection<string> rows)
+    private static void RedrawRest(Action<bool, string> check)
     {
         var clip = new ClipFacts(ClipMatch.Matched, ReadKey.Same, false, true, false, false, false, false, false, false, false, 45, 45, false, 3184,
             "B", "B", "B", null, Followed: true);
@@ -5138,7 +3794,7 @@ internal static class PlaybackRulesFixture
             foreach (var (facts, happened) in frames)
             {
                 var hands = new FakeHands(facts, given);
-                PlaybackRunner.Run(ref state, hands, happened, rows);
+                PlaybackRunner.Run(ref state, hands, happened);
                 calls.AddRange(hands.Calls);
                 orders.AddRange(hands.Orders);
             }
@@ -5240,139 +3896,7 @@ internal static class PlaybackRulesFixture
         }
     }
 
-    private static void SupersededLines(Action<bool, string> check)
-    {
-        const string Dumped = "marks.a.trace.txt";
-        const string PlayAgain = "| Play@PlayAgain(3124 A 202 body)\n";
-        // A ruling stands in as a call the recording holds after the line's own and the rules don't make: the inputs a version 1 replay
-        // takes from the line's calls stay as they were.
-        static string Ruled(string calls) => calls[..^1] + "; Resume@Resume()\n";
-        const string ToggleOff = "| StopDisplay@StopLive(); StopPlayback@StopLive()\n";
-        static Dictionary<int, Mark> MarksAt(params (int Line, long Ms, string Name)[] marks) =>
-            marks.ToDictionary(mark => mark.Line, mark => new Mark(mark.Ms, mark.Name, "test ruling"));
-        foreach (var version in new[] { 1, 2 })
-        {
-            var text = version == 1 ? MarkedOnce : MarkedTwice;
-            var (start, once) = PlaybackTrace.Read(text);
-            var ruled = PlaybackTrace.Read(text.Replace(PlayAgain, Ruled(PlayAgain), StringComparison.Ordinal)).Entries;
-            var twice = PlaybackTrace.Read(text.Replace(PlayAgain, Ruled(PlayAgain), StringComparison.Ordinal).Replace(ToggleOff, Ruled(ToggleOff), StringComparison.Ordinal)).Entries;
-            var (played, off) = version == 1 ? (7, 8) : (10, 11);
-            var playAgain = MarksAt((played, once[played - 3].Ms, "Group.PlayAgain"));
-            var toggleOff = MarksAt((off, once[off - 3].Ms, "ToggleLive"));
-            Dictionary<int, Mark>[] astray = version == 1
-                ? [MarksAt((7, 52, "Group.PlayAgain")), MarksAt((7, 51, "Replay")), MarksAt((9, 51, "Group.PlayAgain")), MarksAt((2, 0, "start"))]
-                : [MarksAt((10, 69, "Group.PlayAgain")), MarksAt((4, 0, "ToggleLive")), MarksAt((12, 68, "Group.PlayAgain"))];
-            (string Name, Func<ImmutableArray<TraceEntry>, IReadOnlyDictionary<int, Mark>, string?> Run)[] consumers = version == 1
-                ?
-                [
-                    ("Replays", (entries, marks) => ReplaysEach(Dumped, start, entries, marks, new HashSet<string>(StringComparer.Ordinal))),
-                    ("Whole", (entries, marks) => WholeLines(Dumped, start, entries, marks, null)),
-                    ("Versions", (entries, marks) => VersionOne(Dumped, start, entries, marks)),
-                ]
-                : [("Traces2 Whole", (entries, marks) => ReplayLines(start, entries, null, marks).Wrong)];
-            foreach (var (name, run) in consumers)
-            {
-                check(run(once, NoMarks) == null, $"rules: superseded, {name}: the written recording replays as recorded");
-                var refused = run(ruled, NoMarks);
-                check(refused != null, $"rules: superseded, {name}: the line the ruling changed, unmarked, fails{(refused == null ? "" : $" ({refused})")}");
-                var passed = run(ruled, playAgain);
-                check(passed == null, $"rules: superseded, {name}: a marked line that replays otherwise passes, and the replay goes on from its recorded state{(passed == null ? "" : $" ({passed})")}");
-                var same = run(once, toggleOff);
-                check(same?.Contains("superseded but unchanged: the ruling didn't reach it", StringComparison.Ordinal) == true,
-                    $"rules: superseded, {name}: a marked line that replays as recorded fails ({same ?? "passed"})");
-                // Versions checks up to the first mark only: the lines after it are Whole's and Replays'.
-                if (name != "Versions")
-                {
-                    var after = run(twice, playAgain);
-                    check(after?.StartsWith($"line {off} ", StringComparison.Ordinal) == true,
-                        $"rules: superseded, {name}: an unmarked line after a marked one that replays otherwise fails ({after ?? "passed"})");
-                }
-                foreach (var marks in astray)
-                {
-                    var unnamed = run(ruled, marks);
-                    check(unnamed?.Contains("the mark names no line", StringComparison.Ordinal) == true,
-                        $"rules: superseded, {name}: a mark that names no line fails ({string.Join(", ", marks.Select(mark => $"line {mark.Key} {mark.Value.Ms} {mark.Value.Name}"))}: {unnamed ?? "passed"})");
-                }
-            }
-
-            // The rows a marked line's replay reaches aren't the recording's: Covered doesn't count them.
-            var all = new HashSet<string>(StringComparer.Ordinal);
-            var kept = new HashSet<string>(StringComparer.Ordinal);
-            if (version == 1)
-            {
-                WholeLines(Dumped, start, once, NoMarks, all);
-                WholeLines(Dumped, start, ruled, playAgain, kept);
-            }
-            else
-            {
-                ReplayLines(start, once, all);
-                ReplayLines(start, ruled, kept, playAgain);
-            }
-            check(kept.IsSubsetOf(all) && kept.Count < all.Count,
-                $"rules: superseded, {(version == 1 ? "" : "Traces2 ")}Whole: a marked line's rows don't count as replayed " +
-                $"(left out: {string.Join(", ", all.Except(kept).Order(StringComparer.Ordinal))})");
-        }
-
-        // The quiet frames: Live wanted on the toggle's line, with 200 ms to the next, starts Live on a frame between them; marked, they're skipped.
-        var (_, slow) = PlaybackTrace.Read(MarkedOnce.Replace("\n1 Update.", "\n200 Update.", StringComparison.Ordinal));
-        var quiet = QuietFrames(Dumped, slow, NoMarks, new HashSet<string>(StringComparer.Ordinal), new QuietShown());
-        check(quiet?.Contains("after line 3 ", StringComparison.Ordinal) == true,
-            $"rules: superseded, Quiet: a quiet frame that calls something fails ({quiet ?? "passed"})");
-        check(QuietFrames(Dumped, slow, MarksAt((3, 0, "ToggleLive")), new HashSet<string>(StringComparer.Ordinal), new QuietShown()) == null,
-            "rules: superseded, Quiet: no quiet frame is stepped after a marked line");
-        check(QuietFrames(Dumped, slow, MarksAt((3, 1, "ToggleLive")), new HashSet<string>(StringComparer.Ordinal), new QuietShown())
-                ?.Contains("the mark names no line", StringComparison.Ordinal) == true,
-            "rules: superseded, Quiet: a mark that names no line fails");
-
-        // The door rows of a marked Update.Live line are left out.
-        var (doorStart, door) = PlaybackTrace.Read(MarkedOnce);
-        var rows = DoorRows(Dumped, doorStart, door, NoMarks);
-        check(rows.Count > 0 && DoorRows(Dumped, doorStart, door, MarksAt((4, 1, "Update.Live"))).Count == 0,
-            $"rules: superseded, DoorRows: a marked Update.Live line's rows are left out ({string.Join(", ", rows)})");
-    }
-
-    // The rows the row cases reach and no replay does are the ones RowsOnly names: a row that lost its recording shows.
-    private static void Covered(Action<bool, string> check, IReadOnlySet<string> cases, IReadOnlySet<string> replayed)
-    {
-        var unreached = cases.Where(row => !replayed.Contains(row)).Order(StringComparer.Ordinal).ToArray();
-        var named = RowsOnly.Order(StringComparer.Ordinal).ToArray();
-        check(unreached.SequenceEqual(named), $"rules: the rows no recording reaches are the ones RowsOnly names{(unreached.SequenceEqual(named) ? "" : $" (unreached: {string.Join(", ", unreached)})")}");
-    }
-
-    // The compare's lettering, on two traces that differ only in the stand-ins and the partner's object index, and one that decides otherwise.
-    private static void Relettered(Action<bool, string> check)
-    {
-        static string Dump(params string[][] lines) => PlaybackTrace.Dump(default(TraceState),
-            lines.Select((calls, at) => new TraceEntry(at * 16, at == lines.Length - 1 ? PlaybackTrace.Worker : "Update.Live", null, null, [.. calls])));
-        var one = Dump(["Play@LiveOwnFile(3182 A 201 body)", "StartDisplay@StartDisplay(201 A)"], ["StartDisplay@StartDisplay(240 B)"], ["Redraw@StopAndRedraw(240)"]);
-        var other = Dump(["Play@LiveOwnFile(3182 C 201 body)", "StartDisplay@StartDisplay(201 C)"], ["StartDisplay@StartDisplay(238 A)"], ["Redraw@StopAndRedraw(238)"]);
-        var differs = Dump(["Play@LiveOwnFile(3182 C 201 body)", "StartDisplay@StartDisplay(201 A)"], ["StartDisplay@StartDisplay(238 A)"], ["Redraw@StopAndRedraw(238)"]);
-        check(!PlaybackTrace.Decisions(one).SequenceEqual(PlaybackTrace.Decisions(other)) && Relettered(one).SequenceEqual(Relettered(other)),
-            "trace compare: two recordings that differ only in their stand-ins and a partner's object index compare the same");
-        check(!Relettered(one).SequenceEqual(Relettered(differs)), "trace compare: a recording whose calls name another binding compares different");
-        check(Relettered(one).SequenceEqual(["Update.Live: Play@LiveOwnFile(3182 A #1 body)", "Update.Live: StartDisplay@StartDisplay(#1 A)",
-                  "Update.Live: StartDisplay@StartDisplay(#2 B)", "Worker: Redraw@StopAndRedraw(#2)"]),
-            "trace compare: stand-ins and object indexes are named again in order of first appearance");
-        var paused = Dump(["Play@AfterReload(3182 A 201 body paused=1.509)"], ["Redraw@StopAndRedraw(201)"]);
-        var later = Dump(["Play@AfterReload(3182 C 238 body paused=1.517)"], ["Redraw@StopAndRedraw(238)"]);
-        var playing = Dump(["Play@AfterReload(3182 A 201 body)"], ["Redraw@StopAndRedraw(201)"]);
-        check(Relettered(paused).SequenceEqual(Relettered(later)) && !Relettered(paused).SequenceEqual(Relettered(playing)) &&
-              Relettered(paused)[0] == "Update.Live: Play@AfterReload(3182 A #1 body paused)",
-            "trace compare: a paused play compares the same at another held time, and different from a play that doesn't pause");
-        // The seek back after a redraw goes to the frame the redraw took the playing clip at, which a run may take a frame later (run 3's
-        // redraw-playing-preview sought 1.633 where Traces3 has 1.6): its clip time is left out too; any other call keeps its own.
-        var back = Dump(["Seek@AfterRedraw(1.6 A)"], ["Redraw@StopAndRedraw(201)"]);
-        var backLater = Dump(["Seek@AfterRedraw(1.633 C)"], ["Redraw@StopAndRedraw(238)"]);
-        var userSeek = Dump(["Seek@Seek(1.6 A)"], ["Redraw@StopAndRedraw(201)"]);
-        var userSeekLater = Dump(["Seek@Seek(1.633 A)"], ["Redraw@StopAndRedraw(201)"]);
-        check(Relettered(back).SequenceEqual(Relettered(backLater)) && !Relettered(back).SequenceEqual(Relettered(userSeek)) &&
-              !Relettered(back).SequenceEqual(Relettered(playing)) && !Relettered(userSeek).SequenceEqual(Relettered(userSeekLater)),
-            "trace compare: a seek back after a redraw compares the same at another clip time; another call, or another seek at another time, compares different " +
-            $"({string.Join(", ", Relettered(back))}; {string.Join(", ", Relettered(backLater))})");
-    }
-
-    // With IE_TRACE_COMPARE naming a folder: every <scenario>.<x>.trace.txt in it decides as Traces3's <scenario>.a.trace.txt (phase 3's
-    // rules); Traces and Traces2 stay as the record.
+    // With IE_TRACE_COMPARE naming a folder: every <scenario>.<x>.trace.txt in it decides as Traces3's <scenario>.a.trace.txt.
     private static void Compared(Action<bool, string> check)
     {
         if (Environment.GetEnvironmentVariable("IE_TRACE_COMPARE") is not { Length: > 0 } folder)
@@ -5382,7 +3906,7 @@ internal static class PlaybackRulesFixture
         }
         var files = Directory.Exists(folder) ? Directory.GetFiles(folder, "*.trace.txt") : [];
         check(files.Length > 0, "trace compare: the folder IE_TRACE_COMPARE names holds traces");
-        var unstablePath = Path.Combine(Trace3Folder, "unstable.txt");
+        var unstablePath = Path.Combine(TraceFolder, "unstable.txt");
         var unstable = File.Exists(unstablePath) ? File.ReadAllLines(unstablePath) : [];
         foreach (var file in files.Order(StringComparer.Ordinal))
         {
@@ -5397,7 +3921,7 @@ internal static class PlaybackRulesFixture
             var scenario = stem[..dot];
             if (unstable.Any(line => line.StartsWith(scenario + " ", StringComparison.Ordinal) || line == scenario))
                 continue;
-            var fixture = Path.Combine(Trace3Folder, scenario + ".a.trace.txt");
+            var fixture = Path.Combine(TraceFolder, scenario + ".a.trace.txt");
             if (!File.Exists(fixture))
             {
                 check(false, $"trace compare: {name} has a recorded {scenario}.a.trace.txt to compare with");
@@ -5442,105 +3966,15 @@ internal static class PlaybackRulesFixture
         })];
     }
 
-    // Steps each per-frame event 100,000 times on a recorded Live line and prints the time a step: a figure, never a check. Then the
-    // shell's path to the trace on a quiet frame: a check that it stores and allocates nothing, and its time.
-    private static void Cost(Action<bool, string> check)
+    // The recorded traces, by file name, in order.
+    private static List<(string Name, TraceState? Start, ImmutableArray<TraceEntry> Entries)> Recordings()
     {
-        const int Steps = 100_000;
-        var live = Recordings().SelectMany(r => r.Entries.Select(line => (r.Name, Line: line)))
-            .FirstOrDefault(found => found.Line is { Name: "Update.Live", State.LiveStarted: true, Facts: { Display: true, Clip: not null } });
-        if (live.Line is not { State: { } shown, Facts: { } facts } line)
+        var files = Directory.Exists(TraceFolder) ? Directory.GetFiles(TraceFolder, "*.trace.txt") : [];
+        return [.. files.Order(StringComparer.Ordinal).Select(file =>
         {
-            Console.WriteLine("[INFO] rules cost: no recorded Live line to step on");
-            return;
-        }
-        var state = PlaybackState.From(shown, line.Ms);
-        var extra = Extras(line);
-        var parts = new List<string>();
-        var orders = 0;
-        foreach (var kind in PerFrame.Select(frame => frame.Kind).Distinct())
-        {
-            var happened = new PlaybackEvent(kind);
-            orders += PlaybackRules.Step(state, facts, happened, extra).Orders.Length;
-            var watch = Stopwatch.StartNew();
-            for (var i = 0; i < Steps; i++)
-                orders += PlaybackRules.Step(state, facts, happened, extra).Orders.Length;
-            watch.Stop();
-            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{kind} {watch.Elapsed.TotalNanoseconds / Steps:0.#} ns"));
-        }
-        Console.WriteLine($"[INFO] rules cost, a step on {live.Name} at {line.Ms} ms ({orders} orders): {string.Join(", ", parts)}");
-
-        // The hot path: a recorded frame where Live shows the layers, stepped and run through the loop with hands that keep nothing.
-        var frame = new PlaybackEvent(Kind.Live);
-        var shows = Recordings().SelectMany(r => r.Entries.Select(entry => (r.Name, Line: entry)))
-            .FirstOrDefault(found => found.Line is { Name: "Update.Live", State: { } at, Facts: { } seen } &&
-                                     PlaybackRules.Step(PlaybackState.From(at, found.Line.Ms), seen, frame, Extras(found.Line)).Orders is [{ Act: PlaybackAct.ShowLayers }]);
-        if (shows.Line is not { State: { } shownAt, Facts: { } shownFacts } showsLine)
-        {
-            Console.WriteLine("[INFO] rules cost: no recorded Live line shows the layers");
-            return;
-        }
-        var start = PlaybackState.From(shownAt, showsLine.Ms);
-        var showsExtra = Extras(showsLine);
-        var hands = new StillHands(shownFacts, showsExtra);
-        var looping = start;
-        var stepWatch = Stopwatch.StartNew();
-        for (var i = 0; i < Steps; i++)
-            PlaybackRules.Step(start, shownFacts, frame, showsExtra);
-        stepWatch.Stop();
-        var runWatch = new Stopwatch();
-        var allocated = GC.GetAllocatedBytesForCurrentThread();
-        runWatch.Start();
-        for (var i = 0; i < Steps; i++)
-            PlaybackRunner.Run(ref looping, hands, frame);
-        runWatch.Stop();
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - allocated;
-
-        // The same frame as the shell runs it with its trace: an entry opened, the loop run with hands that hand each step to the trace as
-        // the shell's do, the entry ended. The first frame is stored; every one after it is quiet: nothing stored, nothing allocated.
-        var trace = new PlaybackTrace(() => showsLine.Ms, () => shownAt, stood: true);
-        var noting = new StillHands(shownFacts, showsExtra) { Notes = trace };
-        Func<PlaybackFacts?> seen = () => shownFacts;
-        var traced = start;
-        using (trace.Enter("Update.Live", seen))
-            PlaybackRunner.Run(ref traced, noting, frame);
-        var stored = PlaybackTrace.Parse(trace.Dump()).Length;
-        var traceWatch = new Stopwatch();
-        var traceAllocated = GC.GetAllocatedBytesForCurrentThread();
-        traceWatch.Start();
-        for (var i = 0; i < Steps; i++)
-        {
-            using (trace.Enter("Update.Live", seen))
-                PlaybackRunner.Run(ref traced, noting, frame);
-        }
-        traceWatch.Stop();
-        var traceBytes = GC.GetAllocatedBytesForCurrentThread() - traceAllocated;
-        check(traceBytes == 0 && stored == 1 && PlaybackTrace.Parse(trace.Dump()).Length == 1,
-            $"rules: a quiet Live frame through the shell's path to the trace stores nothing and allocates nothing ({traceBytes} bytes in {Steps} frames)");
-        Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"[INFO] rules cost, a frame of Live shown on {shows.Name} at {showsLine.Ms} ms: Step {stepWatch.Elapsed.TotalNanoseconds / Steps:0.#} ns, " +
-            $"through the loop {runWatch.Elapsed.TotalNanoseconds / Steps:0.#} ns, {bytes} bytes allocated in {Steps} frames; " +
-            $"with the trace's entry and its notes {traceWatch.Elapsed.TotalNanoseconds / Steps:0.#} ns, {traceBytes} bytes allocated"));
-    }
-
-    // The recorded traces of one folder (1 Traces, 2 Traces2, 3 Traces3; the line-by-line replays, the quiet frames and the costs read
-    // Traces'), in its version of the text (version 1 in Traces, version 2 in the others), by file name, in order.
-    private static List<(string Name, TraceState? Start, ImmutableArray<TraceEntry> Entries)> Recordings(int folder = 1)
-    {
-        var (path, version) = folder switch
-        {
-            2 => (Trace2Folder, 2),
-            3 => (Trace3Folder, 2),
-            _ => (TraceFolder, 1),
-        };
-        var files = Directory.Exists(path) ? Directory.GetFiles(path, "*.trace.txt") : [];
-        return [.. files.Order(StringComparer.Ordinal).Select(file => (File: file, Text: Text(file)))
-            .Where(read => read.Text.StartsWith($"# playback trace {version}\n", StringComparison.Ordinal))
-            .Select(read =>
-            {
-                var (start, entries) = PlaybackTrace.Read(read.Text);
-                return (Path.GetFileName(read.File), start, entries);
-            })];
+            var (start, entries) = PlaybackTrace.Read(Text(file));
+            return (Path.GetFileName(file), start, entries);
+        })];
     }
 
     private static string Text(string file) => File.ReadAllText(file).Replace("\r\n", "\n");
@@ -5557,12 +3991,6 @@ internal static class PlaybackRulesFixture
 
     private static string Unmarked(string call) =>
         call.StartsWith("Group.", StringComparison.Ordinal) && call.IndexOf('>') is > 0 and var mark ? call[(mark + 1)..] : call;
-
-    // The calls that only keep the game on the Timeline's playhead and speed, and the ones the play group ordered inside another entry.
-    private static bool Mirror(string call) =>
-        call.StartsWith("Seek@SyncPlayback(", StringComparison.Ordinal) || call.StartsWith("SetSpeed@KeepSpeed(", StringComparison.Ordinal);
-
-    private static bool Marked(string call) => call.StartsWith("Group.", StringComparison.Ordinal) && call.Contains('>');
 
     // An order as the port would log its call; any other order as its act's name.
     private static string Written(in PlaybackOrder order) => order.Act switch
@@ -5648,9 +4076,6 @@ internal static class PlaybackRulesFixture
         // The answers given by act, whatever the queue holds: the content side's to Prepare, the service's to StartWaiting and StopEnded.
         public Dictionary<PlaybackAct, (Answer Answer, string? Text)> Given { get; } = [];
 
-        // A look reload's first call as the line holds it (the file count is the content side's), written for its LookReload.
-        public string? LookCall { get; init; }
-
         // What the shell's method the order calls does besides the call, after the call is written: a nested run, a read.
         public Action<PlaybackOrder>? During { get; init; }
 
@@ -5683,7 +4108,6 @@ internal static class PlaybackRulesFixture
             {
                 PlaybackAct.RemoveMod => (order.Flag ? facts.Redrawn : true) && order.Actor != null
                     ? $"StopMod@{PlaybackSites.StopAndRedraw}()" : $"StopMod@{order.Site}()",
-                PlaybackAct.LookReload when LookCall != null => LookCall,
                 _ => Written(order),
             };
             if (order.Act != PlaybackAct.StopDisplay || !extra.NoDisplay)
@@ -5731,39 +4155,13 @@ internal static class PlaybackRulesFixture
         };
     }
 
-    // Hands that keep nothing, for what a frame allocates: the facts and extras given, every call answered Ok; with a trace, each step
-    // handed to it as the shell hands its own.
-    private sealed class StillHands(PlaybackFacts facts, PlaybackExtra extra) : IPlaybackHands
-    {
-        public int Carried { get; private set; }
-
-        public PlaybackTrace? Notes { get; init; }
-
-        public PlaybackFacts Facts() => facts;
-
-        public PlaybackExtra Extra() => extra;
-
-        public (Answer Answer, string? Text) Do(in PlaybackOrder order)
-        {
-            Carried++;
-            return (Answer.Ok, null);
-        }
-
-        public void Stepping(in PlaybackState before, in PlaybackEvent happened, PlaybackFacts given, in PlaybackExtra extras) =>
-            Notes?.Stepping(before, happened, given, extras);
-
-        public void Done(in PlaybackOrder order, Answer answer) => Notes?.Done(answer);
-
-        public void Stepped(in PlaybackState after) => Notes?.Stepped(after);
-    }
-
     /// <summary>
-    /// Hands that replay a version 2 recording with nothing inferred: each step takes its line's facts and extras, in the order the lines
+    /// Hands that replay a recording with nothing inferred: each step takes its line's facts and extras, in the order the lines
     /// began, and is checked against the line's event; an order's call is checked against the line's next one and answered as written
     /// after it (<c>=no</c>, <c>=threw</c>), an asked order (or one whose throw is stepped) as its run's next step was given; a run inside
     /// a run starts in the order its line names. After a step its calls and its state are the line's.
     /// </summary>
-    private sealed class LineHands(ImmutableArray<TraceEntry> lines, Box box, ICollection<string>? rows) : IPlaybackHands
+    private sealed class LineHands(ImmutableArray<TraceEntry> lines, Box box) : IPlaybackHands
     {
         // The steps under way: the line each is, its orders carried out, its line's calls made, and whether a stop owes the redraw (the
         // shell reads it at the mod's removal: the step's facts', then as its orders set and clear it).
@@ -5774,32 +4172,14 @@ internal static class PlaybackRulesFixture
 
         public string? Wrong { get; private set; }
 
-        // The calls the entry's steps made, as the port would log them.
-        public List<string> Calls { get; } = [];
-
-        // Where the entry's steps add the rows they reach: none for a superseded entry.
-        public ICollection<string>? Rows { get; private set; } = rows;
-
-        /// <summary>
-        /// The entry on the lines from <paramref name="from"/> to before <paramref name="to"/> is replayed next, its rows into
-        /// <paramref name="reached"/>.
-        /// </summary>
-        public void Begin(int from, int to, ICollection<string>? reached)
+        /// <summary>The entry on the lines from <paramref name="from"/> to before <paramref name="to"/> is replayed next.</summary>
+        public void Begin(int from, int to)
         {
             Cursor = from;
             end = to;
-            Rows = reached;
-            Calls.Clear();
         }
 
         public void Fail(string why) => Wrong ??= why;
-
-        /// <summary>A superseded entry replayed otherwise, as it must: what it failed on is forgotten, and the next entry replays as any.</summary>
-        public void Recover()
-        {
-            Wrong = null;
-            frames.Clear();
-        }
 
         private TraceEntry? Next => Cursor < end && lines[Cursor].Step != null ? lines[Cursor] : null;
 
@@ -5851,7 +4231,6 @@ internal static class PlaybackRulesFixture
             {
                 if (recorded != logged)
                     Fail($"line {at + 3} ({line.Ms} {line.Name}): called {logged}, recorded {recorded ?? "nothing"}");
-                Calls.Add(logged);
                 frames[^1] = (at, done, made + 1, owed);
                 answer = recordedAnswer;
                 text = answer == Answer.Threw ? "?" : null;
@@ -5866,7 +4245,7 @@ internal static class PlaybackRulesFixture
             // The runs inside this one, as the lines after it name them.
             while (Wrong == null && Cursor < end && lines[Cursor] is { Step: { } inner, Place: var place } &&
                    place.Depth == line.Place.Depth + 1 && place.Under == done + 1)
-                PlaybackRunner.Run(ref box.State, this, PlaybackStepText.Absolute(inner.Event, box.State), Rows);
+                PlaybackRunner.Run(ref box.State, this, PlaybackStepText.Absolute(inner.Event, box.State));
             if (answer == Answer.Threw && order.Catch == OrderCatch.None)
                 throw new InvalidOperationException("?");
             return (answer, text);

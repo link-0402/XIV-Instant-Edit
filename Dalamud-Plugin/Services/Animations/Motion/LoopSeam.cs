@@ -147,7 +147,7 @@ internal static class LoopSeam
 
     /// <summary>
     /// The least a bone's own sharpest change counts as, in degrees and metres a frame, so a bone that barely moves has a ratio;
-    /// also the least one-frame turn or move that counts as the bone moving at all (<see cref="Snaps(MotionClip, int, int, int[])"/>).
+    /// also the least one-frame turn or move that counts as the bone moving at all (<see cref="Snaps"/>).
     /// </summary>
     public const float OwnChangeDegrees = .1f, OwnChangeMove = 2e-4f;
 
@@ -161,33 +161,17 @@ internal static class LoopSeam
     private const int SnapFrames = 12;
 
     /// <summary>
-    /// A bone's change of speed (turn or move, as a vector, per frame) at frame <paramref name="f"/> of the loop
-    /// <paramref name="from"/> to <paramref name="to"/>, wrapping at the seam, against its sharpest change over the rest of the
-    /// loop (the 3 frames either side of the seam left out, floored at <see cref="OwnChangeDegrees"/> / <see cref="OwnChangeMove"/>):
-    /// the change itself and that ratio. A change beside a flip (<see cref="FlipDegrees"/>), turn or move, counts as none, there
-    /// and in the sharpest change. <see cref="Snaps(MotionClip, int, int, int[])"/> and <see cref="CloseSeam"/> both read the seam through this.
-    /// </summary>
-    internal static (float Turn, float TurnRatio, float Move, float MoveRatio) SpeedChange(MotionClip clip, int from, int to, int bone, int f)
-    {
-        var (turns, moves, ownTurn, ownMove, _) = Changes(clip, from, to, [bone])[0];
-        var at = Wrap(f - from, to - from);
-        return (turns[at], turns[at] / ownTurn, moves[at], moves[at] / ownMove);
-    }
-
-    /// <summary>
     /// Whether any of <paramref name="bones"/> snaps at the seam of frames <paramref name="from"/> to <paramref name="to"/>: at the
-    /// frame into the seam or one of the two frames out of it, a <see cref="SpeedChange"/> whose ratio is at least
-    /// <see cref="SnapShare"/> and whose size is at least <see cref="SnapDegrees"/> (or <see cref="SnapMove"/>) and at least the
-    /// bone's own 90th-percentile step (<see cref="BoneSteps"/>): its speed changes in one frame by as much as it usually moves in
-    /// a fast one. That last line keeps a brisk ease on a fast bone from reading as a snap. Loops shorter than
-    /// <see cref="SnapFrames"/> never snap.
+    /// frame into the seam or one of the two frames out of it, a change of speed (<see cref="Changes"/>) whose ratio to the bone's
+    /// sharpest change over the rest of the loop is at least <see cref="SnapShare"/> and whose size is at least
+    /// <see cref="SnapDegrees"/> (or <see cref="SnapMove"/>) and at least the bone's own 90th-percentile step
+    /// (<see cref="BoneSteps"/>): its speed changes in one frame by as much as it usually moves in a fast one. That last line keeps a
+    /// brisk ease on a fast bone from reading as a snap. Loops shorter than <see cref="SnapFrames"/> never snap.
     /// A bone that moves nowhere else in the loop doesn't snap: the gap checks see a still bone whose last frame differs from its first.
     /// It moves when one of its one-frame turns or moves outside the 3 frames either side of the seam reaches
-    /// <see cref="OwnChangeDegrees"/> or <see cref="OwnChangeMove"/>.
+    /// <see cref="OwnChangeDegrees"/> or <see cref="OwnChangeMove"/>. <paramref name="allSteps"/>: every one of the bones' steps
+    /// already read, or null.
     /// </summary>
-    internal static bool Snaps(MotionClip clip, int from, int to, int[] bones) => Snaps(clip, from, to, bones, null);
-
-    /// <summary><see cref="Snaps(MotionClip, int, int, int[])"/>, with every one of <paramref name="bones"/>' steps already read, or null.</summary>
     private static bool Snaps(MotionClip clip, int from, int to, int[] bones, (float TurnMedian, float TurnHigh, float MoveMedian, float MoveHigh)[]? allSteps)
     {
         var length = to - from;

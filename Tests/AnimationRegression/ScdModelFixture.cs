@@ -60,6 +60,10 @@ internal static class ScdModelFixture
         ScdEdits.SetLoop(two, 0, true);
         check(LoopShape(Track(two), Ms(two)) && Track(two, 1).Exists(c => c.Type == ScdTrack.KeyOff) && !Track(two, 1).Exists(c => c.Type == ScdTrack.LoopStart),
             "a track another sound shares is copied first, so that sound stays a one-shot");
+        var apart = ScdModel.Read(two.Write());
+        check(apart.Audio[apart.Sounds[0].Entries[0].Audio].LoopEnd > 0 && apart.Audio[apart.Sounds[1].Entries[0].Audio].LoopEnd == 0 &&
+              ScdModel.Read(ScdAudioCut.Apply(two.Write(), 1, [new(0.001, 0.001)], template)).Sounds.Count == 2,
+            "audio another sound plays is copied before it gets loop points, so that sound can still be cut");
 
         // A vanilla loop: its audio loops from sample 128 and its loop wait isn't the audio's length. It stays as it is.
         var vanilla = ScdModel.Read(template);

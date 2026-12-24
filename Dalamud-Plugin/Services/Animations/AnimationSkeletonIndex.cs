@@ -744,12 +744,6 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         return candidates;
     }
 
-    // Compatibility overload for callers and journals created before the
-    // Penumbra alias map became part of source resolution.
-    public Task<SkeletonResolution> ResolveAsync(Guid collection, AnimationClip clip, byte[] pap,
-        IEnumerable<string> loaded, string? manual, CancellationToken token)
-        => ResolveAsync(collection, clip, pap, loaded, null, manual, token);
-
     public async Task<SkeletonResolution> ResolveAsync(Guid collection, AnimationClip clip, byte[] pap,
         IEnumerable<string> loaded, IReadOnlyDictionary<string, HashSet<string>>? pathMap,
         string? manual, CancellationToken token)

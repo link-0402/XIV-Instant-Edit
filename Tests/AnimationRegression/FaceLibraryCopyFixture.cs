@@ -65,11 +65,6 @@ internal static class FaceLibraryCopyFixture
             "an edited face can't take the name of one the face always has loaded");
 
         // The save row's Library choice.
-        check(LibrarySaveRules.Destinations(true) is [AnimationDestination.NewMod, AnimationDestination.InPlace, AnimationDestination.NewOption, AnimationDestination.Library] &&
-              LibrarySaveRules.Destinations(false) is [AnimationDestination.NewMod, AnimationDestination.InPlace, AnimationDestination.NewOption],
-            "Save to offers New option, and Library only for a face");
-        check(LibrarySaveRules.Name(AnimationDestination.NewOption) == "New option" && LibrarySaveRules.Name(AnimationDestination.InPlace) == "In place",
-            "Save to names New option");
         check(SaveFooter.OptionFor(AnimationDestination.NewMod, "Couple Poses", "Partner") == new AnimationOptionTarget("Couple Poses", "Actors", "Partner", Single: true) &&
               SaveFooter.OptionFor(AnimationDestination.InPlace, "Couple Poses", "Partner") == null &&
               SaveFooter.OptionFor(AnimationDestination.NewOption, "Couple Poses", "Partner") == null &&
@@ -105,10 +100,6 @@ internal static class FaceLibraryCopyFixture
               LibrarySaveRules.Missing(false, true, true, "bad name", null) == "bad name" && LibrarySaveRules.Missing(false, true, false, "bad name", null) == null &&
               LibrarySaveRules.Missing(false, true, false, null, "face") == "face" && LibrarySaveRules.Missing(false, true, true, null, null) == null,
             "Save into a library waits for an unchanged timeline, the libraries, a new library's name and the face's name");
-        var savedTip = LibrarySaveRules.Tooltip(true, "My Faces", false, "cfxf_grin");
-        check(savedTip != LibrarySaveRules.Tooltip(false, "My Faces", false, "cfxf_grin") && savedTip.Contains("My Faces") && savedTip.Contains("cfxf_grin") &&
-              LibrarySaveRules.Tooltip(true, "Evening Faces", true, "cfxf_grin") != LibrarySaveRules.Tooltip(true, "Evening Faces", false, "cfxf_grin"),
-            "Save's tooltip says whether the face is saved or copied, and into which library");
         var saved = new FaceCopyOutcome(Guid.NewGuid(), "My Faces", ["cfxf_grin"], [], [], [], "ie_0a1b2c3d");
         check(LibrarySaveRules.OnEvent(true, true, saved) && LibrarySaveRules.OnEvent(true, true, saved with { ExpressionError = "Some races play no face with it." }) &&
               !LibrarySaveRules.OnEvent(false, true, saved) && !LibrarySaveRules.OnEvent(true, false, saved),

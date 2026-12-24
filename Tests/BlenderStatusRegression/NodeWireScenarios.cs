@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json.Nodes;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Nodes;
@@ -37,6 +38,7 @@ internal static class NodeWireScenarios
         {
             await AModelWireMovesEveryMesh(root);
             await ATextureWireKeepsTheSlotAtTheTarget(root);
+            await WiresAreUndoneAndRedone(root);
         }
         finally
         {
@@ -162,6 +164,66 @@ internal static class NodeWireScenarios
         Require(undo != null && undo.Meshes.SequenceEqual([(0, NameOld), (1, NameOld)]), "a wire back names the file's own material");
         session.WireMaterial(undo!.Model, undo.Meshes);
         Require(Record() == null, "which leaves no record, as a reset does");
+    }
+
+    /// <summary>
+    /// A model's wire and a material's, each a step of the window: undone newest first, the next update puts the mod's files back,
+    /// and redone it writes them again. A replacement changed since is left alone, and a file from outside the mod makes no step.
+    /// </summary>
+    private static async Task WiresAreUndoneAndRedone(string root)
+    {
+        var mod = NewMod(root, "Undone Wires");
+        var (project, session) = AdoptionScenarios.Open(mod);
+        var editor = (ModEditor)typeof(ModSession).GetField("_editor", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!;
+        var store = new ModStore(editor, null!) { Issues = () => [] };
+        ResourceReplacement? Record(string gamePath) => session.FindReplacement(gamePath, OptionRef.Default);
+        ReplacementStep Newest() => (ReplacementStep)store.Steps.Newest!;
+        async Task Update()
+        {
+            session.Flush();
+            project.AdoptLedger((await Write(project, root)).NewLedger!);
+            project.RefreshFromDisk(force: true);
+        }
+        var (model, material) = (Served(mod, Model), Served(mod, Old));
+        bool Is(bool modelWired, bool materialWired)
+            => Served(mod, Model).AsSpan().SequenceEqual(model) != modelWired && Served(mod, Old).AsSpan().SequenceEqual(material) != materialWired;
+
+        var node = (ResourceNode)At(Scene(project), Model).Tag!;
+        session.ReassignMaterial(node, 0, NameB);
+        session.ReassignMaterial(node, 1, NameB);
+        await Update();
+        Require(Newest().Changes is [{ Before: null, After: not null }] && Is(modelWired: true, materialWired: false), "edits saved together are one step");
+        var modelStep = Newest();
+        Require(session.WireTexture((ResourceNode)At(Scene(project), Old).Tag!, TextureType.Diffuse, Spare), "the second wire is taken");
+        await Update();
+        Require(Newest() != modelStep && Newest().Changes.Single().GamePath == Old && Is(modelWired: true, materialWired: true), "the next edit is a step of its own");
+
+        Require(store.StepReplacements(Newest(), undo: true) == StepOutcome.Done && Record(Old) == null && store.Steps.Newest == modelStep, "the newest wire is undone first");
+        await Update();
+        Require(Is(modelWired: true, materialWired: false) && store.Steps.Newest == modelStep && store.Steps.Next is ReplacementStep,
+            "the update gives the material its own file back, and undoing made no step");
+        Require(store.StepReplacements(modelStep, undo: true) == StepOutcome.Done, "then the one before it");
+        await Update();
+        Require(Is(modelWired: false, materialWired: false) && store.Steps.Newest is null, "undone, the mod serves the files it had");
+
+        Require(store.StepReplacements((ReplacementStep)store.Steps.Next!, undo: false) == StepOutcome.Done
+                && store.StepReplacements((ReplacementStep)store.Steps.Next!, undo: false) == StepOutcome.Done, "both are redone in order");
+        await Update();
+        Require(Is(modelWired: true, materialWired: true) && store.Steps.Next is null, "redone, they are written again");
+
+        // Changed by something that makes no step of its own, as an update or a removal does.
+        using (session.NoStep())
+            Record(Old)!.Authored!.Textures[1].SharedGamePath = Diffuse;
+        var changed = Newest();
+        Require(store.StepReplacements(changed, undo: true) == StepOutcome.Changed && Record(Old)!.Authored!.Textures[1].SharedGamePath == Diffuse
+                && store.Steps.Newest != changed, "a replacement changed since is left alone, and its step goes");
+        using (session.NoStep())
+            session.ResetMaterials(node);
+        Require(store.StepReplacements(Newest(), undo: true) == StepOutcome.Nothing && store.Steps.Newest is null, "a step already taken back is dropped");
+
+        session.SetReplacement(MatB, OptionRef.Default, Path.Combine(root, "mine.mtrl"), isNew: false);
+        session.SettleStep();
+        Require(Record(MatB) != null && store.Steps.Newest is null, "a file from outside the mod makes no step: its write has a row in the save history");
     }
 
     private static async Task ATextureWireKeepsTheSlotAtTheTarget(string root)

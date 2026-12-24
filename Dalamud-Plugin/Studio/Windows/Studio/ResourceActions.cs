@@ -53,6 +53,9 @@ internal sealed class ResourceActions
 
         /// <summary>The path guessed from where the file was dropped, and the one last filled in for it: a row still holding that may be filled again.</summary>
         public string Guess = string.Empty, Auto = string.Empty;
+
+        /// <summary>The path comes from the file's own folders (<see cref="DroppedGamePaths"/>), so nothing is filled in over it.</summary>
+        public bool FromFolders;
         public OptionRef Option;
         public string OptionName = string.Empty;
     }
@@ -78,7 +81,8 @@ internal sealed class ResourceActions
 
     /// <summary>A group being made, or an option being added to one.</summary>
     private string _newName = string.Empty;
-    private bool _newMulti;
+    private ModGroupType _newType;
+    private readonly MetaEntryEditor _newItem;
     private string _newOptionGroup = string.Empty;
     private bool _openNewGroup, _openNewOption;
 
@@ -88,7 +92,7 @@ internal sealed class ResourceActions
     private string _renameText = string.Empty;
     private bool _openRename;
 
-    private OptionRef? _removeOption;
+    private IReadOnlyList<OptionRef> _removeOptions = [];
     private string? _removeGroup;
     private bool _removeOptionFiles;
     private bool _openRemoveOption, _openRemoveGroup;
@@ -131,6 +135,7 @@ internal sealed class ResourceActions
     {
         _host  = host;
         _session = session;
+        _newItem = new MetaEntryEditor(host.GameData);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -250,8 +255,11 @@ internal sealed class ResourceActions
         => node.Origin == OriginKind.ModFile && node.IsModContent && !node.Pinned && node.AuthoredSlot == null
         && _session.FindReplacement(node.GamePath, _session.OptionFor(node)) == null;
 
-    /// <summary>Points a file of the mod at the game path typed for it; the file stays where it is.</summary>
-    public void ChangeGamePath(ResourceNode node, string typed)
+    /// <summary>
+    /// Points a file of the mod at the game path typed for it, in each of <paramref name="options"/> (its own option without
+    /// them); the file stays where it is.
+    /// </summary>
+    public void ChangeGamePath(ResourceNode node, string typed, IReadOnlyList<OptionRef>? options = null)
     {
         var path = PathNormalizer.GamePath(typed);
         if (PathNormalizer.SameGamePath(path, node.GamePath))
@@ -262,10 +270,14 @@ internal sealed class ResourceActions
             return;
         }
         var option = _session.OptionFor(node);
-        if (!_session.ChangeGamePath(option, node.GamePath, path, node.RelPath))
+        if (options is not { Count: > 1 })
+            options = [option];
+        if (!_session.ChangeGamePath(options, node.GamePath, path, node.RelPath))
             return;
-        _session.Notify($"{node.FileName} now loads at {path}.", Severity.Info);
-        _session.Focus(Target.ForResource(string.Empty, path, option.Serialize()));
+        _session.Notify(options.Count > 1 ? $"{node.FileName} now loads at {path} in {options.Count} options." : $"{node.FileName} now loads at {path}.", Severity.Info);
+        // A group's view stays open: its one node stands for the file in several options.
+        var root = options.Count > 1 && _session.Selection is { } picked && ResourceGraph.GroupOf(picked.Root) != null ? picked.Root : string.Empty;
+        _session.Focus(Target.ForResource(root, path, option.Serialize()));
     }
 
     /// <summary>
@@ -386,6 +398,10 @@ internal sealed class ResourceActions
     /// <summary>Whether the game has a file at this path: a new material there would stand in for it everywhere it is used.</summary>
     private bool InGame(string gamePath) => _host.GameData.VanillaFiles.Exists(PathNormalizer.GamePath(gamePath));
 
+    /// <summary>The note on a typed game path the game has no file at (<see cref="DroppedGamePaths.Note"/>), or null.</summary>
+    public string? GamePathNote(string typed)
+        => DroppedGamePaths.Note(typed, path => _session.Graph.FindAll(path).Count > 0 || TakenByMod(path), InGame);
+
     /// <summary>Asks before taking an item added from the game back out of the mod.</summary>
     public void AskRemoveItem(AddedItem item)
     {
@@ -401,6 +417,7 @@ internal sealed class ResourceActions
     /// <summary>
     /// Starts adding files; asks where each goes, prefilled from <paramref name="context"/> (the entry
     /// they were dropped on), all into <paramref name="option"/> (the default files when not given).
+    /// A folder among <paramref name="files"/> adds the files in it.
     /// </summary>
     public void BeginAdd(IEnumerable<string> files, ResourceRoot? context, OptionRef? option = null)
     {
@@ -445,11 +462,16 @@ internal sealed class ResourceActions
         _openAdd      = true;
     }
 
-    /// <summary>The files to add, with a guess at where each goes; false (and a message) when none is left.</summary>
-    private bool StartAdd(IEnumerable<string> files, ResourceRoot? context)
+    /// <summary>
+    /// The files to add, those in dropped folders included, with where each goes: what its own folders say
+    /// (<see cref="DroppedGamePaths.Of"/>), else a guess. False (and a message) when none is left.
+    /// </summary>
+    private bool StartAdd(IEnumerable<string> dropped, ResourceRoot? context)
     {
         if (_session.Project == null)
             return false;
+        var paths = dropped.ToList();
+        var files = paths.Concat(DroppedGamePaths.FilesIn(paths.Where(Directory.Exists), out bool more));
         _adds.Clear();
         _addContext   = context;
         _addGroup     = null;
@@ -461,29 +483,35 @@ internal sealed class ResourceActions
         StopLooks();
         foreach (var file in files.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            var guess = GuessGamePath(file, context);
+            var own = DroppedGamePaths.Of(file, InGame);
+            var guess = own?.Path ?? GuessGamePath(file, context);
             _adds.Add(new PendingAdd
             {
-                Source     = file,
-                GamePath   = guess,
-                Guess      = guess,
-                Auto       = guess,
-                Option     = context?.Option ?? OptionRef.Default,
-                OptionName = Path.GetFileNameWithoutExtension(file),
+                Source      = file,
+                GamePath    = guess,
+                Guess       = guess,
+                Auto        = guess,
+                FromFolders = own is { Sure: true },
+                Option      = context?.Option ?? OptionRef.Default,
+                OptionName  = Path.GetFileNameWithoutExtension(file),
             });
         }
         if (_adds.Count == 0)
-            _session.Notify("Nothing to add — drop files, not folders.", Severity.Warning);
+            _session.Notify("No files to add there.", Severity.Warning);
+        else if (more)
+            _session.Notify($"Only the first {_adds.Count} files were listed.", Severity.Warning);
         return _adds.Count > 0;
     }
 
     /// <summary>
     /// When most of a group's options carry a file at the same game path that every file being added
     /// can stand in for (a texture switched between looks), the new options go there too. Files named as
-    /// different textures (a mask and a normal) share no path.
+    /// different textures (a mask and a normal) share no path, nor do files whose own folders say where each goes.
     /// </summary>
     private void SuggestSharedPath(PenumbraModMeta meta, ModGroupView group)
     {
+        if (_adds.Any(a => a.FromFolders))
+            return;
         var shared = AddPathPattern.Of(meta, group).FirstOrDefault(p => _adds.All(a => AddPathPattern.Fits(a.Source, p)));
         if (shared != null && shared.Options * 2 >= group.FileSets.Count)
         {
@@ -527,7 +555,7 @@ internal sealed class ResourceActions
         bool distinct = _addMode != AddMode.OwnOptions;
         var modPaths = AddPathPattern.OfMod(meta);
         var open = new List<(List<PendingAdd> Rows, List<string> Sources, List<PatternPath> Paths, int[] Picked)>();
-        foreach (var place in _adds.Where(a => a.GamePath == a.Auto)
+        foreach (var place in _adds.Where(a => a.GamePath == a.Auto && !a.FromFolders)
                      .GroupBy(a => (Group: PatternGroup(meta, a)?.Id, Option: _addMode == AddMode.PerFile ? a.Option : default)))
         {
             var rows = place.ToList();
@@ -618,7 +646,8 @@ internal sealed class ResourceActions
         if (_session.Project == null)
             return;
         _newName = string.Empty;
-        _newMulti = false;
+        _newType = ModGroupType.Single;
+        _newItem.Start(MetaEntryForm.New(global::InstantEdit.Studio.Services.Check.MetaType.Imc), isNew: true);
         _openNewGroup = true;
     }
 
@@ -626,13 +655,14 @@ internal sealed class ResourceActions
     {
         if (_session.Project?.Meta.FindGroupView(groupId) is not { } group)
             return;
-        if (PenumbraModMeta.WhyNoNewOption(group) is { } why)
+        if (PenumbraModMeta.WhyNoNewChoice(group) is { } why)
         {
             _session.Notify(why, Severity.Warning);
             return;
         }
         _newOptionGroup = groupId;
         _newName = string.Empty;
+        _justAdded = null;
         _openNewOption = true;
     }
 
@@ -656,11 +686,17 @@ internal sealed class ResourceActions
         _openRename   = true;
     }
 
-    public void AskRemoveOption(OptionRef option)
+    // The option the New option box added last with "Add another", and whether its field takes the keyboard again.
+    private string? _justAdded;
+    private bool _focusName;
+
+    public void AskRemoveOption(OptionRef option) => AskRemoveOptions([option]);
+
+    public void AskRemoveOptions(IReadOnlyList<OptionRef> options)
     {
-        if (option.IsDefault)
+        if (options.Count == 0 || options.Any(o => o.IsDefault))
             return;
-        _removeOption = option;
+        _removeOptions = options;
         _removeOptionFiles = false;
         _openRemoveOption = true;
     }
@@ -799,8 +835,10 @@ internal sealed class ResourceActions
 
     private void DrawClearPopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(ClearPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys();
         if (_session.Project == null || _clear is not { } clear)
         {
             ImGui.CloseCurrentPopup();
@@ -821,7 +859,7 @@ internal sealed class ResourceActions
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)) || key == DialogKey.Cancel)
         {
             _clear = null;
             ImGui.CloseCurrentPopup();
@@ -836,6 +874,7 @@ internal sealed class ResourceActions
         Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(NewGroupPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys(fieldFirst: true);
         if (_session.Project is not { } project)
         {
             ImGui.CloseCurrentPopup();
@@ -849,12 +888,16 @@ internal sealed class ResourceActions
         ImGui.SetNextItemWidth(Theme.S(320));
         if (ImGui.IsWindowAppearing())
             ImGui.SetKeyboardFocusHere();
-        bool enter = ImGui.InputText("##groupname", ref _newName, 128, ImGuiInputTextFlags.EnterReturnsTrue);
-        DrawGroupTypeChoice(ref _newMulti);
+        bool enter = ImGui.InputText("##groupname", ref _newName, 128, ImGuiInputTextFlags.EnterReturnsTrue) || key == DialogKey.Confirm;
+        DrawNewGroupType();
+        bool imc = _newType == ModGroupType.Imc;
+        if (imc)
+            _newItem.Draw();
 
         var name = _newName.Trim();
         string? problem = name.Length == 0 ? "Enter a name."
                         : project.Meta.Groups.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)) ? "The mod already has a group with that name."
+                        : imc ? MetaEntryForm.Problem(_newItem.Json)
                         : null;
         if (problem != null)
         {
@@ -869,20 +912,18 @@ internal sealed class ResourceActions
             if ((Lu.PrimaryButton("Create", FontAwesomeIcon.FolderPlus, width: Theme.S(140)) || enter) && problem == null)
             {
                 string? id = null;
-                if (Wrote(() => id = _session.AddGroup(name, _newMulti ? ModGroupType.Multi : ModGroupType.Single)))
+                if (Wrote(() => id = imc ? _session.AddImcGroup(name, _newItem.Json) : _session.AddGroup(name, _newType)) && id != null)
                 {
-                    if (id != null)
-                    {
-                        ListByOption();
-                        _session.Notify($"Created group {name}. Drop files onto it to add options.", Severity.Info);
-                        _session.FocusGroup(id);
-                    }
+                    ListByOption();
+                    _session.Notify(_newType is ModGroupType.Single or ModGroupType.Multi ? $"Created group {name}. Drop files onto it to add options."
+                        : $"Created group {name}. Add its options on the right.", Severity.Info);
+                    _session.FocusGroup(id);
                     ImGui.CloseCurrentPopup();
                 }
             }
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)) || key == DialogKey.Cancel)
             ImGui.CloseCurrentPopup();
         ImGui.EndPopup();
     }
@@ -895,6 +936,21 @@ internal sealed class ResourceActions
             return;
         cfg.ContentsByOption = true;
         cfg.Save();
+    }
+
+    /// <summary>The four kinds of group, as radio buttons after a label.</summary>
+    private void DrawNewGroupType()
+    {
+        Lu.Label("Selection type");
+        foreach (var type in new[] { ModGroupType.Single, ModGroupType.Multi, ModGroupType.Combining, ModGroupType.Imc })
+        {
+            if (type != ModGroupType.Single)
+                ImGui.SameLine();
+            var label = type switch { ModGroupType.Single => "single", ModGroupType.Multi => "multiple", _ => ResourceStyle.GroupTypeLabel(type) };
+            if (ImGui.RadioButton($"{label}##type{type}", _newType == type))
+                _newType = type;
+            Lu.Tooltip(ResourceStyle.GroupTypeHelp(type));
+        }
     }
 
     /// <summary>Pick one (Single) or pick any (Multi), as two radio buttons after a label.</summary>
@@ -915,6 +971,7 @@ internal sealed class ResourceActions
         Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(NewOptionPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys();
         if (_session.Project?.Meta.FindGroupView(_newOptionGroup) is not { } group)
         {
             ImGui.CloseCurrentPopup();
@@ -922,24 +979,34 @@ internal sealed class ResourceActions
             return;
         }
 
+        // An option of a combining or IMC group has no files, so there is nothing to open afterwards.
+        bool bare = group.Type is ModGroupType.Combining or ModGroupType.Imc;
         ImGui.TextUnformatted($"New option in {group.Name}");
-        ImGui.TextColored(Theme.Muted, "Starts empty. Drop files onto it to add them.");
+        if (_justAdded != null)
+            ImGui.TextColored(Theme.Good, $"Added {_justAdded}.");
+        else
+            ImGui.TextColored(Theme.Muted, group.Type == ModGroupType.Imc ? "Pick the parts it switches afterwards."
+                : bare ? "Its combinations start with the files they have without it."
+                : "Starts empty. Drop files onto it to add them.");
         ImGui.Spacing();
         Lu.Label("Name");
         ImGui.SetNextItemWidth(Theme.S(320));
-        if (ImGui.IsWindowAppearing())
+        if (ImGui.IsWindowAppearing() || _focusName)
             ImGui.SetKeyboardFocusHere();
-        bool enter = ImGui.InputTextWithHint("##optionname", "Red, Short, Matte", ref _newName, 128, ImGuiInputTextFlags.EnterReturnsTrue);
+        _focusName = false;
+        bool enter = ImGui.InputTextWithHint("##optionname", "Red, Short, Matte", ref _newName, 128, ImGuiInputTextFlags.EnterReturnsTrue) || key == DialogKey.Confirm;
 
         var name = _newName.Trim();
         string? problem = name.Length == 0 ? "Enter a name."
                         : group.Options.Any(o => string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) ? $"{group.Name} already has an option with that name."
-                        : PenumbraModMeta.WhyNoNewOption(group);
+                        : PenumbraModMeta.WhyNoNewChoice(group);
         if (problem != null)
         {
             Lu.Label(string.Empty);
             ImGui.TextColored(Theme.Warn, problem);
         }
+
+        List<OptionRef>? Make() => bare ? _session.AddChoice(group.Id, name) ? [] : null : _session.MakeOptions(group.Id, null, new[] { name });
 
         DrawWriteFailure();
         ImGui.Spacing();
@@ -948,24 +1015,38 @@ internal sealed class ResourceActions
             if ((Lu.PrimaryButton("Add", FontAwesomeIcon.Plus, width: Theme.S(140)) || enter) && problem == null)
             {
                 List<OptionRef>? made = null;
-                if (Wrote(() => made = _session.MakeOptions(group.Id, null, new[] { name })))
+                if (Wrote(() => made = Make()))
                 {
                     if (made is [var option])
                         _session.FocusOption(option);
                     ImGui.CloseCurrentPopup();
                 }
             }
+            ImGui.SameLine();
+            if (ImGui.Button("Add another", new Vector2(Theme.S(120), 0)) && problem == null)
+            {
+                List<OptionRef>? made = null;
+                if (Wrote(() => made = Make()) && made != null)
+                {
+                    _justAdded = name;
+                    _newName = string.Empty;
+                    _focusName = true;
+                }
+            }
         }
+        Lu.Tooltip("Adds this option and stays open for the next.");
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button(_justAdded != null ? "Done" : "Cancel", new Vector2(Theme.S(100), 0)) || key == DialogKey.Cancel)
             ImGui.CloseCurrentPopup();
         ImGui.EndPopup();
     }
 
     private void DrawRenamePopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(RenamePopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys();
         var meta = _session.Project?.Meta;
         var group = _renameGroup != null ? meta?.FindGroupView(_renameGroup) : _renameOption is { } o ? meta?.FindGroupView(o.Group) : null;
         if (meta == null || group == null)
@@ -980,7 +1061,8 @@ internal sealed class ResourceActions
         ImGui.SetNextItemWidth(Theme.S(360));
         if (ImGui.IsWindowAppearing())
             ImGui.SetKeyboardFocusHere();
-        bool enter = ImGui.InputText("##rename", ref _renameText, 128, ImGuiInputTextFlags.EnterReturnsTrue | ImGuiInputTextFlags.AutoSelectAll);
+        bool enter = ImGui.InputText("##rename", ref _renameText, 128, ImGuiInputTextFlags.EnterReturnsTrue | ImGuiInputTextFlags.AutoSelectAll)
+                     || key == DialogKey.Confirm;
 
         var name = _renameText.Trim();
         string? problem = name.Length == 0 ? "Enter a name."
@@ -1010,31 +1092,33 @@ internal sealed class ResourceActions
             }
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)) || key == DialogKey.Cancel)
             ImGui.CloseCurrentPopup();
         ImGui.EndPopup();
     }
 
     private void DrawRemoveOptionPopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(RemoveOptionPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
         var project = _session.Project;
-        if (project == null || _removeOption is not { } option || !project.Meta.OptionExists(option))
+        if (project == null || _removeOptions.Count == 0 || !_removeOptions.All(project.Meta.OptionExists))
         {
             ImGui.CloseCurrentPopup();
             ImGui.EndPopup();
             return;
         }
 
-        ImGui.TextUnformatted($"Remove {project.Meta.OptionLabel(option)} from the mod?");
-        int files = project.Meta.FilesOf(option).Count();
-        int yours = project.Sidecar.Replacements.Count(r => OptionRef.Parse(r.Option) == option);
+        var options = _removeOptions;
+        ImGui.TextUnformatted($"Remove {(options.Count == 1 ? project.Meta.OptionLabel(options[0]) : $"{options.Count} options")} from the mod?");
+        int files = options.Sum(o => project.Meta.FilesOf(o).Count());
+        int yours = project.Sidecar.Replacements.Count(r => options.Contains(OptionRef.Parse(r.Option)));
         DrawRemoveDetails(files, yours);
 
-        if (ConfirmRemove() && Wrote(() => _session.RemoveOption(option, _removeOptionFiles)))
+        if (ConfirmRemove() && Wrote(() => _session.RemoveOptions(options, _removeOptionFiles)))
         {
-            _removeOption = null;
+            _removeOptions = [];
             ImGui.CloseCurrentPopup();
         }
         ImGui.EndPopup();
@@ -1042,6 +1126,7 @@ internal sealed class ResourceActions
 
     private void DrawRemoveGroupPopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(RemoveGroupPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
         var project = _session.Project;
@@ -1071,9 +1156,9 @@ internal sealed class ResourceActions
         ImGui.TextColored(Theme.Muted, files == 0 ? "Has no files." : $"Its {files} file(s) will no longer be used.");
         if (yours > 0)
             ImGui.TextColored(Theme.Muted, $"Your {yours} file(s) set up for it will also be removed.");
-        ImGui.TextColored(Theme.Muted, "Updates meta.json immediately. The original is backed up on the first edit.");
+        ImGui.TextColored(Theme.Muted, "You can undo this in Save history.");
         if (files > 0)
-            ImGui.Checkbox("Also delete its unused files from the mod folder", ref _removeOptionFiles);
+            Lu.Checkbox("Also delete its unused files from the mod folder", ref _removeOptionFiles);
         DrawWriteFailure();
         ImGui.Spacing();
     }
@@ -1082,14 +1167,13 @@ internal sealed class ResourceActions
     public Func<string, string?>? RemoveGroupBlock { get; set; }
 
     /// <summary>
-    /// A red Remove button and Cancel; true when Remove was clicked (Cancel closes the popup itself). Remove waits while
+    /// A red Remove button and Cancel; true when Remove was clicked (Cancel or Escape closes the popup itself). Remove waits while
     /// <paramref name="block"/> says why.
     /// </summary>
     private bool ConfirmRemove(string? block = null)
     {
-        // A move worked out by the options' places: none goes until it is in.
-        bool moving = _session.IsMoving;
-        var why = moving ? ModEditor.MovingReason : block;
+        // A move or a file on its way in is worked out by the options' places: none goes until it is in.
+        var why = _session.EntriesBlock ?? block;
         bool confirmed;
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
         using (Lu.Disabled(why != null))
@@ -1098,9 +1182,9 @@ internal sealed class ResourceActions
         if (why != null)
             Lu.Tooltip(why);
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)) || Confirm.Keys() == DialogKey.Cancel)
         {
-            _removeOption = null;
+            _removeOptions = [];
             _removeGroup = null;
             ImGui.CloseCurrentPopup();
         }
@@ -1109,9 +1193,11 @@ internal sealed class ResourceActions
 
     private void DrawNewMaterialPopup()
     {
+        Lu.CenterNextPopup();
         ImGui.SetNextWindowSizeConstraints(new Vector2(Theme.S(520), 0), new Vector2(Theme.S(900), Theme.S(700)));
         if (!ImGui.BeginPopupModal(NewMaterialPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys();
 
         var project = _session.Project;
         if (project == null || _material is not { } m)
@@ -1164,7 +1250,7 @@ internal sealed class ResourceActions
             for (int i = 0; i < m.Meshes.Length; i++)
             {
                 var now = Path.GetFileNameWithoutExtension(m.MeshMaterials[i]);
-                ImGui.Checkbox($"Mesh {i}##usefor{i}", ref m.Meshes[i]);
+                Lu.Checkbox($"Mesh {i}##usefor{i}", ref m.Meshes[i]);
                 ImGui.SameLine();
                 ImGui.TextColored(Theme.Faint, now.Length > 0 ? $"currently {now}" : "no material");
             }
@@ -1174,7 +1260,7 @@ internal sealed class ResourceActions
         ImGui.Spacing();
         using (Lu.Disabled(problem != null))
         {
-            if (Lu.PrimaryButton("Create", FontAwesomeIcon.Plus, width: Theme.S(140)))
+            if ((Lu.PrimaryButton("Create", FontAwesomeIcon.Plus, width: Theme.S(140)) || key == DialogKey.Confirm) && problem == null)
             {
                 bool copy = m.CopyOf != null && m.Start == 0;
                 var preset = copy ? null : MaterialPresets.All[Math.Clamp(m.Start - (m.CopyOf != null ? 1 : 0), 0, MaterialPresets.All.Count - 1)];
@@ -1205,7 +1291,7 @@ internal sealed class ResourceActions
             }
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)) || key == DialogKey.Cancel)
         {
             _material = null;
             ImGui.CloseCurrentPopup();
@@ -1215,8 +1301,10 @@ internal sealed class ResourceActions
 
     private void DrawRemoveItemPopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(RemoveItemPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys();
 
         if (_session.Project == null || _removeItem is not { } item)
         {
@@ -1229,7 +1317,7 @@ internal sealed class ResourceActions
         var files = _session.FilesAddedFor(item);
         if (files.Count > 0)
         {
-            ImGui.Checkbox($"Also remove the {files.Count} file(s) added for it", ref _removeItemFiles);
+            Lu.Checkbox($"Also remove the {files.Count} file(s) added for it", ref _removeItemFiles);
             Lu.Tooltip(string.Join("\n", files.Take(30).Select(r => r.GamePath)));
             if (!_removeItemFiles)
                 ImGui.TextColored(Theme.Muted, "Your files stay in the mod; only the game files are removed from the list.");
@@ -1250,7 +1338,7 @@ internal sealed class ResourceActions
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)) || key == DialogKey.Cancel)
         {
             _removeItem = null;
             ImGui.CloseCurrentPopup();
@@ -1260,9 +1348,12 @@ internal sealed class ResourceActions
 
     private void DrawAddPopup()
     {
+        Lu.CenterNextPopup();
         ImGui.SetNextWindowSizeConstraints(new Vector2(Theme.S(640), 0), new Vector2(Theme.S(1200), Theme.S(760)));
         if (!ImGui.BeginPopupModal(AddPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        // Many fields: a key pressed in one only leaves it, so what is typed in the others stays.
+        var pressed = Confirm.Keys(fieldFirst: true);
 
         var project = _session.Project;
         if (project == null || _adds.Count == 0)
@@ -1314,7 +1405,7 @@ internal sealed class ResourceActions
         // ── Where they go in the game ────────────────────────────────────────
         ImGui.Spacing();
         Lu.Label("Game path", "Game path for the added files.");
-        ImGui.Checkbox("Same for every file", ref _samePath);
+        Lu.Checkbox("Same for every file", ref _samePath);
         if (_samePath)
         {
             Lu.Label(string.Empty);
@@ -1324,6 +1415,11 @@ internal sealed class ResourceActions
             ImGui.InputTextWithHint("##sharedpath", "chara/common/texture/name.tex", ref _sharedPath, 512);
             ImGui.SameLine();
             DrawPathSuggestions(meta, PatternGroup(meta, _adds[0]), ref _sharedPath, null);
+            if (GamePathNote(_sharedPath) is { } unknown)
+            {
+                Lu.Label(string.Empty);
+                ImGui.TextColored(Theme.Muted, unknown);
+            }
         }
 
         // ── The files ────────────────────────────────────────────────────────
@@ -1407,7 +1503,7 @@ internal sealed class ResourceActions
         using (Lu.Disabled(!allGood))
         {
             var label = _addMode == AddMode.OwnOptions ? $"Add {_adds.Count} option(s)" : $"Add {_adds.Count} file(s)";
-            if (Lu.PrimaryButton(label, FontAwesomeIcon.Plus, width: Theme.S(170)) && allGood)
+            if ((Lu.PrimaryButton(label, FontAwesomeIcon.Plus, width: Theme.S(170)) || pressed == DialogKey.Confirm) && allGood)
             {
                 bool done = false;
                 if (Wrote(() => done = Commit(meta, group)) && done)
@@ -1418,7 +1514,7 @@ internal sealed class ResourceActions
             }
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)) || pressed == DialogKey.Cancel)
         {
             _adds.Clear();
             ImGui.CloseCurrentPopup();
@@ -1568,6 +1664,9 @@ internal sealed class ResourceActions
                 problems[i] = problem;
                 continue;
             }
+            // The shared path has the note under its own field.
+            if (!_samePath && GamePathNote(path) is { } unknown)
+                notes[i] = unknown;
 
             if (_addMode == AddMode.OwnOptions)
             {
@@ -1686,8 +1785,10 @@ internal sealed class ResourceActions
 
     private void DrawRemovePopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(RemovePopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys();
 
         var project = _session.Project;
         var options = _remove is { } asked && project != null
@@ -1705,50 +1806,32 @@ internal sealed class ResourceActions
         ImGui.TextUnformatted($"Remove {Path.GetFileName(remove.GamePath)} from {where}?");
         ImGui.TextColored(Theme.Muted, remove.GamePath);
         ImGui.Spacing();
-        ImGui.TextColored(Theme.Muted, "Updates meta.json immediately. The original is backed up on the first edit.");
+        ImGui.TextColored(Theme.Muted, "You can undo this in Save history.");
         // Another entry may use the same file (the ones removed here aside), or an entry repointed here goes back to it later.
         bool shared = NodeActions.StillUsedAfterRemoving(project, options, remove.GamePath, remove.RelPath);
         using (Lu.Disabled(shared))
-            ImGui.Checkbox("Also delete the file from the mod folder", ref _removeDeletes);
+            Lu.Checkbox("Also delete the file from the mod folder", ref _removeDeletes);
         if (shared)
             Lu.Tooltip("Another entry still uses this file, so it won't be deleted.");
         DrawWriteFailure();
 
         ImGui.Spacing();
+        var busy = _session.EntriesBlock;
+        bool confirmed;
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        bool confirmed = ImGui.Button("Remove", new Vector2(Theme.S(110), 0));
+        using (Lu.Disabled(busy != null))
+            confirmed = ImGui.Button("Remove", new Vector2(Theme.S(110), 0)) && busy == null;
         ImGui.PopStyleColor();
-        // One write per option; the file goes with the last entry. A write that fails stops there and says which went.
-        var done = new List<OptionRef>();
-        if (confirmed && Wrote(() =>
-            {
-                foreach (var option in options)
-                {
-                    bool last = option == options[^1];
-                    if (_session.RemoveModFile(remove.GamePath, option, last && _removeDeletes && !shared, remove.RelPath))
-                        done.Add(option);
-                    if (_session.StructureFailed)
-                        break;
-                }
-            }))
+        if (busy != null)
+            Lu.Tooltip(busy);
+        // One write for every option, so it goes from all of them or none.
+        if (confirmed && Wrote(() => _session.RemoveModFile(remove.GamePath, options, _removeDeletes && !shared, remove.RelPath)))
         {
-            if (done.Count > 0)
-                _session.Notify($"Removed {Path.GetFileName(remove.GamePath)} from {string.Join(", ", done.Select(project.Meta.OptionLabel))}.", Severity.Info);
-            _remove = null;
-            ImGui.CloseCurrentPopup();
-        }
-        else if (confirmed && done.Count > 0)
-        {
-            // Some entries went before a write failed: the dialog's "nothing changed" would be wrong, so the status line says it.
-            var left = options.Where(option => !done.Contains(option)).Select(project.Meta.OptionLabel);
-            _session.Notify($"Removed {Path.GetFileName(remove.GamePath)} from {string.Join(", ", done.Select(project.Meta.OptionLabel))}, not from {string.Join(", ", left)}.",
-                Severity.Warning);
-            _writeFailed = false;
             _remove = null;
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)) || key == DialogKey.Cancel)
         {
             _remove = null;
             ImGui.CloseCurrentPopup();

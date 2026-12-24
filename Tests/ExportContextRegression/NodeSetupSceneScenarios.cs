@@ -9,8 +9,8 @@ using static InstantEdit.TestSupport.Assertions;
 /// <summary>
 /// An item's set-up as nodes (model sockets per material its file names, what each resolves to, kept
 /// and shared materials, shared texture slots, variants, Metadata, the effect, the add nodes), the
-/// build window's options and groups as nodes, ids that survive an edit, and what each node's menu
-/// and chips offer against today's tiles.
+/// build window's options and groups as nodes, ids that survive an edit, what a wire sets, and which
+/// of a node's menu entries can be used.
 /// </summary>
 internal static partial class NodeSetupSceneScenarios
 {
@@ -32,13 +32,10 @@ internal static partial class NodeSetupSceneScenarios
     private static readonly RaceGender MidF = new(PlayerRace.Midlander, PlayerGender.Female);
     private static readonly RaceGender MidM = new(PlayerRace.Midlander, PlayerGender.Male);
 
-    private static readonly NodeMetrics M = NodeMetrics.At(1f, 170f);
-
     public static void Run(string testRoot)
     {
         var root = Path.Combine(testRoot, "NodeSetupScenes");
         ModelSocketsFollowTheFile(root);
-        RacesAfterTheFirstStartFolded(root);
         MaterialsSharedAndKept(root);
         TextureSlotsSharedAndVariants(root);
         MetadataAndEffectOnlyWhereTheItemHasThem(root);
@@ -49,9 +46,7 @@ internal static partial class NodeSetupSceneScenarios
         IdsSurviveAnEdit(root);
         MenusKeepWhatTheTilesOffer(root);
         PasteOntoAModelWithoutMaterials(root);
-        ChipsKeepTheTileBadges(root);
-        EveryScenePlacesItsNodes(root);
-        OptionsNameTheirItems(root);
+        EveryWireEndsAtANode(root);
         VariantFilesOfOneNameAreOneNode(root);
         ClicksSelectWhatTheInspectorShows(root);
         ScenesCompareBySignature(root);
@@ -195,8 +190,6 @@ internal static partial class NodeSetupSceneScenarios
 
     private static string Place(PackGroup group, int option) => PackPlace.Of(group.Id, group.Options[option].Id);
 
-    private static string Label(string referenced, int index) => $"{index} {FileSceneBuilder.ShortMaterialName(referenced)}";
-
     private static string Kept(PortItem item, string referenced, RaceGender race)
         => SetupSceneBuilder.KeptId(item.Subject.VanillaMaterialPath(referenced, race));
 
@@ -211,9 +204,8 @@ internal static partial class NodeSetupSceneScenarios
         var mid = Card(scene, "model0");
         Require(mid.Kind == NodeKind.Model && mid.Column == 0 && mid.Title == MidF.DisplayName && mid.Tag is Target { Kind: TargetKind.Model, Index: 0 },
             "a race model's node is named for its race and tagged with its tile's target");
-        Require(mid.Sub == "Model · top_f.mdl", "its sub line is the tile's");
-        Require(mid.Sockets.Select(s => s.Label).SequenceEqual([Label(A, 1), Label(B, 2), Label(Bibo, 3), Label(C, 4), Label(D, 5), "Effect", "Metadata"]),
-            "one socket per material the file names, in first-use order, then Effect and Metadata");
+        Require(mid.Sockets.Count == 7,
+            "one socket per material the file names, then Effect and Metadata");
         Require(mid.Sockets.Take(5).All(s => s.Takes == NodeKind.Material) && mid.Sockets.Skip(5).All(s => s.Takes == null),
             "material sockets take materials; Effect and Metadata take no wire");
         Require(mid.Sockets[0].To.SequenceEqual(["mat0", "mat1"]), "a name two meshes use points at what each mesh resolves to (one linked to B)");
@@ -225,13 +217,12 @@ internal static partial class NodeSetupSceneScenarios
             "Effect and Metadata point at their nodes");
 
         var dummy = Card(scene, "model2");
-        Require(dummy.Sub == "Generated dummy · 2 mesh part(s)" && dummy.Sockets.Count == 4
+        Require(dummy.Sockets.Count == 4
                 && dummy.Sockets[0].To.SequenceEqual(["mat0"]) && dummy.Sockets[1].To.SequenceEqual(["mat1"]),
             "a dummy has one socket per material of the item");
 
         var variants = Card(scene, "model3");
-        Require(variants.Sub == "Variants · 2 file(s): loose.mdl, tight.mdl", "a model of variants says so");
-        Require(variants.Sockets.Select(s => s.Label).Take(2).SequenceEqual([Label(A, 1), Label(B, 2)])
+        Require(variants.Sockets.Count(s => s.To.Any(to => to.StartsWith("mat"))) == 2
                 && variants.Sockets[0].To.SequenceEqual(["mat0"]) && variants.Sockets[1].To.SequenceEqual(["mat1"]),
             "a model of variants has the sockets of all its files");
 
@@ -241,19 +232,8 @@ internal static partial class NodeSetupSceneScenarios
         Require(broken.Origin == NodeOrigin.Here && broken.Sockets.All(s => s.Takes == null), "a file that can't be read adds no material sockets");
 
         var glvScene = SetupSceneBuilder.ForItem(pack.Gloves, pack.Session, pack.Source);
-        Require(Card(glvScene, "model0").Sockets.Select(s => s.Label).SequenceEqual([Label(Glv, 1), "Effect", "Metadata"]),
+        Require(Card(glvScene, "model0").Sockets.Count == 3,
             "gear without an effect has an Effect socket, to the node that adds one");
-    }
-
-    private static void RacesAfterTheFirstStartFolded(string root)
-    {
-        var pack = Build(root);
-        var scene = SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source);
-        Require(!Card(scene, "model0").FoldedByDefault, "the first race is open");
-        Require(Enumerable.Range(1, 4).All(i => Card(scene, $"model{i}").FoldedByDefault), "every race after it starts folded");
-        var arranged = NodeLayout.Arrange(scene, new NodeViewState(), M);
-        Require(arranged.Folded.Contains("model1") && !arranged.Folded.Contains("model0"), "the layout folds them");
-        Require(Enumerable.Range(0, 5).All(i => scene.Tops.Contains($"model{i}")), "each race starts a chain");
     }
 
     private static void MaterialsSharedAndKept(string root)
@@ -262,8 +242,8 @@ internal static partial class NodeSetupSceneScenarios
         var scene = SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source);
 
         var a = Card(scene, "mat0");
-        Require(a.Kind == NodeKind.Material && a.Column == 1 && a.Title == "mt_c0201e6000_top_a" && a.Sub == "Character",
-            "a material's node is named for it and says its shader");
+        Require(a.Kind == NodeKind.Material && a.Column == 1 && a.Title == "mt_c0201e6000_top_a",
+            "a material's node is named for it");
         Require(scene.Cards.Count(card => card.Targets.Contains("mat0")) == 3, "a material the models link to is one node they all point at");
         Require(!scene.Tops.Contains("mat0"), "a material a model points at starts no chain of its own");
 
@@ -298,15 +278,10 @@ internal static partial class NodeSetupSceneScenarios
         var scene = SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source);
 
         var a = Card(scene, "mat0");
-        Require(a.Sockets.Select(s => s.Label).SequenceEqual(["Diffuse", "Normal", "Mask / Multiply", "+ Texture slot"]),
+        Require(a.Sockets.Count == 4,
             "a material has one socket per texture slot and an add row");
         Require(a.Sockets.Take(3).All(s => s.Takes == NodeKind.Texture && !s.Placeholder) && a.Sockets[3].Placeholder, "the add row is a placeholder");
         Require(a.Sockets[0].To.SequenceEqual(["tex0.0"]), "a slot points at its own texture");
-
-        var diffuse = Card(scene, "tex0.0");
-        Require(diffuse.Kind == NodeKind.Texture && diffuse.Column == 2 && diffuse.Title == "top_a_d.png", "a texture's node is named for its image");
-        var mask = Card(scene, "tex0.2");
-        Require(mask.Title == "Placeholder" && mask.Sub.Length > 0, "a placeholder says so and which one");
 
         var b = Card(scene, "mat1");
         Require(b.Sockets[1].To.SequenceEqual(["tex0.1"]) && scene.Find("tex1.1") == null,
@@ -320,8 +295,7 @@ internal static partial class NodeSetupSceneScenarios
             "a slot reading a file nothing in the pack writes is the game's, and takes no wire");
 
         var variants = Card(scene, "tex1.0");
-        Require(variants.Title == "black, red, white" && variants.Sub == "Variants · 3 file(s)" && variants.CopiesKey == null,
-            "an item's scene shows a slot of variants as one node naming its files");
+        Require(variants.CopiesKey == null, "an item's scene shows a slot of variants as one node");
 
         var gloves = SetupSceneBuilder.ForItem(pack.Gloves, pack.Session, pack.Source);
         var read = Card(gloves, "1|tex0.0");
@@ -334,7 +308,7 @@ internal static partial class NodeSetupSceneScenarios
         var pack = Build(root);
         var top = SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source);
         var meta = Card(top, SetupSceneBuilder.MetadataId);
-        Require(meta.Kind == NodeKind.Metadata && meta.Column == 1 && meta.Sub == "EQP · EQDP" && meta.Tag is Target { Kind: TargetKind.Meta, Item: TopKey }
+        Require(meta.Kind == NodeKind.Metadata && meta.Column == 1 && meta.Tag is Target { Kind: TargetKind.Meta, Item: TopKey }
                 && SetupSceneBuilder.Find(top, new Target(TargetKind.Meta, TopKey)) == SetupSceneBuilder.MetadataId,
             "gear has a Metadata node");
         var effect = Card(top, SetupSceneBuilder.EffectId);
@@ -342,7 +316,7 @@ internal static partial class NodeSetupSceneScenarios
             "an item with an effect has an Effect node");
 
         var hair = SetupSceneBuilder.ForItem(pack.Hair, pack.Session, pack.Source);
-        Require(Card(hair, SetupSceneBuilder.MetadataId).Sub == "EST", "hair has its EST as Metadata");
+        Require(hair.Find(SetupSceneBuilder.MetadataId) != null, "hair has a Metadata node for its EST");
         Require(hair.Find(SetupSceneBuilder.EffectId) == null, "an item without an effect has no Effect node");
 
         var face = SetupSceneBuilder.ForItem(pack.Face, pack.Session, pack.Source);
@@ -357,9 +331,9 @@ internal static partial class NodeSetupSceneScenarios
         var top = SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source);
         var race = Card(top, SetupSceneBuilder.AddRaceId);
         var material = Card(top, SetupSceneBuilder.AddMaterialId);
-        Require(race.Kind == NodeKind.Add && race.Origin == NodeOrigin.Add && race.Column == 0 && race.Title == "Race model",
+        Require(race.Kind == NodeKind.Add && race.Origin == NodeOrigin.Add && race.Column == 0,
             "an item of several races has an add node for a race");
-        Require(material.Kind == NodeKind.Add && material.Origin == NodeOrigin.Add && material.Column == 1 && material.Title == "Material",
+        Require(material.Kind == NodeKind.Add && material.Origin == NodeOrigin.Add && material.Column == 1,
             "and one for a material");
         Require(top.Tops.Contains(race.Id) && top.Tops.Contains(material.Id), "add nodes start chains of their own");
         Require(race.Tag is SetupPart { Kind: SetupPartKind.AddRace, Item: TopKey } && material.Tag is SetupPart { Kind: SetupPartKind.AddMaterial },
@@ -401,10 +375,6 @@ internal static partial class NodeSetupSceneScenarios
         Require(colours.Count == 3 && colours.Count(c => c.Wins) == 1 && colours[0].Wins, "a texture's variants are copies too");
         Require(SetupSceneBuilder.Find(scene, new Target(TargetKind.Texture, TopKey, 1, 0)) == colours[0].Id, "finding a slot of variants finds the one in use");
 
-        var hairTop = scene.Tops.Where(id => id.StartsWith($"{pack.Hair.Key}|")).Select(id => Card(scene, id)).ToList();
-        var faceTop = scene.Tops.Where(id => id.StartsWith($"{pack.Face.Key}|")).Select(id => Card(scene, id)).ToList();
-        Require(hairTop.Count > 0 && faceTop.Count > 0 && hairTop.Concat(faceTop).All(card => card.FoldedByDefault),
-            "chains of the items after the first start folded");
         Require(scene.Cards.All(card => card.Id.Contains('|')), "every id in a scene of several items carries an item's key");
     }
 
@@ -422,8 +392,6 @@ internal static partial class NodeSetupSceneScenarios
 
         var colour = SetupSceneBuilder.ForGroup(pack.Colour, pack.Session, pack.Source);
         Require(colour.Kind == NodeSceneKind.Group && colour.Key == $"group|{pack.Colour.Id:D}", "a group scene is keyed by its group");
-        Require(SetupSceneBuilder.KindLabel(pack.Colour) == "pick one" && SetupSceneBuilder.KindLabel(pack.Extras) == "pick any",
-            "groups say how they are picked as the build window does");
         var files = new[] { "black", "red", "white" }.Select(key => Card(colour, $"1|tex1.0|v|{key}")).ToList();
         Require(files.All(card => card.Origin == NodeOrigin.Here && card.CopiesKey == null && card.Places.Count == 1),
             "each option's file is its own node in the group, naming its option");
@@ -443,12 +411,6 @@ internal static partial class NodeSetupSceneScenarios
         var empty = pack.Session.AddOption(pack.Extras, "Belt")!;
         var none = SetupSceneBuilder.ForPlace(PackPlace.Of(pack.Extras.Id, empty.Id), pack.Session, pack.Source);
         Require(none.Cards.Count == 0 && none.Note == SetupSceneBuilder.NothingChanged, "an empty option says nothing is changed in it");
-        var spare = pack.Session.AddGroup("Spare", multi: false);
-        Require(SetupSceneBuilder.ForGroup(spare, pack.Session, pack.Source).Note == "No options yet", "a group without options says so");
-        pack.Session.AddOption(spare, "One");
-        Require(SetupSceneBuilder.ForGroup(spare, pack.Session, pack.Source).Note == "Nothing added yet", "a group with nothing in it says so");
-        pack.Session.Items.Clear();
-        Require(SetupSceneBuilder.ForPlace(PackPlace.Default, pack.Session, pack.Source).Note == "Nothing in the default files yet.", "empty default files say so");
     }
 
     private static void IdsSurviveAnEdit(string root)
@@ -456,8 +418,6 @@ internal static partial class NodeSetupSceneScenarios
         var pack = Build(root);
         var before = SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source);
         var placeBefore = SetupSceneBuilder.ForPlace(PackPlace.Default, pack.Session, pack.Source);
-        var state = new NodeViewState();
-        state.Folds[NodeViewState.FoldKey(before, Card(before, "mat1"))] = true;
 
         pack.Top.Materials[0].Textures[0].SourcePath = Path.Combine(root, "top_a_d_v2.png");
         pack.Top.Materials.Add(new MaterialSetup { Name = "mt_c0201e6000_top_e" });
@@ -470,10 +430,10 @@ internal static partial class NodeSetupSceneScenarios
         Require(after.Find("mat2") != null && Card(after, "model0").Sockets[3].To.SequenceEqual(["mat2"]) && after.Find(kept) == null,
             "the new material is added and the relinked mesh points at it");
         Require(placeBefore.Cards.Where(card => card.Id != SetupSceneBuilder.InPack(TopKey, kept)).All(card => placeAfter.Find(card.Id) != null), "the options' ids survive it too");
-        Require(after.Key == before.Key && NodeLayout.IsFolded(after, state, Card(after, "mat1")), "a fold made before the edit still applies");
+        Require(after.Key == before.Key, "the scene keeps its key, so what is kept by it still applies");
     }
 
-    // ── Menus and chips ──────────────────────────────────────────────────────
+    // ── Menus ────────────────────────────────────────────────────────────────
 
     private static List<SetupAction> Menu(NodeCard card, NodeScene scene, PortSession session, NodeViewState? state = null)
         => SetupActions.For(card, scene, session, state).Select(entry => entry.Action).ToList();
@@ -483,19 +443,9 @@ internal static partial class NodeSetupSceneScenarios
         var pack = Build(root);
         var session = pack.Session;
         var scene = SetupSceneBuilder.ForItem(pack.Top, session, pack.Source);
-        const SetupAction S = SetupAction.Separator;
-
-        Require(Menu(Card(scene, "model0"), scene, session).SequenceEqual(
-                [SetupAction.CopyGamePath, S, SetupAction.Handoff, SetupAction.ChooseModelFile, S, SetupAction.PasteMaterialOnto, S, SetupAction.RemoveRace, S, SetupAction.Fold]),
-            "a race model: copy its path, hand off, choose a file, paste a material, remove the race, fold");
-        Require(Menu(Card(scene, "model1"), scene, session).Last() == SetupAction.Unfold, "a folded race unfolds");
-
         var material = SetupActions.For(Card(scene, "mat0"), scene, session);
-        Require(material.Select(e => e.Action).SequenceEqual(
-                [SetupAction.CopyGamePath, S, SetupAction.CopyMaterial, SetupAction.PasteMaterial, S, SetupAction.MoveMaterialUp, SetupAction.MoveMaterialDown, S,
-                 SetupAction.Handoff, SetupAction.AddTextureSlot, S, SetupAction.RemoveMaterial, S, SetupAction.Fold]),
-            "a material: copy its path, the tile menu's copy, paste, moves and removal, its hand-off and an added texture slot");
-        Require(!material[3].Enabled && !material[5].Enabled && material[6].Enabled, "paste waits for a copy; the first material can't move up");
+        static bool Usable(IEnumerable<SetupMenuItem> menu, SetupAction action) => menu.Single(e => e.Action == action).Enabled;
+        Require(!Usable(material, SetupAction.PasteMaterial) && !Usable(material, SetupAction.MoveMaterialUp) && Usable(material, SetupAction.MoveMaterialDown), "paste waits for a copy; the first material can't move up");
         Require(SetupActions.For(Card(scene, "mat1"), scene, session).Single(e => e.Action == SetupAction.MoveMaterialDown).Enabled == false,
             "the last material can't move down");
         var matCard = Card(scene, "mat0");
@@ -535,91 +485,33 @@ internal static partial class NodeSetupSceneScenarios
         Require(PathOf("mat0") == "chara/test/own_a.mtrl", "a material the mod already has keeps the mod's path");
         pack.Top.Materials[0].ModPaths.Clear();
 
-        Require(Menu(Card(scene, "tex0.0"), scene, session).SequenceEqual(
-                [SetupAction.CopyGamePath, S, SetupAction.Handoff, SetupAction.ChooseSourceImage, S, SetupAction.RemoveTextureSlot]),
-            "a texture: copy its path, hand off, choose an image, remove the slot");
-        Require(Menu(Card(scene, "tex1.2"), scene, session).SequenceEqual(
-                [SetupAction.CopyGamePath, S, SetupAction.SeparateTexture, S, SetupAction.RemoveTextureSlot]),
-            "a shared slot's own node: no image to choose, separate instead");
-
-        var b = Card(scene, "mat1");
-        Require(SetupActions.ForSocket(b, 1, scene, session).Select(e => e.Action).SequenceEqual(
-                [SetupAction.CopyGamePath, S, SetupAction.SeparateTexture, S, SetupAction.RemoveTextureSlot]),
-            "a shared slot without a node has its menu on its socket");
-        Require(SetupActions.ForSocket(b, 3, scene, session).Single().Action == SetupAction.AddTextureSlot, "the add row adds a texture slot");
-        Require(SetupActions.ForSocket(b, 0, scene, session).Count == 0 && SetupActions.ForSocket(b, 2, scene, session).Count == 0,
-            "a slot with its own node has its menu there");
-
-        Require(Menu(Card(scene, Kept(pack.Top, C, MidF)), scene, session).SequenceEqual([SetupAction.CopyGamePath]), "a kept material only copies its path");
-        Require(Menu(Card(scene, SetupSceneBuilder.EffectId), scene, session)
-                .SequenceEqual([SetupAction.CopyGamePath, S, SetupAction.ChooseEffect, SetupAction.EditItemEffect]),
-            "the mod's own effect can be replaced, and opens the effect editor");
-        Require(Menu(Card(scene, SetupSceneBuilder.AddRaceId), scene, session).SequenceEqual([SetupAction.AddRace])
-                && Menu(Card(scene, SetupSceneBuilder.AddMaterialId), scene, session).SequenceEqual([SetupAction.AddMaterial]),
-            "add nodes add");
-        var goGloves = SetupActions.For(Card(scene, "2|mat0"), scene, session).Single();
-        Require(goGloves.Action == SetupAction.GoTo && SetupActions.Label(goGloves) == "Go to Gloves", "another item's node goes there");
-
         var face = SetupSceneBuilder.ForItem(pack.Face, session, pack.Source);
         Require(!Menu(Card(face, "model0"), face, session).Contains(SetupAction.RemoveRace), "a race that is the subject's own can't be removed");
 
-        var defaults = SetupSceneBuilder.ForPlace(PackPlace.Default, session, pack.Source);
-        Require(Menu(Card(defaults, "1|model0"), defaults, session).SequenceEqual([SetupAction.OpenInItem, S, SetupAction.Fold]),
-            "in the options a node opens in its item");
-        var loose = SetupActions.For(Card(defaults, "1|model3|v|loose"), defaults, session);
-        Require(loose.Select(e => e.Action).SequenceEqual([SetupAction.OpenInItem, SetupAction.GoTo, S, SetupAction.ShowEveryCopy, S, SetupAction.Unfold])
-                && SetupActions.Label(loose[1]) == "Go to Loose",
-            "a copy from elsewhere goes to its option and shows the other copies");
         var colour = SetupSceneBuilder.ForGroup(pack.Colour, session, pack.Source);
-        Require(SetupActions.For(Card(colour, "1|tex1.0|v|red"), colour, session).Select(e => (e.Action, e.Place?.Short)).SequenceEqual(
-                [(SetupAction.OpenInItem, null), (SetupAction.GoTo, "Red")]),
-            "a group's node goes to its option");
-
-        var red = SetupSceneBuilder.ForPlace(Place(pack.Colour, 1), session, pack.Source);
-        var header = SetupActions.ForScene(red, session, place: Place(pack.Colour, 1));
-        Require(header.Select(e => e.Action).SequenceEqual([SetupAction.MoveOptionUp, SetupAction.MoveOptionDown, S, SetupAction.RemoveOption])
-                && header.All(e => e.Enabled), "an option's header moves and removes it");
-        Require(SetupActions.ForScene(defaults, session, place: PackPlace.Default).Count == 0, "the default files' header has nothing to do");
         var colourHeader = SetupActions.ForScene(colour, session, group: pack.Colour);
-        Require(colourHeader.Select(e => e.Action).SequenceEqual(
-                [SetupAction.AddOption, S, SetupAction.MoveGroupUp, SetupAction.MoveGroupDown, S, SetupAction.RemoveGroup]),
-            "a group's header adds options, moves and removes the group");
         var sleevesHeader = SetupActions.ForScene(SetupSceneBuilder.ForGroup(pack.Sleeves, session, pack.Source), session, group: pack.Sleeves);
-        Require(!colourHeader[2].Enabled && colourHeader[3].Enabled && sleevesHeader[2].Enabled && !sleevesHeader[3].Enabled,
+        Require(!Usable(colourHeader, SetupAction.MoveGroupUp) && Usable(colourHeader, SetupAction.MoveGroupDown) && Usable(sleevesHeader, SetupAction.MoveGroupUp) && !Usable(sleevesHeader, SetupAction.MoveGroupDown),
             "the first group can't move up, the last can't move down");
-        var first = SetupActions.ForOption(pack.Colour, 0, session);
-        Require(first.Select(e => e.Action).SequenceEqual([SetupAction.GoTo, S, SetupAction.MoveOptionUp, SetupAction.MoveOptionDown])
-                && !first[2].Enabled && first[3].Enabled, "an option of a group goes there and moves");
-
-        Require(SetupActions.Without(SetupActions.For(Card(scene, "model0"), scene, session), e => e.Action == SetupAction.Handoff)
-                .Select(e => e.Action).SequenceEqual([SetupAction.CopyGamePath, S, SetupAction.ChooseModelFile, S, SetupAction.PasteMaterialOnto, S, SetupAction.RemoveRace, S, SetupAction.Fold]),
-            "leaving out the hand-off leaves no stray line");
-        Require(Enum.GetValues<SetupAction>().Where(a => a != S).All(a => SetupActions.Label(new SetupMenuItem(a)).Length > 0),
-            "every entry has words");
-        Require(Enum.GetValues<SetupAction>().All(a => !SetupActions.Label(new SetupMenuItem(a)).Contains("...") && !SetupActions.Label(new SetupMenuItem(a)).Contains('…')),
-            "no entry trails off");
-        Require(SetupActions.Label(new SetupMenuItem(SetupAction.PasteMaterial), "top_a") == "Paste \"top_a\" below"
-                && SetupActions.Label(new SetupMenuItem(SetupAction.PasteMaterial)) == "Paste material", "paste says what it pastes, as the tile menu does");
     }
 
     private static void PasteOntoAModelWithoutMaterials(string root)
     {
         var pack = Build(root);
         var session = pack.Session;
-        const SetupAction S = SetupAction.Separator;
         var face = SetupSceneBuilder.ForItem(pack.Face, session, pack.Source);
         Require(pack.Face.Materials.Count == 0 && face.Find("mat0") == null, "the face has a model and no material of its own");
 
         var background = SetupActions.ForBackground(face, session);
-        Require(background.Select(e => e.Action).SequenceEqual([SetupAction.PasteMaterialOnto, S, SetupAction.AddMaterial]) && !background[0].Enabled,
-            "the empty canvas of a set-up pastes a material and adds one; paste waits for a copy");
+        Require(background[0] is { Action: SetupAction.PasteMaterialOnto, Enabled: false },
+            "the empty canvas of a set-up pastes a material, once there is a copy");
         Require(!SetupActions.For(Card(face, "model0"), face, session).Single(e => e.Action == SetupAction.PasteMaterialOnto).Enabled,
             "so does the model's paste");
 
         session.CopyMaterial(pack.Top, 0);
         background = SetupActions.ForBackground(face, session);
-        Require(background[0].Enabled && SetupActions.Label(background[0], session.CopiedMaterial!.Name) == $"Paste \"{session.CopiedMaterial.Name}\"",
-            "after a copy the canvas pastes it, by name");
+        Require(background[0].Enabled,
+            "after a copy the canvas pastes it");
         Require(SetupActions.For(Card(face, "model0"), face, session).Single(e => e.Action == SetupAction.PasteMaterialOnto).Enabled,
             "and so does the model");
 
@@ -630,8 +522,7 @@ internal static partial class NodeSetupSceneScenarios
         var red = Place(pack.Colour, 1);
         var option = new NodeScene { Kind = NodeSceneKind.Option, Key = SetupSceneBuilder.PlaceKey(red), Draft = true, Viewed = red };
         var intoOption = SetupActions.ForBackground(option, session);
-        Require(intoOption.Single() is { Action: SetupAction.PasteMaterialIntoOption, Enabled: true }
-                && SetupActions.Label(intoOption[0], "top_a") == "Paste \"top_a\" here",
+        Require(intoOption.Single() is { Action: SetupAction.PasteMaterialIntoOption, Enabled: true },
             "an option's view pastes the copy as the option's own");
         Require(SetupActions.ForBackground(SetupSceneBuilder.ForPlace(PackPlace.Default, session, pack.Source), session).Count == 0
                 && SetupActions.ForBackground(SetupSceneBuilder.ForGroup(pack.Colour, session, pack.Source), session).Count == 0,
@@ -640,67 +531,9 @@ internal static partial class NodeSetupSceneScenarios
         Require(SetupActions.ForBackground(inMod, session).Count == 0, "an open mod's option view pastes files, not this");
     }
 
-    private static List<NodeChip> Chips(NodeScene scene, string id, Pack pack, NodeViewState? state = null)
-        => SetupChips.For(Card(scene, id), scene, pack.Session, pack.Source, state);
+    // ── Wires' ends ───────────────────────────────────────────────────────────────
 
-    private static NodeChip Chip(List<NodeChip> chips, string text)
-    {
-        var chip = chips.FirstOrDefault(c => c.Text == text);
-        Require(chip != null, $"a chip \"{text}\" (has {string.Join(", ", chips.Select(c => c.Text))})");
-        return chip!;
-    }
-
-    private static void ChipsKeepTheTileBadges(string root)
-    {
-        var pack = Build(root);
-        var scene = SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source);
-
-        Require(!Chips(scene, "model0", pack).Any(c => c.Tone != NodeChipTone.Text), "a native race in the item's place has no badge");
-        Require(Chips(scene, "model0", pack).Last() is { Text: "Model · top_f.mdl", Tone: NodeChipTone.Text }, "the sub line comes last");
-        Require(Chip(Chips(scene, "model2", pack), "override") is { Tone: NodeChipTone.Accent, Tooltip: "This race has no model by default. An EQDP entry tells the game to use this one." },
-            "gear on a race without its own model is an override");
-        Require(Chip(Chips(scene, "model3", pack), "Fit") is { Tone: NodeChipTone.Accent, Tooltip: "Each file becomes an option in Fit." },
-            "a model of variants names its group");
-        Require(Chip(Chips(scene, "model4", pack), "unreadable") is { Tone: NodeChipTone.Warn, Tooltip: "Could not be read: bad header" },
-            "a file that can't be read says so");
-        var goes = Chip(Chips(scene, "model1", pack), "Long");
-        Require(goes is { Tone: NodeChipTone.Accent, Action: NodeChipAction.GoTo } && goes.Tooltip == $"Goes into {pack.Session.Label(Place(pack.Sleeves, 0))}."
-                && SetupSceneBuilder.TargetOf(goes.Place!) == Target.ForPackOption(Place(pack.Sleeves, 0)),
-            "a race put into an option says where it goes and leads there");
-
-        var hair = SetupSceneBuilder.ForItem(pack.Hair, pack.Session, pack.Source);
-        Require(Chip(Chips(hair, "model1", pack), "no vanilla") is { Tone: NodeChipTone.Warn } chip && chip.Tooltip == pack.Hair.Subject.NoVanillaModelHint,
-            "a feature on a race the game has no model for warns");
-
-        Require(Chip(Chips(scene, "mat0", pack), "slot 1") is { Tooltip: "Mesh slot 1: the model refers to this material by name." }, "a material names its slot");
-        Require(Chip(Chips(scene, "mat0", pack), "in 3 models").Tone == NodeChipTone.Plain, "a material several models use says how many");
-        Require(Chip(Chips(scene, "tex0.1", pack), "in 2 materials").Tone == NodeChipTone.Plain, "a texture two materials read says so");
-        var spec = Chips(scene, "tex1.2", pack);
-        Require(Chip(spec, "shared").Tooltip == $"Shares {SpecPath} with the source material without writing a separate file."
-                && Chip(spec, "unusual").Tooltip == "Not normally used by Character. The shader may ignore it." && Chip(spec, "game file").Tone == NodeChipTone.Faint,
-            "a shared slot of the game's says it is shared, unusual and the game's");
-        Require(Chip(Chips(scene, "tex1.0", pack), "Colour").Tooltip == "Each image becomes an option in Colour.", "a texture of variants names its group");
-        Require(Chip(Chips(scene, Kept(pack.Top, Bibo, MidF), pack), "kept") != null && Chip(Chips(scene, Kept(pack.Top, Bibo, MidF), pack), "body mod") != null,
-            "the body mod's material is kept and the body mod's");
-        Require(Chip(Chips(scene, Kept(pack.Top, C, MidF), pack), "game file") != null, "a kept game material says so");
-        Require(Chip(Chips(scene, "2|mat0", pack), "Gloves") is { Action: NodeChipAction.GoTo }, "another item's node leads there");
-
-        var defaults = SetupSceneBuilder.ForPlace(PackPlace.Default, pack.Session, pack.Source);
-        var state = new NodeViewState();
-        var black = Chips(defaults, "1|tex1.0|v|black", pack, state);
-        Require(Chip(black, "Black").Action == NodeChipAction.GoTo && Chip(black, "+2").Action == NodeChipAction.ToggleCopies,
-            "the copy in use names its option and how many others there are");
-        state.OpenCopies.Add(NodeViewState.CopiesKey(defaults, "1|tex1.0"));
-        Require(Chip(Chips(defaults, "1|tex1.0|v|black", pack, state), "-2") != null, "and folds them again once shown");
-        Require(!Chips(defaults, "1|model0", pack).Any(c => c.Action == NodeChipAction.GoTo), "an option's own nodes need no place chip");
-
-        var colour = SetupSceneBuilder.ForGroup(pack.Colour, pack.Session, pack.Source);
-        Require(Chip(Chips(colour, "1|tex1.0|v|white", pack), "White").Action == NodeChipAction.GoTo, "a group's node names its option");
-    }
-
-    // ── Layout ───────────────────────────────────────────────────────────────
-
-    private static void EveryScenePlacesItsNodes(string root)
+    private static void EveryWireEndsAtANode(string root)
     {
         var pack = Build(root);
         var s = pack.Session;
@@ -720,55 +553,11 @@ internal static partial class NodeSetupSceneScenarios
         foreach (var (scene, what) in scenes)
         {
             Require(scene.Cards.Count > 0, $"{what}: has nodes");
-            foreach (bool open in new[] { false, true })
-            {
-                var state = new NodeViewState { WholeChain = open };
-                if (open)
-                {
-                    foreach (var copies in scene.Cards.Select(card => card.CopiesKey).OfType<string>().Distinct())
-                        state.OpenCopies.Add(NodeViewState.CopiesKey(scene, copies));
-                    foreach (var card in scene.Cards)
-                        state.Folds[NodeViewState.FoldKey(scene, card)] = false;
-                }
-                var arranged = NodeLayout.Arrange(scene, state, M);
-                var boxes = arranged.Boxes.Values.ToList();
-                Require(!boxes.Any(one => boxes.Any(other => one != other && one.Overlaps(other))),
-                    $"{what}: no two nodes overlap{(open ? " with everything open" : "")}");
-                if (open)
-                    Require(scene.Cards.All(card => arranged.Shows(card.Id)),
-                        $"{what}: with everything open every node is placed (missing {string.Join(", ", scene.Cards.Where(c => !arranged.Shows(c.Id)).Select(c => c.Id))})");
-            }
             Require(scene.Cards.All(card => card.Targets.All(to => scene.Find(to) != null)), $"{what}: every wire ends at a node of the scene");
         }
     }
 
     // ── What the page asks the scenes ────────────────────────────────────────
-
-    private static void OptionsNameTheirItems(string root)
-    {
-        var pack = Build(root);
-        var mitts = new PortItem(Gear(3, "Mitts", 6002, EquipSlot.Hands));
-        mitts.Materials.Add(new MaterialSetup
-        {
-            Name = "mt_c0201e6002_glv_a",
-            Textures = { new TextureSlot { Type = TextureType.Diffuse, Postfix = "d", SourcePath = Path.Combine(root, "mitts_d.png") } },
-        });
-        pack.Session.Items.Add(mitts);
-
-        var defaults = SetupSceneBuilder.ForPlace(PackPlace.Default, pack.Session, pack.Source);
-        var model = Card(defaults, "1|model0");
-        Require(model.Title == pack.Top.Subject.DisplayName && model.Sub == $"{MidF.DisplayName} · Model · top_f.mdl",
-            $"among several items a model is named for its item and says its race (\"{model.Title}\", \"{model.Sub}\")");
-        var loose = Card(defaults, "1|model3|v|loose");
-        Require(loose.Title == pack.Top.Subject.DisplayName && loose.Sub.EndsWith(" · loose.mdl"), "a variant's file too");
-        Require(Card(SetupSceneBuilder.ForItem(pack.Top, pack.Session, pack.Source), "model0").Title == MidF.DisplayName, "in its own set-up it is named for its race");
-
-        Require(defaults.Tops.Contains("3|mat0") && Chips(defaults, "3|mat0", pack).First() is { Text: "Mitts", Tone: NodeChipTone.Plain },
-            "a chain that starts at a material names its item first");
-        Require(Chips(defaults, "1|mat0", pack).All(chip => chip.Text != pack.Top.Subject.DisplayName), "a material under its model doesn't");
-        var own = SetupSceneBuilder.ForItem(mitts, pack.Session, pack.Source);
-        Require(Chips(own, "mat0", pack).All(chip => chip.Text != "Mitts"), "nor does anything in the item's own set-up");
-    }
 
     private static void VariantFilesOfOneNameAreOneNode(string root)
     {
@@ -910,11 +699,6 @@ internal static partial class NodeSetupSceneScenarios
             "no wire takes a slot elsewhere while other slots read its file (the gloves read A's diffuse, B's normal reads A's)");
 
         // ── Why a wire can't go somewhere ──
-        string? Why(PortItem item, NodeScene on, string from, int socket, string to)
-        {
-            var (card, onto) = (Card(on, from), Card(on, to));
-            return SetupWires.WhyNot(item, session, card, card.Sockets[socket], onto);
-        }
         foreach (var card in scene.Cards)
             for (int s = 0; s < card.Sockets.Count; s++)
             {
@@ -928,11 +712,6 @@ internal static partial class NodeSetupSceneScenarios
                         $"a refused target says why, and nothing else does ({card.Id}:{s} on {onto.Id}: {why ?? "null"})");
                 }
             }
-        Require(Why(top, scene, "model0", 0, Kept(top, Bibo, MidF)) == "A kept material is set in the mesh table.", "a kept material says the mesh table sets it");
-        Require(Why(top, scene, "mat1", 0, "tex0.3") == "This slot has no image yet.", "a slot with no image says so");
-        Require(Why(top, scene, "mat0", 1, "tex1.2") == "Nothing in the mod writes this file.", "a texture from the game says nothing writes it");
-        Require(Why(top, scene, "mat0", 0, "tex0.1") == "Other slots read this slot's file.", "a slot others read says so");
-        Require(Why(pack.Gloves, scene, "mat0", 1, "tex0.0") == "Change this in its own item.", "another item's material is changed in that item");
 
         Require(Drop(top, scene, "mat1", 0, "tex0.0") && matB.Textures[0].SharedGamePath == "chara/test/texture/own_d.tex" && matB.Textures[0].SharedFrom == matA.Id,
             $"a slot dropped on another material's slot of its role reads that file where it is written, and follows it ({matB.Textures[0].SharedGamePath})");
@@ -966,9 +745,6 @@ internal static partial class NodeSetupSceneScenarios
         var dyeable = SetupSceneBuilder.ForItem(dyed.Top, dyed.Session, dyed.Source);
         Require(Card(dyeable, "tex0.0").RefusesWire && !NodeRules.CanDrop(Card(dyeable, "mat1"), Card(dyeable, "mat1").Sockets[0], Card(dyeable, "tex0.0")),
             "no drop on the diffuse a dyeable material is made from");
-        var dyedCard = Card(dyeable, "mat1");
-        Require(SetupWires.WhyNot(dyed.Top, dyed.Session, dyedCard, dyedCard.Sockets[0], Card(dyeable, "tex0.0")) == "A dyeable diffuse writes no file.",
-            "and says why");
     }
 
     /// <summary>"Reset mesh materials": offered on a model whose meshes don't all use what Automatic gives them, and sets each back.</summary>

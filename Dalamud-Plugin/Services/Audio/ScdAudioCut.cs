@@ -24,10 +24,13 @@ internal static class ScdAudioCut
         var channels = audio.Channels;
         var rate = audio.SampleRate;
         var info = CodecInfo(audio);
+        // The format and length are checked before a decoded copy is made (the Ogg reader checks its own).
         switch (audio.Codec)
         {
             case ScdCodec.Pcm:
             {
+                AudioClip.CheckFormat(rate, channels);
+                AudioClip.CheckLength(audio.Data.Length / 2 / channels, rate, channels);
                 var count = audio.Data.Length / 2 / channels * channels;
                 var samples = new float[count];
                 for (var i = 0; i < count; i++)
@@ -39,6 +42,8 @@ internal static class ScdAudioCut
                 if (info.Length < 14)
                     throw new InvalidDataException(FormatProblem);
                 var align = BinaryPrimitives.ReadUInt16LittleEndian(info[12..]);
+                AudioClip.CheckFormat(rate, channels);
+                AudioClip.CheckLength(MsAdpcm.FramesIn(audio.Data.Length, channels, align), rate, channels);
                 var pcm = MsAdpcm.Decode(audio.Data, channels, align);
                 var samples = new float[pcm.Length];
                 for (var i = 0; i < pcm.Length; i++)
@@ -176,7 +181,8 @@ internal static class ScdAudioCut
     /// <summary>
     /// The SCD <paramref name="scd"/> with every alternative of sound <paramref name="sound"/> cut by
     /// <paramref name="spans"/> and written as MS-ADPCM, built on <paramref name="template"/> as imports
-    /// are; the sound's tracks, chances and volume stay. A sound with loop points is refused.
+    /// are; the sound's tracks, chances and volume stay, and an alternative on an empty audio slot stays silent. A sound with
+    /// loop points is refused.
     /// </summary>
     public static byte[] Apply(byte[] scd, int sound, IReadOnlyList<TimelineAudioSpan> spans, byte[] template)
     {
@@ -184,7 +190,8 @@ internal static class ScdAudioCut
         if (sound < 0 || sound >= model.Sounds.Count)
             throw new InvalidDataException("The sound file doesn't have that sound.");
         var entries = model.Sounds[sound].Entries;
-        bool Plays(ScdModelEntry e) => e.Audio >= 0 && e.Audio < model.Audio.Count;
+        var played = ScdGain.Played(model, model.Sounds[sound]).ToHashSet();
+        bool Plays(ScdModelEntry e) => played.Contains(e.Audio);
         if (entries.Any(e => Plays(e) && model.Audio[e.Audio].LoopEnd > 0))
             throw new InvalidDataException(LoopProblem);
         for (var i = 0; i < entries.Count; i++)
@@ -194,6 +201,7 @@ internal static class ScdAudioCut
             var cut = Cut(Decode(model.Audio[entries[i].Audio]), spans);
             ScdEdits.Replace(model, sound, i, ScdEdits.Clips(ScdBuilder.Build(template, cut, 1f))[0]);
         }
+        ScdEdits.UpdatePlayLength(model, sound);
         ScdEdits.Compact(model);
         return model.Write();
     }

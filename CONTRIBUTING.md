@@ -19,13 +19,13 @@ Remove personal paths, account information and other private data from logs befo
 - Add-on development needs Blender 4.5.0 or newer. CI uses Blender 4.5.0 LTS and 5.2.0 LTS.
 - Plugin development needs the .NET 10 SDK and a local Dalamud development install.
 - The add-on source is in `Blender-Addon`, the Dalamud plugin source in `Dalamud-Plugin`.
-- The plugin uses the `LinkUi` submodule. A fresh clone or worktree needs `git submodule update --init`, or clone with `git clone --recurse-submodules`.
+- The plugin uses the `LinkUi` and `Ape` submodules. A fresh clone or worktree needs `git submodule update --init`, or clone with `git clone --recurse-submodules`.
 
 ## Tests and pull requests
 
 For add-on changes, run the regression commands in
 `.github/workflows/blender-extension-repository.yml`. For plugin changes, build the Release
-configuration with `-p:SkipDistributionPackage=true` and run all four .NET regression projects under
+configuration with `-p:SkipDistributionPackage=true` and run all three .NET regression projects under
 `Tests` with the same property. [Test commands and coverage](Tests/README.md) has the full local
 suite and why the Blender tests use a throwaway profile.
 

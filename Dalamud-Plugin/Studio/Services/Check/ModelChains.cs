@@ -214,6 +214,13 @@ internal sealed partial class ModCheck
             walk.RowNote = $"No IMC data for {imcPath}; assuming material set 1.";
         }
 
+        // A group that changes parts only starts from the game's entry, whatever the mod's own rows or IMC file say (measured in game 2026-12-22).
+        var game = !imcSource.IsModFile ? new SortedDictionary<int, ImcEntry>(rows) : [];
+        if (imcSource.IsModFile && _game.TryReadBytes(imcPath) is { } gameBytes && ImcReader.Parse(gameBytes) is { } gameTable)
+            foreach (var variant in rows.Keys)
+                if (gameTable.Entry(part, variant) is { } entry)
+                    game[variant] = entry;
+
         // The mod's own IMC manipulations and IMC groups; the asking option wins over the default files.
         foreach (var container in Active(walk.Container).Reverse())
         foreach (var manipulation in _model.Manipulations.Where(m => ReferenceEquals(m.Container, container) && m.Parsed.Imc is { } imc && MetaManipulations.Targets(imc, model)))
@@ -225,7 +232,7 @@ internal sealed partial class ModCheck
             {
                 if (!group.AllVariants && variant != group.Identifier.Variant)
                     continue;
-                rows[variant] = group.OnlyAttributes ? rows[variant] with { AttributeMask = mask } : group.Identifier.Entry with { AttributeMask = mask };
+                rows[variant] = group.OnlyAttributes ? game.GetValueOrDefault(variant, rows[variant]) with { AttributeMask = mask } : group.Identifier.Entry with { AttributeMask = mask };
             }
             if (!group.AllVariants && !rows.ContainsKey(group.Identifier.Variant))
                 rows[group.Identifier.Variant] = group.Identifier.Entry with { AttributeMask = mask };
@@ -325,17 +332,26 @@ internal sealed partial class ModCheck
 
     // ── Findings ─────────────────────────────────────────────────────────────
 
+    /// <summary>The file a model is read from, so options shipping one file share what is wrong with it.</summary>
+    private static string FileOf(ModelWalk walk) => (walk.Source.RelPath ?? walk.Source.RequestedPath).ToLowerInvariant();
+
     private void ModelFindings()
     {
+        var listed = new HashSet<(string Path, string File)>();
         foreach (var walk in _walks)
         {
-            if (walk.Error is not null)
+            var first = listed.Add((walk.Path, FileOf(walk)));
+            if (first && walk.Error is not null)
                 AddFinding($"F002:{walk.Container.Option.Serialize()}:{walk.Path}", "F002", CheckCategory.Materials, Severity.Error, "Model can't be read",
                     $"{walk.Path}: {walk.Error}", walk.Path, walk.Container, "Export the model again, or replace the file.");
-            else if (walk.Layout is { MeshesWithInvalidMaterial.Count: > 0 } layout)
-                AddFinding($"C008:{walk.Path}", "C008", CheckCategory.Materials, Severity.Error, "Mesh uses an unlisted material",
+            else if (first && walk.Layout is { MeshesWithInvalidMaterial.Count: > 0 } layout)
+                AddFinding($"C008:{walk.Container.Option.Serialize()}:{walk.Path}", "C008", CheckCategory.Materials, Severity.Error, "Mesh uses an unlisted material",
                     $"{walk.Path}: mesh {string.Join(", ", layout.MeshesWithInvalidMaterial)} uses a material slot past the model's {layout.Materials.Count} materials.",
                     walk.Path, walk.Container, "Assign each mesh a valid material in your model editor, then export again.");
+            if (first && walk.Info is not null)
+                foreach (var use in walk.Materials.Where(use => use.Request.Kind == MaterialRequestKind.Invalid).DistinctBy(use => use.Name))
+                    AddFinding($"C010:{walk.Container.Option.Serialize()}:{walk.Path}:{use.Name}", "C010", CheckCategory.Materials, Severity.Error, "Model has an invalid material name",
+                        $"{walk.Path}: {use.Request.Reason} The game can't load it.", walk.Path, walk.Container, "Rename the material in your model editor, then export again.");
             if (walk.Info is null)
                 _notes.Add($"{walk.Path} isn't a recognised model path, so its material folders weren't checked.");
             else if (walk.Layout is { Structured: false } unstructured)
@@ -349,11 +365,12 @@ internal sealed partial class ModCheck
     {
         foreach (var check in _materials.Values.DistinctBy(check => (check.Path, check.Source.RelPath?.ToLowerInvariant())))
         {
+            var option = check.Root.Option.Serialize();
             if (check.Error is not null && check.Source.RelPath is { } relPath && State(relPath) is { Exists: true, Kind: FileKind.Mtrl })
-                AddFinding($"F002:{check.Path}", "F002", CheckCategory.Materials, Severity.Error, "Material can't be read",
+                AddFinding($"F002:{option}:{check.Path}", "F002", CheckCategory.Materials, Severity.Error, "Material can't be read",
                     $"{check.Path}: {check.Error}", check.Path, check.Root, "Export the material again, or replace the file.");
             foreach (var (code, severity, message) in check.Problems)
-                AddFinding($"{code}:{check.Path}:{message}", code, CheckCategory.Materials, severity,
+                AddFinding($"{code}:{option}:{check.Path}:{message}", code, CheckCategory.Materials, severity,
                     code switch { "C003" => "Material has an invalid texture path", "C004" => "Material sampler has no texture", _ => "Pre-Dawntrail material" },
                     $"{check.Path}: {message}", check.Path, check.Root,
                     code == "C009" ? null : "Fix the material in Penumbra's material editor (Advanced Editing, Materials).");

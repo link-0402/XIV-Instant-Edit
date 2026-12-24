@@ -78,7 +78,7 @@ internal static class BalanceFields
     {
         TimelineUi.Fact(label);
         var on = value;
-        if (ImGui.Checkbox(id, ref on) && on != value)
+        if (Lu.Checkbox(id, ref on) && on != value)
             current.Commit(MotionEdits.Replace(current.Document, layer with { Balance = with(on) }));
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(tooltip);

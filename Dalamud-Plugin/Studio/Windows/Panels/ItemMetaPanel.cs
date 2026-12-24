@@ -257,7 +257,7 @@ internal sealed class ItemMetaPanel
                 bool on = (current & flag.Bit) != 0;
                 bool changed = (vanilla & flag.Bit) != (current & flag.Bit);
                 if (changed) ImGui.PushStyleColor(ImGuiCol.Text, Theme.Accent);
-                if (ImGui.Checkbox($"{flag.Label}##eqp{flag.Bit}", ref on))
+                if (Lu.Checkbox($"{flag.Label}##eqp{flag.Bit}", ref on))
                 {
                     ulong next = on ? current | flag.Bit : current & ~flag.Bit;
                     _setEqp(next == vanilla ? null : next);

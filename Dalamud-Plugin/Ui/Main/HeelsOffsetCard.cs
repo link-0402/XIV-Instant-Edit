@@ -74,7 +74,7 @@ internal sealed class HeelsOffsetCard
         }
         ImGui.SameLine();
         var automatic = _config.AutoFixHeels;
-        if (ImGui.Checkbox("Fix automatically##quick-heels", ref automatic))
+        if (Lu.Checkbox("Fix automatically##quick-heels", ref automatic))
         {
             _config.AutoFixHeels = automatic;
             _saveConfig();

@@ -5,11 +5,13 @@ using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Library;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Studio;
 using InstantEdit.Studio.Windows.UI;
 using InstantEdit.Ui;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Studio.Windows.Home;
 
@@ -20,8 +22,8 @@ namespace InstantEdit.Studio.Windows.Home;
 /// </summary>
 internal sealed class LibraryView
 {
-    private static readonly string[] SortLabels = { "Name", "Recently changed", "Author", "Size", "Date added" };
-    private const int SortChanged = 1, SortAuthor = 2, SortSize = 3, SortAdded = 4;
+    // In LibraryOrder's order.
+    private static readonly string[] SortLabels = { "Name", "Recently changed", "Author", "Size", "Date added", "Last configured" };
 
     private readonly StudioHost _host;
     private readonly ModLibrary _library;
@@ -30,11 +32,12 @@ internal sealed class LibraryView
     // In SearchIn's order.
     private static readonly string[] SearchInLabels =
     {
-        "Name", "Author", "Tag", "Folder", "Anything it changes", "Item", "Emote", "Face", "Hair", "Standing idle", "Ground sit", "Chair sit",
+        "Name, author, tag or folder", "Name", "Author", "Tag", "Folder", "Anything it changes", "Item", "Emote", "Face", "Hair", "Standing idle",
+        "Ground sit", "Chair sit",
     };
     private static readonly string[] SearchHints =
     {
-        "Search mod names", "Search authors", "Search tags", "Folder in Penumbra (Gear/Shoes)",
+        "Search your mods", "Search mod names", "Search authors", "Search tags", "Folder in Penumbra (Gear/Shoes)",
         "Item, emote, face, hair or pose", "Item name or model ID (e6016)", "Emote name",
         "Race, gender and face number", "Race, gender and hair number", "Race or pose number", "Race or pose number", "Race or pose number",
     };
@@ -42,23 +45,35 @@ internal sealed class LibraryView
     private const int ShowActive = 1, ShowDisabled = 2, ShowUnused = 3, ShowDuplicates = 4;
 
     private string _search = string.Empty;
-    private int _sort;
+    private string? _picked;   // the exact label picked from the list button, which _search then shows
     private int _searchIn;
     private int _show;
     private string? _error;
 
     // The filtered, sorted list, kept until the listing, the search, the sort, a filter or the scans' results change.
     private IReadOnlyList<InstalledMod>? _source;
-    private string? _shownSearch;
-    private int _shownSort = -1;
-    private int _shownSearchIn = -1;
-    private int _shownShow = -1;
-    private int _shownRevision = -1;
+    private ShownFor _shownFor;
     private List<InstalledMod> _shown = new();
+    private string _status = string.Empty;
+
+    private readonly record struct ShownFor(string Search, string? Picked, int SearchIn, int Show, LibraryOrder Order, bool Descending, int Revision);
+
+    // What the list button offers, kept until another kind is searched or the mods are read again.
+    private const string ChoicesPopupId = "##librarychoices";
+    private IReadOnlyDictionary<string, IReadOnlyList<ChangeTag>>? _choicesFrom;
+    private SearchIn _choicesKind;
+    private IReadOnlyList<ChangeChoice> _choices = [];
+    private string _choiceSearch = string.Empty;
+    private (IReadOnlyList<ChangeChoice> From, string Search, IReadOnlyList<ChangeChoice> Rows)? _choiceRows;
 
     // The tile whose right-click menu is open.
     private InstalledMod? _menuFor;
+    private IReadOnlyList<InstalledMod> _menuCopies = [];
+    private bool _menuRecent;
     private bool _openMenu;
+
+    private const string DeletePopupId = "Delete mod##library";
+    private InstalledMod? _deleteFor, _deleting;
 
     public LibraryView(StudioHost host)
     {
@@ -75,6 +90,8 @@ internal sealed class LibraryView
         bool penumbra = _host.PenumbraIpc.IsAvailable;
         if (penumbra && _library.InstalledStale && !_library.IsListing)
             _library.RefreshInstalled();
+        if (penumbra)
+            _library.RefreshConfigured();
 
         ImGui.Spacing();
         ImGui.TextColored(Theme.Muted, "Build a new mod from your own files, or open a Penumbra mod to inspect and edit it.");
@@ -93,6 +110,15 @@ internal sealed class LibraryView
             Lu.Icon(FontAwesomeIcon.Hourglass, Theme.Accent);
             ImGui.SameLine();
             ImGui.TextColored(Theme.Accent, "Penumbra is importing the package. It will open when done.");
+            ImGui.SameLine();
+            if (Lu.IconButton("forgetimports", FontAwesomeIcon.Times, "Dismiss"))
+                _library.ForgetImports();
+            ImGui.Spacing();
+        }
+        if (_host.Jobs.Status is { } status)
+        {
+            ImGui.TextColored(status.Severity switch { Severity.Error => Theme.Bad, Severity.Warning => Theme.Warn, _ => Theme.Accent }, status.Text);
+            ModJobItems.CancelButton(_host);
             ImGui.Spacing();
         }
         DrawRecent();
@@ -108,6 +134,8 @@ internal sealed class LibraryView
         {
             DrawLibrary();
         }
+        DrawMenu();
+        DrawDelete();
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -123,6 +151,7 @@ internal sealed class LibraryView
         // The build window keeps one modpack at a time, built into a new mod once it is set up.
         var cfg = _host.Configuration;
         int packed = cfg.ModpackItems.Count;
+        var buildAt = ImGui.GetCursorScreenPos();
         var build = Tile.Draw(new TileSpec
         {
             Id        = "build",
@@ -134,6 +163,7 @@ internal sealed class LibraryView
             Icon      = FontAwesomeIcon.Hammer,
             IconColor = Theme.Accent,
         }, size);
+        TourTargets.MarkRect(TourTargetIds.LibBuildTile, buildAt, buildAt + size);
         if (build.Clicked)
             _host.OpenBuild();
 
@@ -219,8 +249,40 @@ internal sealed class LibraryView
             }, new Vector2(width, Tile.Height()));
             if (result.Clicked)
                 Open(folder);
+            if (result.RightClicked)
+            {
+                var name = Path.GetFileName(folder);
+                OpenMenu(installed ?? new InstalledMod(name, folder, name, string.Empty, [], string.Empty, default), recent: true);
+            }
         }
         ImGui.Spacing();
+    }
+
+    private void OpenMenu(InstalledMod mod, bool recent)
+    {
+        _menuFor = mod;
+        // Only while Duplicates is on are the copies known to be up to date.
+        _menuCopies = _show == ShowDuplicates && _library.Scans.DuplicatesOf is { } copiesOf && copiesOf.TryGetValue(mod.FolderName, out var copies)
+            ? _library.Installed?.Where(m => copies.Contains(m.FolderName, StringComparer.OrdinalIgnoreCase)).ToList() ?? []
+            : [];
+        _menuRecent = recent;
+        _openMenu = true;
+    }
+
+    private void SetOrder(LibraryOrder order, bool descending)
+    {
+        _host.Configuration.LibraryOrder = order;
+        _host.Configuration.LibraryDescending = descending;
+        _host.Configuration.Save();
+    }
+
+    /// <summary>A label picked from the list goes with the kind it was picked for; typed text stays for the next one.</summary>
+    private void ForgetPicked()
+    {
+        if (_picked == null)
+            return;
+        _picked = null;
+        _search = string.Empty;
     }
 
     private void DrawLibrary()
@@ -229,13 +291,28 @@ internal sealed class LibraryView
         ImGui.Spacing();
         Lu.SectionHeader(installed == null ? "Your mods" : $"Your mods ({installed.Count})");
 
-        float spacing0 = ImGui.GetStyle().ItemSpacing.X;
-        ImGui.SetNextItemWidth(Theme.S(170));
-        Lu.Combo("##searchin", ref _searchIn, SearchInLabels);
+        var scans = _library.Scans;
+        var order = _host.Configuration.LibraryOrder;
+        bool descending = _host.Configuration.LibraryDescending;
+        float spacing0 = ImGui.GetStyle().ItemSpacing.X, button = ImGui.GetFrameHeight();
+        bool hasChoices = ChangesIndex.HasChoices((SearchIn)_searchIn);
+        // Show, Sort and the buttons keep their width. The box takes the rest, and Search in gives way in a narrow window.
+        float rest = ImGui.GetContentRegionAvail().X - Theme.S(170 + 150) - button * (hasChoices ? 3 : 2) - spacing0 * (hasChoices ? 6 : 5);
+        float searchInWidth = Math.Max(Theme.S(110),
+            Math.Min(ImGui.CalcTextSize(SearchInLabels[0]).X + button + ImGui.GetStyle().FramePadding.X * 2, rest - Theme.S(160)));
+        ImGui.SetNextItemWidth(searchInWidth);
+        if (Lu.Combo("##searchin", ref _searchIn, SearchInLabels))
+            ForgetPicked();
         ImGui.SameLine();
-        ImGui.SetNextItemWidth(Math.Max(Theme.S(160), ImGui.GetContentRegionAvail().X - Theme.S(170 + 150 + 40) - spacing0 * 3));
-        ImGui.InputTextWithHint("##search", SearchHints[_searchIn], ref _search, 256);
+        ImGui.SetNextItemWidth(Math.Max(Theme.S(120), rest - searchInWidth));
+        if (ImGui.InputTextWithHint("##search", SearchHints[_searchIn], ref _search, 256))
+            _picked = null;
         ImGui.SameLine();
+        if (hasChoices)
+        {
+            DrawChoices((SearchIn)_searchIn, scans.Changes);
+            ImGui.SameLine();
+        }
         var collection = _library.PlayerCollection();
         ImGui.SetNextItemWidth(Theme.S(170));
         Lu.Combo("##show", ref _show, ShowLabels);
@@ -245,18 +322,23 @@ internal sealed class LibraryView
                 : "Active and Disabled follow your character's collection.");
         ImGui.SameLine();
         ImGui.SetNextItemWidth(Theme.S(150));
-        Lu.Combo("##sort", ref _sort, SortLabels);
+        int sort = (int)order;
+        if (Lu.Combo("##sort", ref sort, SortLabels))
+            SetOrder((LibraryOrder)sort, LibraryListing.StartsDescending((LibraryOrder)sort));
+        ImGui.SameLine();
+        if (Lu.IconButton("sortdirection", descending ? FontAwesomeIcon.ArrowDown : FontAwesomeIcon.ArrowUp, "Reverse the order"))
+            SetOrder(order, !descending);
         ImGui.SameLine();
         using (Lu.Disabled(_library.IsListing))
         {
             if (Lu.IconButton("refresh", FontAwesomeIcon.SyncAlt, "Refresh the mod list.\nCtrl+click to also re-read every mod's files."))
             {
                 if (ImGui.GetIO().KeyCtrl)
-                    _library.Scans.ForgetAll();
+                    scans.ForgetAll();
+                scans.InvalidateUsage();
                 _library.RefreshInstalled();
             }
         }
-        ImGui.Spacing();
 
         if (installed == null)
         {
@@ -268,21 +350,45 @@ internal sealed class LibraryView
 
         // A filter that needs a scan of the library starts one, and shows its progress until the results are in.
         // The player's collection is always read: every tile shows whether its mod is active there.
-        var scans = _library.Scans;
+        order = _host.Configuration.LibraryOrder;
+        descending = _host.Configuration.LibraryDescending;
         var kind = (SearchIn)_searchIn;
         bool needChanges = ChangesIndex.IsChangesSearch(kind);
         bool needActive = _show is ShowActive or ShowDisabled;
-        bool needSizes = _sort == SortSize;
+        bool needSizes = order == LibraryOrder.Size;
         scans.Need(usage: _show == ShowUnused, duplicates: _show == ShowDuplicates, changes: needChanges, installed,
             sizes: needSizes, activeIn: collection?.Id);
-        var usage = scans.Usage;
+        // Asked before the results, so ones published meanwhile are filtered again.
+        int revision = scans.Revision;
+        // Usage and duplicates are read again only while their filter is on: without it they may be out of date.
+        var usage = _show == ShowUnused ? scans.Usage : null;
+        var duplicates = _show == ShowDuplicates ? scans.DuplicatesOf : null;
         // No collection known: no Active set either, not the last one's.
         var active = collection == null ? null : scans.Active;
-        var duplicates = scans.DuplicatesOf;
         var changes = scans.Changes;
         var sizes = scans.Sizes;
-        bool waiting = (_show == ShowUnused && usage == null) || (_show == ShowDuplicates && duplicates == null) || (needChanges && changes == null)
-                    || (needActive && active == null) || (needSizes && sizes == null);
+        bool unfiltered = (_show == ShowUnused && usage == null) || (_show == ShowDuplicates && duplicates == null) || (needChanges && changes == null)
+                       || (needActive && active == null);
+        bool waiting = unfiltered || (needSizes && sizes == null);
+        var search = _search.Trim();
+        var wanted = new ShownFor(search, _picked, _searchIn, _show, order, descending, revision);
+        // Until a scan's results are in, the list stays as it was. Only the sizes missing, a search still works
+        // (and a saved sort by size starts by name).
+        bool stale = !waiting ? !ReferenceEquals(_source, installed) || _shownFor != wanted
+            : !unfiltered && (_source == null || _shownFor with { Order = order, Descending = descending, Revision = revision } != wanted);
+        if (stale)
+        {
+            Filter(installed, wanted, usage, active, duplicates, changes, sizes);
+        }
+        else if (_source != null && !ReferenceEquals(_source, installed))
+        {
+            _shown = LibraryListing.Kept(_shown, installed);
+            _source = installed;
+            _shownFor = _shownFor with { Revision = -1 };   // filtered again once the scan is done
+        }
+        bool kept = waiting && scans.Scanning && _source != null;
+
+        ImGui.AlignTextToFramePadding();
         if (scans.Progress is { } progress)
         {
             Lu.Icon(FontAwesomeIcon.Hourglass, Theme.Accent);
@@ -297,12 +403,32 @@ internal sealed class LibraryView
                 scans.Cancel();
                 _show = 0;
                 _searchIn = 0;
-                if (_sort == SortSize)
-                    _sort = 0;
+                ForgetPicked();
+                if (needSizes)
+                    SetOrder(LibraryOrder.Name, LibraryListing.StartsDescending(LibraryOrder.Name));
             }
-            ImGui.Spacing();
+            if (kept)
+            {
+                ImGui.SameLine();
+                Lu.Hint(unfiltered ? "Not filtered yet" : "Not sorted yet");
+            }
         }
-        if (waiting)
+        else
+        {
+            Lu.Hint(!waiting ? _status : unfiltered ? "Not filtered yet" : "Not sorted yet");
+            if (search.Length > 0 || _show != 0 || needChanges)
+            {
+                ImGui.SameLine();
+                if (Lu.IconTextButton(FontAwesomeIcon.Times, "Clear##filters", "Clear the search and filters"))
+                {
+                    _search = string.Empty;
+                    _picked = null;
+                    _searchIn = 0;
+                    _show = 0;
+                }
+            }
+        }
+        if (waiting && !kept)
         {
             if (scans.Progress == null)
             {
@@ -315,53 +441,13 @@ internal sealed class LibraryView
             return;
         }
 
-        var search = _search.Trim();
-        if (!ReferenceEquals(_source, installed) || _shownSearch != search || _shownSort != _sort
-            || _shownSearchIn != _searchIn || _shownShow != _show || _shownRevision != scans.Revision)
-        {
-            IEnumerable<InstalledMod> mods = installed;
-            if (!needChanges)
-            {
-                if (search.Length > 0)
-                    mods = mods.Where(m => ChangesIndex.MatchesListing(m, kind, search));
-            }
-            else if (changes != null)
-            {
-                mods = mods.Where(m => changes.TryGetValue(m.FolderName, out var tags) && ChangesIndex.Matches(tags, kind, search));
-            }
-            if (_show == ShowActive && active != null)
-                mods = mods.Where(m => active.Contains(m.FolderName));
-            if (_show == ShowDisabled && active != null)
-                mods = mods.Where(m => !active.Contains(m.FolderName));
-            if (_show == ShowUnused && usage != null)
-                mods = mods.Where(m => !usage.Used.Contains(m.FolderName));
-            if (_show == ShowDuplicates && duplicates != null)
-                mods = mods.Where(m => duplicates.ContainsKey(m.FolderName));
-            mods = _sort switch
-            {
-                SortChanged => mods.OrderByDescending(m => m.LastWrite),
-                SortAuthor  => mods.OrderBy(m => m.Author, StringComparer.OrdinalIgnoreCase).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase),
-                SortSize    => mods.OrderByDescending(m => sizes != null && sizes.TryGetValue(m.FolderName, out var size) ? size : -1)
-                                   .ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase),
-                SortAdded   => mods.OrderByDescending(m => m.Added).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase),
-                _           => mods.OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase),
-            };
-            // Copies of one mod sit next to each other, where the first of them sorts.
-            if (_show == ShowDuplicates)
-                mods = mods.GroupBy(m => m.Name.Trim(), StringComparer.OrdinalIgnoreCase).SelectMany(g => g);
-            _shown = mods.ToList();
-            _source = installed;
-            _shownSearch = search;
-            _shownSort = _sort;
-            _shownSearchIn = _searchIn;
-            _shownShow = _show;
-            _shownRevision = scans.Revision;
-        }
-
         if (_shown.Count == 0)
         {
+            if (kept)
+                return;
             bool unsearched = search.Length == 0 && !needChanges;
             Lu.Hint(installed.Count == 0 ? "Penumbra has no mods yet."
+                : usage is { Complete: false } ? "Some collections could not be read. Refresh to try again."
                 : _show == ShowDuplicates && unsearched ? "No duplicate mods found."
                 : _show == ShowUnused && unsearched ? "Every mod is enabled somewhere."
                 : _show == ShowActive && unsearched ? $"No mods are active in {collection?.Name ?? "your collection"}."
@@ -400,11 +486,118 @@ internal sealed class LibraryView
                 DrawMod(shown[index], new Vector2(tileW, tileH), usage, active, collection?.Name, duplicates, needChanges ? changes : null, sizes, kind, search);
             }
         });
-        DrawMenu();
         ImGui.EndChild();
     }
 
-    /// <summary>The right-click menu of a library tile.</summary>
+    /// <summary>Filters and sorts the installed mods into the list shown, and says how many that are.</summary>
+    private void Filter(IReadOnlyList<InstalledMod> installed, ShownFor wanted, ModUsage? usage, IReadOnlySet<string>? active,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? duplicates, IReadOnlyDictionary<string, IReadOnlyList<ChangeTag>>? changes,
+        IReadOnlyDictionary<string, long>? sizes)
+    {
+        var kind = (SearchIn)wanted.SearchIn;
+        IEnumerable<InstalledMod> mods = installed;
+        if (!ChangesIndex.IsChangesSearch(kind))
+        {
+            if (wanted.Search.Length > 0)
+                mods = mods.Where(m => ChangesIndex.MatchesListing(m, kind, wanted.Search));
+        }
+        else if (changes != null)
+        {
+            mods = mods.Where(m => changes.TryGetValue(m.FolderName, out var tags) && Hits(tags, kind, wanted.Search, wanted.Picked));
+        }
+        if (_show == ShowActive && active != null)
+            mods = mods.Where(m => active.Contains(m.FolderName));
+        if (_show == ShowDisabled && active != null)
+            mods = mods.Where(m => !active.Contains(m.FolderName));
+        if (usage != null)
+            mods = mods.Where(m => usage.IsUnused(m.FolderName));
+        mods = LibraryListing.Sort(mods, wanted.Order, wanted.Descending, sizes);
+        if (duplicates != null)
+            mods = LibraryListing.BySet(mods, duplicates);
+        _shown = mods.ToList();
+        _source = installed;
+        _shownFor = wanted;
+
+        _status = $"{_shown.Count} of {installed.Count} mods";
+        if (usage != null)
+            _status += usage.Unread == 0 ? $" · {usage.Collections} {(usage.Collections == 1 ? "collection" : "collections")} read"
+                : $" · {usage.Collections} of {usage.Collections + usage.Unread} collections read";
+        if (duplicates != null)
+        {
+            var (sets, extra) = LibraryListing.CountSets(_shown, duplicates);
+            _status += $" · {sets} {(sets == 1 ? "set" : "sets")}, {extra} extra {(extra == 1 ? "copy" : "copies")}";
+        }
+    }
+
+    /// <summary>Whether what a mod changes matches the search: the label picked from the list exactly, else the words typed.</summary>
+    private static bool Hits(IReadOnlyList<ChangeTag> tags, SearchIn kind, string search, string? picked)
+        => picked != null ? ChangesIndex.MatchesChoice(tags, kind, picked) : ChangesIndex.Matches(tags, kind, search);
+
+    /// <summary>The list button beside the search box: every face, emote or pose the mods change, to pick one.</summary>
+    private void DrawChoices(SearchIn kind, IReadOnlyDictionary<string, IReadOnlyList<ChangeTag>>? changes)
+    {
+        if (Lu.IconButton("choices", FontAwesomeIcon.List, changes == null ? "Reading what your mods change" : "Pick from your mods", changes != null))
+        {
+            _choiceSearch = string.Empty;
+            ImGui.OpenPopup(ChoicesPopupId);
+        }
+        if (!ImGui.BeginPopup(ChoicesPopupId))
+            return;
+        if (changes != null && (!ReferenceEquals(_choicesFrom, changes) || _choicesKind != kind))
+        {
+            _choicesFrom = changes;
+            _choicesKind = kind;
+            _choices = ChangesIndex.Choices(changes.Values, kind);
+        }
+        if (_choiceRows is not { } rows || !ReferenceEquals(rows.From, _choices) || rows.Search != _choiceSearch)
+            _choiceRows = rows = (_choices, _choiceSearch, ChangesIndex.FindChoices(_choices, _choiceSearch));
+
+        float width = Theme.S(340);
+        if (ImGui.IsWindowAppearing())
+            ImGui.SetKeyboardFocusHere();
+        ImGui.SetNextItemWidth(width);
+        ImGui.InputTextWithHint("##choicesearch", "Search", ref _choiceSearch, 128);
+        if (ImGui.BeginChild("##choices", new Vector2(width, Theme.S(300)), false))
+        {
+            if (rows.Rows.Count == 0)
+                Lu.Hint(_choices.Count == 0 ? "None of your mods change any." : "Nothing matches your search.");
+            var clipper = ImGui.ImGuiListClipper();
+            try
+            {
+                clipper.Begin(rows.Rows.Count, -1);
+                while (clipper.Step())
+                    for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++)
+                    {
+                        var choice = rows.Rows[i];
+                        if (!ImGui.Selectable($"{choice.Label}  ({choice.Mods})##{i}", choice.Label == _picked))
+                            continue;
+                        _picked = _search = choice.Label;
+                        ImGui.CloseCurrentPopup();
+                    }
+                clipper.End();
+            }
+            finally
+            {
+                clipper.Destroy();
+            }
+        }
+        ImGui.EndChild();
+        ImGui.EndPopup();
+    }
+
+    private void DrawDelete()
+    {
+        if (_deleteFor is { } asked)
+        {
+            _deleting = asked;
+            _deleteFor = null;
+            ImGui.OpenPopup(DeletePopupId);
+        }
+        if (_deleting is { } mod)
+            ModJobItems.DeletePopup(_host, DeletePopupId, mod.FullPath, mod.Name);
+    }
+
+    /// <summary>The right-click menu of a library tile or a recent mod.</summary>
     private void DrawMenu()
     {
         if (_openMenu)
@@ -414,8 +607,13 @@ internal sealed class LibraryView
         }
         if (_menuFor is not { } mod || !ImGui.BeginPopup("##modmenu"))
             return;
+        ImGui.TextColored(Theme.Muted, mod.Name);
+        ImGui.Separator();
         if (ImGui.MenuItem("Open"))
             Open(mod.FullPath);
+        if (ModJobItems.Draw(_host, mod.FullPath, mod.Name, _library.Scans.Active?.Contains(mod.FolderName) == true))
+            _deleteFor = mod;
+        ImGui.Separator();
         if (ImGui.MenuItem("Open mod folder"))
         {
             try
@@ -428,8 +626,31 @@ internal sealed class LibraryView
                 _error = $"Could not open folder: {ex.Message}";
             }
         }
-        if (ImGui.MenuItem("Select in Penumbra"))
+        bool penumbra = _host.PenumbraIpc.IsAvailable;
+        if (ImGui.MenuItem("Select in Penumbra", string.Empty, false, penumbra))
             _error = _host.PenumbraIpc.OpenModPage(mod.FolderName);
+        if (ImGui.MenuItem("Copy folder name"))
+            ImGui.SetClipboardText(mod.FolderName);
+        if (_menuCopies.Count > 0 && ImGui.BeginMenu("Identical copies"))
+        {
+            foreach (var copy in _menuCopies)
+            {
+                if (!ImGui.BeginMenu(copy.FolderName))
+                    continue;
+                if (ImGui.MenuItem("Open"))
+                    Open(copy.FullPath);
+                if (ImGui.MenuItem("Select in Penumbra", string.Empty, false, penumbra))
+                    _error = _host.PenumbraIpc.OpenModPage(copy.FolderName);
+                ImGui.EndMenu();
+            }
+            ImGui.EndMenu();
+        }
+        if (_menuRecent && ImGui.MenuItem("Remove from recent"))
+        {
+            _host.Configuration.RecentProjects.RemoveAll(p => string.Equals(p, mod.FullPath, StringComparison.OrdinalIgnoreCase));
+            _host.Configuration.Save();
+            _recentChecked = default;
+        }
         ImGui.EndPopup();
     }
 
@@ -446,7 +667,7 @@ internal sealed class LibraryView
     private readonly Dictionary<string, (InstalledMod Mod, TileKey Key, TileSpec Spec)> _tiles = new(StringComparer.Ordinal);
 
     private readonly record struct TileKey(bool Active, bool Open, bool Unused, IReadOnlyList<string>? Copies, string? Collection, long? Bytes,
-        int Sort, bool Thumbnails);
+        LibraryOrder Order, bool Thumbnails);
 
     // The hovered tile with its hover text, kept while the tile and its changes stay the same.
     private (TileSpec Base, string? Changed, TileSpec Spec)? _tooltip;
@@ -472,12 +693,12 @@ internal sealed class LibraryView
         long? bytes = sizes != null && sizes.TryGetValue(mod.FolderName, out var known) ? known : null;
         IReadOnlyList<string>? copies = duplicates != null && duplicates.TryGetValue(mod.FolderName, out var found) ? found : null;
         var key = new TileKey(active != null && active.Contains(mod.FolderName), _host.IsModOpen(mod.FullPath),
-            usage != null && !usage.Used.Contains(mod.FolderName), copies, collection, bytes, _sort, _host.Configuration.ShowThumbnails);
+            usage != null && usage.IsUnused(mod.FolderName), copies, collection, bytes, _host.Configuration.LibraryOrder, _host.Configuration.ShowThumbnails);
         if (!_tiles.TryGetValue(mod.FolderName, out var tile) || !ReferenceEquals(tile.Mod, mod) || tile.Key != key)
         {
             if (_tiles.Count >= 2048)
                 _tiles.Clear();
-            _tiles[mod.FolderName] = tile = (mod, key, Spec(mod, Detail(mod, bytes), Badges(mod, key), Image(mod), tooltip: null));
+            _tiles[mod.FolderName] = tile = (mod, key, Spec(mod, Detail(mod, key), Badges(mod, key), Image(mod), tooltip: null));
         }
 
         // Only the hovered tile shows its hover text, so only it builds one (and a spec of its own).
@@ -486,7 +707,7 @@ internal sealed class LibraryView
         {
             // With a changes search, the tooltip lists what the mod changes and marks what matched.
             var changed = changes != null && changes.TryGetValue(mod.FolderName, out var tags)
-                ? ChangesText(tags, kind, search)
+                ? ChangesText(tags, kind, search, _picked)
                 : _library.ChangedItems(mod, fetch: true);
             if (_tooltip is not { } kept || !ReferenceEquals(kept.Base, spec) || kept.Changed != changed)
                 _tooltip = kept = (spec, changed, Spec(mod, spec.Detail!, spec.Badges!, spec.DrawThumb, Tooltip(mod, bytes, changed)));
@@ -499,22 +720,25 @@ internal sealed class LibraryView
         if (result.Clicked)
             Open(mod.FullPath);
         if (result.RightClicked)
-        {
-            _menuFor = mod;
-            _openMenu = true;
-        }
+            OpenMenu(mod, recent: false);
     }
 
     /// <summary>The tile's third line: the mod's tags or Penumbra folder, led by the sort's own value.</summary>
-    private string Detail(InstalledMod mod, long? bytes)
+    private static string Detail(InstalledMod mod, TileKey key)
     {
+        // The sort's own value leads the detail line, so the order can be read off the tiles. Copies also say when
+        // they were added, which orders them within their set.
+        string? value = key.Order switch
+        {
+            LibraryOrder.Size when key.Bytes is { } bytes                => ResourceTreeView.FormatSize(bytes),
+            LibraryOrder.Changed when mod.LastWrite != default           => $"Changed {LibraryListing.Date(mod.LastWrite)}",
+            LibraryOrder.Configured when mod.Configured != default       => LibraryListing.ConfiguredSinceImport(mod)
+                ? $"Configured {LibraryListing.Date(mod.Configured)}" : "Not configured since import",
+            _                                                            => null,
+        };
+        string? added = (key.Order == LibraryOrder.Added || key.Copies != null) && mod.Added != default ? $"Added {LibraryListing.Date(mod.Added)}" : null;
         var detail = mod.Tags.Count > 0 ? string.Join(", ", mod.Tags) : mod.Folder;
-        // The sort's own value leads the detail line, so the order can be read off the tiles.
-        if (_sort == SortSize && bytes is { } sorted)
-            return detail.Length > 0 ? $"{ResourceTreeView.FormatSize(sorted)} · {detail}" : ResourceTreeView.FormatSize(sorted);
-        if (_sort == SortAdded && mod.Added != default)
-            return $"Added {mod.Added.ToLocalTime():yyyy-MM-dd}{(detail.Length > 0 ? $" · {detail}" : string.Empty)}";
-        return detail;
+        return string.Join(" · ", new[] { value, added, detail }.Where(part => !string.IsNullOrEmpty(part)));
     }
 
     private static IReadOnlyList<Badge> Badges(InstalledMod mod, TileKey key)
@@ -533,15 +757,19 @@ internal sealed class LibraryView
 
     private static string Tooltip(InstalledMod mod, long? bytes, string? changed)
         => $"{mod.Name}\n{mod.FullPath}{(mod.Folder.Length > 0 ? $"\nIn Penumbra: {mod.Folder}" : string.Empty)}"
+           + (mod.Version.Length > 0 ? $"\nVersion: {mod.Version}" : string.Empty)
            + (bytes is { } total ? $"\nSize: {ResourceTreeView.FormatSize(total)}" : string.Empty)
-           + (mod.Added != default ? $"\nAdded: {mod.Added.ToLocalTime():yyyy-MM-dd HH:mm}" : string.Empty)
+           + (mod.Added != default ? $"\nAdded: {LibraryListing.DateAndTime(mod.Added)}" : string.Empty)
+           + (mod.LastWrite != default ? $"\nChanged: {LibraryListing.DateAndTime(mod.LastWrite)}" : string.Empty)
+           + (mod.Configured == default ? string.Empty
+               : $"\nLast configured: {(LibraryListing.ConfiguredSinceImport(mod) ? LibraryListing.DateAndTime(mod.Configured) : "not since import")}")
            + (!string.IsNullOrEmpty(changed) ? $"\n\nChanges:\n{changed}" : string.Empty)
            + "\n\nClick to open in a window.";
 
     /// <summary>A mod's changes one per line, the ones the search matched first and marked "> ", the first ten.</summary>
-    private static string ChangesText(IReadOnlyList<ChangeTag> tags, SearchIn kind, string search)
+    private static string ChangesText(IReadOnlyList<ChangeTag> tags, SearchIn kind, string search, string? picked)
     {
-        var lines = tags.Select(tag => (Tag: tag, Hit: ChangesIndex.Matches(new[] { tag }, kind, search)))
+        var lines = tags.Select(tag => (Tag: tag, Hit: Hits(new[] { tag }, kind, search, picked)))
             .OrderBy(line => line.Hit ? 0 : 1)
             .Select(line => line.Hit ? $"> {line.Tag.Label}" : $"  {line.Tag.Label}")
             .ToList();

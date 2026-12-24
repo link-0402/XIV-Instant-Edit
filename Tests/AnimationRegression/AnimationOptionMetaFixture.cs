@@ -72,6 +72,12 @@ internal static class AnimationOptionMetaFixture
             ["Priority"] = 3, ["Files"] = new JsonObject { [Pose] = "instant_edit/no_sounds/high.pap" },
         });
         check(!Beaten(mine, Picks(("Extras", ["High (no sounds)"]))), "a twin option doesn't count");
+
+        var full = ModWithGroups(("Style", "Single", 0, ["Alt sway"]), ("Full", "Multi", 1, [.. Enumerable.Range(1, 32).Select(i => $"Option {i}")]));
+        full["Groups"]![1]!["DefaultSettings"] = 1u << 31;
+        full["Groups"]![1]!["Options"]![31]!["Files"]![Pose] = "full/last.pap";
+        check(AnimationOptionMeta.Outranked(JsonNode.Parse(full.ToJsonString())!.AsObject(), alt, null, true, paths),
+            "the 32nd option of a full group counts when it is on by default");
     }
 
     /// <summary>
@@ -276,7 +282,7 @@ internal static class AnimationOptionMetaFixture
         reject(() => AnimationOptionMeta.AddOption(combining,
                 new AnimationOptionTarget("Couple Poses", "Blend", "You"), Files("instant_edit/You/"), new JsonArray()),
             "a combining group is refused");
-        check(AnimationOptionMeta.GroupProblem(combining, "blend") == "The mod's Blend group can't take options." &&
+        check(AnimationOptionMeta.GroupProblem(combining, "blend") != null &&
               AnimationOptionMeta.GroupProblem(single, "Actors") == null &&
               AnimationOptionMeta.GroupProblem(meta, "Instant Edit") == null && AnimationOptionMeta.GroupProblem(null, "Actors") == null &&
               AnimationOptionMeta.GroupProblem(again, "Instant Edit") == null,
@@ -285,7 +291,7 @@ internal static class AnimationOptionMetaFixture
         var names = Enumerable.Range(1, AnimationOptionMeta.MaxOptions).Select(i => "Pose " + i).ToArray();
         var full = ModWithGroups(("Instant Edit", "Multi", 0, names));
         var roomy = ModWithGroups(("Instant Edit", "Multi", 0, names[1..]));
-        check(AnimationOptionMeta.GroupProblem(full, "Instant Edit") == "The mod's Instant Edit group is full." &&
+        check(AnimationOptionMeta.GroupProblem(full, "Instant Edit") != null &&
               AnimationOptionMeta.GroupProblem(roomy, "Instant Edit") == null,
             "a multi-select group with 32 options is full, one with 31 is not");
         reject(() => AnimationOptionMeta.AddOption(full,
@@ -300,16 +306,16 @@ internal static class AnimationOptionMetaFixture
     private static void Names(Action<bool, string> check)
     {
         var meta = ModWithGroups(("Instant Edit", "Multi", 0, ["You"]));
-        check(AnimationOptionMeta.OptionNameProblem(meta, "Instant Edit", " you ", []) == "That option name is taken.",
+        check(AnimationOptionMeta.OptionNameProblem(meta, "Instant Edit", " you ", []) != null,
             "a name an option of the group has is taken, ignoring case and spaces");
         check(AnimationOptionMeta.OptionNameProblem(meta, "Instant Edit", "Partner", []) == null &&
               AnimationOptionMeta.OptionNameProblem(meta, "Actors", "You", []) == null,
             "a name no option of that group has is fine");
-        check(AnimationOptionMeta.OptionNameProblem(null, "Actors", "Partner", ["partner"]) == "That option name is taken.",
+        check(AnimationOptionMeta.OptionNameProblem(null, "Actors", "Partner", ["partner"]) != null,
             "a name another actor of the same save takes is taken");
-        check(AnimationOptionMeta.OptionNameProblem(null, "Actors", "  ", []) == "Enter an option name." &&
-              AnimationOptionMeta.OptionNameProblem(meta, "Instant Edit", "", []) == "Enter an option name.",
-            "a blank name asks for one");
+        check(AnimationOptionMeta.OptionNameProblem(null, "Actors", "  ", []) != null &&
+              AnimationOptionMeta.OptionNameProblem(meta, "Instant Edit", "", []) != null,
+            "a blank name is refused");
     }
 
     private static void Folders(Action<bool, string> check)

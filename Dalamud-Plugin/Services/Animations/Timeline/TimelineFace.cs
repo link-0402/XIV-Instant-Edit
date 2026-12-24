@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
 
 namespace InstantEdit.Services.Animations.Timeline;
@@ -93,7 +94,8 @@ internal sealed record TimelineFace(int Anchor, int SourceFrames, int Frames)
     /// its control ran at 1/150 speed over a file of 3 samples, a noise on the jaw made the middle sample 10 degrees off, so the jaw swelled
     /// 0 to 10 degrees and back over the 5 s, saved too, and an offset fading in showed nothing. So the layers that only change a face over
     /// time (<see cref="NeedsMoving"/>) are left out, and every other layer applies whole from the first frame, wherever its span starts and
-    /// without its fades. The same layers give the same array, made once: Live asks every frame.
+    /// without its fades and weight points, holding each bone's first key (<see cref="FirstKey"/>), as later ones would change the shape between the
+    /// samples. The same layers give the same array, made once: Live asks every frame.
     /// </summary>
     public static ImmutableArray<MotionLayer> OneShape(ImmutableArray<MotionLayer> layers)
     {
@@ -104,13 +106,41 @@ internal sealed record TimelineFace(int Anchor, int SourceFrames, int Frames)
             return made.Layers;
         ImmutableArray<MotionLayer> shaped =
         [
-            .. layers.Where(layer => !NeedsMoving(layer.Kind)).Select(layer => layer with
+            .. layers.Where(layer => !NeedsMoving(layer.Kind)).Select(layer => FirstKey(layer) with
             {
-                Start = 0, End = Math.Max(layer.End, TimelineDocument.PoseFrames), FadeIn = 0, FadeOut = 0,
+                Start = 0, End = Math.Max(layer.End, TimelineDocument.PoseFrames), FadeIn = 0, FadeOut = 0, Weights = [],
             }),
         ];
         Shaped.AddOrUpdate(source, new FacedLayers(0, shaped));
         return shaped;
+    }
+
+    // The layer with one bone key, each bone's first, and its first mouth shapes key, on the first frame.
+    private static MotionLayer FirstKey(MotionLayer layer) => layer with
+    {
+        Keys = layer.Keys.IsEmpty ? layer.Keys : [FirstValues(layer)],
+        Mouth = layer.Mouth is { Keys: [var first, ..] } mouth ? mouth with { Keys = [first with { Frame = 0 }] } : layer.Mouth,
+    };
+
+    // A key names only the bones set there, so each bone takes the first key that names it. A pose takes a bone's position from the
+    // first key that moves it, as its other keys only turn the bone.
+    private static MotionKey FirstValues(MotionLayer layer)
+    {
+        var bones = layer.Keys[0].Bones.ToBuilder();
+        var moved = layer.Keys[0].Moved.ToList();
+        foreach (var key in layer.Keys.Skip(1))
+        {
+            foreach (var (bone, value) in key.Bones)
+                bones.TryAdd(bone, value);
+            if (layer.Kind != MotionLayerKind.Pose)
+                continue;
+            foreach (var bone in key.Moved.Except(moved, StringComparer.Ordinal).ToList())
+            {
+                bones[bone] = bones[bone] with { Position = key.Bones[bone].Position };
+                moved.Add(bone);
+            }
+        }
+        return layer.Keys[0] with { Frame = 0, Bones = bones.ToImmutable(), Moved = [.. moved] };
     }
 
     // The last one-shape layers made from each array of face layers.
@@ -123,8 +153,8 @@ internal sealed record TimelineFace(int Anchor, int SourceFrames, int Frames)
     /// <summary>
     /// <paramref name="layers"/> in the face's own frames: their spans, keys, mouth shapes keys and repeat sources moved back by <paramref name="anchor"/>,
     /// as the face's motion starts there. What lies before the face's first frame never plays: a layer starting earlier
-    /// covers the face from its first frame, its fade in shortened by as much, and the last of its keys before it holds
-    /// there; a layer over earlier frames only is left out. A layer a face doesn't take is refused. The same layers at the same anchor
+    /// covers the face from its first frame, its fade in shortened by as much, and a key there holds what its earlier keys had
+    /// come to; a layer over earlier frames only is left out. A layer a face doesn't take is refused. The same layers at the same anchor
     /// give the same array, made once: Live asks every frame and builds again only for other layers.
     /// </summary>
     public static ImmutableArray<MotionLayer> ToFace(ImmutableArray<MotionLayer> layers, int anchor)
@@ -156,14 +186,9 @@ internal sealed record TimelineFace(int Anchor, int SourceFrames, int Frames)
             if (end <= 0)
                 continue;
             var start = Math.Max(0, layer.Start - anchor);
-            var keys = layer.Keys.Select(key => key with { Frame = key.Frame - anchor }).ToList();
-            if (keys.FindLastIndex(key => key.Frame < 0) is var early and >= 0)
-            {
-                var held = keys.Any(key => key.Frame == 0) ? null : keys[early] with { Frame = 0 };
-                keys.RemoveRange(0, early + 1);
-                if (held != null)
-                    keys.Insert(0, held);
-            }
+            var keys = layer.Keys.Where(key => key.Frame > anchor).Select(key => key with { Frame = key.Frame - anchor }).ToList();
+            if (AtStart(layer, anchor) is { } held)
+                keys.Insert(0, held with { Frame = 0 });
             var fadeIn = Math.Clamp(layer.FadeIn - (start - (layer.Start - anchor)), 0, end - start);
             // Weight points move back with the keys. A layer starting before the face's first frame gets a point there with the weight
             // it had, so neither the points before it nor its full weight at its own start come back on the face.
@@ -180,6 +205,31 @@ internal sealed record TimelineFace(int Anchor, int SourceFrames, int Frames)
                 frame => Math.Max(0, frame - anchor), out _));
         }
         return face.ToImmutable();
+    }
+
+    /// <summary>
+    /// The key a face starting at <paramref name="anchor"/> begins <paramref name="layer"/> with: the layer's own there, and every bone
+    /// only its earlier keys have at the value it has come to (<see cref="MotionEvaluator.KeyValue"/>), going on the last earlier key's
+    /// way. A position counts only from the keys that move the bone, as a pose reads it. Null when no key reaches the start.
+    /// </summary>
+    private static MotionKey? AtStart(MotionLayer layer, int anchor)
+    {
+        var own = layer.Keys.FirstOrDefault(key => key.Frame == anchor);
+        // An offset acting near its keys has let go of those farther back than its reach.
+        var early = layer.Keys.Where(key => key.Frame < anchor && (layer.Kind != MotionLayerKind.Offset || layer.Reach <= 0 || anchor - key.Frame < layer.Reach)).ToList();
+        if (early.Count == 0)
+            return own;
+        var bones = own?.Bones ?? ImmutableDictionary<string, BoneTransform>.Empty;
+        foreach (var bone in early.SelectMany(key => key.Bones.Keys).Distinct().Where(bone => own?.Bones.ContainsKey(bone) != true))
+            bones = bones.SetItem(bone, MotionEvaluator.KeyValue(layer, bone, anchor)!.Value.ToBone());
+        var moved = own?.Moved ?? [];
+        foreach (var bone in early.SelectMany(key => key.Moved).Distinct().Where(bone => own?.Moved.Contains(bone) != true))
+        {
+            var moving = layer with { Keys = [.. layer.Keys.Where(key => key.Moved.Contains(bone))] };
+            bones = bones.SetItem(bone, bones[bone] with { Position = MotionEvaluator.KeyValue(moving, bone, anchor)!.Value.Position });
+            moved = moved.Add(bone);
+        }
+        return (own ?? early[^1]) with { Bones = bones, Moved = moved };
     }
 
     /// <summary>

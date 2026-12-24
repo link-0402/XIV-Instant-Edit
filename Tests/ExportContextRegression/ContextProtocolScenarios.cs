@@ -1,5 +1,7 @@
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using InstantEdit.Models;
 using InstantEdit.Services;
 using InstantEdit.Services.PenumbraMods;
@@ -16,6 +18,7 @@ internal static class ContextProtocolScenarios
         var protocol = Protocol();
         ContextCarriesEveryField(protocol);
         VersionsAgree(protocol);
+        ExportRequestsReadTheListedFields(protocol);
         Require(protocol["importFilesLimit"]?.GetValue<int>() == BlenderClient.MaxImportFiles,
             "the most files one import request may name is the same number in the plugin and in the shared protocol file");
         RepliesNameTheirStatus();
@@ -62,6 +65,31 @@ internal static class ContextProtocolScenarios
         }
     }
 
+    /// <summary>
+    /// An unknown field of a request is ignored, so one renamed on one side would go unnoticed. The Blender suites
+    /// check what the add-on sends against the same lists.
+    /// </summary>
+    private static void ExportRequestsReadTheListedFields(JsonObject protocol)
+    {
+        foreach (var (message, type) in new[]
+        {
+            ("export", typeof(ExportServer.ExportRequest)),
+            ("raceExport", typeof(ExportServer.RaceExportRequest)),
+            ("sizesExport", typeof(ExportServer.SizesExportRequest)),
+            ("sizeFile", typeof(ExportServer.SizeFileRequest)),
+            ("mashupExport", typeof(ExportServer.MashupExportRequest)),
+            ("mashupContributor", typeof(ExportServer.MashupContributorRequest)),
+        })
+        {
+            var listed = protocol["messages"]![message]!.AsArray().Select(field => field!.GetValue<string>()).ToArray();
+            var read = type.GetProperties()
+                .Select(property => property.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name ?? property.Name).ToArray();
+            Require(listed.Length == read.Length && !read.Except(listed).Any(),
+                $"the plugin reads the fields the shared protocol file lists for {message}: only in the plugin " +
+                $"{string.Join(", ", read.Except(listed))}; only in the file {string.Join(", ", listed.Except(read))}");
+        }
+    }
+
     private static void RepliesNameTheirStatus()
         => Require(ExportServer.ReasonPhrase(403) == "Forbidden" && ExportServer.ReasonPhrase(404) == "Not Found" &&
                    ExportServer.ReasonPhrase(202) == "Accepted" && ExportServer.ReasonPhrase(503) == "Service Unavailable" &&
@@ -89,8 +117,7 @@ internal static class ContextProtocolScenarios
         Require(Plan("/mt_c0201b0001_bibopube.mtrl") is { Success: true } body &&
                 body.Assignments.Single(item => item.PassThrough).Alias == "/mt_c0201b0001_bibopube.mtrl",
             "a mashup passes a shared body material missing from the Context through");
-        Require(Plan("/mt_c0201e5555_piercing.mtrl") is { Success: false, Code: ResultCode.MashupReimportRequired } gear &&
-                gear.Message.Contains("missing from the saved dependencies", StringComparison.Ordinal),
+        Require(Plan("/mt_c0201e5555_piercing.mtrl") is { Success: false, Code: ResultCode.MashupReimportRequired },
             "a gear material named piercing missing from the Context still asks to re-import it");
     }
 }

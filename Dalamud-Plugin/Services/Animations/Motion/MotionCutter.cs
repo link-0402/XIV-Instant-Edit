@@ -16,7 +16,8 @@ namespace InstantEdit.Services.Animations.Motion;
 /// path. A blend part plays no frames of its own: it coasts smoothly out of the part before, glides
 /// along the geodesic between the coasted poses, and leads smoothly into the part after, matching
 /// pose and speed at both edges with a fixed carry independent of the part's length, and the joins
-/// at its edges blend nothing. Pure managed code: the bake and Live use it alike.
+/// at its edges blend nothing. A natural blend part then moves as a person would (<see cref="NaturalFill"/>).
+/// Pure managed code: the bake and Live use it alike.
 /// </summary>
 internal static class MotionCutter
 {
@@ -43,9 +44,11 @@ internal static class MotionCutter
 
     /// <summary>
     /// <paramref name="source"/> cut by <paramref name="cuts"/> into a clip <paramref name="length"/> frames
-    /// long: the same skeleton, tracks, blend hint and loop, with float tracks cut the same way.
+    /// long: the same skeleton, tracks, blend hint and loop, with float tracks cut the same way. Natural blend parts follow
+    /// <paramref name="guides"/> between postures; what each came out as goes into <paramref name="results"/>.
     /// </summary>
-    public static MotionClip Apply(MotionClip source, MotionCuts cuts, int length, CancellationToken token = default)
+    public static MotionClip Apply(MotionClip source, MotionCuts cuts, int length, CancellationToken token = default, TransitionGuides? guides = null,
+        List<TransitionResult>? results = null)
     {
         cuts.Validate();
         if (length < TimelineDocument.MinLength)
@@ -92,7 +95,7 @@ internal static class MotionCutter
         var pose = new MotionTransform[source.Bones];
         var floats = new float[floatTracks];
         var fillIndex = 0;
-        var alignNow = !anyJoin && !hasSeam;
+        var alignNow = !anyJoin && !hasSeam && !cuts.BlendsNaturally;
         for (var k = 0; k < samples; k++)
         {
             if ((k & 63) == 0)
@@ -128,7 +131,12 @@ internal static class MotionCutter
             var rightShared = i + 1 < cuts.Joins.Length ? windows[i + 1].Before > 0 : seamWindow.Before > 0;
             var smoothBefore = Math.Min(JoinSmoothHalf, leftShared ? Math.Min(before, leftFrames * .5) : before);
             var smoothAfter = Math.Min(JoinSmoothHalf, rightShared ? Math.Min(after, rightFrames * .5) : after);
+            var at = cuts.PartEnd(i, length);
+            var own = cuts.Joins[i].Clear ? Body(output, (at - before) * rate, (at + after) * rate, rate) : null;
             ApplyJoin(source, output, cuts, i, rates, length, rate, drift, before, after, smoothBefore, smoothAfter, token);
+            if (own is not var (first, played) || Body(output, (at - before) * rate, (at + after) * rate, rate) is not var (_, blended))
+                continue;
+            NaturalFill.Write(output, first, TransitionGround.Settled(blended, played), blended);
         }
 
         if (hasSeam)
@@ -142,6 +150,16 @@ internal static class MotionCutter
             var smoothBefore = Math.Min(JoinSmoothHalf, leftShared ? Math.Min(seamWindow.Before, leftFrames * .5) : seamWindow.Before);
             var smoothAfter = Math.Min(JoinSmoothHalf, rightShared ? Math.Min(seamWindow.After, rightFrames * .5) : seamWindow.After);
             ApplySeam(source, output, cuts, rates, ease, length, rate, seamWindow.Before, seamWindow.After, smoothBefore, smoothAfter, token);
+        }
+
+        for (var i = 1; i < cuts.Parts.Length - 1; i++)
+        {
+            if (cuts.Parts[i] is not { Blend: true, Natural: true } part)
+                continue;
+            var first = Math.Clamp((int)Math.Floor(cuts.PartStart(i, length) * rate + 1e-6), 0, samples - 1);
+            var last = Math.Clamp((int)Math.Ceiling(cuts.PartEnd(i, length) * rate - 1e-6), 0, samples - 1);
+            var result = NaturalFill.Apply(output, i, first, last, rate, part.First, guides, token);
+            results?.Add(result);
         }
 
         if (!alignNow)
@@ -172,6 +190,16 @@ internal static class MotionCutter
         return output;
     }
 
+    /// <summary>The body between two samples of <paramref name="clip"/> and the first of them; null for a motion that has none or too short a stretch.</summary>
+    private static (int First, TransitionWork Work)? Body(MotionClip clip, double from, double to, int rate)
+    {
+        var first = Math.Clamp((int)Math.Floor(from + 1e-6), 0, clip.Samples - 1);
+        var last = Math.Clamp((int)Math.Ceiling(to - 1e-6), 0, clip.Samples - 1);
+        return clip.BlendHint == 0 && last - first >= 2 && TransitionBody.Of(clip.Skeleton) is { } body
+            ? (first, new TransitionWork(body, [.. Enumerable.Range(first, last - first + 1).Select(sample => NaturalFill.Read(clip, body, sample))], rate))
+            : null;
+    }
+
     /// <summary>
     /// The output frames a join's blend really uses before and after it, its windows clipped to the
     /// parts they lie on. <paramref name="join"/> -1 is the loop seam, whose before side is the end of
@@ -188,6 +216,9 @@ internal static class MotionCutter
         var leftFrames = cuts.PartEnd(left, length) - cuts.PartStart(left, length);
         var rightFrames = cuts.PartEnd(right, length) - cuts.PartStart(right, length);
         double n = blend.Frames;
+        // The seam of a clip in one part lies between that part's own ends, which share its frames.
+        if (join < 0 && left == right && blend.Placement == JoinPlacement.Centered)
+            n = Math.Min(n, leftFrames);
         return blend.Placement switch
         {
             JoinPlacement.Before => (Math.Min(n, leftFrames), 0),

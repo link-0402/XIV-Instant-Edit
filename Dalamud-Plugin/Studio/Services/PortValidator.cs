@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Services.Project;
 using Newtonsoft.Json.Linq;
 
 namespace InstantEdit.Studio.Services;
@@ -35,7 +36,7 @@ internal static class PortValidator
         ModelFileCache models, ImageFileCache images, bool penumbraAvailable)
     {
         var issues = new List<PortIssue>();
-        if (session.Items.Count == 0)
+        if (session.IsBlank)
             return issues;
 
         if (!penumbraAvailable)
@@ -58,11 +59,37 @@ internal static class PortValidator
                 ValidateImcAcrossItems(item, request.Option, request.ImcRows, rowsBy, issues);
         }
         ValidateSharedTextures(session, writtenPaths, issues);
+        ValidateExtras(session, writtenBy.Keys, issues);
         ValidatePlaces(session, issues);
         ValidateNames(session.Groups, issues);
+        var looks = !session.Groups.Exists(g => g.Imc != null) ? []
+            : session.Items.Where(i => i.Animation == null && (i.Materials.Count > 0 || i.Meta.Effect != null)).Select(session.ItemRequest).OfType<ItemBuildRequest>().ToList();
+        ValidateImcGroups(session.Groups, session.PartsGroups(), looks, r => session.Find(r.Option) != null, issues, group =>
+        {
+            if (PortSession.ImcOf(group) is { } imc)
+                session.SetImc(group, imc, group.Imc!.AllVariants, onlyAttributes: true);
+        });
 
         issues.Sort((a, b) => b.Severity.CompareTo(a.Severity));
         return issues;
+    }
+
+    /// <summary>
+    /// The loose files and swaps of every place: a file no longer there, and one at a path an item writes there
+    /// (<paramref name="written"/>, see <see cref="WrittenKey"/>), which the build leaves out.
+    /// </summary>
+    internal static void ValidateExtras(PortSession session, IReadOnlyCollection<string> written, List<PortIssue> issues)
+    {
+        var taken = written.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var place in session.Groups.SelectMany(g => g.Options.Select(o => PackPlace.Of(g.Id, o.Id))).Prepend(PackPlace.Default))
+        {
+            var extras = session.ExtrasOf(place);
+            var target = Target.ForPackOption(place);
+            foreach (var file in extras.Files.Where(f => BuildPaths.Missing(f.Source)))
+                issues.Add(new(Severity.Error, target, $"{session.Label(place)}: {Path.GetFileName(file.Source)} not found."));
+            foreach (var path in extras.Files.Select(f => f.GamePath).Concat(extras.Swaps.Select(s => s.GamePath)).Where(p => taken.Contains(WrittenKey(place, p))))
+                issues.Add(new(Severity.Warning, target, $"{session.Label(place)}: an item already writes {Path.GetFileName(path)}, so the one added here is left out."));
+        }
     }
 
     /// <summary>
@@ -72,15 +99,16 @@ internal static class PortValidator
     internal static void ValidatePlaces(PortSession session, List<PortIssue> issues)
     {
         const string Gone = "uses a missing option, so it goes with its item instead. Pick another place in the inspector.";
+        const string ItemGone = "uses a missing option, so it goes into the default files instead. Pick another place in the inspector.";
         foreach (var group in session.Groups)
-            if (group.Options.All(o => !session.HasContents(PackPlace.Of(group.Id, o.Id))))
+            if (group.Imc == null && session.Items.Count > 0 && group.Options.All(o => !session.HasContents(PackPlace.Of(group.Id, o.Id))))
                 issues.Add(new(Severity.Info, Target.ForPackGroup(group.Id),
                     $"Group {group.Name}: nothing is assigned to any of its options, so it will be left out of the build."));
         foreach (var item in session.Items)
         {
             var who = item.Subject.DisplayName;
             if (!session.Exists(item.Meta.Option))
-                issues.Add(new(Severity.Warning, new Target(TargetKind.Item, item.Key), $"{who} {Gone}"));
+                issues.Add(new(Severity.Warning, new Target(TargetKind.Item, item.Key), $"{who} {ItemGone}"));
             for (int i = 0; i < item.Models.Count; i++)
             {
                 var model = item.Models[i];
@@ -88,7 +116,7 @@ internal static class PortValidator
                 if (model.Option != null && !session.Exists(model.Option))
                     issues.Add(new(Severity.Warning, target, $"{who} / {model.RaceGender.DisplayName}: the model {Gone}"));
                 if (model.UseVariants && !model.UseDummy && session.VariantGroupOf(model) is { } group
-                    && session.VariantFiles(model) is var files && PortSession.VariantKeys(files) is var keys)
+                    && session.VariantFiles(model) is var files && session.VariantKeysOf(model) is var keys)
                     foreach (var file in files.Where(f => PortSession.OptionFor(group, keys[f]) == null && !group.IsLeftOut(keys[f])))
                         issues.Add(new(Severity.Warning, target, $"{who} / {model.RaceGender.DisplayName}: {Path.GetFileName(file)} has no option in {group.Name} and will be left out."));
             }
@@ -105,7 +133,7 @@ internal static class PortValidator
                     if (tex.Option != null && !session.Exists(tex.Option))
                         issues.Add(new(Severity.Warning, target, $"{what}: the texture {Gone}"));
                     if (tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared && session.VariantGroupOf(tex) is { } group
-                        && session.VariantFiles(tex) is var files && PortSession.VariantKeys(files) is var keys)
+                        && session.VariantFiles(tex) is var files && session.VariantKeysOf(tex) is var keys)
                         foreach (var file in files.Where(f => PortSession.OptionFor(group, keys[f]) == null && !group.IsLeftOut(keys[f])))
                             issues.Add(new(Severity.Warning, target, $"{what}: {Path.GetFileName(file)} has no option in {group.Name} and will be left out."));
                 }
@@ -126,11 +154,58 @@ internal static class PortValidator
         foreach (var same in groups.GroupBy(g => g.Name.Trim(), StringComparer.OrdinalIgnoreCase).Where(s => s.Count() > 1))
             foreach (var group in same.Skip(1))
                 issues.Add(new(Severity.Error, Target.ForPackGroup(group.Id), $"Group {group.Name}: another group has this name. Rename one of them."));
-        foreach (var group in groups)
+        foreach (var group in groups.Where(g => g.HasChoices))
+        {
+            if (group.Choices.Count == 0)
+                issues.Add(new(Severity.Warning, Target.ForPackGroup(group.Id), $"Group {group.Name}: add an option for players to pick."));
+            foreach (var same in group.Choices.GroupBy(c => c.Name.Trim(), StringComparer.OrdinalIgnoreCase).Where(s => s.Count() > 1))
+                issues.Add(new(Severity.Error, Target.ForPackGroup(group.Id), $"{group.Name} / {same.First().Name}: another option in this group has this name. Rename one of them."));
+        }
+        foreach (var group in groups.Where(g => !g.HasChoices))
             foreach (var same in group.Options.GroupBy(o => o.Name.Trim(), StringComparer.OrdinalIgnoreCase).Where(s => s.Count() > 1))
                 foreach (var option in same.Skip(1))
                     issues.Add(new(Severity.Error, Target.ForPackOption(PackPlace.Of(group.Id, option.Id)),
                         $"{group.Name} / {option.Name}: another option in this group has this name. Rename one of them."));
+    }
+
+    /// <summary>
+    /// IMC groups made by hand: one about nothing Penumbra reads is an error; an option that switches nothing, and a group an
+    /// item's own Parts group (written above every other) or another IMC group for the same item works against, are pointed out.
+    /// So is one that hides the material and effects <paramref name="items"/> set up (<see cref="ImcGroupLook"/>).
+    /// </summary>
+    /// <param name="partsOnly">Turns "Parts only" on for a group, as a fix.</param>
+    internal static void ValidateImcGroups(IReadOnlyList<PackGroup> groups, IReadOnlyList<PartsGroupView> parts, IReadOnlyList<ItemBuildRequest> items,
+        Func<ItemBuildRequest, bool> inOption, List<PortIssue> issues, Action<PackGroup> partsOnly)
+    {
+        var seen = new List<(PackGroup Group, string About, int Variant)>();
+        foreach (var group in groups.Where(g => g.Imc != null))
+        {
+            var target = Target.ForPackGroup(group.Id);
+            if (PortSession.ImcOf(group) is not { } imc || MetaEntryForm.Problem(imc) != null)
+            {
+                issues.Add(new(Severity.Error, target, $"Group {group.Name}: pick the item it is about."));
+                continue;
+            }
+            foreach (var choice in group.Choices.Where(c => c.Parts == 0))
+                issues.Add(new(Severity.Warning, target, $"{group.Name} / {choice.Name}: pick the parts it switches."));
+            if (group.Choices.Count == 0)
+                continue;   // left out of the build
+            if (MetaEntryForm.ItemSlot(imc) is { } slot && MetaEntryForm.ItemSet(imc) is var set
+                && parts.FirstOrDefault(p => p.Slot == slot && p.SetId == set && PartsGroupViews.Made(p)) is { } own)
+                issues.Add(new(Severity.Warning, target, $"Group {group.Name}: {own.Name} already switches this item's parts and wins."));
+            else if (ImcGroupLook.For(group.Imc!, items, inOption) is { Problem: not ImcLookProblem.None } look)
+                issues.Add(look.Problem switch
+                {
+                    ImcLookProblem.InOption       => new(Severity.Warning, target, $"Group {group.Name}: {look.Item} is in an option, so its materials and effects may not show."),
+                    ImcLookProblem.VariantsDiffer => new(Severity.Warning, target, $"Group {group.Name}: {look.Item}'s variants differ, so its materials and effects may not show."),
+                    _                             => new(Severity.Warning, target, $"Group {group.Name}: its material and effects replace {look.Item}'s.",
+                                                         new PortFix("Turn on Parts only.", () => partsOnly(group))),
+                });
+            var (about, variant) = (ImcGroupLook.About(imc), ImcGroupLook.Variant(imc));
+            if (seen.FirstOrDefault(s => s.About == about && (s.Variant == variant || s.Group.Imc!.AllVariants || group.Imc!.AllVariants)).Group is { } same)
+                issues.Add(new(Severity.Warning, target, $"Group {group.Name}: {same.Name} switches the same item's parts."));
+            seen.Add((group, about, variant));
+        }
     }
 
     private static void ValidateItem(PortSession session, PortItem item, GameDataService gameData, MaterialTemplates templates,
@@ -141,7 +216,7 @@ internal static class PortValidator
 
         if (item.Animation is { } animation)
         {
-            ValidateAnimation(item, animation, session.AnimationPlan(animation), gameData, itemTarget, issues);
+            ValidateAnimation(session, item, animation, session.AnimationPlan(item, animation), gameData, itemTarget, issues);
             ValidateAcrossItems(item, WrittenFiles(session, item, gameData), writtenBy, writtenPaths, issues);
             return;
         }
@@ -154,10 +229,10 @@ internal static class PortValidator
         bool hasModels = item.Models.Any(m => !string.IsNullOrWhiteSpace(m.SourcePath) || m.UseVariants || m.UseDummy) || subject.MultiRace && item.Models.Count > 0;
         if (!hasModels && item.Materials.Count == 0)
         {
-            // An effect alone is a set-up: the game's own model with the effect's file and rows.
-            if (item.Meta.Effect == null)
+            // An effect alone is a set-up: the game's own model with the effect's file and rows. So is metadata alone.
+            if (!item.HasWork)
                 issues.Add(new(Severity.Info, itemTarget, $"{subject.DisplayName}: nothing set up yet — add a race model or a material."));
-            ValidateEffect(session, item, issues);
+            ValidateEffect(session, item, issues, gameData.VanillaFiles.Exists);
             ValidateAcrossItems(item, EffectFiles(session, item).ToList(), writtenBy, writtenPaths, issues);
             return;
         }
@@ -180,15 +255,16 @@ internal static class PortValidator
         ValidateMaterials(item, gameData, templates, images, issues);
         ValidateTextureChanges(session, item, issues);
         ValidateWrittenMaterials(item, session, gameData, issues);
-        ValidateEffect(session, item, issues);
+        ValidateEffect(session, item, issues, gameData.VanillaFiles.Exists);
         ValidateAcrossItems(item, WrittenFiles(session, item, gameData), writtenBy, writtenPaths, issues);
     }
 
     /// <summary>
-    /// The effect set up for a gear item. A file that is gone is an error: nothing of the effect is written.
+    /// The effect set up for a gear item. A file that is gone, on disk or (by <paramref name="inGame"/>) from the game, is an
+    /// error: nothing of the effect is written.
     /// Why it has no number, or why its place can't take one, is a warning: the item's other parts still save.
     /// </summary>
-    internal static void ValidateEffect(PortSession session, PortItem item, List<PortIssue> issues)
+    internal static void ValidateEffect(PortSession session, PortItem item, List<PortIssue> issues, Func<string, bool>? inGame = null)
     {
         if (item.Meta.Effect is not { } effect || session.EffectNumber(item) is not { } number)
             return;
@@ -199,6 +275,8 @@ internal static class PortValidator
         foreach (var file in effect.Files.Values.Prepend(effect.File).Where(f => !string.IsNullOrWhiteSpace(f)))
             if (!File.Exists(file))
                 issues.Add(new(Severity.Error, target, $"{who}: {Path.GetFileName(file)} not found."));
+        if (string.IsNullOrWhiteSpace(effect.File) && effect.GamePath.Length > 0 && inGame?.Invoke(effect.GamePath) == false)
+            issues.Add(new(Severity.Error, target, $"{who}: {Path.GetFileName(effect.GamePath)} is not in the game."));
     }
 
     /// <summary>
@@ -212,26 +290,33 @@ internal static class PortValidator
     }
 
     /// <summary>An animation item: something to write, and every file it names is the kind its row takes.</summary>
-    private static void ValidateAnimation(PortItem item, AnimationSetup animation, IReadOnlyList<Animation.AnimationFilePlan> plans,
+    private static void ValidateAnimation(PortSession session, PortItem item, AnimationSetup animation, IReadOnlyList<Animation.AnimationFilePlan> plans,
         GameDataService gameData, Target itemTarget, List<PortIssue> issues)
     {
         if (!animation.HasWork)
         {
-            issues.Add(new(Severity.Warning, itemTarget, $"{item.Subject.DisplayName}: add a .pap file to at least one animation."));
+            issues.Add(new(Severity.Warning, itemTarget, $"{item.Subject.DisplayName}: add a .pap or .tmb file to at least one animation."));
             return;
         }
-        foreach (var missing in Animation.AnimationPathPlanner.MissingFromGame(plans, gameData.Exists))
+        foreach (var missing in Animation.AnimationPathPlanner.MissingFromGame(plans, gameData.Exists).DistinctBy(p => p.GamePath))
             issues.Add(new(Severity.Warning, itemTarget,
                 $"{item.Subject.DisplayName}: the game has no file at {missing.GamePath}, so it may not load this file."));
-        foreach (var shared in plans.Where(p => p.AlsoServes.Count > 0))
+        foreach (var shared in plans.Where(p => p.AlsoServes.Count > 0).DistinctBy(p => p.GamePath))
             issues.Add(new(Severity.Info, itemTarget,
                 $"{item.Subject.DisplayName}: {string.Join(", ", shared.AlsoServes.Select(r => $"c{r}"))} share this file with the ticked races, so they will change too."));
         foreach (var timeline in animation.Timelines)
         {
-            if (!string.IsNullOrWhiteSpace(timeline.PapSource) && Animation.AnimationFileCheck.Problem(timeline.PapSource, tmb: false) is { } pap)
-                issues.Add(new(Severity.Error, itemTarget, $"{item.Subject.DisplayName} / {timeline.Label} .pap: {pap}"));
-            if (!string.IsNullOrWhiteSpace(timeline.TmbSource) && Animation.AnimationFileCheck.Problem(timeline.TmbSource, tmb: true) is { } tmb)
-                issues.Add(new(Severity.Error, itemTarget, $"{item.Subject.DisplayName} / {timeline.Label} .tmb: {tmb}"));
+            CheckFiles($"{item.Subject.DisplayName} / {timeline.Label}", timeline.PapSource, timeline.TmbSource);
+            foreach (var change in timeline.Changes.Where(c => session.Exists(c.Place)))
+                CheckFiles($"{item.Subject.DisplayName} / {timeline.Label} in {session.Label(change.Place)}", change.PapSource, change.TmbSource);
+        }
+
+        void CheckFiles(string what, string papSource, string tmbSource)
+        {
+            if (!string.IsNullOrWhiteSpace(papSource) && Animation.AnimationFileCheck.Problem(papSource, tmb: false) is { } pap)
+                issues.Add(new(Severity.Error, itemTarget, $"{what} .pap: {pap}"));
+            if (!string.IsNullOrWhiteSpace(tmbSource) && Animation.AnimationFileCheck.Problem(tmbSource, tmb: true) is { } tmb)
+                issues.Add(new(Severity.Error, itemTarget, $"{what} .tmb: {tmb}"));
         }
     }
 
@@ -264,7 +349,7 @@ internal static class PortValidator
                         "set to generate a model, but the item has no materials (each material becomes a mesh part)."));
                 else
                     issues.Add(Issue(Severity.Info,
-                        $"the build will generate this model ({item.Materials.Count} empty mesh part(s)) — model it in Blender before release."));
+                        $"the build will generate this model ({DummyModelBuilder.MaterialNames(subject, item.Materials, model.RaceGender).Count} empty mesh part(s)) — model it in Blender before release."));
             }
             else if (model.UseVariants)
                 ValidateModelVariants(session, item, model, gameData, models, target, who, issues);
@@ -587,7 +672,9 @@ internal static class PortValidator
         else
             ValidateTextureSize(tex, images.Read(tex.SourcePath), target, who, issues);
 
-        if (!tex.UseAlphaOverlay)
+        if (tex.UseDiffuseNormal && OpacityProblem(tex, images) is { } problem)
+            issues.Add(new(Severity.Error, target, $"{who}: {problem}"));
+        if (!tex.UseAlphaOverlay || tex.UseDiffuseNormal)
             return;
         if (string.IsNullOrWhiteSpace(tex.AlphaSourcePath))
             issues.Add(new(Severity.Error, target, $"{who}: no alpha map set — pick one, or switch the source back to File."));
@@ -596,6 +683,14 @@ internal static class PortValidator
         else if (!ImageExtensions.Contains(Path.GetExtension(tex.AlphaSourcePath)))
             issues.Add(new(Severity.Error, target, $"{who}: alpha map has an unsupported file type (use png, jpeg, tga, dds or .tex)."));
     }
+
+    /// <summary>What is wrong with the alpha map of a normal made from a diffuse, null for nothing or none. A flat one is made at the map's size.</summary>
+    internal static string? OpacityProblem(TextureSlot tex, ImageFileCache images)
+        => string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? null
+         : !File.Exists(tex.AlphaSourcePath) ? $"alpha map not found ({Path.GetFileName(tex.AlphaSourcePath)})."
+         : !ImageExtensions.Contains(Path.GetExtension(tex.AlphaSourcePath)) ? "alpha map has an unsupported file type (use png, jpeg, tga, dds or .tex)."
+         : tex.DiffuseNormalStrength == 0 && images.Read(tex.AlphaSourcePath) is { Ok: true } facts && TextureSources.SizeProblem(facts) is { Length: > 0 } size ? $"alpha map: {size}"
+         : null;
 
     /// <summary>Each variant image whose size the game can't take, by name.</summary>
     private static void ValidateVariantSizes(TextureSlot tex, ImageFileCache images, Target target, string who, List<PortIssue> issues)
@@ -691,8 +786,8 @@ internal static class PortValidator
 
         if (item.Animation is { } animation)
         {
-            foreach (var plan in session.AnimationPlan(animation))
-                files.Add((session.PlaceOf(item), plan.GamePath, new Target(TargetKind.Item, item.Key)));
+            foreach (var plan in session.AnimationPlan(item, animation))
+                files.Add((plan.Place ?? session.PlaceOf(item), plan.GamePath, new Target(TargetKind.Item, item.Key)));
             return files;
         }
 

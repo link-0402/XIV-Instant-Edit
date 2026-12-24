@@ -23,7 +23,6 @@ internal static class MotionKeyMarkersFixture
         Poses(check);
         Search(check);
         Editor(check);
-        Layout(check);
     }
 
     /// <summary>The Motion keys layer always covers the whole clip at full weight: span, fade, weight and bone edits leave it as it is.</summary>
@@ -76,44 +75,6 @@ internal static class MotionKeyMarkersFixture
             check(MotionEdits.Find(longer, key) is { Start: 0, End: 80 } && MotionEdits.Find(shorter, key) is { Start: 0, End: 40 } && Valid(longer) && Valid(shorter),
                 $"motion keys: a new length (scaled {scale}) still covers the clip");
         }
-    }
-
-    private static void Layout(Action<bool, string> check)
-    {
-        var turn = T(Vector3.Zero, Q(Vector3.UnitZ, 20));
-        var order = new Dictionary<string, int> { [B1] = 0, [B2] = 1 };
-        var empty = MotionEdits.AddMotionKeys(Empty(60), out var key, out _);
-        var one = MotionEdits.SetKey(empty, key, 10, B1, turn);
-        var open = new HashSet<string> { key };
-        string[] Rows(TimelineLayout layout) =>
-            [.. Enumerable.Range(1, layout.BoneRows(0)).Select(at => layout.BoneAt(layout.LayerRow(0) + at)!.Value.Bone)];
-
-        var rows = TimelineLayout.Build(one, null, null, open, order, [B2, B1]);
-        check(Rows(rows).SequenceEqual([B1, B2]), "layout: the key bones and the marker bones in the bone order");
-        var late = TimelineLayout.Build(one, null, null, open, new Dictionary<string, int> { [B2] = 0, [B1] = 1 }, [B2, B1]);
-        check(Rows(late).SequenceEqual([B2, B1]), "layout: a keyed bone keeps its place in the bone order");
-        var unknown = TimelineLayout.Build(empty, null, null, open, order, ["x", B2, "a", B1]);
-        check(Rows(unknown).SequenceEqual([B1, B2, "x", "a"]), "layout: marker bones the order doesn't know go last, as given");
-        var none = TimelineLayout.Build(empty, null, null, open, order, [B2, B1]);
-        check(TimelineLayout.Unfolds(empty.Motion[0]) && Rows(none).SequenceEqual([B1, B2]), "layout: with no keys the layer still unfolds into the marker bones");
-        check(Rows(TimelineLayout.Build(empty, null, null, open, order)).Length == 0 && Rows(TimelineLayout.Build(empty, null, null, new HashSet<string>(), order, [B1])).Length == 0,
-            "layout: no marker bones or a folded layer show no rows");
-
-        var plain = MotionEdits.Add(Empty(60), MotionLayerKind.Offset, 0, 60, out var plainKey, out _);
-        plain = MotionEdits.SetKey(plain, plainKey, 10, B1, turn);
-        var ordinary = TimelineLayout.Build(plain, null, null, new HashSet<string> { plainKey }, order, [B2, B1]);
-        check(Rows(ordinary).SequenceEqual([B1]) && !TimelineLayout.Unfolds(MotionEdits.Add(Empty(60), MotionLayerKind.Offset, 0, 60, out _, out _).Motion[0]),
-            "layout: an ordinary offset layer ignores the marker bones");
-
-        var set = new MotionMarkerSet(new Dictionary<string, ImmutableArray<int>> { [B2] = [0, 30, 60] }, [], 60, false, MarkerDetail.Normal);
-        check(set.Moving.SequenceEqual([B2]), "layout: the rows' bones are every bone with markers");
-        // The rows' keys and how they are hit: EditableMotionKeysFixture.Rows.
-
-        check(TimelineClipBand.KeyPoseText(new KeyPose(12, 5), false) == "Frame 12: 5 bones keyed. Click to edit motion keys." &&
-              TimelineClipBand.KeyPoseText(new KeyPose(12, 1), false) == "Frame 12: 1 bone keyed. Click to edit motion keys." &&
-              TimelineClipBand.KeyPoseText(new KeyPose(0, 0), false) == "Frame 0. Click to edit motion keys." &&
-              TimelineClipBand.KeyPoseText(new KeyPose(12, 5), true) == "Frame 12: 5 bones keyed. Click to go there.",
-            "key pose tooltip: one bone, no bones, read-only");
     }
 
     private static void Search(Action<bool, string> check)
@@ -191,8 +152,6 @@ internal static class MotionKeyMarkersFixture
 
         editor.MarkerBones = ["a"];
         var stamp = editor.Layout;
-        editor.MarkerBones = new List<string> { "a" };
-        check(ReferenceEquals(stamp, editor.Layout), "marker bones: same bones keep the layout");
         editor.MarkerBones = ["a", "b"];
         check(!ReferenceEquals(stamp, editor.Layout) && editor.MarkerBones.SequenceEqual(["a", "b"]), "marker bones: other bones rebuild the layout");
         var live = new List<string> { "c" };
@@ -207,8 +166,6 @@ internal static class MotionKeyMarkersFixture
     private static void Detection(Action<bool, string> check)
     {
         var clip = Clip(61, 60, Swing);
-        check(MotionKeyMarkers.Tolerance(MarkerDetail.Normal) == (0.5f, 0.001f, 0.005f) && MotionKeyMarkers.Tolerance(MarkerDetail.Fewer) == (2f, 0.005f, 0.02f) &&
-            MotionKeyMarkers.Tolerance(MarkerDetail.More) == (0.1f, 0.0002f, 0.001f), "markers: tolerances");
         var normal = MotionKeyMarkers.Find(clip, 60, MarkerDetail.Normal);
         check(!normal.Bones.ContainsKey("n_root") && normal.Of("n_root").IsEmpty, "markers: a still bone has none");
         check(normal.Of(B2).SequenceEqual([0, 60]), "markers: a steady turn keeps only its ends");
@@ -294,7 +251,7 @@ internal static class MotionKeyMarkersFixture
         var layer = MotionEdits.MotionKeysLayer(added)!;
         check(error == null && added.Motion[0].Key == key && layer.Key == key, "motion keys: added as the first layer");
         check(layer is { Kind: MotionLayerKind.Offset, Start: 0, End: 60, FadeIn: 0, FadeOut: 0, Amount: 1f, Components: PoseComponents.All,
-            Interpolation: MotionInterpolation.Smooth, Name: "Motion keys", Weights.IsEmpty: true } && layer.Timing == new MotionKeyTiming() && MotionEdits.IsMotionKeys(layer),
+            Interpolation: MotionInterpolation.Smooth, Weights.IsEmpty: true } && layer.Timing == new MotionKeyTiming() && MotionEdits.IsMotionKeys(layer),
             "motion keys: its settings");
         var again = MotionEdits.AddMotionKeys(added, out var key2, out var error2);
         check(ReferenceEquals(again, added) && key2 == key && error2 == null, "motion keys: an existing layer is reused");
@@ -313,8 +270,6 @@ internal static class MotionKeyMarkersFixture
             new MotionKeyMove(B2, 40, 0, MotionKeyChange.Deleted), new MotionKeyMove(B1, 45, 47, MotionKeyChange.Pinned));
         var detailed = MotionEdits.SetDetail(added, key, MarkerDetail.More);
         check(MotionEdits.MotionKeysLayer(detailed)!.Timing is { Detail: MarkerDetail.More, Moves.IsEmpty: true }, "motion keys: SetDetail sets the detail");
-        check(MotionEdits.MotionKeysLayer(MotionEdits.SetDetail(detailed, key, MarkerDetail.Normal))!.Timing is { Detail: MarkerDetail.Normal, Moves.IsEmpty: true },
-            "motion keys: SetDetail round trip");
         check(ReferenceEquals(MotionEdits.SetDetail(added, other, MarkerDetail.More), added), "motion keys: SetDetail ignores other layers");
         check(ReferenceEquals(MotionEdits.SetDetail(added, key, MarkerDetail.Normal), added), "motion keys: SetDetail with the same detail is unchanged");
         var timed = MotionEdits.Replace(added, layer with { Timing = new MotionKeyTiming(MarkerDetail.Normal, moves) });

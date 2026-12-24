@@ -233,8 +233,12 @@ internal static class MashupPlanning
             .Where(IsSafeModName)
             .Select(item => item!)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // Gear slots 0-4 send b0001 skin names to the body folder; every other model loads them from its own folder.
+        var activeIsGear = NormalizeGamePath(activeContext.GamePath)
+            .StartsWith("chara/equipment/", StringComparison.OrdinalIgnoreCase);
         var resolved = new List<(MashupContributor Contributor, string ModelMaterial, MaterialDependency Dependency)>();
-        var passThrough = new List<(MashupContributor Contributor, string ModelMaterial, string? GamePath)>();
+        var passThrough = new List<(MashupContributor Contributor, string ModelMaterial, string? GamePath, string? Sha256,
+            bool MustResolveAtTarget)>();
         foreach (var contributor in ordered)
         {
             var isActiveContributor = string.Equals(
@@ -253,30 +257,43 @@ internal static class MashupPlanning
                 // name resolves to the body folder: a gear material named "piercing" is the item's own.
                 if (dependency is null && IsSharedBodyMaterialAlias(normalized))
                 {
-                    passThrough.Add((contributor, normalized, null));
+                    if (!isActiveContributor && !activeIsGear)
+                        return SkinMaterialNeedsGear(normalized);
+                    passThrough.Add((contributor, normalized, null, null, false));
                     continue;
                 }
                 if (dependency is null)
                     return MashupPlanFailure(ResultCode.MashupReimportRequired,
                         $"Material {normalized} is missing from the saved dependencies of {contributor.Context.SourceModName ?? contributor.Context.ContextId}. Re-import that model.");
                 if (!IsValidMashupLocator(dependency.Resource, ".mtrl") ||
-                    !string.Equals(NormalizeGamePath(dependency.GamePath),
-                        NormalizeGamePath(dependency.Resource.GamePath), StringComparison.OrdinalIgnoreCase))
+                    !IsConsistentMashupMaterial(dependency))
                     return MashupPlanFailure(ResultCode.MashupReimportRequired,
                         $"Material {normalized} has invalid source data. Re-import that model.");
                 // Penumbra FileSwaps do not chain through another mod's redirections, so an external
-                // modded material on an incoming contributor must keep its own alias instead of being
-                // renamed and swapped (unless bundled when eligible).
+                // modded material on an incoming contributor that isn't bundled keeps its own name. The game
+                // looks for it in the active model's material folder, so that has to be where it is (checked below).
                 var isModSource = string.Equals(
                     dependency.Resource.Kind, InstantEditImportContext.ModSource, StringComparison.OrdinalIgnoreCase);
                 var ownedByParticipant = isModSource &&
                     IsSafeModName(dependency.Resource.SourceModDirectory) &&
                     participantDirectories.Contains(dependency.Resource.SourceModDirectory!);
-                if (!isActiveContributor && !ownedByParticipant &&
-                    (IsSharedBodyMaterialAlias(normalized) || (isModSource && !bundleExternalDependencies)))
+                if (!isActiveContributor && !ownedByParticipant)
                 {
-                    passThrough.Add((contributor, normalized, NormalizeGamePath(dependency.GamePath)));
-                    continue;
+                    if (IsSharedBodyMaterialAlias(normalized))
+                    {
+                        if (!activeIsGear)
+                            return SkinMaterialNeedsGear(normalized);
+                        passThrough.Add((contributor, normalized, NormalizeGamePath(dependency.GamePath),
+                            dependency.Resource.Sha256, false));
+                        continue;
+                    }
+                    if (isModSource &&
+                        !MashupService.CanBundleExternalMashupDependencies(dependency, bundleExternalDependencies))
+                    {
+                        passThrough.Add((contributor, normalized, NormalizeGamePath(dependency.GamePath),
+                            dependency.Resource.Sha256, true));
+                        continue;
+                    }
                 }
                 resolved.Add((contributor, normalized, dependency));
             }
@@ -315,8 +332,10 @@ internal static class MashupPlanning
                 item.Contributor.Context.ContextId, item.ModelMaterial, alias, gamePath, slot));
         }
 
-        // Reject external pass-through materials that would collide with another material's alias
-        // pointing at a different game path; bundling external dependencies resolves the collision.
+        // Reject pass-through materials that would collide with another material's alias pointing at a
+        // different game path, or with a different file at the same one: the model can name only one of them.
+        var hashByAlias = activeMaterials.ToDictionary(
+            item => item.ModelMaterial, item => item.Dependency.Resource.Sha256, StringComparer.OrdinalIgnoreCase);
         foreach (var item in passThrough)
         {
             if (item.GamePath is not null)
@@ -325,7 +344,15 @@ internal static class MashupPlanning
                     !string.Equals(existingPath, item.GamePath, StringComparison.OrdinalIgnoreCase))
                     return MashupPlanFailure(ResultCode.MashupMaterialAliasConflict,
                         $"External material {item.ModelMaterial} conflicts with another material at {existingPath}. Enable Bundle Dependencies to include it.");
+                // Skin materials load from the wearer's body mod whatever each import captured.
+                if (item.Sha256 is not null && !IsSharedBodyMaterialAlias(item.ModelMaterial) &&
+                    hashByAlias.TryGetValue(item.ModelMaterial, out var existingHash) &&
+                    !string.Equals(existingHash, item.Sha256, StringComparison.OrdinalIgnoreCase))
+                    return MashupPlanFailure(ResultCode.MashupMaterialAliasConflict,
+                        $"External material {item.ModelMaterial} differs from another material with the same name.");
                 pathByAlias[item.ModelMaterial] = item.GamePath;
+                if (item.Sha256 is not null)
+                    hashByAlias.TryAdd(item.ModelMaterial, item.Sha256);
             }
             usedAliases.Add(item.ModelMaterial);
             if (item.GamePath is not null)
@@ -334,7 +361,8 @@ internal static class MashupPlanning
 
         var incomingMaterials = resolved.Where(item => !string.Equals(
             item.Contributor.Context.ContextId, activeContext.ContextId, StringComparison.Ordinal)).ToArray();
-        if (incomingMaterials.Length > 0)
+        string? targetDirectory = null;
+        if (incomingMaterials.Length > 0 || passThrough.Any(item => item.MustResolveAtTarget))
         {
             var target = SelectIncomingMashupMaterialDirectory(
                 activeContext.GamePath, activeMaterials.Select(item => item.Dependency));
@@ -345,7 +373,19 @@ internal static class MashupPlanning
                     $"{target.Directory}/placeholder.mtrl", ".mtrl"))
                 return MashupPlanFailure(ResultCode.MashupTargetMaterialDirectoryInvalid,
                     "Couldn't find a safe material folder for the active model.");
-            var targetDirectory = target.Directory;
+            targetDirectory = target.Directory;
+        }
+
+        // The game builds a gear material's path from the wearing model's folder, so a material another
+        // mod serves keeps working under its own name only when it already sits in that folder.
+        foreach (var item in passThrough.Where(item => item.MustResolveAtTarget))
+            if (!string.Equals(GamePathDirectory(item.GamePath!), targetDirectory, StringComparison.OrdinalIgnoreCase))
+                return MashupPlanFailure(ResultCode.MashupExternalMaterialUnresolved, bundleExternalDependencies
+                    ? $"{item.ModelMaterial} comes from another mod and can't be bundled into this mashup."
+                    : $"{item.ModelMaterial} comes from another mod. Turn on Bundle Dependencies to include it.");
+
+        if (incomingMaterials.Length > 0 && targetDirectory is not null)
+        {
             var modelStem = CanonicalTargetModelStem(activeContext.GamePath, targetDirectory);
             if (!Regex.IsMatch(modelStem, @"^[a-z]\d{4}[a-z]\d{4}.*$",
                     RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
@@ -499,6 +539,20 @@ internal static class MashupPlanning
             .Where(segment => !Regex.IsMatch(segment, @"^c\d{4}$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)));
     }
+
+    private static MashupPlanResult SkinMaterialNeedsGear(string alias)
+        => MashupPlanFailure(ResultCode.MashupExternalMaterialUnresolved,
+            $"Skin material {alias} only loads on head, body, hands, legs or feet gear.");
+
+    /// <summary>
+    /// A captured material loads from <see cref="MaterialDependency.GamePath"/>, the path its model's name resolves to.
+    /// Its file sits at the same path, except a game file a mashup reaches through a file swap
+    /// (a mashup mod's own Context records the swap that way).
+    /// </summary>
+    internal static bool IsConsistentMashupMaterial(MaterialDependency dependency)
+        => string.Equals(dependency.Resource.Kind, InstantEditImportContext.GameSource, StringComparison.OrdinalIgnoreCase) ||
+           string.Equals(NormalizeGamePath(dependency.GamePath),
+               NormalizeGamePath(dependency.Resource.GamePath), StringComparison.OrdinalIgnoreCase);
 
     internal static bool IsSharedBodyMaterialAlias(string alias)
         => IsSafeModelMaterialAlias(alias) &&
@@ -740,6 +794,9 @@ internal static class MashupPlanning
         return normalized;
     }
 
+    /// <summary> What a mashup's description starts with; it tells a mashup's group in the active mod from any other. </summary>
+    internal const string MashupDescriptionPrefix = "Mashup created by XIV Instant Edit from ";
+
     internal static string FormatMashupDescription(
         IReadOnlyList<MashupContributor> contributors,
         IReadOnlyList<string>? requiredExternalMods = null)
@@ -757,7 +814,7 @@ internal static class MashupPlanning
             2 => $"{quoted[0]} and {quoted[1]}",
             _ => $"{string.Join(", ", quoted[..^1])}, and {quoted[^1]}",
         };
-        var description = $"Mashup created by XIV Instant Edit from {joined}.";
+        var description = $"{MashupDescriptionPrefix}{joined}.";
         return requiredExternalMods is { Count: > 0 }
             ? $"{description}\n\nRequires external mods: {string.Join(", ", requiredExternalMods)}."
             : description;

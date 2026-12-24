@@ -44,7 +44,8 @@ public sealed partial class HairSkeletonRequest
     /// Envelope check: a player race, 1-64 uniquely named rig bones each after its parent, finite
     /// model transforms with unit rotations, and chains of known kinds over distinct rig bones, each
     /// running root to tip (every bone the child of the one before and at least 1 mm from it) and ending
-    /// in a tip off its last bone. A kept skeleton comes with its weighted bones, each a rig bone named once, and
+    /// in a tip off its last bone, with a <see cref="HairSkeletonChainRequest.Reach"/> per bone and one for the tip when it has any.
+    /// A kept skeleton comes with its weighted bones, each a rig bone named once, and
     /// without kept physics.
     /// </summary>
     internal static ResultCode? Validate(HairSkeletonRequest? request)
@@ -73,6 +74,8 @@ public sealed partial class HairSkeletonRequest
                     (i > 0 && (bone.Parent != chain.Bones[i - 1] || !Apart(bone.Model!, bones[chain.Bones[i - 1]].Model!))))
                     return ResultCode.InvalidHairSkeleton;
             if (!ValidTip(chain.Tip, bones[chain.Bones[^1]].Model!))
+                return ResultCode.InvalidHairSkeleton;
+            if (chain.Reach is { } reach && (reach.Length != chain.Bones.Count + 1 || reach.Any(value => !float.IsFinite(value) || value < 0)))
                 return ResultCode.InvalidHairSkeleton;
         }
 
@@ -135,4 +138,11 @@ public sealed class HairSkeletonChainRequest
     /// <summary>3 floats: the end of the last bone in game model space.</summary>
     [JsonPropertyName("tip")]
     public float[]? Tip { get; set; }
+
+    /// <summary>
+    /// How far the chain's hair reaches past it toward the body, in metres: at each bone, then at the tip. Null when the
+    /// sender didn't measure it.
+    /// </summary>
+    [JsonPropertyName("reach")]
+    public float[]? Reach { get; set; }
 }

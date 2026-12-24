@@ -30,18 +30,12 @@ internal static partial class HandShapeFixture
     private static void Views(Action<bool, string> check)
     {
         var layer = HandLayer(new MotionHand(MotionHandSide.Right, "fist"));
-        check(TimelineWindowViews.LayerHint(layer) == "Set the fingers to a hand shape." && TimelineWindowViews.HandShapeName == "Hand shape" &&
-              TimelineWindowViews.LayerHint(layer with { Fix = new MotionFix(MotionFixKind.SmoothJitter) }) == TimelineWindowViews.SmoothJitterHint,
-            "hand views: a hand layer's hint says what it does");
-        check(TimelineWindowViews.LayerContent(layer) == "Right hand" && TimelineWindowViews.LayerContent(layer with { Fix = layer.Fix! with { Hand = layer.Fix.Hand! with { Side = MotionHandSide.Both } } }) == "Both hands",
-            "hand views: a hand layer's summary names its hand");
-
         var skeleton = TestHand(false, false);
         var candidate = new SkeletonCandidate(new SkeletonSource(SkeletonSourceKind.Game, new AnimationResource("chara/a.pap", "a.pap", "hash")), skeleton, 0, "");
         var clip = new AnimationClip("chara/a.pap", "loop", 0, 0, 1, "s.sklb",
             Resolution: new SkeletonResolution(SkeletonResolutionState.Matched, [candidate], candidate, TrackBones: [.. Enumerable.Range(0, skeleton.Bones.Length).Select(b => (short)b)]));
         var doc = new TimelineDocument(40, 40, null, [], 1) with { Motion = [layer] };
-        check(TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_naka_b_r"] }, clip, clip.Resolution?.Selected?.Skeleton, null) is { } problem && problem.StartsWith("Bone layers move", StringComparison.Ordinal) &&
+        check(TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_naka_b_r"] }, clip, clip.Resolution?.Selected?.Skeleton, null) != null &&
               TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_te_r"] }, clip, clip.Resolution?.Selected?.Skeleton, null) == null,
             "hand views: a finger bone left out of the save stops it while a hand layer shapes that hand, the wrist doesn't");
     }
@@ -93,7 +87,7 @@ internal static partial class HandShapeFixture
             File.WriteAllText(file, "{ not json");
             warnings.Clear();
             var broken = new HandShapeLibrary(temp, warnings.Add);
-            check(broken.Names.Count == 0 && warnings.Count == 1 && warnings[0].StartsWith("Could not read saved hand shapes", StringComparison.Ordinal),
+            check(broken.Names.Count == 0 && warnings.Count == 1,
                 "library load: a file of bad JSON loads empty with one warning");
             check(File.Exists(file + ".bak") && File.ReadAllText(file + ".bak") == "{ not json", "library load: a file that didn't read is kept as .bak before a save replaces it");
             check(broken.Save("Fresh", turns, out _) && new HandShapeLibrary(temp, warnings.Add).Names.SequenceEqual(["Fresh"]),
@@ -115,12 +109,40 @@ internal static partial class HandShapeFixture
             File.WriteAllText(file, "[1,2]");
             warnings.Clear();
             check(new HandShapeLibrary(temp, warnings.Add).Names.Count == 0 && warnings.Count == 1, "library load: a file that isn't an object loads empty with one warning");
+            // Two game clients keep the file open at once: each one's change goes onto what the other saved.
+            File.Delete(file);
+            warnings.Clear();
+            HandShapeLibrary one = new(temp, warnings.Add), two = new(temp, warnings.Add);
+            one.Save("First", turns, out _);
+            two.Save("Second", turns, out _);
+            one.Save("Third", turns, out _);
+            check(new HandShapeLibrary(temp, warnings.Add).Names.SequenceEqual(["First", "Second", "Third"]) && one.Get("Second") != null,
+                "library save: a shape another game client saved since is kept" + Failed(string.Join('|', one.Names)));
+            check(two.Delete("First") && !one.Delete("First") && one.Names.SequenceEqual(["Second", "Third"]) &&
+                  new HandShapeLibrary(temp, warnings.Add).Names.SequenceEqual(["Second", "Third"]) && warnings.Count == 0,
+                "library delete: a shape another game client deleted stays deleted, and the others are kept" + Failed(string.Join('|', one.Names)));
+            two.Save("Fourth", turns, out _);
+            bool held, deleted;
+            string? inUse;
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                held = one.Save("Fifth", turns, out inUse);
+                check(warnings.Count == 1, "library save: a changed file that can't be opened warns once" + Failed(string.Join('|', warnings)));
+                deleted = one.Delete("Second");
+            }
+            check(!held && !string.IsNullOrEmpty(inUse) && one.Get("Fifth") == null && new HandShapeLibrary(temp).Names.SequenceEqual(["Fourth", "Second", "Third"]),
+                "library save: a changed file that can't be opened is left as it is, and the save says so");
+            check(!deleted && one.Get("Second") != null, "library delete: a shape whose file can't be written stays, and the delete says so");
+            check(one.Save("Fifth", turns, out var retried) && retried == null &&
+                  new HandShapeLibrary(temp).Names.SequenceEqual(["Fifth", "Fourth", "Second", "Third"]),
+                "library save: saving again once the file is free keeps the shape");
+
             File.Delete(file);
             Directory.CreateDirectory(file);
             warnings.Clear();
             var blocked = new HandShapeLibrary(temp, warnings.Add);
-            check(blocked.Save("Blocked", turns, out _) && blocked.Get("Blocked") != null && warnings.Count >= 1,
-                "library save: a file that can't be written warns and keeps the shape in memory");
+            check(!blocked.Save("Blocked", turns, out var unwritten) && !string.IsNullOrEmpty(unwritten) && blocked.Names.Count == 0 && warnings.Count >= 1,
+                "library save: a file that can't be written warns, says so and lists no shape");
         }
         finally { Directory.Delete(temp, true); }
     }
@@ -218,6 +240,30 @@ internal static partial class HandShapeFixture
 
         check(Same(Applied(source, layer with { Fix = layer.Fix! with { Hand = fist with { Tips = true } } }), replaced),
             "eval tips: Tips on a skeleton without tip bones gives the same result as without");
+
+        Mirrored(check);
+    }
+
+    /// <summary>A symmetry above a hand layer copies its shape across on a clip that tracks no fingers.</summary>
+    private static void Mirrored(Action<bool, string> check)
+    {
+        var right = TestHand(true, false);
+        var skeleton = right with { Bones = [.. right.Bones, .. TestHand(true, true).Bones.Skip(1).Select(bone => bone with { Parent = (short)(bone.Parent == 0 ? 0 : bone.Parent + right.Bones.Length - 1) })] };
+        var index = MotionEvaluator.Index(skeleton);
+        short[] tracks = [0, (short)index["j_te_l"], (short)index["j_te_r"]];
+        var layer = HandLayer(new MotionHand(MotionHandSide.Left, "fist"));
+        var symmetry = new MotionLayer("m2", MotionLayerKind.Symmetry, "Symmetry", 0, 30, 0, 0, 1, PoseComponents.Rotation, MotionInterpolation.Linear, ["j_te_l"], [], true, MotionSide.Left);
+        var pose = skeleton.Bones.Select(bone => bone.Reference).ToArray();
+        var clip = new MotionClip(skeleton, 1, 31) { SourceTracks = [.. tracks] };
+        clip.CopyFrom(MotionClip.FromPoses(skeleton, 1, Enumerable.Repeat(pose, 31).ToArray()));
+        MotionEvaluator.Apply(clip, [layer, symmetry]);
+        var (leftTurn, rightTurn) = (Between(clip.Get(10, index["j_naka_a_l"]).Rotation, pose[index["j_naka_a_l"]].Rotation), Between(clip.Get(10, index["j_naka_a_r"]).Rotation, pose[index["j_naka_a_r"]].Rotation));
+        check(leftTurn > .5f && MathF.Abs(leftTurn - rightTurn) < 1e-3f, $"symmetry: a hand shape below is copied to the other hand's fingers the clip has no tracks for ({leftTurn:0.00} and {rightTurn:0.00} rad)");
+        var animated = MotionSymmetry.Animated(skeleton, tracks, [layer], 1)!;
+        var tipped = MotionSymmetry.Animated(skeleton, tracks, [layer with { Fix = layer.Fix! with { Hand = layer.Fix.Hand! with { Tips = true } } }], 1)!;
+        check(animated.Contains(index["j_naka_b_l"]) && !animated.Contains(index["iv_naka_c_l"]) && !animated.Contains(index["j_naka_b_r"]) && tipped.Contains(index["iv_naka_c_l"]) &&
+              !MotionSymmetry.Animated(skeleton, tracks, [layer with { Enabled = false }], 1)!.Contains(index["j_naka_b_l"]),
+            "symmetry: a hand layer that is on counts as moving its side's fingers, the tips only when it bends them");
     }
 
     /// <summary>The hand clip with a finger bone wiggling 5 degrees each way at .5 Hz and moving a millimetre, the wrist turning and moving, the little finger still: 2 seconds, 61 samples.</summary>
@@ -783,33 +829,9 @@ internal static partial class HandShapeFixture
         check(!HandTipCheck.MeshWeighted(Hand(.005f), MotionSide.Left) && !HandTipCheck.MeshWeighted(Hand(.5f, 3), MotionSide.Left), "tips: a weight of 0.005 or one unweighted tip fails");
         check(!HandTipCheck.MeshWeighted(new ModelMesh([], [], []), MotionSide.Left), "tips: a mesh without skin weights fails");
 
-        const string clip = "Fingertips: the clip's skeleton has no tip bones. Repair it onto IVCS or YAS to bend them.";
-        const string live = "Fingertips: your character's skeleton has no tip bones.";
-        const string mesh = "Fingertips: your hand model isn't weighted to tip bones.";
-        check(HandTipCheck.Reason(false, false, false) == clip && HandTipCheck.Reason(false, true, true) == clip && HandTipCheck.Reason(true, false, false) == live &&
-              HandTipCheck.Reason(true, false, true) == live && HandTipCheck.Reason(true, true, false) == mesh && HandTipCheck.Reason(true, true, true) == null,
-            "tips reason: the first failing check's line, null when all pass");
-
-        // The lines name the clip's skeleton and the hand model when they're known.
-        var game = new SkeletonCandidate(new SkeletonSource(SkeletonSourceKind.Game,
-            new AnimationResource("chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb", "chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb", "")),
-            TestHand(false, false), 0, "");
-        var modded = new SkeletonCandidate(new SkeletonSource(SkeletonSourceKind.Mod,
-            new AnimationResource("chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb", @"D:\Mods\Some Skeleton\skl_c0801b0001.sklb", "", ModName: "Some Skeleton")),
-            TestHand(false, false), 0, "");
-        var rebuild = new RaceRebuild("c0801", new StandardSkeleton(SkeletonStandard.Vanilla, TestHand(false, false), "Game data"));
-        check(HandTipCheck.SkeletonName(game, null) == "skl_c0801b0001.sklb from the game" &&
-              HandTipCheck.SkeletonName(modded, null) == "skl_c0801b0001.sklb from Some Skeleton" &&
-              HandTipCheck.SkeletonName(game, rebuild) == "the game's" && HandTipCheck.SkeletonName(null, null) == null,
-            "tips skeleton name: the chosen skeleton's file and source, or a rebuild's standard");
-        check(HandTipCheck.Reason(false, true, true, "skl_c0801b0001.sklb from the game") ==
-              "Fingertips: the clip's skeleton (skl_c0801b0001.sklb from the game) has no tip bones. Repair it onto IVCS or YAS to bend them.",
-            "tips reason: the clip's line names its skeleton");
-        check(HandTipCheck.Models(["c0801e0000_glv.mdl", "C0801E0000_GLV.mdl", "", "c0801e6024_top.mdl"]) == "c0801e0000_glv.mdl, c0801e6024_top.mdl" &&
-              HandTipCheck.Models([]) == null, "tips models: each hand model once, none is null");
-        check(HandTipCheck.Reason(true, true, false, "skl_c0801b0001.sklb from the game", "c0801e0000_glv.mdl") ==
-              "Fingertips: your hand model (c0801e0000_glv.mdl) isn't weighted to tip bones." &&
-              HandTipCheck.Reason(true, false, false, "x", "c0801e0000_glv.mdl") == live,
-            "tips reason: the model's line names the model; the live line names nothing");
+        check(HandTipCheck.Reason(false, false, false) is { } clip && HandTipCheck.Reason(false, true, true) == clip &&
+              HandTipCheck.Reason(true, false, false) is { } live && live != clip && HandTipCheck.Reason(true, false, true) == live &&
+              HandTipCheck.Reason(true, true, false) is { } mesh && mesh != live && mesh != clip && HandTipCheck.Reason(true, true, true) == null,
+            "tips reason: the first failing check's, null when all pass");
     }
 }

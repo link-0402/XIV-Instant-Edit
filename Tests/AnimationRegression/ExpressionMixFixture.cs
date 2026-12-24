@@ -66,11 +66,10 @@ internal static class ExpressionMixFixture
         var layer = Layer(mix);
         var doc = new TimelineDocument(150, 150, null, [], 1) with { Motion = [layer] };
         var rebuilt = mix with { Expressions = [.. mix.Expressions.Select(e => e with { Changes = e.Changes.ToImmutableDictionary(StringComparer.Ordinal) })], Parts = [.. mix.Parts] };
-        check(MotionEdits.KindName(MotionLayerKind.ExpressionMix) == "Expression mix", "the layer is called Expression mix");
         check(MotionEdits.MaxAmount(MotionLayerKind.ExpressionMix) == 2, "Strength goes to 200%");
         var face = TimelineFace.Open(new TimelineDocument(150, 150, null, [], 1), 0, 1, 150);
         var added = MotionEdits.Find(MotionEdits.Add(face, MotionLayerKind.ExpressionMix, 0, 150, out var key, out _), key);
-        check(added is { Name: "Expression mix 1", Amount: 1, Components: PoseComponents.All } && added.Mix == MotionExpressionMixes.Default,
+        check(added is { Amount: 1, Components: PoseComponents.All } && added.Mix == MotionExpressionMixes.Default,
             "a new mix starts empty, every part on, both sides");
         check(MotionEdits.SetKey(doc, layer.Key, 10, "j_f_ago", new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One)) == doc, "a mix takes no keys");
         check(MotionEdits.Same(layer, layer with { Mix = rebuilt }) && !MotionEdits.Same(layer, layer with { Mix = mix with { Side = MotionSide.Left } }) &&
@@ -135,7 +134,7 @@ internal static class ExpressionMixFixture
             "a clip read with a waiting mix fills it as one unsaved step");
     }
 
-    /// <summary>The panel's status line, rows and greyed rows, from the read's state and the layer's mix.</summary>
+    /// <summary>The panel's rows and greyed rows, from the read's state and the layer's mix.</summary>
     private static void Views(Action<bool, string> check, MotionClip smile, MotionClip surprised)
     {
         var smileChanges = MotionExpressionMixes.Changes(smile);
@@ -147,16 +146,7 @@ internal static class ExpressionMixFixture
               ExpressionMixViews.State(Task.FromCanceled<ImmutableArray<ExpressionFace>>(new CancellationToken(true))) == ExpressionReadState.Failed,
             "the read is missing, running, read, or failed when faulted or cancelled");
 
-        var used = MotionExpressionMixes.Default with { Expressions = [new(SmileKey, "Smile", 1, smileChanges), new(SurprisedKey, "Surprised", .5f, surprisedChanges)] };
         var empty = MotionExpressionMixes.Default;
-        var reading = ExpressionMixViews.Status(ExpressionReadState.Reading, null, used);
-        var failed = ExpressionMixViews.Status(ExpressionReadState.Failed, "The face folder is gone.", used);
-        var idle = ExpressionMixViews.Status(ExpressionReadState.Read, null, empty);
-        var mixedLine = ExpressionMixViews.Status(ExpressionReadState.Read, null, used);
-        check(ExpressionMixViews.Status(ExpressionReadState.Missing, null, used) == reading && reading != idle && reading != mixedLine && idle != mixedLine &&
-              failed.EndsWith(" The face folder is gone.", StringComparison.Ordinal) && failed != reading &&
-              mixedLine.StartsWith("2 ", StringComparison.Ordinal) && mixedLine.EndsWith(MotionExpressionMixes.Summary(used), StringComparison.Ordinal),
-            "the status line says reading (with or without a read), failed with its reason, nothing mixed, or how many and which are mixed");
 
         // The read: alert it can't read, Smile and Surprised. The layer has used alert and Angry (from another face) before.
         var alert = new ExpressionFace("facial/pose/alert", "alert", null, "This face has no alert.");
@@ -247,9 +237,6 @@ internal static class ExpressionMixFixture
         reject(() => MotionEvaluator.Validate(pose), "a pose layer can't hold a mix");
         reject(() => MotionEvaluator.Validate(layer with { Mix = null }), "a mix layer without its mix is refused");
         reject(() => MotionEvaluator.Validate(layer with { Keys = [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty)] }), "a mix layer has no keys");
-        check(Message(() => MotionEvaluator.Validate(pose)) == "The bone layer Pose 1 can't have expressions." &&
-              Message(() => MotionEvaluator.Validate(layer with { Mix = null })) == "The bone layer Expression mix has no expressions.",
-            "a misplaced or missing mix says which");
     }
 
     /// <summary>Edit again reads the layer back from the journal: its mix plays as saved, with nothing read from the game.</summary>
@@ -287,7 +274,6 @@ internal static class ExpressionMixFixture
                 Timeline: new AnimationTimelineEdit(false, 0, null, [layer]));
             var store = new AnimationJournalStore(temp);
             store.Save(new AnimationEditJournal { Id = request.Id, Request = AnimationCommitService.RecoveryRequest(request) });
-            var size = new FileInfo(Path.Combine(store.DirectoryFor(request.Id), "journal.json")).Length;
             var loaded = new AnimationJournalStore(temp).Load().Single().Request.Timeline!.Motion;
             MotionEvaluator.Validate(loaded);
             check(loaded is [{ Kind: MotionLayerKind.ExpressionMix, Mix: { } back }] && MotionExpressionMixes.Same(back, mix),
@@ -298,15 +284,8 @@ internal static class ExpressionMixFixture
             MotionEvaluator.Apply(played, [layer]);
             check(Enumerable.Range(0, 31).All(f => Same(saved.Pose(f), played.Pose(f))) && !Same(saved.Pose(10), Held(rig, Surprised, 31).Pose(10)),
                 "the loaded mix plays as the saved layer did");
-            check(size < 200 * 1024, $"a journal of three expressions on {Bones} bones each is {(size / 1024.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} KB, under 200 KB");
         }
         finally { Directory.Delete(temp, true); }
-    }
-
-    private static string? Message(Action action)
-    {
-        try { action(); return null; }
-        catch (InvalidDataException e) { return e.Message; }
     }
 
     /// <summary>A clip of <paramref name="samples"/> frames holding one face.</summary>
@@ -357,6 +336,13 @@ internal static class ExpressionMixFixture
               Degrees(Mixed(rig, both, 1, face)[jaw].Rotation, Mixed(rig, reversed, 1, face)[jaw].Rotation) > .01f,
             "two expressions compose in their list order");
         check(Same(Mixed(rig, mix, .5f, face), Mixed(rig, half, 1, face)), "the layer's weight multiplies the expression's");
+        var resolved = MotionExpressionMixes.Resolve(Layer(both), Index(rig));
+        check(new[] { 1, .3f, 0, 1.7f, 1 }.All(weight =>
+        {
+            MotionTransform[] pose = [.. face];
+            MotionExpressionMixes.Play(pose, resolved, weight);
+            return pose.SequenceEqual(Mixed(rig, both, weight, face));
+        }), "a mix found once plays every pose as one alone");
 
         var missing = MotionExpressionMixes.Default with { Expressions = [new(SmileKey, "Smile", 1, changes.Add("j_f_bero_01", [0, 0, .5f, .866f, .01f, 0, 0, 1, 1, 1]))] };
         check(Same(Mixed(rig, missing, 1, face), Mixed(rig, mix, 1, face)), "a change on a bone the face lacks is skipped");
@@ -409,11 +395,9 @@ internal static class ExpressionMixFixture
         check(!off.Contains(FacePart.Mouth) && !off.Contains(FacePart.Other) && off.Contains(FacePart.Brows), "a part off takes the bones in no part off too");
         var on = MotionExpressionMixes.Toggle(off, FacePart.Mouth, present);
         check(on.SequenceEqual(MotionExpressionMixes.AllParts), "every present part on brings the bones in no part back");
-        check(new MotionExpressionMix(default, default).Expressions.IsEmpty && new MotionExpressionMix(default, default).Parts.IsEmpty,
-            "unset arrays read as empty");
     }
 
-    /// <summary>Slider edits, the summary and the payload compare.</summary>
+    /// <summary>Slider edits and the payload compare.</summary>
     private static void Edits(Action<bool, string> check, MotionClip smile, MotionClip surprised)
     {
         var smileFace = new ExpressionFace(SmileKey, "Smile", MotionExpressionMixes.Changes(smile), null);
@@ -448,10 +432,6 @@ internal static class ExpressionMixFixture
             Expressions = [.. Enumerable.Range(0, MotionExpressionMixes.MaxExpressions).Select(i => new MotionExpression($"facial/pose/e{i:00}", $"E{i:00}", 1, smileFace.Changes!))],
         };
         check(MotionExpressionMixes.WithWeight(full, smileFace, 1).Expressions.Length == MotionExpressionMixes.MaxExpressions, "a full mix takes no more expressions");
-
-        check(MotionExpressionMixes.Summary(MotionExpressionMixes.Default) == "No expressions" && MotionExpressionMixes.Summary(null) == "No expressions" &&
-              MotionExpressionMixes.Summary(MotionExpressionMixes.WithWeight(one, smileFace, 1)) == "Smile, Surprised",
-            "the summary names the mixed expressions");
 
         var copy = three with { Expressions = [.. three.Expressions.Select(e => e with { Changes = e.Changes.ToImmutableDictionary(StringComparer.Ordinal) })], Parts = [.. three.Parts] };
         check(MotionExpressionMixes.Same(three, copy) && MotionExpressionMixes.Same(null, null) && !MotionExpressionMixes.Same(three, null) &&

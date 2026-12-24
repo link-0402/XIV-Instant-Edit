@@ -1,22 +1,23 @@
 using System.Collections.Immutable;
 using System.Text.Json;
-using InstantEdit.Services.Animations;
 
 namespace InstantEdit.Services.Actors;
 
 /// <summary>
 /// The partner presets, and the names whose Penumbra collection assignment Instant Edit made and may remove, kept in
-/// the config folder. The UI and the spawner may read them at once, so every member takes the lock.
+/// the config folder. The UI and the spawner may read them at once, so every member takes the lock. Another game client
+/// may write the file too: a change goes onto what is there now (<see cref="SharedFile"/>).
 /// </summary>
 internal sealed class PartnerPresetStore
 {
     public const string FileName = "partner-presets.json";
 
     private readonly string? path;
+    private readonly SharedFile? shared;
     private readonly Action<string>? warn;
     private readonly object gate = new();
     private ImmutableArray<PartnerPreset> presets = [];
-    private readonly List<string> owned = [];
+    private List<string> owned = [];
 
     private sealed record SavedFile(int Version, List<JsonElement>? Presets, List<JsonElement>? OwnedAssignments);
     private sealed record WrittenFile(int Version, ImmutableArray<PartnerPreset> Presets, List<string> OwnedAssignments);
@@ -28,9 +29,22 @@ internal sealed class PartnerPresetStore
         if (configDirectory == null)
             return;
         path = Path.Combine(configDirectory, FileName);
+        shared = new SharedFile(path);
+        Refresh();
+    }
+
+    /// <summary>Reads the file when it isn't as last seen here; the caller holds the lock, or is the constructor.</summary>
+    private void Refresh()
+    {
+        string? problem = null;
+        var bytes = shared?.Reread(out problem);
+        if (problem != null)
+            warn?.Invoke("The saved partners could not be read: " + problem);
+        if (bytes == null)
+            return;
         try
         {
-            if (!File.Exists(path) || JsonSerializer.Deserialize<SavedFile>(File.ReadAllBytes(path)) is not { } saved)
+            if (JsonSerializer.Deserialize<SavedFile>(bytes) is not { } saved)
                 return;
             var skipped = 0;
             var read = ImmutableArray.CreateBuilder<PartnerPreset>();
@@ -42,6 +56,7 @@ internal sealed class PartnerPresetStore
                     skipped++;
             }
             presets = read.ToImmutable();
+            owned = [];
             foreach (var value in saved.OwnedAssignments ?? [])
             {
                 if (value.ValueKind == JsonValueKind.String && value.GetString()!.Trim() is { Length: > 0 } name && !Owns(name))
@@ -55,7 +70,7 @@ internal sealed class PartnerPresetStore
                 warn?.Invoke($"Some saved partners could not be read and were left out ({skipped}); the file is kept as {FileName}.bak.");
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        catch (JsonException e)
         {
             Backup();
             warn?.Invoke("The saved partners could not be read: " + e.Message);
@@ -86,6 +101,7 @@ internal sealed class PartnerPresetStore
     {
         lock (gate)
         {
+            Refresh();
             error = PartnerNames.Problem(preset.Name, presets, preset.Id, playerName);
             if (error != null)
                 return false;
@@ -102,6 +118,7 @@ internal sealed class PartnerPresetStore
     {
         lock (gate)
         {
+            Refresh();
             var at = IndexOf(id);
             if (at < 0)
                 return false;
@@ -109,6 +126,12 @@ internal sealed class PartnerPresetStore
             Write();
             return true;
         }
+    }
+
+    /// <summary>The names whose collection assignment Instant Edit made.</summary>
+    public IReadOnlyList<string> OwnedAssignments
+    {
+        get { lock (gate) return [.. owned]; }
     }
 
     /// <summary>Whether Instant Edit made the collection assignment for the name <paramref name="name"/> (case ignored).</summary>
@@ -123,6 +146,7 @@ internal sealed class PartnerPresetStore
         var trimmed = name.Trim();
         lock (gate)
         {
+            Refresh();
             if (owns == Owns(trimmed) || trimmed.Length == 0)
                 return;
             if (owns)
@@ -148,9 +172,7 @@ internal sealed class PartnerPresetStore
     /// <summary>Saves the file; the caller holds the lock. A failed save leaves the presets in memory for this session.</summary>
     private void Write()
     {
-        if (path == null)
-            return;
-        try { AnimationJournalStore.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(new WrittenFile(1, presets, owned))); }
+        try { shared?.Write(JsonSerializer.SerializeToUtf8Bytes(new WrittenFile(1, presets, owned))); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             warn?.Invoke("The saved partners could not be written: " + e.Message);

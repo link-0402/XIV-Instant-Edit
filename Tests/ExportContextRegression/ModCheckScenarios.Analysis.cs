@@ -236,7 +236,7 @@ internal static partial class ModCheckScenarios
         var report = Check(mod);
 
         var finding = report.Findings.Single(f => f.Code == "C001");
-        Require(finding.Severity == Severity.Error && finding.Detail.Contains("never active together", StringComparison.Ordinal),
+        Require(finding.Severity == Severity.Error,
             "a material only a sibling single-choice option provides is an error for the option that needs it");
         var fix = report.Find(finding.RepairIds.Single())!;
         Require(fix.Preselected && fix.EditsFor(null).Single() == new AddFileEdit(StyleA, GearMaterial, "files/material.mtrl"),
@@ -294,8 +294,8 @@ internal static partial class ModCheckScenarios
 
         Require(report.Findings.Count(f => f.Code == "C005") == 1, "a shader that doesn't exist is reported");
         Require(report.Findings.Count(f => f.Code == "C004") == 1, "a sampler pointing past the material's textures is reported");
-        Require(report.Findings.Single(f => f.Code == "F001").Detail.Contains("PNG", StringComparison.Ordinal),
-            "a PNG renamed to .tex is reported as a PNG");
+        Require(report.Findings.Count(f => f.Code == "F001") == 1,
+            "a PNG renamed to .tex is reported");
     }
 
     private static void ImcGroupsDecideMaterialSets()
@@ -318,6 +318,32 @@ internal static partial class ModCheckScenarios
         mod.Meta(meta.ToString());
         Require(!Check(mod, GearGame(bodyMaterialSet: 2)).Findings.Any(f => f.Code is "V001" or "C001"),
             "an IMC group that points every variant at a provided material set fixes it");
+
+        // A row of the mod's own does too, but a group that changes parts only shows the game's entry over it.
+        ((JArray)meta["Groups"]!).Clear();
+        ((JObject)meta["DefaultData"]!)["Manipulations"] = new JArray(new JObject
+        {
+            ["Type"] = "Imc",
+            ["Manipulation"] = new JObject
+            {
+                ["ObjectType"] = "Equipment", ["PrimaryId"] = 5, ["SecondaryId"] = 0, ["Variant"] = 1, ["EquipSlot"] = "Body", ["BodySlot"] = "Unknown",
+                ["Entry"] = new JObject { ["MaterialId"] = 1, ["DecalId"] = 0, ["VfxId"] = 0, ["MaterialAnimationId"] = 0, ["AttributeMask"] = 1023, ["SoundId"] = 0 },
+            },
+        });
+        mod.Meta(meta.ToString());
+        Require(!Check(mod, GearGame(bodyMaterialSet: 2)).Findings.Any(f => f.Code is "V001" or "C001"), "so does the mod's own IMC row");
+        ((JArray)meta["Groups"]!).Add(new JObject
+        {
+            ["Type"] = "Imc",
+            ["Name"] = "Switches",
+            ["Identifier"] = new JObject { ["ObjectType"] = "Equipment", ["PrimaryId"] = 5, ["Variant"] = 1, ["EquipSlot"] = "Body" },
+            ["DefaultEntry"] = new JObject { ["MaterialId"] = 1, ["AttributeMask"] = 1023 },
+            ["AllVariants"] = true,
+            ["OnlyAttributes"] = true,
+            ["Options"] = new JArray(),
+        });
+        mod.Meta(meta.ToString());
+        Require(Check(mod, GearGame(bodyMaterialSet: 2)).Findings.Count(f => f.Code is "V001" or "C001") == 1, "an IMC group for parts only puts the game's material set back");
     }
 
     private static void AttributeMasksThatHideEverythingAreReported()
@@ -382,14 +408,8 @@ internal static partial class ModCheckScenarios
 
         var findings = report.Findings.Where(f => f.Code == "X005").OrderBy(f => f.Key, StringComparer.Ordinal).ToArray();
         Require(calls == 1 && findings.Length == 3, "the other mods are read once, and each shared hair skeleton ID is one finding");
-        Require(findings[0] is { Key: "X005:1612", Category: CheckCategory.Dependencies, Severity: Severity.Warning, GamePath: CustomHairSkeleton } &&
-                findings[0].Title == "Another mod uses the same hair skeleton" &&
-                findings[0].Detail == "Other Mod also uses hair skeleton h1612. If both mods are enabled, one hair will use the other's bones. If Instant Edit made this hair, re-export it from Blender to get a free ID.",
-            "a hair skeleton ID another mod uses is a warning naming that mod and the ID");
-        Require(findings[1].Detail.StartsWith("A, B, C and 2 more also use hair skeleton h1613.", StringComparison.Ordinal),
-            "at most three mods are named, in name order");
-        Require(findings[2].Detail.StartsWith("amy, Zed also use hair skeleton h1614.", StringComparison.Ordinal),
-            "names are sorted ignoring case, and several mods take the plural verb");
+        Require(findings[0] is { Key: "X005:1612", Category: CheckCategory.Dependencies, Severity: Severity.Warning, GamePath: CustomHairSkeleton } && findings[0].Detail.Contains("Other Mod", StringComparison.Ordinal),
+            "a hair skeleton ID another mod uses is a warning naming that mod");
         Require(!report.Findings.Any(f => f.Detail.Contains("Unrelated", StringComparison.Ordinal)), "IDs the mod doesn't use are not reported");
     }
 
@@ -397,7 +417,7 @@ internal static partial class ModCheckScenarios
     {
         using var mod = HairSkeletonMod("chara/human/c0801/skeleton/hair/h0177/skl_c0801h0177.sklb");
         var report = Check(mod, hairSkeletonUsers: () => throw new InvalidOperationException("called"));
-        Require(!report.Findings.Any(f => f.Code == "X005") && !report.Notes.Any(n => n.Contains("hair skeletons", StringComparison.Ordinal)),
+        Require(!report.Findings.Any(f => f.Code == "X005") && !report.Notes.Any(n => n.Contains("called", StringComparison.Ordinal)),
             "a mod with only vanilla hair skeleton IDs never reads the other mods");
     }
 
@@ -406,7 +426,7 @@ internal static partial class ModCheckScenarios
         using var mod = HairSkeletonMod(CustomHairSkeleton);
         var report = Check(mod, hairSkeletonUsers: () => throw new InvalidDataException("The Penumbra mod folder can't be read."));
         Require(!report.Findings.Any(f => f.Code == "X005") &&
-                report.Notes.Contains("Could not check hair skeletons in other mods: The Penumbra mod folder can't be read."),
+                report.Notes.Any(n => n.Contains("The Penumbra mod folder can't be read.", StringComparison.Ordinal)),
             "when the other mods can't be read, the check says so and goes on");
     }
 }

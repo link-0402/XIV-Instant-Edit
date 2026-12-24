@@ -30,15 +30,18 @@ internal sealed partial class PhysicsWindow
     {
         if (sliderStart is not { } chain || PhysicsKnobs.Read(chain.Simulator, chain.Chain, knob) is not { } value)
             return;
-        var from = ImGui.GetItemRectMin();
-        var to = ImGui.GetItemRectMax();
-        var grab = ImGui.GetStyle().GrabMinSize;
-        var x = SliderScale.X(SliderScale.Ratio(Math.Clamp(value, min, max), min, max, logarithmic, SliderScale.Decimals(format)), from.X, to.X, grab);
+        DrawStartTick(SliderScale.Ratio(Math.Clamp(value, min, max), min, max, logarithmic, SliderScale.Decimals(format)), ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
+        if (ImGui.IsItemHovered() && !ImGui.IsItemActive())
+            ImGui.SetTooltip($"Started at {SliderScale.Text(value, format)}.");
+    }
+
+    /// <summary> The mark itself, as far along a slider's frame as <paramref name="ratio"/> says. </summary>
+    private static void DrawStartTick(float ratio, Vector2 from, Vector2 to)
+    {
+        var x = SliderScale.X(ratio, from.X, to.X, ImGui.GetStyle().GrabMinSize);
         var height = Math.Max(2f, Theme.Scaled(3));
         var bottom = to.Y - 1;
         ImGui.GetWindowDrawList().AddRectFilled(new Vector2(x - 1, bottom - height - Theme.Scaled(3)), new Vector2(x + 1, bottom),
             ImGui.GetColorU32(Theme.Accent));
-        if (ImGui.IsItemHovered() && !ImGui.IsItemActive())
-            ImGui.SetTooltip($"Started at {SliderScale.Text(value, format)}.");
     }
 }

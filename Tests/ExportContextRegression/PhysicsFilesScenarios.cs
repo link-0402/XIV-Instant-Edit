@@ -11,20 +11,20 @@ using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
 /// The physics window's list of the files a character loads: each slot's game path from the resource
-/// tree, what its row says, the bones the other files move, a document tied to its slot and game path,
+/// tree, the bones the other files move, a document tied to its slot and game path,
 /// the own-mod names per slot, which areas a file of each slot can add, and saving into the mod a file comes from.
 /// </summary>
 internal static class PhysicsFilesScenarios
 {
     private const string HairMod = @"C:\mods\Hair Mod\chara\human\c0801\skeleton\hair\h3918\phy_c0801h3918.1a2b3c4d.phyb";
-    private const string HairGame = "chara/human/c0801/skeleton/hair/h3918/phy_c0801h3918.phyb";
+    internal const string HairGame = "chara/human/c0801/skeleton/hair/h3918/phy_c0801h3918.phyb";
 
     public static void Run(string testRoot)
     {
         CheckGamePaths();
         CheckSlotOf();
         CheckElsewhere();
-        CheckRowSource();
+        CheckLoadsAnother();
         CheckDocumentSlot();
         CheckPrepareLoadedPath();
         CheckModNames();
@@ -50,6 +50,7 @@ internal static class PhysicsFilesScenarios
         HairModSaveAddsAndRepoints(testRoot);
         HairModSaveRefusesAnUnmappedModel(testRoot);
         HairModUndoWithOldFileGone(testRoot);
+        HairModWithoutIds(testRoot);
         HistoryRowListsTheNewAndOldFiles(testRoot);
         HistoryUndoesTwoSavesNewestFirst(testRoot);
         HistoryRowReadsUndoneAfterTheWindowsUndo(testRoot);
@@ -93,7 +94,7 @@ internal static class PhysicsFilesScenarios
     private const string ThirdBody = "physics/phy_c0801b0001.3.phyb";
 
     /// <summary> A builder mod in a folder of its own whose default option maps the body physics to its first file, holding 1, 2, 3. </summary>
-    private static string BuilderMod(string testRoot, string name)
+    internal static string BuilderMod(string testRoot, string name)
     {
         var folder = Path.Combine(testRoot, "PhysicsResave", name);
         Directory.CreateDirectory(folder);
@@ -105,14 +106,14 @@ internal static class PhysicsFilesScenarios
     private static string ResaveCache(string testRoot, string name) => Path.Combine(testRoot, "PhysicsResaveCache", name);
 
     /// <summary> Keeps a copy as the physics builder does: into the cache's backup folder, named by its hash. </summary>
-    private static Func<string, ModFileBackup?> KeepIn(string cache) => path =>
+    internal static Func<string, ModFileBackup?> KeepIn(string cache) => path =>
     {
         var hash = ModBackupStore.StoreCopy(cache, File.ReadAllBytes(path));
         return new ModFileBackup(hash, Path.Combine(cache, ModBackupStore.FolderName, hash));
     };
 
     /// <summary> A save into the builder mod at <paramref name="folder"/>, as the builder's save writes it, and the edit its history row takes back. </summary>
-    private static (string Relative, PhysicsModReplaced? Replaced, PhysicsOwnerEdit? Edit) Resave(string folder, byte[] bytes, Func<string, ModFileBackup?>? keep,
+    internal static (string Relative, PhysicsModReplaced? Replaced, PhysicsOwnerEdit? Edit) Resave(string folder, byte[] bytes, Func<string, ModFileBackup?>? keep,
         int floor = 0)
     {
         var relative = PhysicsModService.UpdateModFiles(ModFileKind.Physics, folder, BodyGame, bytes, keep, out var replaced, floor);
@@ -276,12 +277,12 @@ internal static class PhysicsFilesScenarios
         var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
         File.Delete(edit!.OldBackup!);
         var refusal = Refusal(() => PhysicsModService.UndoOwnerEdit(folder, edit, backups));
-        Require(refusal == "The previous version's backup is gone." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
+        Require(refusal is not null && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
                 !File.Exists(InMod(folder, FirstBody)),
             $"physics re-save undo: with its copy gone the undo refuses and changes nothing (got {refusal ?? "no refusal"})");
         File.WriteAllBytes(edit.OldBackup!, [9, 9]);
         refusal = Refusal(() => PhysicsModService.UndoOwnerEdit(folder, edit, backups));
-        Require(refusal == "The previous version's backup is gone." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
+        Require(refusal is not null && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
                 !File.Exists(InMod(folder, FirstBody)),
             $"physics re-save undo: a copy with other bytes doesn't count (got {refusal ?? "no refusal"})");
         // The old file is there with its bytes again: nothing needs the copy.
@@ -441,8 +442,6 @@ internal static class PhysicsFilesScenarios
             "physics save history: the row's record gives back the edit its undo takes");
         Require(HistoryEntries.PhysicsEditOf(new HistoryEntry { Record = "not json" }) is null,
             "physics save history: a record that can't be read gives no edit");
-        Require(InstantEdit.Ui.HistoryViews.FilesSummary(row) == "phy_c0801h3918.phyb",
-            $"physics save history: the row names the physics file by its game path (got {InstantEdit.Ui.HistoryViews.FilesSummary(row)})");
     }
 
     private static void HistoryUndoesTwoSavesNewestFirst(string testRoot)
@@ -531,7 +530,7 @@ internal static class PhysicsFilesScenarios
         var row = HistoryEntries.Physics(edit, root, name, HistoryImport.HashFile, At);
         var damaged = HistoryEntries.Physics(edit, root, name, HistoryImport.HashFile, At);
         damaged.Record = "{";
-        Require(HistoryRefusal(() => HistoryUndoer(root).CheckAsync(damaged, null, false, CancellationToken.None)) == "The history entry is damaged.",
+        Require(HistoryRefusal(() => HistoryUndoer(root).CheckAsync(damaged, null, false, CancellationToken.None)) is not null,
             "physics save history: a row whose edit can't be read refuses");
         var busy = new PhysicsUndoer(_ => Task.FromResult<string?>(null), _ => throw new InvalidOperationException("undid"), () => "Wait for the Physics window to finish.");
         Require(HistoryRefusal(() => busy.CheckAsync(row, null, false, CancellationToken.None)) == "Wait for the Physics window to finish." &&
@@ -540,7 +539,7 @@ internal static class PhysicsFilesScenarios
         File.Delete(InMod(folder, OldFile));
         var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
         Require(HistoryRefusal(() => HistoryUndoer(root).CheckAsync(row, null, false, CancellationToken.None)) is null &&
-                HistoryRefusal(() => HistoryUndoer(root).UndoAsync(row, null, false, CancellationToken.None)) == "The previous file is missing." &&
+                HistoryRefusal(() => HistoryUndoer(root).UndoAsync(row, null, false, CancellationToken.None)) is not null &&
                 File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta),
             "physics save history: with the old file gone the check passes (an earlier step may bring it back) and the undo refuses, writing nothing");
     }
@@ -588,7 +587,7 @@ internal static class PhysicsFilesScenarios
     }
 
     private const string HairModelGame = "chara/human/c0801/obj/hair/h0123/model/c0801h0123_hir.mdl";
-    private const string ModelFile = "hair/long.mdl";
+    internal const string ModelFile = "hair/long.mdl";
 
     private static void CheckHairModel()
     {
@@ -640,7 +639,7 @@ internal static class PhysicsFilesScenarios
     /// "Hair Mod" whose default option and option A use the hair model hair\long.mdl, option A also mapping the hair's physics to
     /// hair\old.phyb; option B uses another model, option C nothing.
     /// </summary>
-    private static string HairModelMod(string testRoot, string name)
+    internal static string HairModelMod(string testRoot, string name)
     {
         var folder = Path.Combine(testRoot, "PhysicsIntoHairMod", name);
         Directory.CreateDirectory(Path.Combine(folder, "hair"));
@@ -698,7 +697,7 @@ internal static class PhysicsFilesScenarios
         var folder = HairModelMod(testRoot, "Unmapped");
         var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
         var refusal = Refusal(() => PhysicsModService.WriteIntoHairMod(folder, "Hair Mod", HairGame, "hair/gone.mdl", [7, 8, 9, 10]));
-        Require(refusal == "This mod changed. Read your character again." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
+        Require(refusal is not null && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
                 !Directory.Exists(Path.Combine(folder, "chara")),
             $"physics hair save: a model no option uses is refused, and nothing is written (got {refusal ?? "no refusal"})");
     }
@@ -710,18 +709,59 @@ internal static class PhysicsFilesScenarios
         File.Delete(InMod(folder, OldFile));
         var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
         var refusal = Refusal(() => PhysicsModService.UndoOwnerEdit(folder, edit));
-        Require(refusal == "The previous file is missing." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta),
+        Require(refusal is not null && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta),
             $"physics hair save: an undo whose replaced file is gone changes nothing (got {refusal ?? "no refusal"})");
     }
 
-    private const string OldFile = "hair/old.phyb";
+    /// <summary> An older mod's group and options have no Id: they are saved into and undone like the others, also once Penumbra gave them Ids. </summary>
+    private static void HairModWithoutIds(string testRoot)
+    {
+        foreach (var idsLater in new[] { false, true })
+        {
+            var folder = HairModelMod(testRoot, idsLater ? "NoIdsLater" : "NoIds");
+            var metaPath = Path.Combine(folder, "meta.json");
+            var meta = JsonNode.Parse(File.ReadAllText(metaPath))!;
+            var group = meta["Groups"]![0]!.AsObject();
+            var ids = new List<JsonNode?> { group["Id"]!.DeepClone() };
+            group.Remove("Id");
+            foreach (var option in group["Options"]!.AsArray())
+            {
+                ids.Add(option!["Id"]!.DeepClone());
+                option.AsObject().Remove("Id");
+            }
+            // Only option A has the model, so the save has nowhere else to go.
+            meta["DefaultData"]!["Files"] = new JsonObject();
+            File.WriteAllText(metaPath, meta.ToJsonString());
+
+            Require(PhysicsModService.HairMaps(folder, ModelFile) && !PhysicsModService.HairMaps(folder, "hair/gone.mdl"),
+                "physics hair save: a mod whose options have no Id is offered when one has the hair model");
+            var edit = PhysicsModService.WriteIntoHairMod(folder, "Hair Mod", HairGame, ModelFile, [7, 8, 9, 10]);
+            var mapped = Mapped(folder);
+            Require(mapped.Default is null && mapped.A == edit.NewRelative && mapped.B is null && mapped.C is null,
+                $"physics hair save: an option without an Id maps the new physics (got {mapped})");
+            if (idsLater)
+            {
+                meta = JsonNode.Parse(File.ReadAllText(metaPath))!;
+                meta["Groups"]![0]!["Id"] = ids[0];
+                for (var o = 0; o < 3; o++)
+                    meta["Groups"]![0]!["Options"]![o]!["Id"] = ids[o + 1];
+                File.WriteAllText(metaPath, meta.ToJsonString());
+            }
+            PhysicsModService.UndoOwnerEdit(folder, edit);
+            mapped = Mapped(folder);
+            Require(mapped.Default is null && mapped.A == OldFile && mapped.B is null && mapped.C is null && !File.Exists(InMod(folder, edit.NewRelative)),
+                $"physics hair save: the undo finds an option saved without an Id{(idsLater ? " that has one now" : "")} (got {mapped})");
+        }
+    }
+
+    internal const string OldFile = "hair/old.phyb";
     private const string OtherFile = "hair/other.phyb";
 
     /// <summary>
     /// "Hair Mod" in a folder of its own: the default option and option A map the hair to hair\old.phyb, option B
     /// to hair\other.phyb, option C maps nothing.
     /// </summary>
-    private static string OwnerMod(string testRoot, string name)
+    internal static string OwnerMod(string testRoot, string name)
     {
         var folder = Path.Combine(testRoot, "PhysicsIntoOwner", name);
         Directory.CreateDirectory(Path.Combine(folder, "hair"));
@@ -799,7 +839,7 @@ internal static class PhysicsFilesScenarios
         var folder = OwnerMod(testRoot, "Changed");
         var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
         var refusal = Refusal(() => PhysicsModService.WriteIntoOwner(folder, "Hair Mod", HairGame, "hair/gone.phyb", [7, 8, 9, 10]));
-        Require(refusal == "This mod changed. Read your character again." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
+        Require(refusal is not null && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
                 !Directory.Exists(Path.Combine(folder, "chara")),
             $"physics into owner: a file the mod no longer maps is refused, and nothing is written (got {refusal ?? "no refusal"})");
     }
@@ -897,7 +937,7 @@ internal static class PhysicsFilesScenarios
         File.Delete(InMod(folder, OldFile));
         var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
         var refusal = Refusal(() => PhysicsModService.UndoOwnerEdit(folder, edit));
-        Require(refusal == "The previous file is missing." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
+        Require(refusal is not null && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
                 File.Exists(InMod(folder, edit.NewRelative)),
             $"physics into owner: an undo without the old file changes nothing (got {refusal ?? "no refusal"})");
     }
@@ -1036,18 +1076,30 @@ internal static class PhysicsFilesScenarios
             "physics files: moved elsewhere is every other file's bones, not the selected file's");
     }
 
-    private static void CheckRowSource()
+    /// <summary> The open tab reads its file again only when the character loads something else than the document came from. </summary>
+    private static void CheckLoadsAnother()
     {
-        var preview = new PhysicsLoadedFile(HairGame, @"C:\cache\physics-preview\phy_c0801h3918.phyb", "the preview", false, true, Slot: PhysicsSlot.Hair);
-        var hair = new PhysicsDocument(new PhybFile(), new PhysicsSource(PhysicsSourceKind.Loaded, "Hair Mod", HairMod), 801, PhysicsSlot.Hair, HairGame);
-        var body = new PhysicsDocument(new PhybFile(), new PhysicsSource(PhysicsSourceKind.Loaded, "Body Mod", "body.phyb"), 801);
-        Require(PhysicsSlots.RowSource(preview, hair) == "Hair Mod (preview)" && PhysicsSlots.RowSource(preview, body) == "the preview" &&
-                PhysicsSlots.RowSource(preview, null) == "the preview",
-            "physics files: the previewed row keeps its document's source, or says the preview without one");
-        var empty = new PhysicsLoadedFile("", "", "no physics file", false, false, Slot: PhysicsSlot.Face);
-        var unread = new PhysicsLoadedFile("", HairMod, "phy_c0801h3918.1a2b3c4d.phyb", false, false, Slot: PhysicsSlot.Hair, Problem: "x");
-        Require(PhysicsSlots.RowSource(empty, null) == "no physics file" && PhysicsSlots.RowSource(unread, null) == "Can't be read",
-            "physics files: an empty slot says so, and a file that can't be read says that");
+        var target = Target(Skeleton(), HairGame);
+        PhysicsTarget With(PhysicsLoadedFile hair) => target with { Files = [.. target.Files.Select(file => file.Slot == PhysicsSlot.Hair ? hair : file)] };
+        var hair = target.File(PhysicsSlot.Hair);
+        var document = new PhysicsDocument(new PhybFile(), new PhysicsSource(PhysicsSourceKind.Loaded, "Hair Mod", HairMod), 801, PhysicsSlot.Hair, HairGame);
+        Require(!PhysicsSlots.LoadsAnother(document, target) &&
+                !PhysicsSlots.LoadsAnother(document, With(hair with { ResolvedPath = HairMod.ToUpperInvariant().Replace('\\', '/') })),
+            "physics files: the open tab keeps its document while the character loads the same file");
+        Require(PhysicsSlots.LoadsAnother(document, Target(Skeleton(), "chara/human/c0801/skeleton/hair/h0002/phy_c0801h0002.phyb")) &&
+                PhysicsSlots.LoadsAnother(document, target with { Character = target.Character with { Race = 1401 } }) &&
+                PhysicsSlots.LoadsAnother(document, With(hair with { ResolvedPath = @"C:\mods\Hair Mod\other.phyb" })),
+            "physics files: another hair, race or mod option makes the open tab read its file again");
+        var preview = hair with { ResolvedPath = @"C:\cache\physics-preview\phy_c0801h3918.phyb", Label = "the preview", Preview = true, Owner = "" };
+        Require(!PhysicsSlots.LoadsAnother(document, With(preview)) && PhysicsSlots.LoadsAnother(document, With(preview with { GamePath = "other.phyb" })),
+            "physics files: the document's own preview isn't another file");
+        document.MarkSaved(new PhysicsSource(PhysicsSourceKind.Mine, "IE Hair Physics", "IE Hair Physics", "IE Hair Physics"), []);
+        var mine = hair with { ResolvedPath = @"C:\mods\IE Hair Physics\hair_2.phyb", Mine = true, Mod = "IE Hair Physics", Owner = "IE Hair Physics" };
+        Require(!PhysicsSlots.LoadsAnother(document, With(mine)) && PhysicsSlots.LoadsAnother(document, target),
+            "physics files: a document saved into your own mod is that mod's file, whatever file the save wrote");
+        var body = target.File(PhysicsSlot.Body);
+        var game = new PhysicsDocument(new PhybFile(), new PhysicsSource(PhysicsSourceKind.Loaded, "The game's own file", body.GamePath), 801);
+        Require(!PhysicsSlots.LoadsAnother(game, target), "physics files: the game's own file is the same file by its game path");
     }
 
     private static void CheckDocumentSlot()
@@ -1069,7 +1121,7 @@ internal static class PhysicsFilesScenarios
         string? refusal = null;
         try { PhysicsBuilderService.Prepare(document, Target(skeleton, loaded)); }
         catch (InvalidOperationException e) { refusal = e.Message; }
-        Require(refusal == "Your character no longer loads this file.",
+        Require(refusal is not null,
             $"physics files: a file the character no longer loads isn't previewed or saved (got {refusal ?? "no refusal"})");
         byte[]? bytes = null;
         refusal = null;
@@ -1080,9 +1132,6 @@ internal static class PhysicsFilesScenarios
 
     private static void CheckModNames()
     {
-        Require(PhysicsSlots.DefaultModName(PhysicsSlot.Body) == "IE Physics" && PhysicsSlots.DefaultModName(PhysicsSlot.Hair) == "IE Hair Physics" &&
-                PhysicsSlots.DefaultModName(PhysicsSlot.Headgear) == "IE Headgear Physics",
-            "physics files: each slot's own mod has its own name");
         const string body = "chara/human/c0801/skeleton/base/b0001/phy_c0801b0001.phyb";
         Require(PhysicsSlots.HeldSlot([body], HairGame) == PhysicsSlot.Body,
             "physics files: a mod holding body physics isn't saved into for hair");

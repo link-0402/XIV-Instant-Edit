@@ -14,7 +14,8 @@ namespace InstantEdit.Ui.Timeline;
 /// still pose there, and the seam's badge at its end selects the seam. The loop seam is measured here for the cut panel too.
 /// While the clip is paused it marks the frames that play the playhead's pose the same way, for finding a loop.
 /// </summary>
-internal sealed class TimelineClipBand(TimelineSession session, MotionDecode decode, BlenderMotionPanel blenderMotion)
+internal sealed class TimelineClipBand(TimelineSession session, MotionDecode decode, BlenderMotionPanel blenderMotion, MirrorControl mirror, ITimelineHost host,
+    WorkspaceKey key)
 {
     // The motion's speed per frame for the speed line, from the decode it was read from, and its top speed.
     private float[]? speedLine;
@@ -103,13 +104,16 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
             drawList.AddRect(new Vector2(left, barTop), new Vector2(right, barBottom), TimelineUi.U32(Theme.WithAlpha(motion, .9f)), rounding, ImDrawFlags.None, line);
             if (current.SelectedCut is { Target: TimelineCutTarget.Part, Index: var selected } && selected == i)
                 drawList.AddRect(new Vector2(left - 1, barTop - 1), new Vector2(right + 1, barBottom + 1), TimelineUi.U32(Theme.Accent), rounding, ImDrawFlags.None, Theme.Scaled(2));
+            // The first part that shows, as much as shows.
+            Tours.TourTargets.MarkRect(Tours.TourTargetIds.BandPart, new Vector2(Math.Max(left, trackLeft), barTop), new Vector2(Math.Min(right, max.X), barBottom));
             // A blend part plays none of the motion's own frames: no speed line, a ramp from its start to its end instead.
             if (cuts.Parts[i].Blend)
                 drawList.AddLine(new Vector2(left, barBottom - Theme.Scaled(2)), new Vector2(right, middle), TimelineUi.U32(Theme.WithAlpha(Theme.Accent, .8f)), line);
             else if (speeds != null && speedLineMax > 0)
                 DrawSpeedLine(drawList, cuts, ease, doc.Length, view, trackLeft, start, end, cuts.Parts[i].Stretch, speeds, middle, barBottom, line);
             drawList.PushClipRect(new Vector2(left, top), new Vector2(right, bottom), true);
-            drawList.AddText(new Vector2(left + Theme.Scaled(4), barTop + Theme.Scaled(1)), TimelineUi.U32(Theme.Label), TimelineWindowViews.PartLabel(cuts.Parts[i], end - start, cuts.Repeats(i)));
+            drawList.AddText(new Vector2(left + Theme.Scaled(4), barTop + Theme.Scaled(1)), TimelineUi.U32(Theme.Label), TimelineWindowViews.PartLabel(cuts.Parts[i], end - start, cuts.Repeats(i)) +
+                (i == 0 && MirrorEdits.On(doc) ? TimelineWindowViews.MirroredPart : ""));
             drawList.PopClipRect();
         }
         // Joins: a bow-tie as wide as the frames each blend really uses.
@@ -128,6 +132,8 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
                 drawList.AddTriangleFilled(new Vector2(trackLeft + view.X((float)(at + after)), barTop),
                     new Vector2(x, middle), new Vector2(trackLeft + view.X((float)(at + after)), barBottom), fill);
             drawList.AddLine(new Vector2(TimelineUi.Crisp(x), barTop), new Vector2(TimelineUi.Crisp(x), barBottom), TimelineUi.U32(Theme.Accent), line);
+            if (x >= trackLeft && x <= max.X)
+                Tours.TourTargets.MarkRect(Tours.TourTargetIds.BandJoin, new Vector2(x - Theme.Scaled(6), barTop), new Vector2(x + Theme.Scaled(6), barBottom));
         }
         // The seam, on a loop: a wedge rising into the end, or out of the start for a blend placed after.
         if (current.Loops && cuts.Seam != null)
@@ -396,14 +402,23 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
         return true;
     }
 
+    // The frame the menu last drew in, for the guided tours.
+    private int menuShownFrame = -1;
+
+    /// <summary>The clip band's menu drew this frame or the last.</summary>
+    public bool MenuShown => ImGui.GetFrameCount() - menuShownFrame <= 1;
+
     /// <summary>The clip band's right-click menu, at the frame it was opened on.</summary>
     public void DrawMenu(TimelineEditor current, bool readOnly, int frame)
     {
+        menuShownFrame = ImGui.GetFrameCount();
         var menu = TimelineWindowViews.ClipMenu;
         if (ImGui.MenuItem(menu[0], "", false, !readOnly))
             current.CutAt(frame);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.MenuCutHere);
         if (ImGui.MenuItem(menu[1], "", false, !readOnly))
             current.RemoveAfter(frame);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.MenuRemoveToEnd);
         if (ImGui.MenuItem(menu[2], "", false, !readOnly))
             current.RemoveBefore(frame);
         var part = current.SelectedCut is { Target: TimelineCutTarget.Part };
@@ -425,6 +440,7 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
         // Without markers (still read, failed, or a standalone source) the layer would have no keys to show.
         if (ImGui.MenuItem("Edit motion keys", "", false, !readOnly && current.ShownMarkers != null))
             current.EditMotionKeys(frame);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.MenuMotionKeys);
         // A face starts from Neutral face instead.
         if (current.Document.Face == null)
         {
@@ -433,6 +449,7 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
                 blenderMotion.HoldStill(current, frame);
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(still ?? "Hold this pose for the whole clip and add a pose layer to animate it.");
+            DrawMirror();
         }
         ImGui.Separator();
         if (ImGui.MenuItem("Fit", "Shift+F"))
@@ -440,9 +457,31 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
     }
 
     /// <summary>
+    /// Mirror animation, ticked while on, and the same with the other actors' clips. Turning it off turns off theirs too, so a pair is never
+    /// left half mirrored.
+    /// </summary>
+    private void DrawMirror()
+    {
+        var others = host.MirrorWith(key);
+        var (on, state) = (mirror.On, mirror.State);
+        var why = mirror.Unavailable;
+        if (ImGui.MenuItem(TimelineWindowViews.MirrorAnimation, "", on, why == null))
+            host.Mirror(on ? [key, .. others.Where(other => other.Control.On && other.Control.State == state).Select(other => other.Key)] : [key], !state);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(why ?? "Swaps left and right. Your bone layers follow.");
+        var together = others.All(other => other.Control.State == state);
+        var whyAll = others.Count == 0 ? "No partner has an animation open." : why ?? others.Select(other => other.Control.Unavailable).FirstOrDefault(reason => reason != null);
+        // With only this one mirrored, the others follow it.
+        if (ImGui.MenuItem(TimelineWindowViews.MirrorWithPartners, "", on && others.Count > 0 && together, whyAll == null))
+            host.Mirror([key, .. others.Select(other => other.Key)], on && !together ? state : !state);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(whyAll ?? "Mirrors everyone, so the pose still fits together.");
+    }
+
+    /// <summary>
     /// The loop seam as the motion has it between the first part's start and the last part's end (what
     /// a blend absorbs and Fix loop works from), as the cuts play it (with a seam blend or an eased start,
-    /// the cut motion is measured, once per change and never during a drag), and as it plays with the bone
+    /// the cut motion is measured, once per change and never during a drag or a field edit), and as it plays with the bone
     /// layers (see <see cref="EditedSeam"/>): while that is measured the last measure of the same decode stands,
     /// else the cut seam, and <paramref name="measured"/> is false. With no layer changing the motion, or layers
     /// the measure fails on, it is the cut seam.
@@ -474,11 +513,13 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
     {
         var doc = current.Document;
         var cuts = CutEdits.CutsOf(doc);
+        // The last cut stands through a drag or a field edit (MotionDecode.OutputMotion): its seam isn't the new cuts'.
+        var gesture = current.Gesture != TimelineGesture.None || current.History.InGesture;
         if (CutEdits.SeamSourceRange(cuts) is not (var from, var to))
         {
             // The output is cut once per change and kept during a drag, so this measures once per change too.
             var played = decode.OutputMotion(current, decoded);
-            if (playedSeam == null || !ReferenceEquals(playedSeamOf, played) || playedSeamLength != doc.Length && current.Gesture == TimelineGesture.None)
+            if (playedSeam == null || !ReferenceEquals(playedSeamOf, played) || playedSeamLength != doc.Length && !gesture)
             {
                 playedSeam = LoopSeam.Analyze(played, 0, doc.Length);
                 (playedSeamOf, playedSeamLength) = (played, doc.Length);
@@ -494,9 +535,9 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
         if (cuts.Seam is not { Frames: > 0 } && cuts.Ease <= 0)
             return (rawSeam, rawSeam);
         var stale = !ReferenceEquals(outputSeamCuts, doc.Cuts) || outputSeamLength != doc.Length || outputSeamDecode != decode.DecodedKey;
-        if (stale && current.Gesture == TimelineGesture.None)
+        if (stale && !gesture)
         {
-            outputSeam = LoopSeam.Analyze(MotionCutter.Apply(decoded, cuts, doc.Length), 0, doc.Length);
+            outputSeam = LoopSeam.Analyze(decode.OutputMotion(current, decoded), 0, doc.Length);
             (outputSeamCuts, outputSeamLength, outputSeamDecode) = (doc.Cuts, doc.Length, decode.DecodedKey);
             stale = false;
         }
@@ -521,6 +562,7 @@ internal sealed class TimelineClipBand(TimelineSession session, MotionDecode dec
         drawList.AddRect(rect.Item1, rect.Item2, TimelineUi.U32(Theme.WithAlpha(colour, .7f)), Theme.Scaled(3));
         drawList.AddText(new Vector2(left + pad, (top + bottom - size.Y) / 2), TimelineUi.U32(colour), text);
         seamBadge = rect;
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.BandSeam, rect.Item1, rect.Item2);
     }
 
     /// <summary>Whether a click at <paramref name="mouse"/> (screen pixels) is on the seam's badge.</summary>

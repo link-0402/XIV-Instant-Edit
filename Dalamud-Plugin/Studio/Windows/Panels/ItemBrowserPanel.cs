@@ -9,6 +9,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Library;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Studio.Windows.Panels;
 
@@ -174,8 +175,13 @@ internal sealed class ItemBrowserPanel
         Lu.Hint(shown == total ? $"{total} {Noun(total)}" : $"{shown} of {total} {Noun(total)}");
         ImGui.SameLine();
         var inPack = $"{_session.ShelfCount} in the {_session.ShelfName}";
-        Lu.AlignRight(ImGui.CalcTextSize(inPack).X);
-        ImGui.TextColored(Theme.Accent, inPack);
+        if (_session.AddsTo is { } place)
+            inPack = $"Adds to {place} · {inPack}";
+        var fitted = ResourceStyle.Fit(inPack, ImGui.GetContentRegionAvail().X);
+        Lu.AlignRight(ImGui.CalcTextSize(fitted).X);
+        ImGui.TextColored(Theme.Accent, fitted);
+        if (fitted != inPack)
+            Lu.Tooltip(inPack);
     }
 
     private uint SelectedKey => _session.ShelfSelection;
@@ -286,7 +292,7 @@ internal sealed class ItemBrowserPanel
     {
         bool changed = SlotBoxes(FreeSets.GearSlots, accessory: false);
         changed |= SlotBoxes(FreeSets.AccessorySlots, accessory: true);
-        changed |= ImGui.Checkbox("Only these free##OnlyFree", ref _onlyFree);
+        changed |= Lu.Checkbox("Only these free##OnlyFree", ref _onlyFree);
         Lu.Tooltip("Show only sets whose other slots are all modded.");
         return changed;
     }
@@ -307,7 +313,7 @@ internal sealed class ItemBrowserPanel
                     ImGui.NewLine();
             }
             bool on = _freeAccessory == accessory && _freeSlots.Contains(slot);
-            if (!ImGui.Checkbox(label, ref on))
+            if (!Lu.Checkbox(label, ref on))
                 continue;
             if (_freeAccessory != accessory)
             {
@@ -639,7 +645,7 @@ internal sealed class ItemBrowserPanel
             badges.Add(extra);
 
         var add = new TileAction(inPack ? FontAwesomeIcon.ArrowRight : FontAwesomeIcon.Plus,
-            inPack ? $"In this {_session.ShelfName} — open it" : $"Add to this {_session.ShelfName}",
+            inPack ? $"In this {_session.ShelfName} — open it" : $"Add to {_session.AddsTo ?? $"this {_session.ShelfName}"}",
             () =>
             {
                 _picked = key;
@@ -647,6 +653,8 @@ internal sealed class ItemBrowserPanel
                 _session.AddToShelf(Highlighted);
             }, inPack ? Theme.Good : Theme.Accent);
 
+        var tileAt   = ImGui.GetCursorScreenPos();
+        var tileSize = new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height());
         var result = Tile.Draw(new TileSpec
         {
             Id          = $"k{key}",
@@ -670,7 +678,10 @@ internal sealed class ItemBrowserPanel
             AfterButton = () => SubjectDrop.Source(subject(), inPack, _session.ShelfName),
             Tooltip     = tooltip + (modded != null ? $"\n\n{modded}" : string.Empty)
                         + (inPack ? $"\n\nAlready in the {_session.ShelfName}." : "\n\nAdd it with + or by dragging it onto the list on the left."),
-        }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height()));
+        }, tileSize);
+        // The build tour points at the first tile, in the draft's window only.
+        if (_session is PortSession { ForMod: false })
+            TourTargets.MarkRect(TourTargetIds.BuildBrowseTile, tileAt, tileAt + tileSize);
 
         if (result.Clicked)
         {

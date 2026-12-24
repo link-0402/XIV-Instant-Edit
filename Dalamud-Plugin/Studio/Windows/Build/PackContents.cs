@@ -3,8 +3,10 @@ using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Game.ClientState.Keys;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Studio.Windows.Build;
 
@@ -57,7 +59,11 @@ internal sealed class PackContents
 
         float spacing = ImGui.GetStyle().ItemSpacing.X;
         float w = (ImGui.GetContentRegionAvail().X - spacing) * 0.5f;
-        if (Lu.IconTextButton(FontAwesomeIcon.Tshirt, "Add from game", _actions.AddFromGameHelp, w))
+        bool addFromGame = Lu.IconTextButton(FontAwesomeIcon.Tshirt, "Add from game", _actions.AddFromGameHelp, w);
+        // The build tour points here; a mod's own window marks nothing.
+        if (_actions is DraftContentsActions)
+            TourTargets.Mark(TourTargetIds.BuildAddFromGame);
+        if (addFromGame)
             _actions.AddFromGame();
         ImGui.SameLine();
         if (Lu.IconTextButton(FontAwesomeIcon.FolderPlus, "New group", "Create an option group where players pick one or more options.", w))
@@ -96,6 +102,7 @@ internal sealed class PackContents
     {
         var filter = _filter.Trim();
         var rows = _actions.Rows(filter, _folding, _cache);
+        _actions.Marks.Show(rows);
         if (rows.Count == 0)
         {
             _actions.DrawEmpty(filter.Length > 0);
@@ -139,11 +146,12 @@ internal sealed class PackContents
                     ImGui.TextColored(Theme.Faint, row.Text ?? string.Empty);
                     break;
                 default:
-                    _actions.DrawTile(row, new Vector2(width, heights[i]), step * row.Depth, _actions.IsPicked(row), _folding);
+                    _actions.DrawTile(row, new Vector2(width, heights[i]), step * row.Depth, _actions.IsPicked(row) || _actions.Marks.Has(row), _folding);
                     break;
             }
         }, reveal, keepInView);
         _actions.DrawAfterRows();
+        RunShortcut(rows);
 
         // Up and down move between tiles while the list has focus.
         if (ImGui.IsWindowFocused() && !ImGui.IsAnyItemActive()
@@ -155,12 +163,32 @@ internal sealed class PackContents
             {
                 if (rows[i].Kind is ContentsRowKind.Item or ContentsRowKind.Root or ContentsRowKind.Place or ContentsRowKind.Group or ContentsRowKind.Part)
                 {
+                    _actions.Marks.Click(rows[i], ctrl: false, shift: false);
                     _actions.Pick(rows[i], fromKeys: true);
                     _keyboardTo = i;
                     break;
                 }
             }
         }
+    }
+
+    /// <summary>F2, Delete and Ctrl+D, C, X and V act on the picked row while the list has the focus and nothing is held, typed or open.</summary>
+    private void RunShortcut(List<ContentsRow> rows)
+    {
+        if (_actions.Keys is not { } keys || !ImGui.IsWindowFocused() || ReadOnlyUi.Active || ImGui.GetIO().WantTextInput || ImGui.IsAnyItemActive()
+            || ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
+            return;
+        ContentsCommand? command = null;
+        if (!keys.Ctrl && !keys.Shift && !keys.Alt)
+            command = keys.Pressed(ImGuiKey.F2, VirtualKey.F2) ? ContentsCommand.Rename
+                    : keys.Pressed(ImGuiKey.Delete, VirtualKey.DELETE) ? ContentsCommand.Remove : null;
+        else if (keys.Ctrl && !keys.Shift && !keys.Alt)
+            command = keys.Pressed(ImGuiKey.D, VirtualKey.D, ctrl: true) ? ContentsCommand.Duplicate
+                    : keys.Pressed(ImGuiKey.C, VirtualKey.C, ctrl: true) ? ContentsCommand.Copy
+                    : keys.Pressed(ImGuiKey.X, VirtualKey.X, ctrl: true) ? ContentsCommand.Cut
+                    : keys.Pressed(ImGuiKey.V, VirtualKey.V, ctrl: true) ? ContentsCommand.Paste : null;
+        if (command is { } run && (_actions.Marks.Marked.FirstOrDefault() ?? rows.Find(_actions.IsPicked)) is { } row)
+            _actions.Run(row, run);
     }
 
     private void DrawHeader(string key, string label, FontAwesomeIcon icon, float width)

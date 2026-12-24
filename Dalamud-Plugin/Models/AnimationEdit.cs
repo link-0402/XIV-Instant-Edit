@@ -1,5 +1,6 @@
 ﻿using System.Collections.Immutable;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
@@ -25,7 +26,15 @@ internal sealed record BoneTransform(Vector3 Position, Quaternion Rotation, Vect
 internal sealed record SkeletonBone(string Name, short Parent, byte LockTranslation, BoneTransform Reference);
 internal sealed record SkeletonPartition(string Name, short Start, short Count);
 internal sealed record SkeletonDescription(string Name, string Fingerprint, ImmutableArray<SkeletonBone> Bones,
-    ImmutableArray<string> FloatNames, ImmutableArray<float> ReferenceFloats, ImmutableArray<SkeletonPartition> Partitions);
+    ImmutableArray<string> FloatNames, ImmutableArray<float> ReferenceFloats, ImmutableArray<SkeletonPartition> Partitions)
+{
+    // Beside the record, not in it: a field would count in its equality, go along with a copy and be saved.
+    private static readonly ConditionalWeakTable<SkeletonDescription, PoseRig> Rigs = [];
+
+    /// <summary>The bones as the posing solvers take them, made once per skeleton. Any thread.</summary>
+    public static implicit operator PoseRig(SkeletonDescription skeleton) => Rigs.GetValue(skeleton, static own =>
+        new(own.Name, [.. own.Bones.Select(bone => new RigBone(bone.Name, bone.Parent, MotionTransform.From(bone.Reference)))]));
+}
 internal sealed record AnimationSourceIdentity(ImmutableArray<string> MappedGamePaths, string? MappedModel,
     string? PapModel, string? CanonicalModel, string MappingFingerprint)
 {
@@ -363,8 +372,20 @@ internal sealed class AnimationEditJournal
     // written again), one per mapping, AddedFor its animation, with the backup of its file (BeforeHash; no staged copy, no
     // AfterHash). Undo puts the files back and maps them beside the animation again; empty in older journals.
     public List<AnimationFileChange> DroppedFiles { get; set; } = [];
+    // In place with lips in the mod's own pack: what the save changes in the mod's lip records, which Undo takes back. Null for none, and
+    // in older journals, which are written back without it.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ModLipRecordsEdit? LipRecords { get; set; }
     public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
+    // Past "Keep for", kept only so its layers can be edited again (KeptLayers): its backups and staged copies are gone, so every undo treats
+    // it as expired. Never taken back, even when "Keep for" is raised. False in older journals.
+    public bool LayersOnly { get; set; }
+    // With LayersOnly: the files the edit wrote as last found unchanged, so a later start hashes only those that differ in length or date.
+    public List<KeptFile> KeptFiles { get; set; } = [];
 }
+
+/// <summary>A file a kept edit wrote (its full path), by its length and date when it was last found unchanged (<see cref="AnimationEditJournal.KeptFiles"/>).</summary>
+internal sealed record KeptFile(string Target, long Length, DateTime WrittenUtc);
 
 /// <summary>
 /// The face library PAP a save writes into an expression library mod: <see cref="File"/>, at a fresh path the library's
@@ -452,4 +473,7 @@ internal sealed record AnimationFileChange(string GamePath, string Target, strin
     // Set for an added file of a library sound or effect copied into the mod (the copy, or a texture or sound the effect needs): another
     // mod may give the same bytes there (the library, or another mod's copy), so which mod wins is Penumbra's decision, and activation
     // checks its file, not what the path resolves to. In place it maps only beside its owner, whatever the mod's other options map there.
-    bool SharedDependency = false);
+    bool SharedDependency = false,
+    // Set for a mod's own file edited as that file (Apply preset to a mod), whether its option is on or off: the rename repoints every mapping
+    // of it, at any game path in any option, and undo puts them back; activation checks its file, not what the path resolves to.
+    bool EveryMapping = false);

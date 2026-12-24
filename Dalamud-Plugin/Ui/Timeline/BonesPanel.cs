@@ -34,6 +34,10 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
     private readonly Action pauseForStep = timelinePreview.PauseForStep;
     private BonesPage bonesPage = BonesPage.Map;
     private static readonly string[] BonesPageLabels = ["Map", "All bones", "Kept"];
+
+    // The pages' tabs, for the guided tours.
+    private static readonly string[] BonesPageTargets = [Tours.TourTargetIds.BonesPageMap, Tours.TourTargetIds.BonesPageAll, Tours.TourTargetIds.BonesPageKept];
+    private static readonly Action<int, Vector2, Vector2> MarkPage = static (index, min, max) => Tours.TourTargets.MarkRect(BonesPageTargets[index], min, max);
     private bool swapSides;
 
     /// <summary>The View menu's Mirror view, off while <see cref="SwapSides"/> is on.</summary>
@@ -179,7 +183,9 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
     private void DrawBonesHeader(TimelineEditor current, AnimationTimelineSource loaded)
     {
         TimelineUi.DrawUndoRedo("##bones", current, session.ReadOnly);
+        var strip = ImGui.GetCursorScreenPos();
         LayerStrip.Draw(current, "##bones-strip", pauseForStep);
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.BonesStrip, strip, ImGui.GetItemRectMax());
     }
 
     /// <summary>
@@ -194,7 +200,7 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
         if (!prop)
         {
             var page = (int)bonesPage;
-            if (Lu.TabStrip("##bones-page", BonesPageLabels, ref page))
+            if (Lu.TabStrip("##bones-page", BonesPageLabels, ref page, MarkPage))
                 bonesPage = (BonesPage)page;
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Bones kept when saving. Untick any to leave out, such as hair for physics.");
@@ -202,6 +208,7 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
         }
         if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.ObjectGroup, "Select", null, null, null, null))
             ImGui.OpenPopup("##bones-groups");
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesSelect);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Select a group of bones. Hold Ctrl to add them to the selection.");
         DrawGroupMenu(skeleton, layer, listed);
@@ -215,6 +222,7 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
         {
             if (ImGui.Button("View"))
                 ImGui.OpenPopup("##bones-view");
+            Tours.TourTargets.Mark(Tours.TourTargetIds.BonesView);
             DrawViewMenu();
         }
         ImGui.SameLine(0, Theme.Scaled(2));
@@ -236,6 +244,7 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
         {
             if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.Save, "Save pose", null, null, null, null))
                 savePose();
+            Tours.TourTargets.Mark(Tours.TourTargetIds.BonesSavePose);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(prop ? PropRows.NoPose : face ? "Face animations can't be saved as a pose." : "Save the pose at the playhead as a .pose file in the pose browser.");
@@ -444,6 +453,7 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
         var origin = ImGui.GetCursorScreenPos();
         size = Vector2.Max(size, new Vector2(1));
         ImGui.InvisibleButton("##bone-map", size);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.BonesMap);
         var hovered = ImGui.IsItemHovered();
         var clicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
         var drawList = ImGui.GetWindowDrawList();
@@ -755,7 +765,7 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
             ImGui.Spacing();
             ImGui.Separator();
             ImGui.Spacing();
-            boneEditor.DrawBreakdown(current, layer, skeleton, readOnly);
+            boneEditor.DrawBreakdown(current, layer, skeleton, loaded, readOnly);
         }
         // Saved poses and the pose library hold a character's bones, not a prop's.
         if (layer.Kind == MotionLayerKind.Pose && !session.PropShown)

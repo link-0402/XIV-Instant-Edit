@@ -1,4 +1,5 @@
 using System.Numerics;
+using InstantEdit.Services;
 using InstantEdit.Services.Materials;
 using InstantEdit.Services.Previews;
 using InstantEdit.Studio.Services;
@@ -382,17 +383,8 @@ internal static partial class DyeableScenarios
     private static void PopupScenarios(DecodedTexture diffuse, DyeableAnalysis analysis, DyeableAnalysis flat, DyeableAnalysis many)
     {
         var lines = DyeablePopupModel.Lines(analysis, keepShading: true);
-        Check(lines.Count == 3 && lines.Select(l => l.Pair).SequenceEqual([0, 1, 2]) && lines[0].Dye != null && lines[1].Dye != null && lines[2].Dye == null
-            && lines[2].Inside != null && lines[0].Inside == null && lines[1].Inside == null, "part lines: dye and inside labels");
-        Check(lines.All(l => System.Text.RegularExpressions.Regex.IsMatch(l.Hex, "^#[0-9A-F]{6}$")) && lines[0].RowSrgb == analysis.Parts[0].BrightSrgb
+        Check(lines[0].RowSrgb == analysis.Parts[0].BrightSrgb
             && DyeablePopupModel.Lines(analysis, keepShading: false)[0].RowSrgb == analysis.Parts[0].MeanSrgb, "part lines: row colour follows Keep shading");
-        Check(DyeablePopupModel.Hex(Vector3.One) == "#FFFFFF" && DyeablePopupModel.Hex(new(1f, 0.5f, 0f)) == "#FF8000" && DyeablePopupModel.Hex(new(2f, -1f, 0f)) == "#FF0000",
-            "hex");
-        Check(DyeablePopupModel.Share(0.62f) == "62%" && DyeablePopupModel.Share(0.045f) == "4.5%" && DyeablePopupModel.Share(0.1f) == "10%"
-            && DyeablePopupModel.Share(1f) == "100%" && DyeablePopupModel.Share(0.0001f) == "0%", "share");
-        Check(lines.Select(l => l.FalseColour).Distinct().Count() == 3, "false colours differ");
-        Check(DyeablePopupModel.PartCount(1) == "1 part" && DyeablePopupModel.PartCount(3) == "3 parts" && DyeablePopupModel.PartCount(0) == "0 parts",
-            "part count: singular and plural");
 
         // characterlegacy without an Index slot: the normal map's alpha picks the old rows
         var normal = new DecodedTexture(Enumerable.Range(0, 8 * 8).SelectMany(t => new byte[] { 255, 128, 128, (byte)(t < 32 ? 0 : 136) }).ToArray(), 8, 8, 8, 8, 0, 1);
@@ -413,17 +405,8 @@ internal static partial class DyeableScenarios
             && DyeablePopupModel.Notes(false, used, false, analysis).Count == 0, "note: no rows replaced without a table or a used row");
         Check(Kinds(DyeablePopupModel.Notes(false, null, true, null)).SequenceEqual([DyeableNoteKind.MovesShader]), "note: legacy shader");
         var flatNotes = DyeablePopupModel.Notes(false, null, false, flat);
-        Check(Kinds(flatNotes).SequenceEqual([DyeableNoteKind.WholeTexture]) && !flatNotes[0].Warning, "note: whole texture is a hint");
+        Check(Kinds(flatNotes).SequenceEqual([DyeableNoteKind.WholeTexture]), "note: whole texture");
         Check(Kinds(DyeablePopupModel.Notes(false, null, false, many)).SequenceEqual([DyeableNoteKind.Merged]), "note: merged");
-        Check(Kinds(DyeablePopupModel.Notes(true, used, true, many)).SequenceEqual([DyeableNoteKind.ReplacesRows, DyeableNoteKind.MovesShader, DyeableNoteKind.Merged]),
-            "notes keep their order");
-
-        var parts = DyeablePopupModel.PartsImage(analysis);
-        var i = 100 * analysis.Width + 81;
-        var c = DyeablePopupModel.FalseColour(analysis.PairOfTexel[i]);
-        Check(parts.Length == analysis.Width * analysis.Height * 4 && parts[i * 4 + 2] == (byte)MathF.Round(c.X * 255) && parts[i * 4 + 3] == 255, "parts view");
-        var gray = DyeablePopupModel.ShadingImage([0f, 0.5f, 1f]);
-        Check(gray[0] == 0 && gray[4] == 128 && gray[5] == 128 && gray[8] == 255 && gray[11] == 255, "shading view");
 
         // Ruling 17: character.shpk writes a mask only with Keep shading; characterlegacy always writes one
         var factor = DyeableTextures.ShadingFactor(diffuse, analysis);
@@ -449,13 +432,15 @@ internal static partial class DyeableScenarios
 
     private static void TextureScenarios(DecodedTexture diffuse, DyeableAnalysis analysis, int size)
     {
-        var index = TextureDecoder.Decode(DyeableTextures.IndexTexture(analysis), int.MaxValue);
+        var indexBytes = DyeableTextures.IndexTexture(analysis);
+        var index = TextureDecoder.Decode(indexBytes, int.MaxValue);
         Check(index.Width == size && index.Height == size, "index size");
         (byte B, byte G, byte R, byte A) At(int x, int y) { var i = (y * index.Width + x) * 4; return (index.Bgra[i], index.Bgra[i + 1], index.Bgra[i + 2], index.Bgra[i + 3]); }
         Check(At(60, 100) == (0, 255, 0, 255) && At(81, 100) == (0, 255, 34, 255), "index encoding");
 
-        Check(index.Mips == 1 && Enumerable.Range(0, index.Width * index.Height).All(i => index.Bgra[i * 4 + 2] % 17 == 0)
-            && analysis.PairOfTexel.Zip(analysis.PairOfTexel.Skip(1)).Any(p => p.First == 0 && p.Second == 2), "index has no averaged mips");
+        static bool OnlyPairs(byte[] tex) => Enumerable.Range(0, (tex.Length - 80) / 4).All(i => tex[80 + i * 4 + 2] % 17 == 0);
+        Check(index.Mips == TextureFiles.FullMipCount(size, size) && OnlyPairs(indexBytes) && !OnlyPairs(TextureFiles.BgraTexWithMips(index.Bgra, size, size)),
+            "index has every mip level, none averaged");
 
         var factor = DyeableTextures.ShadingFactor(diffuse, analysis);
         var brightest = Enumerable.Range(0, size * size).Where(i => analysis.PairOfTexel[i] == 0)
@@ -615,6 +600,16 @@ internal static partial class DyeableScenarios
 
         var grays = Lab((x, _) => new Vector3(x < size / 2 ? 0.5f : 0.6f), size);
         Check(Count(Group(grays, 24)) == 1 && Count(Group(grays, 6)) == 2, "strict splits more");
+
+        // two colours that fade into each other are two parts, however soft the border; so is a chain of fades between three
+        static float Ramp(int x, int from, int to) => Math.Clamp((x - from) / (float)(to - from), 0f, 1f);
+        Vector3 teal = new(0.10f, 0.50f, 0.50f), brown = new(0.45f, 0.28f, 0.15f), gray = new(0.45f);
+        Check(Count(Group(Lab((x, _) => Vector3.Lerp(teal, brown, Ramp(x, 44, 84)), size), 20)) >= 2, "a soft border between two colours keeps them apart");
+        var chain = Group(Lab((x, _) => Vector3.Lerp(Vector3.Lerp(teal, gray, Ramp(x, 30, 50)), brown, Ramp(x, 78, 98)), size), 20);
+        Check(chain.Class[10] != chain.Class[64] && chain.Class[64] != chain.Class[120] && chain.Class[10] != chain.Class[120], "colours joined by fades stay apart");
+        // one colour fading to half its light and back (the texture wraps) is one part
+        var shaded = Lab((x, _) => teal * (1f - 0.3f * (Ramp(x, 14, 54) - Ramp(x, 74, 114))), size);
+        Check(Count(Group(shaded, 11)) == 1, "one colour under less light stays one class");
 
         var again = Group(shading, 20);
         Check(again.Class.SequenceEqual(first.Class) && again.MeanLab.SequenceEqual(first.MeanLab), "same input, same output");

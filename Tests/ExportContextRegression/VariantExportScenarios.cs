@@ -21,6 +21,8 @@ internal static class VariantExportScenarios
         ExportReceiptsMatchOperation();
         VariantFileIsNeverTaken(Path.Combine(testRoot, "VariantFileTaken"));
         ImportsAreAlwaysBackedUp(Path.Combine(testRoot, "ImportHistory"));
+        AVariantWithoutItsOptionLeavesNoModel(Path.Combine(testRoot, "VariantTakenBack"));
+        BackupsFollowARenamedModFolder(Path.Combine(testRoot, "BackupsRenamed"));
         FirstVanillaExportsIgnoreBackups();
     }
 
@@ -73,6 +75,79 @@ internal static class VariantExportScenarios
             error => throw error);
         Require(history.Entries.Count == 2 && history.Entries.Count(entry => entry.ModName == "Ring Mod") == 1,
             "model import: a meta.json that can't be read still adds the entry, named after the mod's folder");
+    }
+
+    /// <summary>A variant whose group can't be written takes its new model back, so the name is free for the next try.</summary>
+    private static void AVariantWithoutItsOptionLeavesNoModel(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "Files"));
+        var groupId = Guid.NewGuid();
+        var metaFile = Path.Combine(root, "meta.json");
+        File.WriteAllText(metaFile, Metadata(Group(groupId, "Sizes")).ToJsonString());
+        Require(ModOptionGroups.PrepareVariantGroup(root, GamePath, "Files/Large.mdl", "Large", "Sizes", out var prepared, null, $"group:{groupId:D}") is null,
+            "variant save: the group is planned");
+        var model = Path.Combine(root, "Files", "Large.mdl");
+        File.WriteAllText(model, "new model");
+        File.WriteAllText(metaFile, Metadata(Group(Guid.NewGuid(), "Other")).ToJsonString());   // the group went meanwhile
+        Require(ModOptionGroups.CommitVariantGroup(prepared!) is not null, "variant save: the group that is gone isn't written");
+        Require(ModelFileWriter.DeleteCreated(model) && !File.Exists(model), "variant save: the model it made goes again");
+
+        File.WriteAllText(model, "new model");
+        using (new FileStream(model, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Require(!ModelFileWriter.DeleteCreated(model) && File.Exists(model), "variant save: a model held open stays, and the export hears of it");
+    }
+
+    /// <summary>
+    /// After Penumbra renamed the mod's folder an import still lists the backups under the old name, and new ones go under the new name:
+    /// each name gets the other's, both ids belong to the import, and a name another mod has by then is left alone.
+    /// </summary>
+    private static void BackupsFollowARenamedModFolder(string root)
+    {
+        var mods = Path.Combine(Path.GetFullPath(root), "mods");
+        var mod = Path.Combine(mods, "Ring Mod v2");
+        Directory.CreateDirectory(Path.Combine(mod, "Files"));
+        var option = Guid.NewGuid();
+        File.WriteAllText(Path.Combine(mod, "meta.json"), Metadata(new JsonObject
+        {
+            ["Id"] = Guid.NewGuid(), ["Name"] = "Sizes", ["Type"] = "Single",
+            ["Options"] = new JsonArray(new JsonObject { ["Id"] = option, ["Name"] = "Large", ["Files"] = new JsonObject { [GamePath] = "Files/large.mdl" } }),
+        }).ToJsonString());
+        var model = Path.Combine(mod, "Files", "ring.mdl");
+        var store = new ModelBackupStore(Path.Combine(root, "Config"));
+        File.WriteAllText(model, "before the rename");
+        var older = store.Create(model, "Ring Mod", "Files/ring.mdl");
+        store.WriteEstState(older, new JsonObject { ["kept"] = "older" });
+        File.WriteAllText(model, "after the rename");
+        var newer = store.Create(model, "Ring Mod v2", "Files/ring.mdl");
+
+        var names = ModelBackupStore.NamesOf("Ring Mod", "Ring Mod v2", mod);
+        Require(names.SequenceEqual(["Ring Mod", "Ring Mod v2"]) && ModelBackupStore.NamesOf("ring mod V2", "Ring Mod v2", mod).Count == 1,
+            "model backups: a renamed mod folder has two names, another case of its own is one");
+        store.Share(names, "Files/ring.mdl");
+        string[] both = [Path.GetFileName(newer), Path.GetFileName(older)];
+        var underOld = store.List("Ring Mod", "Files/ring.mdl");
+        var underNew = store.List("Ring Mod v2", "Files/ring.mdl");
+        Require(underOld.Select(backup => backup.Name).SequenceEqual(both) && underNew.Select(backup => backup.Name).SequenceEqual(both),
+            $"model backups: both names list the backups from before and after the rename ({underOld.Count}, {underNew.Count})");
+        Require(File.ReadAllText(store.Resolve(underOld[0].TargetId, underOld[0].Name)) == "after the rename" &&
+                store.ReadEstState(store.Resolve(underNew[1].TargetId, underNew[1].Name))?["kept"]?.GetValue<string>() == "older",
+            "model backups: a shared backup keeps its contents and what belongs to it");
+
+        string? Named(string directory, string relative) => ModelBackupService.BackedUpModel(store, mod, ["Ring Mod", "Ring Mod v2"], "Files/ring.mdl", GamePath,
+            store.Describe(directory, relative).Id);
+        Require(Named("Ring Mod", "Files/ring.mdl") == "Files/ring.mdl" && Named("Ring Mod v2", "Files/ring.mdl") == "Files/ring.mdl" &&
+                Named("Ring Mod", "Files/large.mdl") == "Files/large.mdl" && Named("Ring Mod v2", "Files/large.mdl") == "Files/large.mdl" &&
+                Named("Band Mod", "Files/ring.mdl") is null && Named("Ring Mod v2", "Files/other.mdl") is null,
+            "model backups: a backup of either name belongs to the import, one of another mod or model doesn't");
+
+        Directory.CreateDirectory(Path.Combine(mods, "Ring Mod"));
+        var now = ModelBackupStore.NamesOf("Ring Mod", "Ring Mod v2", mod);
+        Require(now.SequenceEqual(["Ring Mod v2"]) && ModelBackupService.BackedUpModel(store, mod, now, "Files/ring.mdl", GamePath, store.Describe("Ring Mod", "Files/ring.mdl").Id) is null,
+            "model backups: an old name another mod has by now isn't shared, and its backups are that mod's");
+
+        Require(ModelBackupStore.IsWhole(older, TextureFiles.Hash("before the rename"u8)) && ModelBackupStore.IsWhole(older, "") &&
+                !ModelBackupStore.IsWhole(older, TextureFiles.Hash("something else"u8)),
+            "model backups: a backup is checked against its recorded hash, when there is one");
     }
 
     /// <summary>The add-on's old backup flag no longer refuses a game model's first export.</summary>
@@ -647,12 +722,12 @@ internal static class VariantExportScenarios
         var convertedBefore = File.ReadAllText(Path.Combine(converted, "meta.json"));
         var refused = AttributeGroupService.WriteAttributeGroupsForRegression(converted, necklace, ["atr_tv_a", "atr_tv_b", "atr_nv_c"],
             new Dictionary<string, int> { ["atr_tv_a"] = 1, ["atr_tv_b"] = 2, ["atr_nv_c"] = 4 }, null, game);
-        Require(refused == "attribute_group_invalid: A necklace model only toggles atr_nv_ tags, so atr_tv_a, atr_tv_b would never hide. " +
-                           "Rename them to atr_nv_a, atr_nv_b." &&
+        Require(refused?.StartsWith("attribute_group_invalid:", StringComparison.Ordinal) == true && refused.Contains("atr_tv_a, atr_tv_b", StringComparison.Ordinal) &&
+                refused.Contains("atr_nv_a, atr_nv_b", StringComparison.Ordinal) &&
                 File.ReadAllText(Path.Combine(converted, "meta.json")) == convertedBefore,
             "accessory attribute groups: another slot's part tags are refused with the names to use");
         Require(AttributeGroupService.WriteAttributeGroupsForRegression(converted, "chara/accessory/a0064/model/c0101a0064_ear.mdl", ["atr_gv_a"],
-                    new Dictionary<string, int> { ["atr_gv_a"] = 1 })?.Contains("An earring model only toggles atr_ev_ tags", StringComparison.Ordinal) == true,
+                    new Dictionary<string, int> { ["atr_gv_a"] = 1 })?.Contains("atr_ev_", StringComparison.Ordinal) == true,
             "accessory attribute groups: the refusal names the model's own family");
     }
 

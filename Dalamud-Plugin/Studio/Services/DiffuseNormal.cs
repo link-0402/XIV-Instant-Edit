@@ -15,7 +15,8 @@ namespace InstantEdit.Studio.Services;
 /// its shading baked in but no usable normal. Lighter is higher: the diffuse's brightness, with its
 /// broad shading and colour taken out, becomes a height whose slopes are the normal (OpenGL, green
 /// up, as the Painter round trip writes them). Blue is the diffuse's alpha, the opacity
-/// character.shpk reads from the normal. A hair's normal (hair.shpk) has blue 0 and its opacity in
+/// character.shpk reads from the normal, or the slot's alpha map when it has one. At strength 0 there are no bumps: a flat
+/// normal that only holds the opacity. A hair's normal (hair.shpk) has blue 0 and its opacity in
 /// alpha instead: the slot's alpha map when it has one, else the diffuse's alpha. A hair with a base
 /// normal (the slot's own file, kept aside while it is on Generated) takes that normal's red, green
 /// and blue as they are, at the diffuse's size, with the same opacity in alpha: no bumps are made.
@@ -25,8 +26,11 @@ internal static class DiffuseNormal
 {
     private const string Version = "3";
 
-    /// <summary>The made normal for a slot (made if needed), in a hair's layout for <paramref name="hair"/>, or null with why.</summary>
-    public static string? SourceOf(TextureSlot tex, string? cacheDirectory, out string error, bool hair = false)
+    /// <summary>
+    /// The made normal for a slot (made if needed), in a hair's layout for <paramref name="hair"/>, or null with why. A gear
+    /// normal's alpha map is written times <paramref name="opacityScale"/> (see <see cref="GameNormal.WithOpacity"/>).
+    /// </summary>
+    public static string? SourceOf(TextureSlot tex, string? cacheDirectory, out string error, bool hair = false, float opacityScale = 1f)
     {
         error = string.Empty;
         if (string.IsNullOrWhiteSpace(tex.SourcePath) || !File.Exists(tex.SourcePath))
@@ -34,7 +38,7 @@ internal static class DiffuseNormal
             error = string.IsNullOrWhiteSpace(tex.SourcePath) ? "no diffuse set" : $"diffuse not found ({tex.SourcePath})";
             return null;
         }
-        var alpha = hair && !string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? tex.AlphaSourcePath : null;
+        var alpha = !string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? tex.AlphaSourcePath : null;
         if (alpha != null && !File.Exists(alpha))
         {
             error = $"alpha map not found ({alpha})";
@@ -52,6 +56,7 @@ internal static class DiffuseNormal
         var alphaKey = alpha == null ? string.Empty : TextureCache.KeyFor(alpha);
         var key = basePath != null ? TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), Version, "hairbase", alphaKey, TextureCache.KeyFor(basePath))
                 : hair ? TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), strength, Version, "hair", alphaKey)
+                : alpha != null ? TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), strength, Version, "opacity", alphaKey, $"{opacityScale:R}")
                 : TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), strength, Version);
         var path = Path.Combine(folder, $"{key}.png");
         if (File.Exists(path))
@@ -60,7 +65,7 @@ internal static class DiffuseNormal
         try
         {
             Directory.CreateDirectory(folder);
-            using var image = Make(tex.SourcePath, tex.DiffuseNormalStrength, hair, alpha, basePath);
+            using var image = Make(tex.SourcePath, tex.DiffuseNormalStrength, hair, alpha, basePath, opacityScale);
             AlphaNormal.Save(image, path);
             AlphaNormal.Prune(folder);
             return path;
@@ -72,12 +77,16 @@ internal static class DiffuseNormal
         }
     }
 
-    /// <param name="hair">The hair layout: blue 0, the opacity in alpha (<paramref name="alphaPath"/>'s brightness, else the diffuse's alpha).</param>
+    /// <param name="hair">The hair layout: blue 0, the opacity in alpha.</param>
+    /// <param name="alphaPath">The opacity is its brightness; without one, the diffuse's alpha.</param>
     /// <param name="basePath">For a hair, a base normal whose red, green and blue are taken instead of making bumps.</param>
-    public static Image<Rgba32> Make(string diffusePath, float strength, bool hair = false, string? alphaPath = null, string? basePath = null)
+    public static Image<Rgba32> Make(string diffusePath, float strength, bool hair = false, string? alphaPath = null, string? basePath = null,
+        float opacityScale = 1f)
     {
         if (hair && basePath != null)
             return OverBase(diffusePath, basePath, alphaPath);
+        if (!hair && alphaPath != null && strength == 0)
+            return Flat(alphaPath, opacityScale);
 
         using var diffuse = AlphaNormal.Load(diffusePath);
         int w = diffuse.Width, h = diffuse.Height, n = w * h;
@@ -172,8 +181,13 @@ internal static class DiffuseNormal
 
         // A bump spans k times the pixels of a 2048's, so its slope per pixel is 1/k as steep: times k, the same relief at any size.
         float scale = strength * 0.75f * k / spread;
-        if (hair && alphaPath != null)
+        if (alphaPath != null)
+        {
             OpacityOf(alphaPath, w, h, alpha);
+            if (!hair && opacityScale != 1f)
+                for (int i = 0; i < n; i++)
+                    alpha[i] = (byte)Math.Clamp((int)MathF.Round(alpha[i] * opacityScale), 0, 255);
+        }
         var image = new Image<Rgba32>(w, h);
         image.ProcessPixelRows(rows =>
         {
@@ -196,6 +210,21 @@ internal static class DiffuseNormal
     }
 
     private static byte ToByte(float v) => (byte)Math.Clamp((int)MathF.Round(v * 127.5f + 127.5f), 0, 255);
+
+    /// <summary>A flat gear normal at the opacity map's size, with the map in its blue. The diffuse isn't needed.</summary>
+    private static Image<Rgba32> Flat(string alphaPath, float opacityScale)
+    {
+        var image = AlphaNormal.Load(alphaPath);
+        image.ProcessPixelRows(rows =>
+        {
+            for (int y = 0; y < rows.Height; y++)
+                foreach (ref var p in rows.GetRowSpan(y))
+                    p = new Rgba32(128, 128, (byte)Math.Clamp((int)MathF.Round((0.299f * p.R + 0.587f * p.G + 0.114f * p.B) * p.A / 255f * opacityScale), 0, 255), 255);
+        });
+        image.Metadata.GetPngMetadata().ColorType = PngColorType.RgbWithAlpha;
+        image.Metadata.GetPngMetadata().BitDepth  = PngBitDepth.Bit8;
+        return image;
+    }
 
     /// <summary>The base normal at the diffuse's size, its red, green and blue as they are, the hair's opacity in alpha.</summary>
     private static Image<Rgba32> OverBase(string diffusePath, string basePath, string? alphaPath)
@@ -279,7 +308,7 @@ internal static class DiffuseNormal
     }
 
     /// <summary>A Gaussian blur, as three box blurs each way.</summary>
-    private static float[] Blur(float[] src, int w, int h, float sigma)
+    internal static float[] Blur(float[] src, int w, int h, float sigma)
     {
         int radius = Math.Max(1, (int)MathF.Round((MathF.Sqrt(4 * sigma * sigma + 1) - 1) / 2));
         var a = (float[])src.Clone();

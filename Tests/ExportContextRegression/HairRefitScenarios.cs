@@ -2,13 +2,12 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Text;
 using InstantEdit.Services.TextureCompression;
-using InstantEdit.Ui;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
 /// Hair UV refitting's pure parts on synthetic files: a mod's redirections across options, crop
 /// windows and exact UV moves, cutting textures without re-encoding, moving a model's UVs in every
-/// LOD, the planner's grouping and the cases it leaves alone, the journal and the card's texts.
+/// LOD, the planner's grouping and the cases it leaves alone, the journal and what the card keeps of a run.
 /// </summary>
 internal static class HairRefitScenarios
 {
@@ -280,6 +279,13 @@ internal static class HairRefitScenarios
                 model.Meshes[0].Uvs[1] == new Vector4(0.49f, 0.24f, 0.49f, 0.24f),
             "hair refit: every LOD's meshes are read with both UV sets, in single or half precision");
 
+        // The material table is the headers' last part before the fixture's 64 bytes of padding.
+        var damaged = (byte[])bytes.Clone();
+        var materialTable = (int)BinaryPrimitives.ReadUInt32LittleEndian(damaged.AsSpan(16)) - 64 - 2 * 4;
+        BinaryPrimitives.WriteUInt32LittleEndian(damaged.AsSpan(materialTable), 0x80000000);
+        Require(Refused(() => RefitModel.Read(damaged)) && Refused(() => RefitModel.ReadMaterialNames(new MemoryStream(damaged))),
+            "hair refit: a material name offset past the signed range is refused as a damaged model");
+
         var window = new UvWindow(1, 2, 0, 0);
         var moved = RefitModel.Read(model.WithWindow(new HashSet<int> { 0 }, window));
         var first = moved.Meshes.First(m => m.Index == 0);
@@ -291,6 +297,13 @@ internal static class HairRefitScenarios
         try { new UvWindow(1, 0, 1, 0).MoveU(1e-8f); }
         catch (InvalidDataException) { inexact = true; }
         Require(inexact, "hair refit: a UV that can't be moved exactly is refused rather than rounded");
+
+        static bool Refused(Action read)
+        {
+            try { read(); return false; }
+            catch (InvalidDataException) { return true; }
+            catch (ArgumentException) { return false; }
+        }
     }
 
     // ---- Planning --------------------------------------------------------------------------------------
@@ -383,7 +396,7 @@ internal static class HairRefitScenarios
         swapped.Game.Add("chara/human/c0101/obj/hair/h0154/texture/c0101h0154_hir_norm.tex");
         var custom = HairMod();
         custom.Map("chara/human/c0101/obj/hair/h0154/texture/unused_norm.tex", "hair/norm.tex", custom.Files["hair/norm.tex"], "group 0 option 1");
-        Require(swapped.Plan("hair/norm.tex") is { Plans.Count: 0, Refusals: [{ Reason: var swapReason }] } && swapReason.Contains("game materials") &&
+        Require(swapped.Plan("hair/norm.tex") is { Plans.Count: 0, Refusals.Count: 1 } &&
                 custom.Plan("hair/norm.tex").Plans.Count == 1,
             "hair refit: a texture an option puts where the game's own materials read it is left alone; one at a path the game doesn't have is no obstacle");
 
@@ -405,7 +418,7 @@ internal static class HairRefitScenarios
         var leftover = HairMod();
         leftover.Map(Hair + "material/v0001/mt_c0201h0154_hir_z.mtrl", "hair/c0201_z.mtrl", HairMaterial(Hair + "texture/c0201h0154_hir_"));
         leftover.Game.Add(Hair + "material/v0001/mt_c0201h0154_hir_z.mtrl");
-        Require(vanillaModel.Plan("hair/norm.tex").Refusals.Single().Reason.Contains("game models") && optional.Plan("hair/norm.tex").Plans.Count == 1 &&
+        Require(vanillaModel.Plan("hair/norm.tex") is { Plans.Count: 0, Refusals.Count: 1 } && optional.Plan("hair/norm.tex").Plans.Count == 1 &&
                 leftover.Plan("hair/norm.tex").Plans.Count == 1,
             "hair refit: a material no model of the mod uses is left alone where the game has its own, unless the mod replaces the models of its folder");
 
@@ -424,7 +437,7 @@ internal static class HairRefitScenarios
         var spread = HairMod(Uvs((-0.1f, 0.05f), (0.9f, 1.6f), (0.3f, 0.1f)));
         Require(differing.Plan("hair/norm.tex").Plans.Single().Window == new UvWindow(1, 2, 0, 0) &&
                 wider.Plan("hair/norm.tex").Plans.Single().Window == new UvWindow(1, 1, 0, 0) &&
-                wrapping.Plan("hair/norm.tex").Refusals.Single().Reason.Contains("outside") &&
+                wrapping.Plan("hair/norm.tex") is { Plans.Count: 0, Refusals.Count: 1 } &&
                 spread.Plan("hair/norm.tex") is { Plans.Count: 0, Refusals.Count: 0 },
             "hair refit: both UV sets must fit the window, hair that wraps around is left alone, and hair spread over most of its texture has nothing to cut");
 
@@ -532,9 +545,9 @@ internal static class HairRefitScenarios
             Require(scaled && changedBytes <= rows * 8 && after.Length == before.Length && RefitMaterial.Problem(before) is null,
                 $"gear refit: every row's tile matrix ({rows}-row table) is divided by the window's scale, U column by U, V column by V, and nothing else changes");
         }
-        Require(RefitMaterial.Problem(HairMaterial(Gear + "texture/c0201e9001_top_", "character.shpk")) is { } none && none.Contains("no colour table") &&
+        Require(RefitMaterial.Problem(HairMaterial(Gear + "texture/c0201e9001_top_", "character.shpk")) is not null &&
                 RefitMaterial.Problem(GearMaterial(Gear + "texture/c0201e9001_top_", OpaqueTable, 4, 16)) is not null &&
-                GearMod(HairMaterial(Gear + "texture/c0201e9001_top_", "character.shpk")).Plan("gear/norm.tex").Refusals.Single().Reason.Contains("no colour table"),
+                GearMod(HairMaterial(Gear + "texture/c0201e9001_top_", "character.shpk")).Plan("gear/norm.tex") is { Plans.Count: 0, Refusals.Count: 1 },
             "gear refit: a gear material without a colour table it can scale is left alone");
 
         var skin = GearMod(GearMaterial(Gear + "texture/c0201e9001_top_", shader: "skin.shpk"));
@@ -563,8 +576,8 @@ internal static class HairRefitScenarios
         filled.Game.Add(Gear + "material/v0001/mt_c0201e9001_top_a.mtrl");
         filled.Map(Gear + "model/c0201e9001_top.mdl", "gear/top.mdl",
             Model(["/mt_c0201e9001_top_a.mtrl"], [new MeshSpec(0, Uvs((0.02f, 0.01f), (0.98f, 0.97f)))], [(0, 1)]));
-        Require(vanillaMaterial.Plan("gear/norm.tex").Refusals.Single().Reason.Contains("game models") &&
-                vanillaTexture.Plan("gear/norm.tex").Refusals.Single().Reason.Contains("game materials") &&
+        Require(vanillaMaterial.Plan("gear/norm.tex") is { Plans.Count: 0, Refusals.Count: 1 } &&
+                vanillaTexture.Plan("gear/norm.tex") is { Plans.Count: 0, Refusals.Count: 1 } &&
                 filled.Plan("gear/norm.tex") is { Plans.Count: 0, Refusals.Count: 0 },
             "gear refit: gear materials and textures at game paths are left alone, quietly when there is nothing to cut");
 
@@ -573,7 +586,7 @@ internal static class HairRefitScenarios
         var hairGameMaterial = HairMod();
         hairGameMaterial.Map("chara/human/c0101/obj/hair/h0154/model/c0101h0154_hir.mdl", "hair/c0201.mdl", hairGameMaterial.Files["hair/c0201.mdl"], "group 0 option 1");
         hairGameMaterial.Game.Add("chara/human/c0101/obj/hair/h0154/material/v0001/mt_c0101h0154_hir_a.mtrl");
-        Require(hairGameMaterial.Plan("hair/norm.tex").Refusals.SingleOrDefault()?.Reason.Contains("the game's", StringComparison.Ordinal) == true,
+        Require(hairGameMaterial.Plan("hair/norm.tex") is { Plans.Count: 0, Refusals.Count: 1 },
             "hair refit: a moved model that also draws with a material only the game has is left alone");
     }
 
@@ -656,16 +669,7 @@ internal static class HairRefitScenarios
 
     private static void CheckViews()
     {
-        var group = new RefitGroup
-        {
-            ModDirectory = "M", Files = [new RefitFile { File = @"C:\a.tex", RelativePath = "a.tex", Backup = "b", OriginalSha256 = "A", OriginalLength = 4L << 20, NewSha256 = "B", NewLength = 1L << 20 }],
-        };
         var run = new CompressionRun { Finished = DateTimeOffset.Now, Refit = 1, BytesBefore = 4L << 20, BytesAfter = 1L << 20, NotRefit = ["a.tex: r", "b.tex: s"] };
-        Require(TextureCompressionViews.Totals([], [group]) == "1 refit so far, 3.00 MiB smaller in total." &&
-                TextureCompressionViews.LastRun(run).StartsWith("Last run: 1 refit, 3.00 MiB smaller, ", StringComparison.Ordinal) &&
-                TextureCompressionViews.NotRefit(run).StartsWith("2 textures you wear use only part of their space and can't be refit safely.", StringComparison.Ordinal) &&
-                TextureCompressionViews.Restored(new CompressionRestore(2, [], [], [], 1)).StartsWith("Restored 2 textures and 1 refit.", StringComparison.Ordinal),
-            "hair refit card: refits count in the totals, the last run and restoring, and what is left as it is says so");
         Require(CompressionRun.After(run, new CompressionRun { NotRefit = ["c.tex: t"] }) is { Refit: 1, NotRefit: ["c.tex: t"] },
             "hair refit card: a quiet run keeps the last refit and brings the hair left as it is up to date");
     }

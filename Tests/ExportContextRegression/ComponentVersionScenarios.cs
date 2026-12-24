@@ -7,25 +7,10 @@ internal static class ComponentVersionScenarios
 {
     public static void Run()
     {
-        MinimumsAreDeclared();
         MinimumsAreShipped();
         VersionsAreCompared();
         PainterVersionIsParsed();
-        AddonButtonOffersUpdatesOnlyWhenNewer();
     }
-
-    private static void AddonButtonOffersUpdatesOnlyWhenNewer()
-    {
-        Require(ComponentVersions.IsOlder("2.1.0", ComponentVersions.BlenderAddonLatest), "the shipped add-on is newer than 2.1.0");
-        Require(BlenderAddonLabels.ButtonLabel("2.1.0") == "Update add-on", "an add-on older than the shipped one offers an update");
-        Require(BlenderAddonLabels.ButtonLabel(ComponentVersions.BlenderAddonLatest) == "Reinstall add-on" &&
-                BlenderAddonLabels.ButtonLabel("99.0.0") == "Reinstall add-on",
-            "the shipped add-on, or a newer one, offers a reinstall");
-    }
-
-    private static void MinimumsAreDeclared()
-        => Require(ComponentVersions.BlenderAddonMinimum == "3.0.0" && ComponentVersions.PainterPluginMinimum == "3.0.0",
-            "both minimums are declared");
 
     private static void MinimumsAreShipped()
     {

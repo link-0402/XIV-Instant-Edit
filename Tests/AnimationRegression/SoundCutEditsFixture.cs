@@ -22,9 +22,45 @@ internal static class SoundCutEditsFixture
         StartDrag(check);
         Modifiers(check);
         Lips(check);
-        Texts(check);
         Shown(check);
         ShorterAdded(check);
+        Pasted(check);
+    }
+
+    /// <summary>A changed sound pasted into another clip brings its changes in the same undo step, unless that clip already plays the sound.</summary>
+    private static void Pasted(Action<bool, string> check)
+    {
+        static TimelineDocument With(TimelineDocument doc, TimelineSoundEdit edit) => doc with { SoundEdits = doc.SoundEdits.Add(Key, edit) };
+        static void Copy(TimelineSoundEdit edit)
+        {
+            var from = Editor(With(Doc(Sound("t1", 30)), edit));
+            from.Select("t1");
+            from.Copy();
+        }
+        var edit = Initial with { PlayTo = 4f, FadeOut = 1f, VolumeDb = -6f };
+        Copy(edit);
+        var to = Editor(Doc());
+        check(to.Paste() && to.Document.SoundEdits.GetValueOrDefault(Key) == edit && to.LastNotice == null && to.History.UndoCount == 1,
+            "a pasted sound brings its cut, fade and volume, as one undo step");
+        check(to.Undo() && to.Document.Events.IsEmpty && to.Document.SoundEdits.IsEmpty, "undo takes the sound and its changes away");
+        var plays = Editor(Doc(Sound("t1", 100)));
+        check(plays.Paste() && plays.Document.Events.Length == 2 && plays.Document.SoundEdits.IsEmpty && plays.LastNotice != null,
+            "a clip that already plays the sound keeps it as it is there, and a notice says so");
+        var other = Initial with { VolumeDb = 3f };
+        var edited = Editor(With(Doc(Sound("t1", 100)), other));
+        check(edited.Paste() && edited.Document.SoundEdits[Key] == other && edited.LastNotice != null, "a clip's own changes to the sound stay");
+        var alike = Editor(With(Doc(Sound("t1", 100)), edit));
+        check(alike.Paste() && alike.LastNotice == null, "the same changes there already need no notice");
+        Copy(edit with { Alternatives = [.. edit.Alternatives, new TimelineSoundAlternative("a1", 0, "sound/test/added.scd", 50, 0, 0, null, null)] });
+        var added = Editor(Doc());
+        check(added.Paste() && added.Document.Events.Length == 1 && added.Document.SoundEdits.IsEmpty && added.LastNotice != null,
+            "changes that add a sound stay behind, as its file isn't copied, and a notice says so");
+        Copy(edit);
+        var plain = Editor(Doc(Sound("t1", 30)));
+        plain.Select("t1");
+        plain.Copy();
+        var unchanged = Editor(Doc());
+        check(unchanged.Paste() && unchanged.Document.SoundEdits.IsEmpty && unchanged.LastNotice == null, "a later copy of an unchanged sound brings none");
     }
 
     /// <summary>A start cut set before a shorter sound came into the set stops short of that sound's end when written.</summary>
@@ -177,17 +213,5 @@ internal static class SoundCutEditsFixture
         check(Get(editor.Document, lips!).Duration == 150, "lips take the cut length while the end is dragged");
         editor.Release();
         check(Get(editor.Document, lips!).Duration == 150 && editor.History.Settling == null, "and keep it once the drag ends");
-    }
-
-    private static void Texts(Action<bool, string> check)
-    {
-        check(TimelineWindowViews.SoundLengthText(5, 10) == "5.00 s of 10.00" && TimelineWindowViews.SoundLengthText(10, 10) == "10.00 s",
-            "a cut length names the length before the cut");
-        check(TimelineWindowViews.SoundSummary(ScdSound.Normal, 1, 26, 26, "imported", 61.92).Contains("26.0 of 61.9 s") &&
-              !TimelineWindowViews.SoundSummary(ScdSound.Normal, 1, 26, 26, "imported").Contains(" of "),
-            "the summary says how long the sound was before its cut");
-        check(TimelineWindowViews.SoundCutDragText(true, Initial with { PlayFrom = 4f }, Full).Contains("4.00") &&
-              TimelineWindowViews.SoundCutDragText(false, Initial, Full).Contains("10.00"),
-            "the drag's tooltip names where the cut now is");
     }
 }

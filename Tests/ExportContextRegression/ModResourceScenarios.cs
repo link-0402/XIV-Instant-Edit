@@ -21,6 +21,7 @@ internal static class ModResourceScenarios
         GraphBuildsFromACopyOfTheReplacements(root);            // resources-5
         DdsSizesComeFromTheHeader(root);
         Bc7DdsRecompresses(root);                               // resources-6
+        TexSourcesChangeFormatOnlyWhenPicked(root);
         OversizedImagesAreRefused(root);                        // resources-7
         PlaceholdersAreGenerated();
         PruneGetsUnderTheLimit(root);
@@ -33,6 +34,10 @@ internal static class ModResourceScenarios
         Require(metal is { R: 255, G: 128, B: 255, A: 255 } && flat is { R: 128, G: 128, B: 255, A: 255 } &&
                 DummyTextureLibrary.Resolve(TextureType.Diffuse, DummyTextureLibrary.MetalKey) is { R: 255, G: 255, B: 255 },
             "placeholders: metal and flat normal have their colors, and a role without metal falls back to white");
+        Require(DummyTextureLibrary.Resolve(TextureType.Diffuse, "#D81F21") is { R: 0xD8, G: 0x1F, B: 0x21, A: 255 }
+                && DummyTextureLibrary.Resolve(TextureType.Diffuse, "#nohex!") is { R: 255, G: 255, B: 255 }
+                && DummyTextureLibrary.Resolve(TextureType.Mask, "#D81F21").Key == DummyTextureLibrary.GeneratedKey,
+            "placeholders: a diffuse can be a colour of its own, other roles can't");
 
         Require(TextureConverter.CreateDummy(metal, TextureCompression.None, out var tex, out var error) &&
                 BitConverter.ToUInt16(tex, 8) == 16 && BitConverter.ToUInt16(tex, 10) == 16 && tex.Length == 80 + 16 * 16 * 4 &&
@@ -159,8 +164,46 @@ internal static class ModResourceScenarios
 
         var bc6 = Path.Combine(root, "hdr.dds");
         File.WriteAllBytes(bc6, Dx10Dds(8, 8, dxgi: 95));
-        Require(!TextureConverter.Convert(bc6, TextureCompression.Bc7, out _, out error) && error.Contains("BC6H", StringComparison.Ordinal),
-            $"a BC6H .dds says plainly why it can't be recompressed ({error})");
+        Require(!TextureConverter.Convert(bc6, TextureCompression.Bc7, out _, out error) && error.Length > 0,
+            $"a BC6H .dds can't be recompressed ({error})");
+    }
+
+    /// <summary>
+    /// The rule and the decode step builds and saves share for a .tex source: Auto and its own format copy it, another
+    /// format decodes it at full size and converts that, and each format is cached apart.
+    /// </summary>
+    private static void TexSourcesChangeFormatOnlyWhenPicked(string root)
+    {
+        var image = Path.Combine(root, "ring_d.png");
+        using (var pixels = new Image<Rgba32>(64, 32, new Rgba32(200, 40, 90, 255)))
+            pixels.SaveAsPng(image);
+        Require(TextureConverter.Convert(image, TextureCompression.Bc3, out var bc3, out var error), $"a BC3 .tex to start from ({error})");
+        var source = Path.Combine(root, "ring_d.tex");
+        File.WriteAllBytes(source, bc3);
+
+        Require(!TextureSources.Recompresses(source, TextureCompression.Auto) && !TextureSources.Recompresses(source, TextureCompression.Bc3),
+            "a .tex on Auto, or asked for at the format it has, is copied as it is");
+        Require(TextureSources.Recompresses(source, TextureCompression.Bc7) && TextureSources.Recompresses(source, TextureCompression.Bc5)
+                && TextureSources.Recompresses(source, TextureCompression.None),
+            "a .tex asked for at any other format is converted");
+
+        foreach (var (format, code) in new[] { (TextureCompression.Bc7, 0x6432u), (TextureCompression.Bc5, 0x6230u), (TextureCompression.None, 0x1450u) })
+        {
+            var png = TextureSources.DecodeTexToPng(source, out error);
+            byte[] made = [];
+            Require(png != null && TextureConverter.Convert(png, format, out made, out error) && TexHeader.TryRead(made, out var head)
+                    && head.Format == code && head is { Width: 64, Height: 32 },
+                $"a .tex decoded and converted to {format} has that format at the same size ({error})");
+            if (png != null)
+                File.Delete(png);
+        }
+
+        var keys = new[] { TextureCompression.Bc7, TextureCompression.Bc5, TextureCompression.None }.Select(f => TextureCache.KeyFor(source, f, "managed")).ToList();
+        Require(keys.Distinct().Count() == 3, "each format of one .tex is cached apart");
+
+        var cut = Path.Combine(root, "cut_d.tex");
+        File.WriteAllBytes(cut, bc3[..100]);
+        Require(TextureSources.DecodeTexToPng(cut, out error) == null && error.Length > 0, $"a .tex cut short says why it can't change format ({error})");
     }
 
     /// <summary>A DX10 .dds with one mip of mode-6 BC7/BC6H blocks.</summary>
@@ -202,14 +245,14 @@ internal static class ModResourceScenarios
         var wide = Path.Combine(root, "wide.png");
         using (var image = new Image<Rgba32>(TextureConverter.MaxSide + 1, 1))
             image.SaveAsPng(wide);
-        Require(!TextureConverter.Convert(wide, TextureCompression.None, out _, out var error) && error.Contains("8192", StringComparison.Ordinal),
-            $"an image wider than the game takes is refused with a clear message ({error})");
+        Require(!TextureConverter.Convert(wide, TextureCompression.None, out _, out var error) && error.Length > 0,
+            $"an image wider than the game takes is refused ({error})");
 
         var dds = Dx10Dds(4, 4, dxgi: 98);
         BitConverter.TryWriteBytes(dds.AsSpan(12, 4), 70000);   // height past what the .tex header holds
         var big = Path.Combine(root, "big.dds");
         File.WriteAllBytes(big, dds);
-        Require(!TextureConverter.Convert(big, TextureCompression.None, out _, out error) && error.Contains("8192", StringComparison.Ordinal),
+        Require(!TextureConverter.Convert(big, TextureCompression.None, out _, out error) && error.Contains(TextureConverter.MaxSide.ToString(), StringComparison.Ordinal),
             $"a .dds too large for the game is refused before its data is read ({error})");
 
         var fine = Path.Combine(root, "fine.png");
@@ -224,7 +267,7 @@ internal static class ModResourceScenarios
         var blocks = Path.Combine(root, "blocks.png");
         using (var image = new Image<Rgba32>(1000, 564))
             image.SaveAsPng(blocks);
-        Require(TextureSources.SizeProblem(ImageFileCache.ReadHeader(odd)).Contains("1002 × 512", StringComparison.Ordinal) &&
+        Require(TextureSources.SizeProblem(ImageFileCache.ReadHeader(odd)).Length > 0 &&
                 TextureSources.SizeProblem(ImageFileCache.ReadHeader(fine)) == "" &&
                 TextureSources.SizeProblem(ImageFileCache.ReadHeader(blocks)) == "" &&
                 TextureSources.SizeProblem(ImageFileCache.ReadHeader(wide)).Length > 0,

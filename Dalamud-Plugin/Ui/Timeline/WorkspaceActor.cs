@@ -14,15 +14,15 @@ internal static class WorkspaceChoice
 
     /// <summary>
     /// Your workspace's actor in GPose: the target when it is a GPose character (200 and up) that is no partner, such as a
-    /// Brio actor, else your posed character at 201 when it is there; null out of GPose.
+    /// Brio actor, else your posed character at <paramref name="posed"/> when it is there; null out of GPose.
     /// </summary>
-    public static ushort? SelfIndex(bool gposing, ushort? targetIndex, Func<ushort, Guid?> presetAt, bool posedExists)
+    public static ushort? SelfIndex(bool gposing, ushort? targetIndex, Func<ushort, Guid?> presetAt, ushort? posed)
     {
         if (!gposing)
             return null;
         if (targetIndex is { } index && index >= AnimationPlayback.FirstGPoseIndex && presetAt(index) == null)
             return index;
-        return posedExists ? (ushort)AnimationPlayback.GPosePlayerIndex : null;
+        return posed;
     }
 
     /// <summary>
@@ -134,12 +134,14 @@ internal static class WorkspaceActors
         ICharacter? GPose()
         {
             var target = targets.GPoseTarget is ICharacter { Address: not 0 } character ? character.ObjectIndex : (ushort?)null;
-            var posed = objects[AnimationPlayback.GPosePlayerIndex] is ICharacter { Address: not 0 };
-            return WorkspaceChoice.SelfIndex(clientState.IsGPosing, target, presetAt, posed) is { } index &&
+            return WorkspaceChoice.SelfIndex(clientState.IsGPosing, target, presetAt, Posed(objects)) is { } index &&
                    objects[index] is ICharacter { Address: not 0 } actor ? actor : null;
         }
         return new PlaybackActor(GPose, () => (IGameObject?)GPose() ?? objects.LocalPlayer);
     }
+
+    /// <summary>Your posed character's index, or null when it isn't there.</summary>
+    public static ushort? Posed(IObjectTable objects) => objects[YourCopy.Index] is ICharacter { Address: not 0 } posed ? posed.ObjectIndex : null;
 
     /// <summary>A partner's workspace: its preset's actor once it is Ready in GPose, else none, for plays and reads alike.</summary>
     public static PlaybackActor Partner(Guid preset, PartnerService partners, IObjectTable objects, IClientState clientState)

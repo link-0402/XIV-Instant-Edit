@@ -36,6 +36,7 @@ internal sealed class TextureSlotEditor
     private readonly ISetUpSession _session;
     private readonly TextureThumbnailCache _thumbnails;
     private readonly DyeablePartsPopup _parts;
+    private int _partsFrame;   // the frame Edit parts was last drawn
     private (TextureSlot? Slot, float Value) _strengthDrag;
 
     // The part count of the dyeable diffuse on show, found off the draw thread, by its source's analysis key.
@@ -55,6 +56,16 @@ internal sealed class TextureSlotEditor
         _session    = session;
         _thumbnails = thumbnails;
         _parts      = new DyeablePartsPopup(session);
+    }
+
+    /// <summary>
+    /// Lets go of Edit parts' textures once its slot is not drawn any more (undone, no longer picked, the window closed): it does so
+    /// itself only while drawn. Called each frame after the inspector, and when the window closes.
+    /// </summary>
+    public void ReleaseUnusedParts()
+    {
+        if (_parts.Slot != null && _partsFrame != ImGui.GetFrameCount())
+            _parts.Release();
     }
 
     private static SourceMode ModeOf(TextureSlot tex)
@@ -176,7 +187,7 @@ internal sealed class TextureSlotEditor
         }
 
         int remove = -1;
-        var names = PortSession.VariantNames(tex.VariantPaths);
+        var names = PortSession.VariantNames(tex.VariantPaths, tex.VariantNames);
         for (int i = 0; i < tex.VariantPaths.Count; i++)
         {
             var path = tex.VariantPaths[i];
@@ -430,7 +441,7 @@ internal sealed class TextureSlotEditor
         {
             Lu.Label("Roughness", "Goes into the mask's green channel. Gloss and smoothness maps are inverted.");
             edited |= DrawMapPicker(tex.SourcePath, p => tex.SourcePath = p, "mapsrough");
-            Lu.Label("Metallic", "Without a roughness map, metal is glossy. Metalness comes from the colour table.");
+            Lu.Label("Metallic", "Without a roughness map, metal is glossier. Metalness comes from the colour table.");
             edited |= DrawMapPicker(tex.MetallicSourcePath, p => tex.MetallicSourcePath = p, "mapsmetal");
             Lu.Label("Occlusion", "Goes into the mask's red and blue channels. Without one, they are white.");
             edited |= DrawMapPicker(tex.OcclusionSourcePath, p => tex.OcclusionSourcePath = p, "mapsao");
@@ -480,30 +491,35 @@ internal sealed class TextureSlotEditor
             {
                 if (mat.ShaderType == ShaderType.Hair)
                 {
-                    Lu.Label("Base normal", "Provides the normal's red, green and blue. Without it, the bumps are made from the diffuse. New hair materials use the one set in Settings.");
+                    Lu.Label("Base normal", "Provides the normal's red, green and blue. Without it, the bumps are made from the diffuse.");
                     edited |= DrawMapPicker(tex.NormalSourcePath, p => tex.NormalSourcePath = p, "hairbasenormal");
                     Lu.Label("Alpha", "Black where there is no hair, white where there is. Without one, uses the diffuse's alpha.");
+                    edited |= DrawAlphaPicker(tex, "fullalpha", "the diffuse's alpha", 0);
+                }
+                else
+                {
+                    Lu.Label("Alpha", "Black where see-through, white where solid. Without one, uses the diffuse's alpha.");
                     edited |= DrawAlphaPicker(tex, "fullalpha", "the diffuse's alpha", 0);
                 }
                 // A hair's base normal is taken as it is: no bumps to set the depth of.
                 if (mat.ShaderType != ShaderType.Hair || string.IsNullOrWhiteSpace(tex.NormalSourcePath))
                 {
-                    Lu.Label("Strength", "How deep the bumps are. 1 suits most Sims clothing.");
+                    Lu.Label("Strength", "How deep the bumps are. 0 is flat, 1 suits most Sims clothing.");
                     // Applied on release, so the normal is not remade on every step of a drag.
                     float strength = _strengthDrag.Slot == tex ? _strengthDrag.Value : tex.DiffuseNormalStrength;
                     ImGui.SetNextItemWidth(Theme.S(140));
-                    ImGui.SliderFloat("##diffusestrength", ref strength, 0.1f, 3f, "%.2f");
+                    ImGui.SliderFloat("##diffusestrength", ref strength, 0f, 3f, "%.2f");
                     _strengthDrag = ImGui.IsItemActive() ? (tex, strength) : (null, 0f);
                     if (ImGui.IsItemDeactivatedAfterEdit())
                     {
-                        tex.DiffuseNormalStrength = MathF.Round(Math.Clamp(strength, 0.1f, 3f), 2);
+                        tex.DiffuseNormalStrength = MathF.Round(Math.Clamp(strength, 0f, 3f), 2);
                         edited = true;
                     }
                 }
             }
             else if (mode == SourceMode.Diffuse && tex.UseHairDiffuseMask)
             {
-                Lu.Label("Base mask", "Provides the mask's red, green and blue channels. Without it, the mask is made with highlight bands. New hair materials use the one set in Settings.");
+                Lu.Label("Base mask", "Provides the mask's red, green and blue channels. Without it, they are made from the diffuse. New hair materials use the one set in Settings.");
                 edited |= DrawMapPicker(tex.NormalSourcePath, p => tex.NormalSourcePath = p, "hairbasemask");
             }
             else if (mode == SourceMode.Dyeable)
@@ -512,7 +528,10 @@ internal sealed class TextureSlotEditor
             }
         }
         if (ReferenceEquals(_parts.Slot, tex))
+        {
             _parts.Draw();
+            _partsFrame = ImGui.GetFrameCount();
+        }
 
         // The dyeable diffuse is not written, and the index made from it is uncompressed.
         if (madeIndex)
@@ -550,7 +569,7 @@ internal sealed class TextureSlotEditor
         {
             Lu.Label("Made from");
             ImGui.SetNextItemWidth(Theme.S(220));
-            if (Lu.Combo("##dyeable-made-from", ref at, PortSession.VariantNames(tex.VariantPaths).ToArray()) && at >= 0 && at < tex.VariantPaths.Count)
+            if (Lu.Combo("##dyeable-made-from", ref at, PortSession.VariantNames(tex.VariantPaths, tex.VariantNames).ToArray()) && at >= 0 && at < tex.VariantPaths.Count)
             {
                 tex.SourcePath = tex.VariantPaths[at];
                 edited = true;
@@ -565,7 +584,7 @@ internal sealed class TextureSlotEditor
                 ImGui.TextColored(Theme.Warn, failed.Error);
             else
                 ImGui.TextColored(Theme.Muted, parts is { } found
-                    ? DyeablePopupModel.PartsLine(found.Parts, found.FromMasks, tex.DyeableKeepShading)
+                    ? DyeablePopupModel.PartsLine(found.Parts, found.FromMasks, tex.DyeableKeepShading, tex.DyeableEdits != null)
                     : "Finding parts");
             ImGui.SameLine();
             if (ImGui.Button("Edit parts##dyeable-edit-parts"))

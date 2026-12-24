@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using InstantEdit.Studio.Models.Project;
@@ -14,7 +15,9 @@ namespace InstantEdit.Studio.Services.Project;
 /// One mod in Penumbra's mod directory, as the library lists it. <see cref="Added"/> is when Penumbra
 /// imported it; <see cref="Folder"/> is where Penumbra files it in its own list ("Gear/Shoes", empty
 /// at the top), not where it lives on disk. <see cref="ImagePath"/> is the full path of its preview
-/// image, empty when it has none (see <see cref="ModLibrary.TileImage"/>).
+/// image, empty when it has none (see <see cref="ModLibrary.TileImage"/>). <see cref="Configured"/> is
+/// when its settings were last changed in any collection, default when Penumbra doesn't say.
+/// <see cref="Id"/> is the mod's own id in its meta.json, empty when it has none: a copy keeps it, also under another name.
 /// </summary>
 internal sealed record InstalledMod(
     string FolderName,
@@ -25,7 +28,10 @@ internal sealed record InstalledMod(
     string ImagePath,
     DateTime LastWrite,
     DateTime Added = default,
-    string Folder = "");
+    string Folder = "",
+    DateTime Configured = default,
+    string Version = "",
+    Guid Id = default);
 
 /// <summary>
 /// Penumbra's installed mods for the Mod Browser's library, importing a package, and Penumbra's
@@ -77,6 +83,7 @@ internal sealed class ModLibrary : IDisposable
         Occupied = new OccupiedItems(ipc.GetChangedItemsForCollection, ipc.GetAllModSettings, AllChangedItemKinds, ipc.GetModList);
         _onSetting = _ =>
         {
+            Interlocked.Exchange(ref _settingsChanged, DateTime.UtcNow.Ticks);
             Scans.InvalidateUsage();
             Occupied.Invalidate();
         };
@@ -154,6 +161,9 @@ internal sealed class ModLibrary : IDisposable
             return _imports.Count > 0;
         }
     }
+
+    /// <summary>Stops waiting for the packages handed to Penumbra: it never says that an import failed.</summary>
+    public void ForgetImports() => _imports.Clear();
 
     /// <summary>The listing is out of date: a mod was added (a copy, say) or Penumbra's folder changed.</summary>
     public void MarkStale() => _listingStale = true;
@@ -338,6 +348,72 @@ internal sealed class ModLibrary : IDisposable
     /// <summary>Penumbra's installed mods, or null until they have been listed (see <see cref="RefreshInstalled"/>).</summary>
     public IReadOnlyList<InstalledMod>? Installed { get; private set; }
 
+    /// <summary>Reads one listed mod again (its name, author, image and last change), after its window wrote into it.</summary>
+    public void Reread(string folderPath)
+    {
+        if (_listing != null)
+            _listingStale = true;   // it may have read this one before it was written
+        else if (Installed != null)
+            Installed = WithReread(Installed, folderPath);
+    }
+
+    /// <summary>The listing with the mod in <paramref name="folderPath"/> read again; as it was when it isn't listed or has no meta.json any more.</summary>
+    internal static IReadOnlyList<InstalledMod> WithReread(IReadOnlyList<InstalledMod> installed, string folderPath)
+    {
+        var folderName = Path.GetFileName(Path.TrimEndingDirectorySeparator(folderPath));
+        var was = installed.FirstOrDefault(m => IsModFolder(folderPath, Path.GetDirectoryName(m.FullPath), m.FolderName));
+        if (was == null || !File.Exists(Path.Combine(was.FullPath, PenumbraModMeta.FileName)))
+            return installed;
+        var now = Peek(Path.GetDirectoryName(was.FullPath)!, folderName, was.Name, (was.Added, was.Folder, was.Configured));
+        return installed.Select(m => m == was ? now : m).OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    // When a mod's settings last changed (UTC ticks, set on Penumbra's thread) and the listing hasn't followed yet; 0 when it has.
+    private long _settingsChanged;
+
+    /// <summary>
+    /// Brings <see cref="InstalledMod.Configured"/> up to date after a mod's settings changed. Penumbra is asked once,
+    /// a second after the last change, so dragging a slider doesn't ask at every step. Called by what shows the
+    /// date, every frame, on the framework thread.
+    /// </summary>
+    public void RefreshConfigured()
+    {
+        var changed = Interlocked.Read(ref _settingsChanged);
+        if (changed == 0 || Installed == null || _listing != null || DateTime.UtcNow.Ticks - changed < TimeSpan.TicksPerSecond)
+            return;
+        Interlocked.CompareExchange(ref _settingsChanged, 0, changed);
+        if (_host.PenumbraIpc.ModListFacts() is { } facts)
+            Installed = WithConfigured(Installed, facts);
+    }
+
+    /// <summary>The listing with each mod's last settings change as Penumbra has it now; the same list when none changed.</summary>
+    internal static IReadOnlyList<InstalledMod> WithConfigured(IReadOnlyList<InstalledMod> installed,
+        IReadOnlyDictionary<string, (DateTime Added, string Folder, DateTime Configured)> facts)
+    {
+        var now = installed.Select(m => facts.TryGetValue(m.FolderName, out var fact) && fact.Configured != m.Configured
+            ? m with { Configured = fact.Configured } : m).ToList();
+        return now.Where((m, i) => !ReferenceEquals(m, installed[i])).Any() ? now : installed;
+    }
+
+    /// <summary>
+    /// The installed mods once they are listed, listing them first when they aren't or the listing is out of date; the last ones
+    /// known when that fails. Call it on the framework thread, await it anywhere.
+    /// </summary>
+    public async Task<IReadOnlyList<InstalledMod>> Listed()
+    {
+        var known = Installed ?? [];
+        if (Installed == null || _listingStale)
+            RefreshInstalled();
+        try
+        {
+            return _listing is { } listing ? await listing.ConfigureAwait(false) : known;
+        }
+        catch (Exception)
+        {
+            return known;   // Update logs why
+        }
+    }
+
     public bool IsListing => _listing != null;
 
     /// <summary>Whether the listing is out of date (a mod was added, removed or renamed since).</summary>
@@ -354,6 +430,7 @@ internal sealed class ModLibrary : IDisposable
             return;
 
         _listingStale = false;
+        Interlocked.Exchange(ref _settingsChanged, 0);
         _changedItems.Clear();
         lock (_kindsGate)
             _kinds = null;
@@ -366,22 +443,22 @@ internal sealed class ModLibrary : IDisposable
     }
 
     /// <summary>
-    /// Each mod's import date and Penumbra folder, asked of Penumbra on this (the framework) thread.
+    /// Each mod's import date, Penumbra folder and last settings change, asked of Penumbra on this (the framework) thread.
     /// When Penumbra's mod list can't be read, the folders are asked mod by mod and the dates stay
     /// unknown (the listing then uses the folder's creation time).
     /// </summary>
-    private IReadOnlyDictionary<string, (DateTime Added, string Folder)> ListFacts(IEnumerable<string> folderNames)
+    private IReadOnlyDictionary<string, (DateTime Added, string Folder, DateTime Configured)> ListFacts(IEnumerable<string> folderNames)
     {
         var ipc = _host.PenumbraIpc;
         if (ipc.ModListFacts() is { } facts)
             return facts;
-        var folders = new Dictionary<string, (DateTime, string)>(StringComparer.OrdinalIgnoreCase);
+        var folders = new Dictionary<string, (DateTime, string, DateTime)>(StringComparer.OrdinalIgnoreCase);
         foreach (var folderName in folderNames)
         {
             // Penumbra files a mod under its own name when it has no folder.
             var path = ipc.GetModSortPath(folderName);
             int slash = path.LastIndexOf('/');
-            folders[folderName] = (default, slash > 0 ? path[..slash] : string.Empty);
+            folders[folderName] = (default, slash > 0 ? path[..slash] : string.Empty, default);
         }
         return folders;
     }
@@ -410,12 +487,13 @@ internal sealed class ModLibrary : IDisposable
     /// stream and abandoned at the file lists (which Penumbra writes last), so thousands of mods list
     /// in moments. <paramref name="facts"/> is what Penumbra said of it.
     /// </summary>
-    private static InstalledMod Peek(string root, string folderName, string penumbraName, (DateTime Added, string? Folder) facts)
+    private static InstalledMod Peek(string root, string folderName, string penumbraName, (DateTime Added, string? Folder, DateTime Configured) facts)
     {
         var full = Path.Combine(root, folderName);
-        string name = penumbraName, author = string.Empty, image = string.Empty;
+        string name = penumbraName, author = string.Empty, image = string.Empty, version = string.Empty;
         var tags = new List<string>();
         DateTime lastWrite = default;
+        Guid id = default;
 
         try
         {
@@ -436,8 +514,14 @@ internal sealed class ModLibrary : IDisposable
                         case "Name" when reader.TokenType == JsonToken.String:
                             name = (string?)reader.Value ?? name;
                             break;
+                        case "Identifier" when reader.TokenType == JsonToken.String:
+                            Guid.TryParse((string?)reader.Value, out id);
+                            break;
                         case "Author" when reader.TokenType == JsonToken.String:
                             author = (string?)reader.Value ?? string.Empty;
+                            break;
+                        case "Version" when reader.TokenType == JsonToken.String:
+                            version = (string?)reader.Value ?? string.Empty;
                             break;
                         case "Image" when reader.TokenType == JsonToken.String:
                             image = (string?)reader.Value ?? string.Empty;
@@ -476,7 +560,7 @@ internal sealed class ModLibrary : IDisposable
         }
 
         return new InstalledMod(folderName, full, string.IsNullOrWhiteSpace(name) ? folderName : name, author, tags,
-            TileImage(full, image), lastWrite, added, facts.Folder ?? string.Empty);
+            TileImage(full, image), lastWrite, added, facts.Folder ?? string.Empty, facts.Configured, version, id);
     }
 
     /// <summary>

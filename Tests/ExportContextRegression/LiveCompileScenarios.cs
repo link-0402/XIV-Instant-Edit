@@ -42,6 +42,7 @@ internal static class LiveCompileScenarios
         Scenarios.Run(EditSetsRecipe);
         Scenarios.Run(RevertClearsReplacement);   // Review Focus 2
         Scenarios.Run(MaterialEditLeavesTextures); // Review Focus 3
+        Scenarios.Run(TexturesKeepTheirMaterialsReading);
         Scenarios.Run(RecolorTextureEdit);
         Scenarios.Run(NoModelCopiesKept);
         Scenarios.Run(RenamedMaterialAgrees);
@@ -828,6 +829,23 @@ internal static class LiveCompileScenarios
         Require(Copies(Material).MaterialRaces.SequenceEqual([HyurM, ElezenM]) && Materials(baseline).SequenceEqual([(hyur, ""), (elezen, "")]),
             $"live compile: a race with a material of its own gets its copy, at the path the mod has it ({string.Join(", ", Materials(baseline))})");
 
+        // Read back after that rename, and renamed once more: each copy still starts from its own original.
+        ItemBuildRequest ReadBack(string name)
+        {
+            var again = Copies(name);
+            var mat = again.Materials[0];
+            mat.FromMod = hyur;
+            mat.ModPaths[HyurM.RaceCode] = hyur.Replace("_a.", "_z.", StringComparison.Ordinal);
+            mat.ModPaths[ElezenM.RaceCode] = elezen.Replace("_a.", "_z.", StringComparison.Ordinal);
+            mat.Origins[mat.ModPaths[HyurM.RaceCode]] = hyur;
+            mat.Origins[mat.ModPaths[ElezenM.RaceCode]] = elezen;
+            return again;
+        }
+        foreach (var letter in new[] { "z", "q" })
+            Require(Materials(Compile(ReadBack("mt_c0101e6000_top_" + letter)))
+                    .SequenceEqual([(hyur.Replace("_a.", $"_{letter}.", StringComparison.Ordinal), hyur), (elezen.Replace("_a.", $"_{letter}.", StringComparison.Ordinal), elezen)]),
+                $"live compile: read back after a rename, each race's copy is made from its own original ({letter})");
+
         var renamed = Compile(Copies("mt_c0101e6000_top_z"));
         Require(Materials(renamed).SequenceEqual([(hyur.Replace("_a.", "_z.", StringComparison.Ordinal), hyur), (elezen.Replace("_a.", "_z.", StringComparison.Ordinal), elezen)]),
             $"live compile: renamed, each copy keeps its race code and is made from the mod's copy ({string.Join(", ", Materials(renamed))})");
@@ -841,6 +859,62 @@ internal static class LiveCompileScenarios
         var plan = LiveReconciler.Plan(Compile(ReadRequest()), Compile(ReadRequest(shader: ShaderType.Skin)), NoneBefore, NoneApplied, NoneShared);
         Require(plan.Set.Count > 0 && plan.Set.All(r => r.Authored != null) && plan.Clear.Count == 0,
             $"live reconcile: a material edit on a read item rewrites only its materials, never the mod's textures ({string.Join(", ", plan.Set.Select(r => r.GamePath))})");
+    }
+
+    /// <summary>A texture's recipe says how its material reads it where that shapes the file, and that alone never rewrites a .tex.</summary>
+    private static void TexturesKeepTheirMaterialsReading()
+    {
+        ResourceReplacement Recipe(TextureSlot slot, bool translucent = false, Action<MaterialSetup>? change = null)
+        {
+            var mat = Mat(slot);
+            mat.Translucent = translucent;
+            change?.Invoke(mat);
+            return Compile(Request([], [mat])).Files.Values.Single(r => r.Generated?.Kind == GeneratedKind.Texture);
+        }
+        TextureSlot Normal(string source, TextureCompression compression)
+        {
+            var slot = Slot(TextureType.Normal, source);
+            slot.Compression = compression;
+            return slot;
+        }
+
+        var auto = Recipe(Normal("n.png", TextureCompression.Auto));
+        Require(auto.Reading is { Type: TextureType.Normal, ShaderPackage: "character.shpk", AlphaThreshold: null },
+            $"live compile: a texture says which shader reads it, and no cutoff while the preset can't be read ({auto.Reading})");
+        Require(Recipe(Normal("n.png", TextureCompression.Bc7)).Reading != null && Recipe(Normal("n.tex", TextureCompression.Bc7)).Reading != null,
+            "live compile: a compressed normal's mipmaps follow the material, from an image or a .tex");
+        Require(Recipe(Normal("n.png", TextureCompression.None)).Reading == null && Recipe(Normal("n.tex", TextureCompression.Auto)).Reading == null,
+            "live compile: an uncompressed texture and a .tex copied as it is say nothing of the material");
+        var placeholder = Normal(string.Empty, TextureCompression.Auto);
+        placeholder.UseWhiteDummy = true;
+        Require(Recipe(placeholder).Reading == null, "live compile: nor does a placeholder");
+        Require(Recipe(Normal("n.png", TextureCompression.Auto), change: mat => (mat.FromMod, mat.ModShader) = ("made/up.mtrl", mat.ShaderType)).Reading == null
+                && Recipe(Normal("n.png", TextureCompression.Auto), change: mat => (mat.FromGame, mat.ModShader) = ("made/up.mtrl", mat.ShaderType)).Reading == null,
+            "live compile: a material copied from the mod's or the game's isn't read as the preset");
+        Require(Recipe(Normal("n.png", TextureCompression.Auto), change: mat => (mat.FromMod, mat.ModShader) = ("made/up.mtrl", ShaderType.Skin)).Reading != null,
+            "live compile: one whose shader was changed is made from the preset, and read as it");
+
+        ResourceReplacement WithReading(ResourceReplacement recipe, bool translucent)
+        {
+            var copy = recipe.Clone();
+            copy.Reading = copy.Reading! with { AlphaThreshold = 0.5f, Translucent = translucent };
+            return copy;
+        }
+        Require(!LiveReconciler.Same(WithReading(auto, false), WithReading(auto, true)), "live reconcile: an image is converted again when its material reads it another way");
+        var tex = Recipe(Normal("n.tex", TextureCompression.Bc7));
+        Require(LiveReconciler.SameAsRead(WithReading(tex, false), WithReading(tex, true)), "live reconcile: a .tex the mod has is left alone when only its material changes");
+        Require(!LiveReconciler.Same(WithReading(tex, false), WithReading(tex, true)), "live reconcile: one waiting to be written is written as its material reads it now");
+        var picture = Slot(TextureType.Diffuse, "d.png");
+        picture.Compression = TextureCompression.Auto;
+        var diffuse = Recipe(picture);
+        Require(diffuse.Reading != null && LiveReconciler.Same(WithReading(diffuse, false), WithReading(diffuse, true)),
+            "live reconcile: a texture without opacity isn't converted again when the material turns Translucent");
+
+        var project = new StudioProject();
+        project.Replacements.Add(WithReading(auto, true));
+        project.Replacements.Add(new ResourceReplacement { GamePath = TopNormal, SourcePath = "n.png" });
+        var read = StudioProjectStore.DeepClone(project).Replacements;
+        Require(read[0].Reading == project.Replacements[0].Reading && read[1].Reading == null, "project: a texture's reading is saved and read back, and one without stays without");
     }
 
     private static void RemovedPartRemoves()
@@ -936,6 +1010,12 @@ internal static class LiveCompileScenarios
                 && generated.WrittenNames.SequenceEqual(["mt_c0101e6000_top_a.mtrl"]),
             "live compile: a dummy race is a dummy model shaped on its base model");
 
+        // An option's own copy of a material has the original's name, and is one mesh with it.
+        var copied = Request([dummy], [Mat(Slot(TextureType.Normal, "n.png")), Mat(Slot(TextureType.Normal, "n2.png"))], dummyPaths: new() { [ElezenM.RaceCode] = TopModel });
+        Require(Compile(copied).Files.GetValueOrDefault(WriteConflict.KeyFor(OptionRef.Default, Top.ModelGamePath(ElezenM)))?.Generated?.WrittenNames
+                .SequenceEqual(["mt_c0101e6000_top_a.mtrl"]) == true,
+            "live compile: a dummy model has one mesh per material name");
+
         var noBase = Compile(Request([dummy], [Mat(Slot(TextureType.Normal, "n.png"))]));
         Require(!noBase.Files.ContainsKey(WriteConflict.KeyFor(OptionRef.Default, Top.ModelGamePath(ElezenM))),
             "live compile: a dummy without a game model to shape it on makes nothing");
@@ -998,6 +1078,16 @@ internal static class LiveCompileScenarios
         var material = Compile(Request([], [mat])).Files.Values.SingleOrDefault(r => r.Authored != null);
         Require(material is { CloneModMaterial: true, TemplatePath: "" },
             "live compile: a read material is made from the mod's own copy while its shader stays");
+
+        const string elsewhere = "chara/equipment/e6000/material/v0001/mt_c0101e6000_top_b.mtrl";
+        foreach (var fromGame in new[] { false, true })
+        {
+            var copy = mat.Clone();
+            (copy.FromMod, copy.FromGame) = fromGame ? (string.Empty, elsewhere) : (elsewhere, string.Empty);
+            Require(Compile(Request([], [copy])).Files.Values.SingleOrDefault(r => r.Authored != null) is { TemplatePath: elsewhere } made
+                    && made.CloneGameMaterial == fromGame && made.CloneModMaterial == !fromGame,
+                "live compile: a material made as a copy of another one still starts from that one");
+        }
 
         mat.ShaderType = ShaderType.Skin;
         var changed = Compile(Request([], [mat])).Files.Values.SingleOrDefault(r => r.Authored != null);

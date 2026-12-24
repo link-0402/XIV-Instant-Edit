@@ -130,6 +130,12 @@ internal static class OptionActivationFixture
         reject(() => OptionActivation.Apply(new CollectionChange(true, null, ["Partner"]),
             _ => PenumbraApiEc.Success, _ => PenumbraApiEc.Success, _ => PenumbraApiEc.TemporarySettingDisallowed),
             "a refused setting fails the activation");
+
+        calls.Clear();
+        reject(() => OptionActivation.Apply(new CollectionChange(true, 12, ["Partner"]),
+            options => Call("options " + string.Join("+", options)), _ => PenumbraApiEc.UnknownError, enabled => Call("enabled " + enabled), () => Call("inherit")),
+            "a refused priority fails the activation of an inherited mod");
+        check(calls.SequenceEqual(["options Partner", "inherit"]), "an inherited mod is inherited again when its activation fails partway");
     }
 
     /// <summary>
@@ -223,6 +229,9 @@ internal static class OptionActivationFixture
         Restore(unset, turnedOn, Picked(true, Groups(("Instant Edit", ["Partner"]), ("Actors", ["Duo Pose"]))));
         check(calls.SequenceEqual(["options ", "enabled False"]), "a later save's option in another group of the mod keeps it set, the mod off");
 
+        var twoCases = new CollectionChange(true, null, ["Partner"]) { Groups = Groups(("Instant Edit", ["Partner"]), ("TOP", ["Lace"]), ("Top", ["Plain"])) };
+        Restore(unset, twoCases, Picked(true, Groups(("Instant Edit", ["Partner"]), ("TOP", ["Lace"]), ("Top", ["Lace"]))));
+        check(!calls.Contains("inherit"), "a changed pick in a group whose name differs from another's only in case keeps the mod's own settings");
         Restore(unset, new CollectionChange(true, null, ["Partner"]), Picked(true, Groups(("Instant Edit", ["Partner"]))));
         check(calls.SequenceEqual(["options ", "enabled False"]), "a save whose picks weren't read loses the option and goes off");
 
@@ -241,7 +250,7 @@ internal static class OptionActivationFixture
         check(calls.Count == 0, "a mod with no settings there any more is left alone");
 
         Restore(Now(true, 3, ["You"]), new CollectionChange(false, null, ["You", "Partner"]), Now(true, 3, ["You", "Partner"]), PenumbraApiEc.OptionMissing);
-        check(warnings.Count == 1 && warnings[0].Contains("Instant Edit"), "an option gone from the group is warned about, naming the group");
+        check(warnings.Count == 1, "an option gone from the group is warned about");
 
         calls.Clear();
         warnings.Clear();

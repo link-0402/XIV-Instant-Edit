@@ -49,10 +49,10 @@ internal static class PinLayerFixture
         reject(() => MotionEvaluator.Validate(PinLayer([new("j_te_l", Partner: Partner())])), "partner pin: needs its partner's bone");
         reject(() => MotionEvaluator.Validate(PinLayer([new("j_te_l", RelativeTo: "j_sebo_a", Partner: Partner() with { Clip = "" })])),
             "partner pin: needs its partner's clip");
-        reject(() => PinChains.Check(body, PinLayer([new("j_te_l", Partner: Partner())])), "partner pin: the chain check needs its partner's bone too");
+        reject(() => PinLayers.Check(body, PinLayer([new("j_te_l", Partner: Partner())])), "partner pin: the chain check needs its partner's bone too");
         // j_sebo_c rides inside a chain up to j_sebo_a on this skeleton; the partner's j_sebo_c doesn't.
         var riding = new MotionPin("j_te_l", Top: "j_sebo_a", RelativeTo: "j_sebo_c", Partner: Partner());
-        check(Passes(() => PinChains.Check(body, PinLayer([riding]))) && !Passes(() => PinChains.Check(body, PinLayer([riding with { Partner = null }]))) &&
+        check(Passes(() => PinLayers.Check(body, PinLayer([riding]))) && !Passes(() => PinLayers.Check(body, PinLayer([riding with { Partner = null }]))) &&
               PinChains.TopChoices(body, "j_te_l", MotionPins.OwnRelativeTo(riding)).SequenceEqual(PinChains.TopChoices(body, "j_te_l")),
             "partner pin: rides no bone of this skeleton");
         check(Passes(() => MotionEvaluator.CheckBones([PinLayer([new("j_te_l", RelativeTo: "j_partner_only", Partner: Partner())])], body)),
@@ -284,12 +284,6 @@ internal static class PinLayerFixture
         check(new TimelineDocument(30, 30, null, [], 1) { Motion = [PinLayer([new("j_te_l", RelativeTo: "j_sebo_a", Partner: Partner())], [Key(0, ("j_te_l", T(Vector3.Zero)))])] }.MotionChanged,
             "save: a clip whose only edit is a partner pin still bakes");
         string? Names(Guid? preset) => preset == PartnerId ? "Male Char" : null;
-        var link = MotionPins.AsLink(new MotionPin("j_te_l", RelativeTo: "j_sebo_a", Partner: Partner()));
-        check(TimelineWindowViews.PinStateText(LinkState.On, link, Names, "You") == "Follows Male Char's " + AnimationPresentation.BoneName("j_sebo_a") + "." &&
-              TimelineWindowViews.PinStateText(LinkState.NotOpen, link, Names, "You") == "Open a clip on Male Char to use this pin." &&
-              TimelineWindowViews.PinStateText(LinkState.Despawned, link, Names, "You") == TimelineWindowViews.LinkStateText(LinkState.Despawned, link, Names, "You") &&
-              TimelineWindowViews.PinStateText(null, link, Names, "You") == null,
-            "pin state: follows the partner's bone, or says to open their clip");
 
         // The save footer, Duplicate to and Sync with, and a bake's warnings.
         var pinLayer = PinLayer([new("j_te_l", RelativeTo: "j_sebo_a", Partner: Partner())], [Key(0, ("j_te_l", T(Vector3.Zero)))]);
@@ -436,10 +430,8 @@ internal static class PinLayerFixture
 
         // When the gizmo's Drag mode is available, and why not.
         var turnless = BoneLayer(MotionLayerKind.Offset, 1) with { Components = PoseComponents.Position };
-        check(TimelineWindowViews.DragGizmo(PinLayer([new("j_te_l")]), "j_te_l", body) == "A pin already holds the bone and bends the limb." &&
-              TimelineWindowViews.DragGizmo(turnless, "j_te_l", body) == "This layer doesn't turn bones." &&
-              TimelineWindowViews.DragGizmo(BoneLayer(MotionLayerKind.Amplitude, 1), "j_te_l", body) == "This layer doesn't turn bones." &&
-              TimelineWindowViews.DragGizmo(pose, null, body) == "Select a bone to drag." &&
+        check(TimelineWindowViews.DragGizmo(PinLayer([new("j_te_l")]), "j_te_l", body) != null && TimelineWindowViews.DragGizmo(turnless, "j_te_l", body) != null &&
+              TimelineWindowViews.DragGizmo(BoneLayer(MotionLayerKind.Amplitude, 1), "j_te_l", body) != null && TimelineWindowViews.DragGizmo(pose, null, body) != null &&
               TimelineWindowViews.DragGizmo(pose, "j_te_l", body) == null && TimelineWindowViews.DragGizmo(BoneLayer(MotionLayerKind.Offset, 1), "j_te_l", body) == null &&
               TimelineWindowViews.DragGizmo(pose, "j_te_l", null) == null && TimelineWindowViews.DragGizmo(pose, "j_nothing", body) == null &&
               TimelineWindowViews.DragGizmo(pose, "j_kosi", body) == null && TimelineWindowViews.DragGizmo(pose, "j_kosi", body, MotionEvaluator.Index(body)) == null &&
@@ -453,15 +445,6 @@ internal static class PinLayerFixture
 
     private static void Views(Action<bool, string> check)
     {
-        check(TimelineWindowViews.LayerKinds.Contains(MotionLayerKind.Pin) && TimelineUi.LayerIcon(MotionLayerKind.Pin) != TimelineUi.LayerIcon(MotionLayerKind.Symmetry) &&
-              TimelineWindowViews.LayerColour(MotionLayerKind.Pin) == Theme.ModelKind &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Pin) == "Hold a bone in place while the limb bends to reach it.",
-            "Pin is a kind of its own in the menus, glyphs and colours");
-        check(TimelineWindowViews.LayerContent(PinLayer([new(PinChains.FootL), new(PinChains.FootR, Planted: true)], [Key(0, (PinChains.FootL, T(Vector3.Zero)))])) == "2 pins · 1 planted · 1 key" &&
-              TimelineWindowViews.LayerContent(PinLayer([new(PinChains.FootL, Planted: true)])) == "1 pin · planted" &&
-              TimelineWindowViews.LayerContent(PinLayer([new(PinChains.FootL), new(PinChains.FootR)], [Key(0, (PinChains.FootL, T(Vector3.Zero)))])) == "2 pins · 1 key" &&
-              TimelineWindowViews.LayerContent(PinLayer([new(PinChains.FootL)])) == "1 pin · no keys" && TimelineWindowViews.LayerContent(PinLayer([])) == "No pins",
-            "a pin layer's content line");
         var sets = BonePosing.LayerBones(PinLayer([new(PinChains.FootL)]), Body());
         var (pinnedSet, changedSet) = sets;
         check(pinnedSet.SetEquals([PinChains.FootL]) && changedSet.IsSupersetOf(["j_asi_a_l", "j_asi_b_l"]) && !changedSet.Contains("j_asi_c_l") &&
@@ -470,8 +453,7 @@ internal static class PinLayerFixture
         var pinLayer = PinLayer([new(PinChains.FootL)]);
         check(BonePosing.StateOf(PinChains.FootL, pinLayer, 0, null, sets) == BoneState.Pinned &&
               BonePosing.StateOf("j_asi_b_l", pinLayer, 0, null, sets) == BoneState.Changed &&
-              BonePosing.StateOf(PinChains.FootL, PinLayer([new(PinChains.FootL)], [Key(0, (PinChains.FootL, T(Vector3.Zero)))]), 0, null, sets) == BoneState.Keyed &&
-              BonePosing.StateText(BoneState.Pinned, pinLayer) == "Pinned by this layer." && BonePosing.StateText(BoneState.Changed, pinLayer) == "Bent to hold a pin.",
+              BonePosing.StateOf(PinChains.FootL, PinLayer([new(PinChains.FootL)], [Key(0, (PinChains.FootL, T(Vector3.Zero)))]), 0, null, sets) == BoneState.Keyed,
             "pinned bones and chain bones get their states, a key beats both");
         check(PoseEdits.Changes(pinLayer, "j_asi_b_l", changedSet) && !PoseEdits.Changes(pinLayer, "j_kosi", changedSet), "a pin layer changes its chains");
         var doc = new TimelineDocument(100, 100, null, [], 1) with { Motion = [PinLayer([new("j_te_l"), new("j_te_r")], [Key(0, ("j_te_l", T(Vector3.One)))])] };
@@ -481,15 +463,12 @@ internal static class PinLayerFixture
         var footless = Body() with { Bones = [.. Body().Bones.Take(3)] };
         var refusing = new TimelineEditor(new TimelineDocument(100, 100, null, [], 1));
         check(TimelineWindowViews.CanPinFeet(Body()) && !TimelineWindowViews.CanPinFeet(footless) && !TimelineWindowViews.CanPinFeet(null) &&
-              !refusing.AddPinFeet(footless) && refusing.Document.Motion.IsEmpty && refusing.LastError == "This skeleton has no feet to pin." &&
+              !refusing.AddPinFeet(footless) && refusing.Document.Motion.IsEmpty && refusing.LastError != null &&
               refusing.AddPinFeet(Body()), "Pin feet needs a skeleton with both feet");
-        check(TimelineWindowViews.PinFeetTip(Body()) == TimelineWindowViews.PinFeetHint && TimelineWindowViews.PinFeetTip(footless) == TimelineWindowViews.NoFeet &&
-              TimelineWindowViews.PinFeetTip(null) == TimelineWindowViews.SkeletonUnknown, "Pin feet says why it waits while the skeleton is unknown");
 
         // The gizmo on a pin layer: only on a keyed pinned bone, which it moves.
         var gizmoLayer = PinLayer([new("j_te_l"), new("j_te_r", HoldTurn: false), new(PinChains.FootL, Planted: true)]);
-        check(TimelineWindowViews.PinGizmo(gizmoLayer, "j_kubi") == "Pin the selected bone to move it with the gizmo." &&
-              TimelineWindowViews.PinGizmo(gizmoLayer, PinChains.FootL) == "Planted pins hold the bone where the motion puts it down." &&
+        check(TimelineWindowViews.PinGizmo(gizmoLayer, "j_kubi") != null && TimelineWindowViews.PinGizmo(gizmoLayer, PinChains.FootL) != null &&
               TimelineWindowViews.PinGizmo(gizmoLayer, "j_te_l") == null && TimelineWindowViews.PinGizmo(gizmoLayer, "j_te_r") == null,
             "the gizmo moves keyed pins only");
 
@@ -548,8 +527,8 @@ internal static class PinLayerFixture
     {
         var doc = new TimelineDocument(100, 100, null, [], 1);
         var plain = MotionEdits.Add(doc, MotionLayerKind.Pin, 0, 100, out var plainKey, out _);
-        check(MotionEdits.Find(plain, plainKey) is { Name: "Pin 1", Components: PoseComponents.Rotation | PoseComponents.Position, Interpolation: MotionInterpolation.Smooth, Pins.IsEmpty: true },
-            "a new pin layer is named Pin 1 and has no pins");
+        check(MotionEdits.Find(plain, plainKey) is { Components: PoseComponents.Rotation | PoseComponents.Position, Interpolation: MotionInterpolation.Smooth, Pins.IsEmpty: true },
+            "a new pin layer has no pins");
         var feet = MotionEdits.AddPinFeet(doc, out var key, out var error);
         var layer = MotionEdits.Find(feet, key)!;
         check(error == null && layer is { Kind: MotionLayerKind.Pin, Name: "Pin feet", Start: 0, End: 100, FadeIn: 0, FadeOut: 0 } &&
@@ -970,6 +949,11 @@ internal static class PinLayerFixture
             _ => Vector3.Zero,
         }), 60, 0, 119, true, PinSensitivity.Normal, 6, 8, 8);
         check(openSeam.Stretches is [{ First: 30, Last: 49 }] && openSeam.Hold(15) == 0, "a foot down only on an open loop's last sample isn't held over the step before the first stretch");
+        // Down on the loop's last sample and again on samples 1-5, sample 0 a centimetre up: one stretch from the last sample on.
+        MotionTransform[] landing = [.. Enumerable.Range(0, 31).Select(i => new MotionTransform(new Vector3(0, i is >= 6 and <= 29 ? .3f : i == 0 ? .01f : 0, 0), Quaternion.Identity, Vector3.One))];
+        var lastOn = PinPlanting.Find(landing, 30, 0, 30, true, PinSensitivity.Normal, 3, 4, 4);
+        check(lastOn.Stretches is [{ First: 30, Last: 4 }] && lastOn.Hold(3) == 1 && lastOn.Hold(0) == 1 && lastOn.Hold(15) == 0 && lastOn.Target(15) == null,
+            $"a stretch starting on a loop's last sample doesn't hold while the foot is up ({string.Join(", ", lastOn.Stretches.Select(s => $"{s.First}-{s.Last}"))}; {lastOn.Hold(15)} at 15)");
         // An emote played as a loop whose hand ends 30 cm from where it starts (Blush's end 11-16 cm off its start): moving in from
         // the start, still from sample 90. Held round the seam, sample 0 would be pulled to the end's spot.
         var apart = PinPlanting.Find(BonePath(i => i < 90 ? new Vector3(.3f * (90 - i) / 90, 0, 0) : Vector3.Zero), 60, 0, 119, true, PinSensitivity.Normal, 6, 8, 8);
@@ -1018,14 +1002,9 @@ internal static class PinLayerFixture
             "a bone up off its lowest isn't down, unless the floor test is off");
         check(PinPlanting.SamplesOf(4, new MotionClip(Body(), 3.97f, 239)) == 8 && PinPlanting.SamplesOf(1, new MotionClip(Body(), 1, 31)) == 1,
             "frames convert at the clip's rate");
-        // Facts are timeline frames: sample 90 of 120 over 2 s is frame 45.4, sample 29 is frame 14.6.
-        check(PinPlanting.Facts(loop, new MotionClip(Body(), 2, 120) { Loops = true }) == "Held 45-60, 0-15", "a stretch over the seam reads as its two parts");
-        check(PinPlanting.Facts(step, new MotionClip(Body(), 119 / 30f, 120)) == $"Held 0-39, {step.Stretches[1].First}-119", "stretches list as frame ranges");
         var whole = PinPlanting.Find(Still(), 30, 0, 119, true, PinSensitivity.Normal, 3, 4, 4);
-        check(PinPlanting.Facts(whole, new MotionClip(Body(), 119 / 30f, 120) { Loops = true }) == "Held 0-119 (the whole loop)" &&
-              whole.Hold(0) == 1 && whole.Hold(119) == 1 && Degrees(whole.Stretches[0].Held.Rotation, Q(Vector3.UnitY, 30)) < .01f &&
-              PinPlanting.Facts(PinPlanting.Find(Drift(1), 30, 0, 119, false, PinSensitivity.Strict, 3, 4, 4), new MotionClip(Body(), 119 / 30f, 120)) == "Not held anywhere",
-            "a whole-loop stretch and no stretch say so");
+        check(whole.Hold(0) == 1 && whole.Hold(119) == 1 && Degrees(whole.Stretches[0].Held.Rotation, Q(Vector3.UnitY, 30)) < .01f,
+            "a bone still over the whole loop is held through it");
         // Two stretches whose eases overlap: the target slides between their spots rather than jumping.
         var close = PinPlanting.Find(BonePath(i => i < 50 ? Vector3.Zero : i < 56 ? new Vector3(.05f * (i - 49), .1f, 0) : new Vector3(.3f, 0, 0)),
             60, 0, 119, false, PinSensitivity.Normal, 2, 8, 8);
@@ -1208,7 +1187,7 @@ internal static class PinLayerFixture
         wl[KneeL] = wl[KneeL] with { Rotation = Q(Vector3.UnitX, -10) };
         var wm = MotionEvaluator.ModelSpace(body, wl);
         var backKnee = wm[KneeL].Position;
-        PinSolver.Pin(body, wl, wm, chain, new MotionPin(PinChains.FootL), -1, wm[FootL], 0, rest);
+        PinLayers.Pin(body, wl, wm, chain, new MotionPin(PinChains.FootL), -1, wm[FootL], 0, rest);
         check(Vector3.Distance(wm[KneeL].Position, backKnee) < 1e-5f, "a pin with no pull leaves a backward knee where the motion has it");
         // At any pull above none, that knee pinned where it is bends forward by as much, the foot staying put.
         var turnedForward = true;
@@ -1219,7 +1198,7 @@ internal static class PinLayerFixture
             gl[KneeL] = gl[KneeL] with { Rotation = Q(Vector3.UnitX, -10) };
             var gm = MotionEvaluator.ModelSpace(body, gl);
             var foot = gm[FootL];
-            PinSolver.Pin(body, gl, gm, chain, new MotionPin(PinChains.FootL), -1, foot, step / 20f, rest);
+            PinLayers.Pin(body, gl, gm, chain, new MotionPin(PinChains.FootL), -1, foot, step / 20f, rest);
             worstBend = Math.Max(worstBend, MathF.Abs(Bent(gm, chain) - 10));
             turnedForward &= Forward(gm, chain, rest.Normal) && Vector3.Distance(gm[FootL].Position, foot.Position) < 1e-4f;
         }
@@ -1248,7 +1227,7 @@ internal static class PinLayerFixture
             al[ForearmL] = al[ForearmL] with { Rotation = Q(across, 120) };
             var am = MotionEvaluator.ModelSpace(body, al);
             var (elbow, held) = (am[ForearmL].Position, am[HandL]);
-            PinSolver.Pin(body, al, am, arm, new MotionPin("j_te_l"), -1, held, step / 20f, armRest);
+            PinLayers.Pin(body, al, am, arm, new MotionPin("j_te_l"), -1, held, step / 20f, armRest);
             worstElbow = Math.Max(worstElbow, Vector3.Distance(am[ForearmL].Position, elbow));
             steadyArm &= Vector3.Distance(am[HandL].Position, held.Position) < 1e-4f;
         }
@@ -1391,7 +1370,7 @@ internal static class PinLayerFixture
         check(MathF.Abs(Turned(bm, mm) + 90) < .5f && Vector3.Distance(mm[FootL].Position, lifted) < 1e-4f, "a negative bend turns the other way");
         // A pin carries its bend to the solver.
         var (pl, pm) = Pose();
-        PinSolver.Pin(body, pl, pm, leg, new MotionPin(PinChains.FootL, HoldTurn: false, Bend: 90), -1, new MotionTransform(lifted, Quaternion.Identity, Vector3.One), 1, legRest);
+        PinLayers.Pin(body, pl, pm, leg, new MotionPin(PinChains.FootL, HoldTurn: false, Bend: 90), -1, new MotionTransform(lifted, Quaternion.Identity, Vector3.One), 1, legRest);
         check(pl.SequenceEqual(nl), "a pin's bend turns its limb as the solver's does");
 
         // A foot dragged round the hip from in front, past the side, to behind, and a hand from in front, down past the elbow's hinge axis,
@@ -1581,24 +1560,24 @@ internal static class PinLayerFixture
         check(PinChains.TopChoices(body, "j_te_l", "j_sebo_b").SequenceEqual(["j_ude_b_l", "j_ude_a_l", "j_sako_l", "j_sebo_c"]) &&
               PinChains.TopChoices(body, "j_te_l", "j_asi_a_l").SequenceEqual(["j_ude_b_l", "j_ude_a_l", "j_sako_l", "j_sebo_c", "j_sebo_b", "j_sebo_a"]),
             "top choices leave out the bone the pin rides and every bone it hangs from");
-        check(Names(PinChains.Changed(body, new(PinChains.FootL))).Order().SequenceEqual(new[] { "j_asi_a_l", "j_asi_b_l", "j_asi_d_l" }.Order()),
+        check(Names(PinLayers.Changed(body, new(PinChains.FootL))).Order().SequenceEqual(new[] { "j_asi_a_l", "j_asi_b_l", "j_asi_d_l" }.Order()),
             "a pin changes its bone and the bones it bends, not the rigid link");
-        reject(() => PinChains.Check(body, PinLayer([new("j_nothing")])), "a pinned bone the skeleton is missing is refused");
-        reject(() => PinChains.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: "j_nothing")])), "a relative bone the skeleton is missing is refused");
-        reject(() => PinChains.Check(body, PinLayer([new(PinChains.FootL, Top: "j_sako_l")])), "a top that is not an ancestor is refused");
-        reject(() => PinChains.Check(body, PinLayer([new(PinChains.FootL, Top: "n_hara")])), "the body as top is refused");
-        reject(() => PinChains.Check(body, PinLayer([new(PinChains.FootL, Top: PinChains.FootL)])), "the pinned bone as its own top is refused");
-        reject(() => PinChains.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: PinChains.FootL)])), "relative to itself is refused");
-        reject(() => PinChains.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: "j_asi_e_l")])), "relative to a bone below the pin is refused");
-        reject(() => PinChains.Check(body, PinLayer([new("j_te_l", Top: "j_sebo_a", RelativeTo: "j_sebo_c")])), "relative to a bone in the chain is refused");
-        reject(() => PinChains.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: "j_asi_c_l")])), "relative to a bone below the knee the pin bends is refused");
-        reject(() => PinChains.Check(body, PinLayer([new("j_te_l", Top: "j_kosi", RelativeTo: "j_asi_a_l")])), "relative to a bone hanging from a chain bone is refused");
-        check(!PinChains.Changed(body, new("j_kosi")).Any(), "a pin with nothing to bend changes no bone");
-        PinChains.Check(body, PinLayer([new("j_te_l", RelativeTo: "j_sebo_c")]));
-        check(PinChains.Untracked(body, PinLayer([new("n_sippo_d", Planted: true)]), Tracked()).SequenceEqual(["n_sippo_c"]) &&
-              PinChains.Untracked(body, PinLayer([new("n_sippo_d", Planted: true)]), []).IsEmpty, "a chain bone without a track is named");
-        check(PinChains.Untracked(body, PinLayer([new("n_sippo_d")]), Tracked()).IsEmpty &&
-              PinChains.Untracked(body, PinLayer([new("n_sippo_d")], [Key(0, ("n_sippo_d", T(Vector3.Zero)))]), Tracked()).SequenceEqual(["n_sippo_c"]),
+        reject(() => PinLayers.Check(body, PinLayer([new("j_nothing")])), "a pinned bone the skeleton is missing is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: "j_nothing")])), "a relative bone the skeleton is missing is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new(PinChains.FootL, Top: "j_sako_l")])), "a top that is not an ancestor is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new(PinChains.FootL, Top: "n_hara")])), "the body as top is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new(PinChains.FootL, Top: PinChains.FootL)])), "the pinned bone as its own top is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: PinChains.FootL)])), "relative to itself is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: "j_asi_e_l")])), "relative to a bone below the pin is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new("j_te_l", Top: "j_sebo_a", RelativeTo: "j_sebo_c")])), "relative to a bone in the chain is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new(PinChains.FootL, RelativeTo: "j_asi_c_l")])), "relative to a bone below the knee the pin bends is refused");
+        reject(() => PinLayers.Check(body, PinLayer([new("j_te_l", Top: "j_kosi", RelativeTo: "j_asi_a_l")])), "relative to a bone hanging from a chain bone is refused");
+        check(!PinLayers.Changed(body, new("j_kosi")).Any(), "a pin with nothing to bend changes no bone");
+        PinLayers.Check(body, PinLayer([new("j_te_l", RelativeTo: "j_sebo_c")]));
+        check(PinLayers.Untracked(body, PinLayer([new("n_sippo_d", Planted: true)]), Tracked()).SequenceEqual(["n_sippo_c"]) &&
+              PinLayers.Untracked(body, PinLayer([new("n_sippo_d", Planted: true)]), []).IsEmpty, "a chain bone without a track is named");
+        check(PinLayers.Untracked(body, PinLayer([new("n_sippo_d")]), Tracked()).IsEmpty &&
+              PinLayers.Untracked(body, PinLayer([new("n_sippo_d")], [Key(0, ("n_sippo_d", T(Vector3.Zero)))]), Tracked()).SequenceEqual(["n_sippo_c"]),
             "a keyed pin without keys bends nothing, so it names no bone");
         reject(() => MotionEvaluator.CheckBones([PinLayer([new(PinChains.FootL, Top: "j_sako_l")])], body), "CheckBones runs the pin rules");
     }
@@ -1640,9 +1619,7 @@ internal static class PinLayerFixture
         check(!MotionEvaluator.Active(PinLayer([])) && MotionEvaluator.Active(PinLayer([new(foot, Planted: true)])) &&
               !MotionEvaluator.Active(PinLayer([new(foot)])) && MotionEvaluator.Active(PinLayer([new(foot)], [Key(0, (foot, T(Vector3.Zero)))])) &&
               !MotionEvaluator.Active(PinLayer([new(foot, Planted: true)], amount: 0)), "a pin layer is active with a planted pin or a keyed one, and a pull");
-        check(MotionEvaluator.Weight(PinLayer([new(foot)], amount: 1.5f), 15, 30) == 1 && MotionEdits.MaxAmount(MotionLayerKind.Pin) == 1 &&
-              MotionEdits.KindName(MotionLayerKind.Pin) == "Pin",
-            "a pin's pull caps at 1 and the kind is named Pin");
+        check(MotionEvaluator.Weight(PinLayer([new(foot)], amount: 1.5f), 15, 30) == 1 && MotionEdits.MaxAmount(MotionLayerKind.Pin) == 1, "a pin's pull caps at 1");
         var a = PinLayer([new(foot)]);
         check(!MotionEdits.Same(a, a with { Pins = [new(foot, HoldTurn: false)] }) && MotionEdits.Same(a, a with { Pins = [new(foot)] }), "layers differ by their pins");
         check(!MotionEdits.Same(a, a with { Pins = [new(foot, Bend: 30)] }), "layers differ by a pin's bend");

@@ -356,7 +356,7 @@ internal sealed partial class ResourceTreeView
             Lu.Tooltip(empty ? "No files yet. Drop files here to add them." : "Click to view its files. Drop files here to add them.");
             var moveTo = new MoveDrop(option, null);
             if (FileDrop.Target(FileDrop.RejectForAdding, out var dropped))
-                _actions.BeginAdd(dropped.Files, _session.Graph.OptionRoot(option), option);
+                _actions.BeginAdd(dropped.All, _session.Graph.OptionRoot(option), option);
             if (ModEntryDrop.Target(e => _move.Reject(e, moveTo), e => _move.Hint(e, moveTo)) is { } moved)
                 _move.Drop(moved, moveTo);
         }
@@ -380,11 +380,11 @@ internal sealed partial class ResourceTreeView
         {
             bool takes = PenumbraModMeta.TakesOptions(group);
             drop = new FileDropRule(p => takes ? FileDrop.RejectForAdding(p) : PenumbraModMeta.WhyNoNewOption(group),
-                p => _actions.BeginAddToGroup(p.Files, group.Id));
+                p => _actions.BeginAddToGroup(p.All, group.Id));
         }
         else
         {
-            drop = new FileDropRule(FileDrop.RejectForAdding, p => _actions.BeginAdd(p.Files, scope.Root, scope.Option));
+            drop = new FileDropRule(FileDrop.RejectForAdding, p => _actions.BeginAdd(p.All, scope.Root, scope.Option));
         }
 
         return MoveTarget(scope) is { } moveTo
@@ -1016,11 +1016,12 @@ internal sealed partial class ResourceTreeView
                 case NodeAction.UseSetupHere:
                     if (ImGui.MenuItem(label))
                         _editor.Sync.Resolve(conflict!, ConflictChoice.UseMine);
-                    Lu.Tooltip("Overwrites the external change with your setup here.");
+                    Lu.Tooltip(NodeActions.UseSetupHereHelp);
                     break;
                 case NodeAction.KeepExternalChange:
                     if (ImGui.MenuItem(label))
                         _editor.Sync.Resolve(conflict!, ConflictChoice.KeepTheirs);
+                    Lu.Tooltip(NodeActions.KeepExternalChangeHelp);
                     break;
                 case NodeAction.GoTo:
                     if (ImGui.MenuItem(label))

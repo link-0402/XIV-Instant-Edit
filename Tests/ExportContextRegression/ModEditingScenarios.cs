@@ -1,6 +1,8 @@
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Backups;
+using InstantEdit.Studio.Services.Live;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
 using Newtonsoft.Json.Linq;
@@ -38,7 +40,60 @@ internal static class ModEditingScenarios
         RemoveTakesOnlyTheConfirmedFile(root);                  // resui-5
         AFileMovesToAnotherGamePath(root);
         ACopyKeepsTmpFilesTheModUses();
+        AnExportIsTheModsFolderZipped(root);
         IntoFollowsTheOptionThatMovedUp();
+        RemovingAnItemMovesTheSetUpsAfterItsGroup(root);
+    }
+
+    /// <summary>A mod without ids: an item's part toggle group, then a group of colours with everything set up here in it.</summary>
+    private static TestModFolder PartTogglesThenColours()
+    {
+        var mod = new TestModFolder()
+            .File("Colours/Red/tex_d.tex", [1])
+            .File("Colours/Blue/tex_d.tex", [2])
+            .Meta($$"""
+            { "FileVersion": 4, "Name": "Parts",
+              "Groups": [
+                { "Name": "Parts", "Type": "Imc", "Options": [ { "Name": "Part 1", "AttributeMask": 1 } ] },
+                { "Name": "Colours", "Type": "Single", "Options": [
+                  { "Name": "Red",  "Files": { "{{Tex}}": "Colours\\Red\\tex_d.tex" } },
+                  { "Name": "Blue", "Files": { "{{Tex}}": "Colours\\Blue\\tex_d.tex" } }
+                ] }
+              ] }
+            """);
+        var sidecar = new StudioProject();
+        sidecar.Replacements.Add(new ResourceReplacement { Option = "#1/#1", GamePath = Tex, Removes = true });
+        sidecar.Manipulations.Add(new ManipulationEdit { Option = "#1/#0", Identity = "made-up", Json = "{}" });
+        sidecar.AddedItems.Add(new AddedItem { Key = 9, Name = "Hat", Option = "#1/#1" });
+        sidecar.Ledger.Files.Add(new LedgerFile { Option = "#1/#1", GamePath = Tex, RelPath = @"Colours\Blue\tex_d.tex", OriginalRelPath = @"Colours\Red\tex_d.tex" });
+        sidecar.Ledger.Manipulations.Add(new LedgerManipulation { Option = "#1/#0", Identity = "made-up", Written = "{}" });
+        StudioProjectStore.Save(mod.Path, sidecar);
+        return mod;
+    }
+
+    private static (ModBackupStore Store, string Cache) RemovalBackups(string root)
+    {
+        var config = Path.Combine(root, "RemovalConfig", Guid.NewGuid().ToString("N"));
+        var cache = Path.Combine(root, "RemovalCache", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(config);
+        Directory.CreateDirectory(cache);
+        return (new ModBackupStore(config), cache);
+    }
+
+    /// <summary>The part toggle group has no files of its own, but the group after it moves up, and what is set up there goes with it.</summary>
+    private static void RemovingAnItemMovesTheSetUpsAfterItsGroup(string root)
+    {
+        using var mod = PartTogglesThenColours();
+        var (store, cache) = RemovalBackups(root);
+        var project = ModProject.Load(mod.Path);
+        var result = ItemRemoval.Apply(project, store, cache, "Top", [], [], ["#0"], null);
+        var sidecar = project.Sidecar;
+        Require(result.Groups == 1 && result.Moved.Count == 2 && project.Meta.FindGroupView("#0")?.Name == "Colours", "removing the item takes its part toggle group out");
+        Require(sidecar.Replacements.Single().Option == "#0/#1" && sidecar.AddedItems.Single().Option == "#0/#1" && sidecar.Manipulations.Single().Option == "#0/#0",
+            $"what is set up in the group after it follows it up ({sidecar.Replacements.Single().Option}, {sidecar.AddedItems.Single().Option}, {sidecar.Manipulations.Single().Option})");
+        var written = StudioProjectStore.LoadLedger(mod.Path);
+        Require(written?.Files.Single().Option == "#0/#1" && written.Manipulations.Single().Option == "#0/#0",
+            $"and so does what was written there, on disk at once ({written?.Files.Single().Option}, {written?.Manipulations.Single().Option})");
     }
 
     private static void IntoFollowsTheOptionThatMovedUp()
@@ -87,12 +142,62 @@ internal static class ModEditingScenarios
             Require(File.Exists(Path.Combine(target, "files", "real.tmp")) && !File.Exists(Path.Combine(target, "files", "junk.tmp"))
                     && !File.Exists(Path.Combine(target, "files", "half.tex.instant-edit-tmp")),
                 "a copy keeps a .tmp file the mod's meta.json points at and leaves out half-written ones");
+
+            Directory.Delete(target, recursive: true);
+            bool cancelled = false;
+            try { ModEditor.CopyMod(mod.Path, target, new CancellationToken(canceled: true)); }
+            catch (OperationCanceledException) { cancelled = true; }
+            Require(cancelled && !Directory.Exists(target) && mod.Exists("files/real.tmp"), "a cancelled copy leaves no folder behind");
         }
         finally
         {
             if (Directory.Exists(target))
                 Directory.Delete(target, recursive: true);
         }
+    }
+
+    /// <summary>A mod exported as a .pmp: its folder zipped without leftovers, over an earlier package only once the new one is whole.</summary>
+    private static void AnExportIsTheModsFolderZipped(string root)
+    {
+        using var mod = new TestModFolder()
+            .File("files/real.tmp", [1])
+            .File("files/kept.bak", [2])
+            .File("files/junk.tmp", [3])
+            .File("files/old.bak", [4])
+            .File("files/half.tex.instant-edit-tmp", [5])
+            .File("meta.json" + PenumbraModMeta.BackupSuffix, [6])
+            .File("group_unused.json", [7])
+            .Meta($$"""{ "FileVersion": 3, "Name": "Ring Mod", "DefaultData": { "Files": { "{{Tex}}": "files\\real.tmp", "{{Texture}}": "files\\kept.bak" } } }""");
+        var folder = Path.Combine(root, "Export");
+        Directory.CreateDirectory(folder);
+        var pmp = Path.Combine(folder, "Ring Mod.pmp");
+        File.WriteAllText(pmp, "the earlier one");
+
+        using (var held = new FileStream(Path.Combine(mod.Path, "files", "real.tmp"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            bool failed = false;
+            try { PackExport.Write(mod.Path, pmp); }
+            catch (IOException) { failed = true; }
+            Require(failed && File.ReadAllText(pmp) == "the earlier one" && Directory.GetFiles(folder).Length == 1,
+                "an export that fails leaves the package that was there, and nothing beside it");
+        }
+
+        bool cancelled = false;
+        try { PackExport.Write(mod.Path, pmp, new CancellationToken(canceled: true)); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Require(cancelled && File.ReadAllText(pmp) == "the earlier one" && Directory.GetFiles(folder).Length == 1, "so does one that is cancelled");
+
+        var (files, bytes) = PackExport.Write(mod.Path, pmp);
+        using (var zip = System.IO.Compression.ZipFile.OpenRead(pmp))
+            Require(files == 4 && bytes == new FileInfo(pmp).Length
+                    && zip.Entries.Select(e => e.FullName).Order(StringComparer.Ordinal).SequenceEqual(["files/kept.bak", "files/real.tmp", "group_unused.json", "meta.json"]),
+                $"an export holds the mod's files with meta.json at the root, without leftovers the mod doesn't use ({string.Join(", ", zip.Entries.Select(e => e.FullName))})");
+
+        Require(PackExport.Problem(mod.Path, Path.Combine(mod.Path, "Ring Mod.pmp")) != null && PackExport.Problem(folder, pmp) != null
+                && PackExport.Problem(mod.Path, "Ring Mod.pmp") != null && PackExport.Problem(mod.Path, pmp) == null,
+            "a package isn't saved inside the mod, from a folder that is no mod, or to half a path");
+        Require(PackExport.FileName("Ring: Gold/Silver.", "ring") == "Ring_ Gold_Silver" && PackExport.FileName("  ", "ring") == "ring",
+            "the suggested file name is the mod's, without what a file name can't have");
     }
 
     /// <summary>Red was repointed here at its own copy (its original is textures\shared_d.tex); Blue still uses that original.</summary>

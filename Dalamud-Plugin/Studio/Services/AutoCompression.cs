@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using InstantEdit.Services;
 using InstantEdit.Services.TextureCompression;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Ui;
 using PenumbraTextureType = Penumbra.Api.Enums.TextureType;
@@ -28,13 +29,23 @@ internal static class AutoCompression
     /// <summary>How a material of <paramref name="shader"/> reads a slot's texture: from its template material when there is one.</summary>
     /// <param name="translucent">The material is written Translucent whatever its template says (see <see cref="MaterialSetup.Translucent"/>).</param>
     public static IReadOnlyList<TextureUse> UsesFor(TextureType type, ShaderType shader, MtrlInfo? material, bool translucent = false)
+        => UsesFor(ReadingOf(type, shader, material, translucent));
+
+    /// <summary>What a save keeps of <see cref="UsesFor(TextureType, ShaderType, MtrlInfo?, bool)"/>'s material, so its textures are judged as a build judges them.</summary>
+    public static TextureReading ReadingOf(TextureType type, ShaderType shader, MtrlInfo? material, bool translucent)
     {
         var package = material is { ShaderPackageName.Length: > 0 } ? material.ShaderPackageName : ShaderInfo.ShaderPackName(shader);
         if (material is not { ShaderDataParsed: true })
-            return TextureUse.Unknown(RoleOf(type), package);
+            return new TextureReading { Type = type, ShaderPackage = package };
         var (threshold, flagged) = Transparency(material);
-        return new[] { new TextureUse { Role = RoleOf(type), ShaderPackage = package, AlphaThreshold = threshold, Translucent = flagged || translucent } };
+        return new TextureReading { Type = type, ShaderPackage = package, AlphaThreshold = threshold, Translucent = flagged || translucent };
     }
+
+    /// <summary>The uses of a reading a save kept.</summary>
+    public static IReadOnlyList<TextureUse> UsesFor(TextureReading reading)
+        => reading.AlphaThreshold is { } threshold
+            ? new[] { new TextureUse { Role = RoleOf(reading.Type), ShaderPackage = reading.ShaderPackage, AlphaThreshold = threshold, Translucent = reading.Translucent } }
+            : TextureUse.Unknown(RoleOf(reading.Type), reading.ShaderPackage);
 
     /// <summary>A material's alpha cutoff (g_AlphaThreshold), 0 when it has none or isn't read.</summary>
     public static float AlphaThreshold(MtrlInfo? material) => material is { ShaderDataParsed: true } ? Transparency(material).Threshold : 0f;
@@ -50,13 +61,14 @@ internal static class AutoCompression
         return TextureUse.Unknown(role, TextureUse.PackageFor(path));
     }
 
-    /// <summary>What a set of uses is cached and planned under: a change to any of them, or to the check, encodes the texture again.</summary>
+    /// <summary>What a set of uses is cached and planned under: a change to any of them, to the check or to how its mipmaps are made encodes the texture again.</summary>
     public static string KeyOf(IReadOnlyList<TextureUse> uses)
-        => $"check{CompressionCheck.Version}:" + string.Join(";", uses.Select(u => $"{u.Role}/{u.ShaderPackage}/{u.AlphaThreshold:R}/{u.Translucent}"));
+        => $"check{CompressionCheck.Version}:" + string.Join(";", uses.Select(u => $"{u.Role}/{u.ShaderPackage}/{u.AlphaThreshold:R}/{u.Translucent}")) + MipChain.KeyOf(uses);
 
     /// <summary>
-    /// Has Penumbra convert the image to an uncompressed .tex with a mip chain, then encodes and checks
-    /// that. Throws when Penumbra can't convert it; the caller decides what to write then.
+    /// Has Penumbra convert the image to an uncompressed .tex with a mip chain (made here when the uses
+    /// need more than plain averages, see <see cref="MipChain"/>), then encodes and checks that. Throws
+    /// when Penumbra can't convert it; the caller decides what to write then.
     /// </summary>
     public static AutoCompressionResult Encode(string input, IReadOnlyList<TextureUse> uses, TexConvert convert, CancellationToken token)
     {
@@ -77,6 +89,11 @@ internal static class AutoCompression
             watched(input, plainPath, PenumbraTextureType.RgbaTex, true).GetAwaiter().GetResult();
             token.ThrowIfCancellationRequested();
             var plain = TextureFiles.NormalizeMipOffsets(File.ReadAllBytes(plainPath));
+            if (MipChain.HasOwnFilter(uses) && !TextureSources.HasFullChain(input))
+            {
+                var (pixels, width, height) = TextureCost.TopLevelBgra(plain);
+                plain = TextureFiles.BgraTexWithMips(pixels, width, height, uses);
+            }
             var info = TextureCost.Read(plain) ?? throw new InvalidDataException("Penumbra wrote a texture this plugin can't read.");
             var result = VerifiedEncode.RunAsync(new VerifiedEncodeRequest(plain, info, uses, null, null, AllowSingleColor: false), watched, work, token)
                 .GetAwaiter().GetResult();

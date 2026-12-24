@@ -129,6 +129,21 @@ internal sealed class ModelFileWriter
         }
     }
 
+    /// <summary>
+    /// Deletes model files an export just made, when the mod's options couldn't be pointed at them: left behind, they would keep their
+    /// names from the next try. Only for files that weren't there before the export. False when one couldn't be deleted.
+    /// </summary>
+    internal static bool DeleteCreated(params IEnumerable<string> files)
+    {
+        var all = true;
+        foreach (var file in files)
+        {
+            try { File.Delete(file); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { all = false; }
+        }
+        return all;
+    }
+
     internal string? RestoreModelBackup(
         string targetFile, string backupFile, string modDirectory, string targetRelativePath, JsonObject? estState = null,
         JsonObject? hairSkeletonState = null)

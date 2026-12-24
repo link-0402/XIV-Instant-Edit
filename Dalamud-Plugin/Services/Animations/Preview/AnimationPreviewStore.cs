@@ -224,6 +224,13 @@ internal static class AnimationPreviewRules
     public static bool Unstarted(bool paused, ReadOnlySpan<float> speeds) => !paused && !speeds.IsEmpty && speeds[^1] == 0;
 
     /// <summary>
+    /// Whether a play's own control, at clip time <paramref name="time"/> once it runs, took the clip's time from before a redraw
+    /// instead of starting at 0 <paramref name="played"/> seconds ago: for about 0.1 s after the character comes back the game hands
+    /// that time to every control it makes for the clip (in game 2026-12-23).
+    /// </summary>
+    public static bool CarriedOver(float time, float played) => float.IsFinite(time) && time > played + .1f;
+
+    /// <summary>
     /// Which of a clip's live controls, by weight in Havok's order (oldest first), a time read takes: the one with the most
     /// weight, a tie the first; with <paramref name="newest"/> the last, the round the latest play started (the round it
     /// blends in from keeps the most weight for about 0.17 s). -1 without controls.

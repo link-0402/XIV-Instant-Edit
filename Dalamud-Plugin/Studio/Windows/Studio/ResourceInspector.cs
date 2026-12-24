@@ -9,6 +9,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
 using InstantEdit.Studio.Windows.UI;
@@ -44,6 +45,16 @@ internal sealed class ResourceInspector
     /// <summary>The mod file (option and game path) whose game path is being typed, and the text so far, until it is taken.</summary>
     private string? _gamePathFor;
     private string _gamePathText = string.Empty;
+
+    /// <summary>The field was left after typing; the path is taken once a click on the tick beside it is over.</summary>
+    private bool _gamePathDone;
+
+    /// <summary>The mod file whose path field was drawn last and when, whether its path goes into every option sharing the file, and those options.</summary>
+    private string? _gamePathShown;
+    private int _gamePathFrame = -2;
+    private bool _gamePathInAll;
+    private (PenumbraModMeta Meta, int Revision)? _sharingFor;
+    private List<OptionRef> _sharing = [];
 
     public ResourceInspector(ModEditor editor, ModSession session, TextureThumbnailCache thumbs, ResourceActions actions, TextureSlotEditor textures, HandoffActions handoffs)
     {
@@ -148,7 +159,7 @@ internal sealed class ResourceInspector
                 new Vector2(ImGui.GetContentRegionAvail().X, Theme.T(56)),
                 new FileDropRule(FileDrop.RejectForAdding, _ => { }));
             if (zone.Dropped is { } dropped)
-                _actions.BeginAdd(dropped.Files, root);
+                _actions.BeginAdd(dropped.All, root);
             else if (zone.Clicked)
                 _actions.BrowseAdd(root);
         }
@@ -201,8 +212,9 @@ internal sealed class ResourceInspector
         }
 
         LivesIn?.Invoke(node);
-        if (_actions.CanChangeGamePath(node))
-            DrawGamePath(node);
+        var (options, oneOnly) = Merged?.Invoke(node) ?? ([node.Option], null);
+        if (_actions.CanChangeGamePath(node) && meta != null)
+            DrawGamePath(node, meta, options);
         else
             Lu.LabeledValue("Game path", node.GamePath, "Where the game loads it from.");
         if (node.Origin == OriginKind.ModFile)
@@ -237,7 +249,6 @@ internal sealed class ResourceInspector
         DrawChangedElsewhere(node);
 
         var authored = _session.FindReplacement(node.GamePath, _session.OptionFor(node))?.Authored;
-        var (options, oneOnly) = Merged?.Invoke(node) ?? ([node.Option], null);
         if (oneOnly != null && options.Any(option => _session.FindReplacement(node.GamePath, option) != null))
         {
             // One file in several options: Revert goes to each.
@@ -344,6 +355,7 @@ internal sealed class ResourceInspector
             return false;
         }
 
+        var busy = _session.EntriesBlock;
         int linked = meta.FileCarriers().Count(o => Has(o, out _));
         void Box(OptionRef option, string label)
         {
@@ -351,15 +363,17 @@ internal sealed class ResourceInspector
             bool yours = _session.FindReplacement(node.GamePath, option) != null;
             bool last = on && linked <= 1;
             ImGui.PushID(option.Serialize());
-            using (Lu.Disabled(yours || last))
+            using (Lu.Disabled(yours || last || busy != null))
             {
-                if (ImGui.Checkbox(label, ref on))
+                if (Lu.Checkbox(label, ref on))
                     _session.LinkFile(node, option, on);
             }
             if (yours)
                 Lu.Tooltip("A replacement file is set here. Remove it first.");
             else if (last)
                 Lu.Tooltip("This is the only option using this file. Use Remove from mod below to remove it.");
+            else if (busy != null)
+                Lu.Tooltip(busy);
             else if (other)
                 Lu.Tooltip("This option has another file at this path. Ticking switches it to this file.");
             if (other)
@@ -418,10 +432,10 @@ internal sealed class ResourceInspector
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Warn);
         ImGui.TextWrapped($"{conflict.Reason}.");
         ImGui.PopStyleColor();
-        if (Lu.IconTextButton(FontAwesomeIcon.Check, "Use setup here", "Overwrite the external change with your setup here."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Check, NodeActions.UseSetupHere, NodeActions.UseSetupHereHelp))
             sync.Resolve(conflict, ConflictChoice.UseMine);
         ImGui.SameLine();
-        if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Keep external", "Keep the external change. The replacement here is ignored until you edit it again."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Undo, NodeActions.KeepExternalChange, NodeActions.KeepExternalChangeHelp))
             sync.Resolve(conflict, ConflictChoice.KeepTheirs);
     }
 
@@ -756,12 +770,33 @@ internal sealed class ResourceInspector
             _actions.ClearReplacement(node);
     }
 
-    /// <summary>A mod file's game path, editable: taken when the field is left or Enter is pressed.</summary>
-    private void DrawGamePath(ResourceNode node)
+    /// <summary>
+    /// A mod file's game path, editable: taken when the field is left or Enter is pressed, in each of <paramref name="options"/>
+    /// (one node of a group's view can be the file in several) or, ticked, in every option with the same file there.
+    /// </summary>
+    private void DrawGamePath(ResourceNode node, PenumbraModMeta meta, IReadOnlyList<OptionRef> options)
     {
         var key = $"{node.Option.Serialize()}|{node.GamePath}";
+        int frame = ImGui.GetFrameCount();
+        if (_gamePathShown != key || _gamePathFrame < frame - 1)
+        {
+            _gamePathInAll = false;
+            _gamePathDone  = false;
+            _gamePathFor   = null;
+            _sharingFor    = null;
+        }
+        _gamePathShown = key;
+        _gamePathFrame = frame;
+        if (_sharingFor is not { } known || !ReferenceEquals(known.Meta, meta) || known.Revision != meta.Revision)
+        {
+            _sharingFor = (meta, meta.Revision);
+            _sharing    = NodeActions.OptionsWith(meta, node.GamePath, node.RelPath);
+        }
+
         var path = _gamePathFor == key ? _gamePathText : node.GamePath;
-        Lu.Label("Game path", "Where the game loads it from. Type another path to move it there.");
+        Lu.Label("Game path", options.Count > 1
+            ? "Where the game loads it from. Type another path to move it there in each of these options."
+            : "Where the game loads it from. Type another path to move it there.");
         ImGui.SetNextItemWidth(-1);
         ImGui.InputText("##gamepath", ref path, 512);
         bool active = ImGui.IsItemActive();
@@ -771,11 +806,31 @@ internal sealed class ResourceInspector
             _gamePathFor = key;
             _gamePathText = path;
         }
-        else if (_gamePathFor == key)
-        {
+        else if (done)
+            _gamePathDone = true;
+        else if (!_gamePathDone)
             _gamePathFor = null;
-            if (done)
-                _actions.ChangeGamePath(node, path);
+
+        bool ticking = false;
+        if (_sharing.Count > options.Count)
+        {
+            Lu.Label(string.Empty);
+            Lu.Checkbox($"In all {_sharing.Count} options##gamepathall", ref _gamePathInAll);
+            ticking = ImGui.IsItemActive();
+            Lu.Tooltip($"Also changes the path in:\n{string.Join("\n", _sharing.Except(options).Take(30).Select(meta.OptionLabel))}");
+        }
+        if (_gamePathFor == key && !PathNormalizer.SameGamePath(path, node.GamePath) && _actions.GamePathNote(path) is { } note)
+        {
+            Lu.Label(string.Empty);
+            ImGui.TextColored(Theme.Muted, note);
+        }
+
+        // A click on the tick leaves the field too: the path is taken once the tick is set.
+        if (_gamePathDone && !ticking)
+        {
+            _gamePathDone = false;
+            _gamePathFor  = null;
+            _actions.ChangeGamePath(node, path, _gamePathInAll && _sharing.Count > options.Count ? _sharing : options);
         }
     }
 

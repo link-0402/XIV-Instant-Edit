@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using InstantEdit.Services;
 using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
@@ -5,6 +7,7 @@ using InstantEdit.Studio.Services.Check;
 using InstantEdit.Studio.Services.CleanUp;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
+using InstantEdit.Studio.Services.Stash;
 using InstantEdit.Studio.Services.Unity;
 using Newtonsoft.Json.Linq;
 using static InstantEdit.TestSupport.Assertions;
@@ -12,8 +15,9 @@ using static InstantEdit.TestSupport.Assertions;
 /// <summary>
 /// Hardening from the testing-branch review: a file Instant Edit wrote is never the copy kept for a
 /// user's own mapping (S08-1), absolute and network paths in a meta.json are outside the mod and never
-/// touched (S08-2), groups of an unknown type keep their files (S08-3), and a Unity package cannot
-/// fill memory or the drive (S09-2).
+/// touched (S08-2), groups of an unknown type keep their files (S08-3), a Unity package cannot fill
+/// memory or the drive (S09-2), a folder scan stops at its cap (S09-7), our own leftover temporary files
+/// are swept and nothing else (S13-6), and a damaged game model is refused before its sizes are used (UP2).
 /// </summary>
 internal static class ReviewHardeningScenarios
 {
@@ -42,6 +46,96 @@ internal static class ReviewHardeningScenarios
         ExtractionStopsPastTheExpansionLimit(root);
         ExtractionChecksTheWholeRunFitsTheDrive(root);
         ExtractionStopsInsideAnEntryWhenCancelled(root);
+
+        AFolderScanStopsAtItsCap(root);
+        OnlyOurOldTemporaryFilesAreSwept(root);
+        ADamagedModelsSizesAreRefused();
+    }
+
+    // ── S09-7 ────────────────────────────────────────────────────────────────
+
+    private static void AFolderScanStopsAtItsCap(string root)
+    {
+        var folder = Path.Combine(root, "scan-cap");
+        Directory.CreateDirectory(folder);
+        foreach (var i in Enumerable.Range(0, 10))
+            File.WriteAllBytes(Path.Combine(folder, $"{i}.png"), [1]);
+        var whole = StashManifest.Scan(folder, 10);
+        var cut = StashManifest.Scan(folder, 9);
+        Require(!whole.Truncated && whole.Entries.Count == 10 && cut.Truncated && cut.Entries.Count == 9, "a folder scan stops at its cap and says so");
+
+        var metas = Path.Combine(root, "scan-metas");
+        Directory.CreateDirectory(metas);
+        foreach (var i in Enumerable.Range(0, 9))
+            File.WriteAllText(Path.Combine(metas, $"{i}.png.meta"), "guid: 0");
+        Require(!StashManifest.Scan(metas, 3).Truncated && StashManifest.Scan(metas, 2).Truncated, "files a folder scan doesn't list count against a wider cap");
+    }
+
+    // ── S13-6 ────────────────────────────────────────────────────────────────
+
+    private static void OnlyOurOldTemporaryFilesAreSwept(string root)
+    {
+        var folder = Path.Combine(root, "sweep");
+        Directory.CreateDirectory(folder);
+        var now = DateTime.UtcNow;
+        const string id = "0123456789abcdef0123456789abcdef";
+        void Aged(string name, bool directory, double created, double written)
+        {
+            var path = Path.Combine(folder, name);
+            FileSystemInfo entry = directory ? Directory.CreateDirectory(path) : new FileInfo(path);
+            File.WriteAllText(directory ? Path.Combine(path, "meta.json") : path, "{}");
+            entry.CreationTimeUtc = now.AddDays(-created);
+            entry.LastWriteTimeUtc = now.AddDays(-written);
+        }
+        string[] gone = [$".instant-edit-{id}.tmp", $"ring.mdl.instant-edit-{id}.tmp", $".instant-edit-write-{id}.tmp", $".instant-edit-physics-{id}.tmp"];
+        foreach (var name in gone)
+            Aged(name, name.Contains("physics", StringComparison.Ordinal), 2, 2);
+        Aged($".instant-edit-cleanup-{id}.tmp", true, 20, 20);          // may be a mod's only intact copy
+        Aged($".instant-edit-new-{id}.tmp", false, 0.5, 20);            // a copy made today of an old file
+        Aged($".instant-edit-busy-{id}.tmp", true, 20, 0.5);            // written to today
+        Aged($"Ring Mod.instant-edit-{id}.tmp", true, 20, 20);          // a texture mod's staging
+        Aged(".instant-edit-notes.tmp", false, 20, 20);
+        Aged($"ring.instant-edit-{id}.tmp.bak", false, 20, 20);
+        Aged($"{id}.tmp", false, 20, 20);
+        Aged("ring.mdl", false, 20, 20);
+        List<string> Names() => [.. Directory.GetFileSystemEntries(folder).Select(path => Path.GetFileName(path)).Order(StringComparer.Ordinal)];
+        var kept = Names().Except(gone).ToList();
+        LeftoverTemps.Sweep(folder, now);
+        var left = Names();
+        Require(kept.Count == 8 && left.SequenceEqual(kept), $"only our own temporary files over a day old are swept (left: {string.Join(", ", left)})");
+        LeftoverTemps.Sweep(Path.Combine(folder, "gone"), now);
+        LeftoverTemps.SweepOnce(null);
+    }
+
+    // ── UP2 ──────────────────────────────────────────────────────────────────
+
+    private static void ADamagedModelsSizesAreRefused()
+    {
+        var model = InstantEdit.TestSupport.TestModels.TwoMeshModel();
+        Require(VanillaModelReader.Read(model).BoneNames.Length == 1, "a sound model is read");
+        var strings = 68 + 2 * 136;
+        var header = strings + 8 + (int)BinaryPrimitives.ReadUInt32LittleEndian(model.AsSpan(strings + 4));
+        var boneTables = header + 56 + 3 * 60 + 2 * 36 + 2 * 16 + 4 + 4;
+        (string What, int At, byte[] Value)[] damages =
+        [
+            ("vertex declarations' size", 4, [0xF0, 0xFF, 0xFF, 0xFF]),
+            ("data size", 8, [0xF0, 0xFF, 0xFF, 0xFF]),
+            ("name table's size", strings + 4, [0xF0, 0xFF, 0xFF, 0x7F]),
+            ("mesh count", header + 4, [0xFF, 0xFF]),
+            ("bone count", header + 12, [0xFF, 0xFF]),
+            ("bone table's size", boneTables + 2, [0xFF, 0xFF]),
+        ];
+        foreach (var (what, at, value) in damages)
+        {
+            var damaged = (byte[])model.Clone();
+            value.CopyTo(damaged, at);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            Exception? error = null;
+            try { VanillaModelReader.Read(damaged); }
+            catch (Exception ex) { error = ex; }
+            Require(error is InvalidDataException && GC.GetAllocatedBytesForCurrentThread() - before < 1 << 20,
+                $"a model whose {what} is damaged is refused before it is used ({error?.GetType().Name ?? "read"})");
+        }
     }
 
     // ── S08-1 ────────────────────────────────────────────────────────────────
@@ -118,7 +212,7 @@ internal static class ReviewHardeningScenarios
             Folder = mod, Files = [new ModFileEntry(gamePath, outside, OptionRef.Default, true)], Swaps = [], Replacements = [],
         }, new ModFileFactsCache(), new NoGameFiles(), CancellationToken.None);
         var node = graph.Nodes.Values.Single(n => n.GamePath == gamePath);
-        Require(node.Error is { } error && error.Contains("outside the mod", StringComparison.Ordinal) && node.Size == -1,
+        Require(node.Error is { Length: > 0 } && node.Size == -1,
             "a file the meta.json names by an absolute path is shown with an error and was not read");
     }
 

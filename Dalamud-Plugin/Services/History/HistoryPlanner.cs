@@ -127,7 +127,9 @@ internal static class HistoryPlanner
         foreach (var path in byPath)
         {
             var touches = path.ToList();
-            if (!Same(Current(path.Key), touches[0].Effect.After))
+            // A batch undo that stopped part-way leaves the files it reached as they were before the batch; the undo skips those saves.
+            var takenBack = touches[0].Step.Entry.Source == HistorySource.AnimationBatch && Same(Current(path.Key), touches[0].Effect.Before);
+            if (!takenBack && !Same(Current(path.Key), touches[0].Effect.After))
                 Change(touches[0].Step, touches[0].File, path.Key);
             // Neighbouring writes that don't meet: something wrote between them, and undoing the older one overwrites it.
             for (var i = 0; i + 1 < touches.Count; i++)

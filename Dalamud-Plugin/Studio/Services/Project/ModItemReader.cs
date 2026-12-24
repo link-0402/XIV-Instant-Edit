@@ -221,11 +221,15 @@ internal static class ModItemReader
                     Name        = g.Name,
                     Description = (string?)json?["Description"] ?? string.Empty,
                     Multi       = g.Type == ModGroupType.Multi,
+                    Priority    = _meta.GroupPriority(g.Id),
+                    Page        = _meta.GroupPage(g.Id),
                     Options     = g.Options.Select(o => new PackOption
                     {
                         Id          = _ids.Option(g.Id, o.Ref.Option),
                         Name        = o.Name,
                         Description = (string?)(options?.ElementAtOrDefault(o.Index) as JObject)?["Description"] ?? string.Empty,
+                        OnByDefault = _meta.IsOptionDefault(g, o.Index),
+                        Priority    = _meta.OptionPriority(o.Ref),
                         Key         = _optionKeys.GetValueOrDefault(o.Ref) ?? string.Empty,
                     }).ToList(),
                 };
@@ -432,9 +436,12 @@ internal static class ModItemReader
             {
                 // One just added, with no files yet, goes where it was added into.
                 var added = draft.Animations.Count == 0 ? _added.FirstOrDefault(a => a.Key == animation.Key) : null;
-                var place = added != null ? OptionRef.Parse(added.Option) : MostCommon(draft.Animations.Select(n => n.Option));
+                // Files only in several options: each has its own, and the item is in none of them.
+                var options = draft.Animations.Select(n => n.Option).Distinct().ToList();
+                var place = added != null ? OptionRef.Parse(added.Option)
+                          : options.Count > 1 && !options.Contains(OptionRef.Default) ? OptionRef.Default : MostCommon(draft.Animations.Select(n => n.Option));
                 item.Meta.Option = _ids.Place(place);
-                item.Animation = Animation(animation.Target, draft.Animations);
+                item.Animation = Animation(animation.Target, draft.Animations, place, _ids);
                 return item;
             }
 
@@ -513,8 +520,11 @@ internal static class ModItemReader
             return entry;
         }
 
-        /// <summary>The emote's rows (and a row for any other timeline of it the mod has), with the files for each.</summary>
-        private static AnimationSetup Animation(AnimationTarget target, List<ResourceNode> nodes)
+        /// <summary>
+        /// The emote's rows (and a row for any other timeline of it the mod has), with the files for each: those in
+        /// <paramref name="itemPlace"/> are the item's own, those of another option that option's.
+        /// </summary>
+        private static AnimationSetup Animation(AnimationTarget target, List<ResourceNode> nodes, OptionRef itemPlace, PackIds ids)
         {
             var setup = AnimationSetup.For(target);
             var found = nodes.Select(n => (Node: n, Key: TimelineKey(n.GamePath, out var race)!, Race: race)).ToList();
@@ -522,19 +532,32 @@ internal static class ModItemReader
                 if (!setup.Timelines.Exists(t => t.Key == key))
                     setup.Timelines.Add(new AnimationTimelineSetup { Key = key, Label = key });
 
-            setup.Races = found.Where(f => f.Race != null).Select(f => f.Race!).Distinct().Order(StringComparer.Ordinal).ToList();
+            var own = found.Where(f => f.Node.Option == itemPlace).ToList();
+            setup.Races = (own.Count > 0 ? own : found).Where(f => f.Race != null).Select(f => f.Race!).Distinct().Order(StringComparer.Ordinal).ToList();
             foreach (var row in setup.Timelines)
             {
-                var paps = found.Where(f => f.Key == row.Key && f.Race != null).OrderBy(f => f.Race, StringComparer.Ordinal).ToList();
-                if (paps.Count > 0)
-                    row.PapSource = paps[0].Node.DiskPath;
-                if (found.FirstOrDefault(f => f.Key == row.Key && f.Race == null).Node is { } tmb)
-                    row.TmbSource = tmb.DiskPath;
-                var races = paps.Select(p => p.Race!).Distinct().ToList();
+                List<string> races;
+                (row.PapSource, row.TmbSource, races) = FilesOf(own.Where(f => f.Key == row.Key));
                 if (races.Count > 0 && !races.SequenceEqual(setup.Races))
                     row.Races = races;
+                foreach (var option in found.Where(f => f.Key == row.Key && f.Node.Option != itemPlace).GroupBy(f => f.Node.Option))
+                {
+                    var change = new AnimationChange { Place = ids.Place(option.Key) };
+                    (change.PapSource, change.TmbSource, races) = FilesOf(option);
+                    if (races.Count > 0 && !races.SequenceEqual(row.Races ?? setup.Races))
+                        change.Races = races;
+                    row.Changes.Add(change);
+                }
             }
             return setup;
+
+            static (string Pap, string Tmb, List<string> Races) FilesOf(IEnumerable<(ResourceNode Node, string Key, string? Race)> files)
+            {
+                var all = files.ToList();
+                var paps = all.Where(f => f.Race != null).OrderBy(f => f.Race, StringComparer.Ordinal).ToList();
+                return (paps.Count > 0 ? paps[0].Node.DiskPath : string.Empty, all.FirstOrDefault(f => f.Race == null).Node?.DiskPath ?? string.Empty,
+                    paps.Select(p => p.Race!).Distinct().ToList());
+            }
         }
 
         /// <summary>
@@ -989,6 +1012,7 @@ internal static class ModItemReader
                 if (_byKey.TryGetValue(Key(name, material.Option), out var index))
                 {
                     At(index).ModPaths.TryAdd(RaceCodeIn(fileName), material.GamePath);
+                    NoteOrigin(At(index), material);
                     _files[At(index)].Add(material.DiskPath);
                     return index;
                 }
@@ -1023,11 +1047,22 @@ internal static class ModItemReader
                     setup.ShaderType  = made.ShaderType;
                     setup.ModShader   = made.ModShader;
                     setup.FromMod     = made.FromMod;
+                    setup.FromGame    = made.FromGame;
+                    // Edited in the Files view: a copy of the mod's or the game's material, which only its replacement says.
+                    // One without a bundled preset starts from the game's anyway (see LiveCompiler).
+                    if (setup.FromMod.Length == 0 && setup.FromGame.Length == 0
+                        && (material.Replacement.CloneModMaterial || material.Replacement.CloneGameMaterial && MaterialPresetLibrary.FindPresetPath(made) != null))
+                    {
+                        var origin = PathNormalizer.GamePath(material.Replacement.TemplateGamePath);
+                        (setup.FromMod, setup.FromGame) = material.Replacement.CloneModMaterial ? (origin, string.Empty) : (string.Empty, origin);
+                        setup.ModShader = made.ShaderType;
+                    }
                     setup.Translucent = made.Translucent;
                     setup.ShowBackfaces = made.ShowBackfaces;
                     setup.Template    = made.Template;
                 }
                 setup.ModPaths[RaceCodeIn(fileName)] = material.GamePath;
+                NoteOrigin(setup, material);
                 setup.Textures.AddRange(Textures(material));
                 _placeOf[setup] = material.Option;
                 _files[setup] = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { material.DiskPath };
@@ -1043,6 +1078,14 @@ internal static class ModItemReader
                 }
                 _byKey[Key(name, material.Option)] = index;
                 return index;
+            }
+
+            /// <summary>A material made here from one somewhere else (a renamed one) is made from that one again.</summary>
+            private static void NoteOrigin(MaterialSetup setup, ResourceNode material)
+            {
+                if (material.Replacement is { Removes: false, Authored: not null } made && (made.CloneModMaterial || made.CloneGameMaterial)
+                    && PathNormalizer.GamePath(made.TemplateGamePath) is var origin && !PathNormalizer.SameGamePath(origin, material.GamePath))
+                    setup.Origins[material.GamePath] = origin;
             }
 
             /// <summary>A set-up's key: its name in any case, and the place it is read in.</summary>
@@ -1115,6 +1158,7 @@ internal static class ModItemReader
                 slot.UseVariants    = false;
                 slot.VariantGroup   = null;
                 slot.VariantPaths   = new List<string>();
+                slot.VariantNames.Clear();
                 slot.Changes.Clear();
                 return slot;
             }

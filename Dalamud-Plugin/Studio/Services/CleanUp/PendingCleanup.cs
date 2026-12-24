@@ -46,6 +46,10 @@ internal static class PendingCleanup
         settings.SaveSoon();
     }
 
+    /// <summary>The files of one mod that wait.</summary>
+    public static IReadOnlyList<PendingFile> For(StudioSettings settings, string modFolder)
+        => settings.PendingCleanup.Where(p => string.Equals(p.ModFolder, modFolder, StringComparison.OrdinalIgnoreCase)).ToArray();
+
     /// <summary>
     /// Tries the waiting files again (only one mod's, when <paramref name="onlyModFolder"/> is given);
     /// files of a mod that is being written right now wait. A file the mod's meta.json uses again (after
@@ -58,36 +62,43 @@ internal static class PendingCleanup
         var dropped = false;
         var references = new Dictionary<string, HashSet<string>?>(StringComparer.OrdinalIgnoreCase);
         var entries = settings.PendingCleanup.ToArray();
-        foreach (var entry in entries)
+        try
         {
-            token.ThrowIfCancellationRequested();
-            if (onlyModFolder is not null && !string.Equals(entry.ModFolder, onlyModFolder, StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (modBusy(entry.ModFolder))
-                continue;
-            try
+            foreach (var entry in entries)
             {
-                var path = ModPaths.Resolve(entry.ModFolder, entry.RelPath);
-                if (Directory.Exists(entry.ModFolder) && File.Exists(path) && !StillUnused(entry, path, references))
-                {
-                    Remove(settings, entry);
-                    dropped = true;
+                token.ThrowIfCancellationRequested();
+                if (onlyModFolder is not null && !string.Equals(entry.ModFolder, onlyModFolder, StringComparison.OrdinalIgnoreCase))
                     continue;
-                }
-                if (!Directory.Exists(entry.ModFolder) || await FileRetry.DeleteAsync(path, token, attempts: 2).ConfigureAwait(false))
+                if (modBusy(entry.ModFolder))
+                    continue;
+                try
                 {
-                    Remove(settings, entry);
-                    cleaned++;
+                    var path = ModPaths.Resolve(entry.ModFolder, entry.RelPath);
+                    if (Directory.Exists(entry.ModFolder) && File.Exists(path) && !StillUnused(entry, path, references))
+                    {
+                        Remove(settings, entry);
+                        dropped = true;
+                        continue;
+                    }
+                    if (!Directory.Exists(entry.ModFolder) || await FileRetry.DeleteAsync(path, token, attempts: 2).ConfigureAwait(false))
+                    {
+                        Remove(settings, entry);
+                        cleaned++;
+                    }
                 }
-            }
-            catch (ArgumentException)
-            {
-                Remove(settings, entry);   // a path that leads out of the mod is never deleted
-                dropped = true;
+                catch (ArgumentException)
+                {
+                    Remove(settings, entry);   // a path that leads out of the mod is never deleted
+                    dropped = true;
+                }
             }
         }
-        if (cleaned > 0 || dropped)
-            settings.SaveSoon();
+        finally
+        {
+            // Also when it is stopped: what is gone by then is off the list.
+            if (cleaned > 0 || dropped)
+                settings.SaveSoon();
+        }
         return cleaned;
     }
 
@@ -109,12 +120,18 @@ internal static class PendingCleanup
         return used is not null && !used.Contains(entry.RelPath.Replace('\\', '/'));
     }
 
-    /// <summary>Every file the mod's meta.json points at, or null when it can't be read.</summary>
-    internal static HashSet<string>? ReferencedBy(string modFolder)
+    /// <summary>
+    /// Every file the mod's meta.json points at, or null when it can't be read. Null too while an option file is left out of it
+    /// (<see cref="PenumbraModMeta.UnreadableFiles"/>), which may use any of the others, unless <paramref name="known"/> asks for what is known.
+    /// </summary>
+    internal static HashSet<string>? ReferencedBy(string modFolder, bool known = false)
     {
         try
         {
-            var model = CheckModel.Build(PenumbraModMeta.Load(modFolder), modFolder);
+            var meta = PenumbraModMeta.Load(modFolder);
+            if (!known && meta.UnreadableFiles.Count > 0)
+                return null;
+            var model = CheckModel.Build(meta, modFolder);
             var referenced = new HashSet<string>(model.Mappings.Select(m => m.RelPath.Replace('\\', '/')), StringComparer.OrdinalIgnoreCase);
             referenced.UnionWith(model.SkippedMappings.Select(s => s.RelPath.Replace('\\', '/')));
             referenced.UnionWith(model.AuxiliaryPaths.Select(p => p.Replace('\\', '/')));

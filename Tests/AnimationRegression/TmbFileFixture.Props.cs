@@ -202,6 +202,8 @@ internal static partial class TmbFileFixture
         var two = editor.Document;
         check(!editor.Nudge(-15) && editor.LastError == TimelineEdits.OneModProp && ReferenceEquals(editor.Document, two),
             "moving a prop from a mod over the other is refused");
+        check(!editor.MoveSelectionTo(25) && editor.LastError == TimelineEdits.OneModProp && ReferenceEquals(editor.Document, two),
+            "Move to playhead refuses it too");
         var first = two.Events.First(e => e.Magic == "C198" && Mod(e)).Key;
         check(ReferenceEquals(TimelineEdits.ModPropSlots(two, TimelineEdits.ResizeGroup(two, first, false, 20), out var longer), two) &&
               longer == TimelineEdits.OneModProp,

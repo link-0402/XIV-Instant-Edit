@@ -109,13 +109,16 @@ public static class VanillaModelReader
 
         // ── String block: sits between vertex declarations and ModelHeader,
         //    and (unlike vertex declarations) is NOT counted in stackSize. ──
-        long stringHeaderOffset = FileHeaderSize + stackSize;
+        // Every declared size is checked against the file before anything is read or allocated by it.
+        long stringHeaderOffset = (long)FileHeaderSize + stackSize;
+        Require(stringHeaderOffset + 8 <= data.Length, "string table");
         ms.Position = stringHeaderOffset;
         br.ReadUInt16(); // StringCount
         br.ReadUInt16(); // padding
         uint stringSize = br.ReadUInt32();
-        var strings = br.ReadBytes((int)stringSize);
         long modelHeaderOffset = stringHeaderOffset + 8 + stringSize;
+        Require(modelHeaderOffset + ModelHeaderSize <= data.Length, "model header");
+        var strings = br.ReadBytes((int)stringSize);
 
         // ── ModelHeader (56 bytes) ───────────────────────────────────────
         ms.Position = modelHeaderOffset;
@@ -143,6 +146,12 @@ public static class VanillaModelReader
         br.ReadBytes(6);                    // Padding
 
         bool extraLodEnabled = (flags2 & 0x10) != 0;
+
+        long tables = elementIdCount * ElementIdStructSize + 3 * LodStructSize + (extraLodEnabled ? 3 * ExtraLodStructSize : 0)
+            + meshCount * MeshStructSize + attributeCount * 4 + terrainShadowMeshCount * TerrainShadowMeshStructSize
+            + submeshCount * SubmeshStructSize + terrainShadowSubmeshCount * TerrainShadowSubmeshStructSize
+            + materialCount * 4 + boneCount * 4 + boneTableCount * (version >= V6 ? 4 : BoneTableStructSize);
+        Require(ms.Position + tables <= data.Length, "model tables");
 
         // ── ElementIds ────────────────────────────────────────────────────
         var elementIds = new VanillaElementId[elementIdCount];
@@ -174,6 +183,7 @@ public static class VanillaModelReader
             boneNameOffsets[i] = br.ReadUInt32();
 
         var boneTables = new VanillaBoneTable[boneTableCount];
+        long boneEntries = 0; // V6 tables of a damaged file may all name the same bytes
         for (int i = 0; i < boneTableCount; i++)
         {
             if (version >= V6)
@@ -184,6 +194,8 @@ public static class VanillaModelReader
                 ushort offset = br.ReadUInt16();
                 ushort size   = br.ReadUInt16();
                 long after    = ms.Position;
+                boneEntries  += size;
+                Require(headerPos + offset * 4 + size * 2 <= data.Length && boneEntries <= data.Length + 65536L, "bone tables");
 
                 ms.Position = headerPos + offset * 4;
                 var indices = new ushort[size];
@@ -206,8 +218,9 @@ public static class VanillaModelReader
         //    ShapeValues/SubmeshBoneMap — not needed, and not reliably skippable
         //    from here (see class doc). RuntimeSize covers everything from the string
         //    block to the last bounding box, so the boxes sit at its very end.
-        long modelDataEnd = FileHeaderSize + stackSize + runtimeSize;
+        long modelDataEnd = (long)FileHeaderSize + stackSize + runtimeSize;
         long boundingBoxStart = modelDataEnd - (4 + boneCount) * (long)BoundingBoxStructSize;
+        Require(boundingBoxStart >= 0 && modelDataEnd <= data.Length, "bounding boxes");
         ms.Position = boundingBoxStart;
 
         VanillaBoundingBox ReadBox()
@@ -226,13 +239,22 @@ public static class VanillaModelReader
             boneBoundingBoxes[i] = ReadBox();
 
         // ── Resolve bone name strings ────────────────────────────────────
+        long nameBudget = 4L * strings.Length + 65536; // names may overlap in a damaged file, too
+        string ReadName(uint offset)
+        {
+            var name = ReadCString(strings, offset);
+            nameBudget -= name.Length;
+            Require(nameBudget >= 0, "names");
+            return name;
+        }
+
         var boneNames = new string[boneCount];
         for (int i = 0; i < boneCount; i++)
-            boneNames[i] = ReadCString(strings, boneNameOffsets[i]);
+            boneNames[i] = ReadName(boneNameOffsets[i]);
 
         var materialNames = new string[materialCount];
         for (int i = 0; i < materialCount; i++)
-            materialNames[i] = ReadCString(strings, materialNameOffsets[i]);
+            materialNames[i] = ReadName(materialNameOffsets[i]);
 
         return new VanillaModelInfo
         {
@@ -252,6 +274,12 @@ public static class VanillaModelReader
             VerticalFogBoundingBoxes = verticalFogBoundingBoxes,
             BoneBoundingBoxes = boneBoundingBoxes,
         };
+    }
+
+    private static void Require(bool condition, string part)
+    {
+        if (!condition)
+            throw new InvalidDataException($"The model file is damaged ({part}).");
     }
 
     private static string ReadCString(byte[] strings, uint offset)

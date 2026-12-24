@@ -55,6 +55,12 @@ internal static class LipWeightFixture
         editor.Redo();
         check(Hit(34, .5f) is { Part: TimelinePart.WeightPoint, KeyFrame: 34 } point && point.Key == key && editor.DeleteWeight(point) && Points() == null,
             "a point's diamond grabs it, and a right-click deletes it");
+        editor.Press(Hit(30, .25f));
+        editor.Release();
+        check(editor.SelectedWeightPoint == 30 && editor.Key(TimelineKey.Delete) && editor.Document.Events.Any(ev => ev.Key == key) && Points() == null,
+            "Delete takes the point pressed last, not the lips");
+        check(!editor.Key(TimelineKey.Delete) && editor.Document.Events.Any(ev => ev.Key == key) && editor.LastNotice != null,
+            "with no point pressed Delete leaves the lips, and a notice says how to delete one");
 
         editor.ClearSelection();
         var onBar = Hit(20, .5f);

@@ -12,7 +12,16 @@ namespace InstantEdit.Studio.Services;
 internal sealed class EstReader
 {
     public const string HairPath = "chara/xls/charadb/hairskeletontemplate.est";
-    public const string FacePath = "chara/xls/charadb/faceskeletontemplate.est";
+
+    /// <summary>The table of one of Penumbra's kinds of extra skeleton, or null for another name.</summary>
+    public static string? PathOf(string estSlot) => estSlot switch
+    {
+        "Hair" => HairPath,
+        "Face" => "chara/xls/charadb/faceskeletontemplate.est",
+        "Head" => "chara/xls/charadb/extra_met.est",
+        "Body" => "chara/xls/charadb/extra_top.est",
+        _      => null,
+    };
 
     private readonly Dictionary<(ushort Race, ushort Set), ushort> _entries = new();
 

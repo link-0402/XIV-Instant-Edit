@@ -15,7 +15,7 @@ namespace InstantEdit.Ui.Timeline;
 /// selected layer's keys marked; Layer shows the selected offset or pose layer's own values, a dot per key, and a dot
 /// dragged up or down changes that channel of its key. Self-contained: it owns its switches, its height and its caches.
 /// </summary>
-internal sealed class CurveView(TimelineSession session, MotionDecode decode, BonePosing posing, WindowLayout layout)
+internal sealed class CurveView(TimelineSession session, MotionDecode decode, BonePosing posing, WindowLayout layout, Action pause)
 {
     private const string TypePopup = "##curve-type";
     private static readonly string[] ChannelNames = ["Turn X", "Turn Y", "Turn Z", "Move X", "Move Y", "Move Z"];
@@ -299,7 +299,12 @@ internal sealed class CurveView(TimelineSession session, MotionDecode decode, Bo
         else if (scrubbing)
         {
             if (ImGui.IsMouseDown(ImGuiMouseButton.Left))
-                current.Playhead = (int)MathF.Round(track.View.FrameAt(io.MousePos.X - track.Min.X));
+            {
+                var before = (current.Playhead, current.GroupFrame);
+                current.MoveTo((int)MathF.Round(track.View.FrameAt(io.MousePos.X - track.Min.X)));
+                if ((current.Playhead, current.GroupFrame) != before)
+                    pause();
+            }
             else
                 scrubbing = false;
         }

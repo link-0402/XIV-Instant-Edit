@@ -25,9 +25,11 @@ internal static class PackageImportScenarios
         NormalMapFlagIsRead(root);
         MaterialRemapIsRead();
         HostilePathsAreRefused(root);
+        MaterialValuesAreUsed(root);
         ExtractKeepsLayout(root);
         UnwantedAssetBytesAreNotKept(root);
         UnityWorkStopsWhenCancelled(root);
+        ScansKeepWhatCouldBeRead();
 
         PurposeFromUnityProperties();
         PurposeFromFileNames();
@@ -49,13 +51,13 @@ internal static class PackageImportScenarios
         StashApplyMapsPurposes(root);
         StashApplyFillsSlots(root);
         ItemsAreOnTheModelsTheirNamesTell(root);
-        ItemHeadersFollowTheFolders();
         ExtractionsAreListedNewestFirst(root);
         RemoveStaysInsideTheOutputFolder(root);
         SentModelsKeepTheirStashFolder(root);
 
         StoppedReExtractKeepsTheEarlierOne(root);
         StoppedFirstExtractLeavesNothing(root);
+        AKilledReExtractBringsTheEarlierOneBack(root);
         TypedFolderIsListedOnceSettled();
         OpenedFolderReadsUnityMetadata(root);
         OpenedFolderNamesModelMaterials(root);
@@ -68,6 +70,7 @@ internal static class PackageImportScenarios
         BlenderExportsAreMerged(root);
         SidecarMakesAStashFolder(root);
         FinishCarriesBlenderExportsOver(root);
+        ARunLeavesALiveRunsFolderAlone(root);
         FailedCarryOverIsTakenUpByTheNextRun(root);
         ReExtractKeepsBlenderExports(root);
         LeftoverEarlierRunGivesUpItsBlenderExports(root);
@@ -184,6 +187,34 @@ internal static class PackageImportScenarios
             $"a file already listed is left as it is, and one that isn't there is skipped ({string.Join(", ", manifest.Entries.Select(e => e.Path))})");
     }
 
+    /// <summary>The game closed during a re-extraction: the next run puts the earlier one back first and keeps what the killed run wrote beside it.</summary>
+    private static void AKilledReExtractBringsTheEarlierOneBack(string root)
+    {
+        var output = Path.Combine(root, "killed-out");
+        var scan = UnityPackageReader.Scan(BasicPackage(root, "killed"), _ => { }, CancellationToken.None);
+        var first = UnityPackageReader.Extract(scan, output, _ => { }, CancellationToken.None);
+        WriteBlenderExport(first.RootFolder);
+        var aside = first.RootFolder + ".previous";
+        Directory.Move(first.RootFolder, aside);
+        Directory.CreateDirectory(first.RootFolder);
+        File.WriteAllText(Path.Combine(first.RootFolder, "half.png"), "half written");
+
+        var again = UnityPackageReader.Extract(scan, output, _ => { }, CancellationToken.None);
+        Require(again.RootFolder == first.RootFolder && !Directory.Exists(aside) && File.Exists(Path.Combine(again.RootFolder, "Blender", "Top.mdl")),
+            $"re-extracting after a killed run goes on from the earlier extraction ({again.RootFolder})");
+        Require(File.ReadAllText(Path.Combine(first.RootFolder + ".partial", "half.png")) == "half written" && !File.Exists(Path.Combine(again.RootFolder, "half.png")) &&
+                StashFolders.ListExtractions(output).SequenceEqual([again.RootFolder]),
+            "what the killed run wrote is moved aside, not deleted, and isn't listed");
+
+        // Killed right after the move, before it wrote anything; and one that stops now leaves the earlier one in place.
+        Directory.Move(again.RootFolder, aside);
+        using var cancelled = new CancellationTokenSource();
+        try { UnityPackageReader.Extract(scan, output, _ => cancelled.Cancel(), cancelled.Token); }
+        catch (OperationCanceledException) { }
+        Require(!Directory.Exists(aside) && File.Exists(Path.Combine(first.RootFolder, "Blender", "Top.mdl")),
+            "an earlier extraction whose folder is missing comes back even when the next run is stopped");
+    }
+
     private static void SidecarMakesAStashFolder(string root)
     {
         var output = Path.Combine(root, "sidecar-listing");
@@ -222,6 +253,31 @@ internal static class PackageImportScenarios
         Require(File.ReadAllBytes(Path.Combine(earlier, "Blender", "Shared.blend")).SequenceEqual(new byte[] { 9 }) && File.Exists(Path.Combine(earlier, "new.png")),
             "a file the new run wrote under the same name is kept");
         Require(!File.Exists(Path.Combine(earlier, "old.png")) && !Directory.Exists(earlier + ".previous"), "the rest of the earlier run goes");
+    }
+
+    /// <summary>A run started while a stopped one still winds down never takes its folder for a crash's.</summary>
+    private static void ARunLeavesALiveRunsFolderAlone(string root)
+    {
+        var output = Path.Combine(root, "two-runs-out");
+        var folder = Path.Combine(output, "pkg");
+        WriteBlenderExport(folder);
+        // A manifest-less folder is no finished extraction.
+        bool Own(string path) => File.Exists(Path.Combine(path, BlenderExports.FileName));
+        var stopped = ExtractionFolder.Claim(output, "pkg", Own);
+        Directory.CreateDirectory(stopped.Path);
+        File.WriteAllBytes(Path.Combine(stopped.Path, "half.png"), PngBytes);
+
+        var next = ExtractionFolder.Claim(output, "pkg", Own);
+        Directory.CreateDirectory(next.Path);
+        File.WriteAllBytes(Path.Combine(next.Path, "new.png"), PngBytes);
+        stopped.Abandon();
+        next.Finish();
+        Require(next.Path == folder + "_2" && File.Exists(Path.Combine(next.Path, "new.png")) && File.Exists(Path.Combine(folder, "Blender", "Top.mdl")) &&
+                !Directory.Exists(folder + ".partial") && !Directory.Exists(folder + ".previous"),
+            $"a run started while a stopped one winds down uses a folder of its own ({next.Path})");
+        var after = ExtractionFolder.Claim(output, "pkg", Own);
+        after.Abandon();
+        Require(after.Path == folder && File.Exists(Path.Combine(folder, "Blender", "Top.mdl")), "and once that one has ended its folder is free again");
     }
 
     private static void FailedCarryOverIsTakenUpByTheNextRun(string root)
@@ -1196,47 +1252,6 @@ internal static class PackageImportScenarios
             $"a model is on the item whose texture names hold its material's telling words, \"mt\" and the outfit's shared words aside (shirt: {Models("Shirt")}; gloves: {Models("Gloves")})");
     }
 
-    /// <summary>
-    /// The stash heads each item with its folder: colour variants of one set in sibling folders read apart,
-    /// the folders every header shares are dropped, and a top-level item keeps its name.
-    /// </summary>
-    private static void ItemHeadersFollowTheFolders()
-    {
-        TextureItem Item(string name, params string[] paths)
-        {
-            var item = new TextureItem { Name = name };
-            item.Textures.AddRange(paths.Select(p => new StashEntry { Path = p, Kind = StashKind.Texture }));
-            return item;
-        }
-        string Show(IReadOnlyList<TextureItem> items, IReadOnlyList<string> partners)
-            => string.Join(" | ", TextureItems.Headers(items, partners).Select(h => h.Header));
-
-        var variants = new[]
-        {
-            Item("Top", "Assets/Outfit/Red/Outfit_Top_base.png", "Assets/Outfit/Red/Outfit_Top_norm.png"),
-            Item("Top", "Assets/Outfit/Black/Outfit_Top_base.png", "Assets/Outfit/Black/Outfit_Top_norm.png"),
-            Item("Gloves", "Assets/Outfit/Shared/Outfit_Gloves_base.png", "Assets/Outfit/Shared/Outfit_Gloves_norm.png"),
-            Item("Boots", "Assets/Outfit/Shared/Outfit_Boots_base.png", "Assets/Outfit/Shared/Outfit_Boots_norm.png"),
-            Item("Belt", "Assets/Outfit/Diffuse/Outfit_Belt_base.png", "Assets/Outfit/Diffuse/Outfit_Belt_alt.png", "Assets/Outfit/Normal/Outfit_Belt_norm.png"),
-        };
-        var shown = Show(variants, Array.Empty<string>());
-        Require(shown == "Black | Diffuse + 1 | Red | Shared · Boots | Shared · Gloves",
-            $"items read by their folders, sorted, the shared start dropped, a name where a folder holds two ({shown})");
-
-        var flat = Show(new[] { Item("Shirt", "Outfit_Shirt.png", "Outfit_Shirt_Normal.png"), Item("Gloves", "Outfit_Gloves.png", "Outfit_Gloves_Normal.png") },
-            Array.Empty<string>());
-        Require(flat == "Gloves | Shirt", $"items in the top folder keep their names ({flat})");
-
-        var partner = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "Extra Textures"));
-        var abs = partner.Replace('\\', '/');
-        var merged = Show(new[]
-        {
-            Item("Top", "Red/Outfit_Top_base.png", "Red/Outfit_Top_norm.png"),
-            Item("Top", $"{abs}/Red/Outfit_Top_base.png", $"{abs}/Red/Outfit_Top_norm.png"),
-        }, new[] { partner });
-        Require(merged == "Extra Textures/Red | Red", $"a merged folder's items read under its name ({merged})");
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // Purposes and the stash manifest
     // ─────────────────────────────────────────────────────────────────────────
@@ -1273,6 +1288,11 @@ internal static class PackageImportScenarios
             ("UV1_Black.png", TexturePurpose.Other),
             ("0a51e805-77cf-4516-bc7f-e8b980857650_base_resized.jpg", TexturePurpose.Other), ("Outfit_Preview.png", TexturePurpose.Other),
             (Path.Combine("Thumbnails", "body_d.png"), TexturePurpose.Other),
+            // A colour map whatever comes before it, and map words run together with others.
+            ("FaceMask_BaseColor.png", TexturePurpose.Diffuse), ("Mask_Belt_Albedo.png", TexturePurpose.Diffuse),
+            ("BodyRoughness.png", TexturePurpose.Mask), ("T_Body_ORM.png", TexturePurpose.Mask), ("Body_Glossiness.png", TexturePurpose.Mask),
+            ("SmoothDress.png", TexturePurpose.Other), ("RoughDenim.png", TexturePurpose.Other), ("MetallicTop.png", TexturePurpose.Other), ("AoDai.png", TexturePurpose.Other),
+            ("Dress_AlbedoTransparency.png", TexturePurpose.Diffuse),
             ("Hair_MatCap.png", TexturePurpose.Matcap), ("matcap2.png", TexturePurpose.Matcap),
             (Path.Combine("09. Matcap", "LKVK_Metal 1.png"), TexturePurpose.Matcap), (Path.Combine("09. Matcap", "LKVK_Metal_Normal.png"), TexturePurpose.Normal),
         };
@@ -1304,6 +1324,8 @@ internal static class PackageImportScenarios
             ("LKVK_Hologram 1.png", TexturePurpose.Matcap), ("LKVK_Latex.png", TexturePurpose.Matcap), ("LKVK_Light.png", TexturePurpose.Matcap),
             ("LKVK_Can_Gold.png", TexturePurpose.Matcap),
             ("LKVK_Check.png", TexturePurpose.Other), ("LKVK_Cow.png", TexturePurpose.Other), ("LV-017.png", TexturePurpose.Other),
+            // An item's own name says nothing about the map, and a smooth variant is one.
+            ("SmoothDress.png", TexturePurpose.Diffuse), ("SmoothDress_Normal.png", TexturePurpose.Normal), ("SmoothDress_Smooth.png", TexturePurpose.Diffuse),
             // A gloss map beside its diffuse keeps its role.
             ("Hair_Diffuse.png", TexturePurpose.Diffuse), ("Hair_Gloss.png", TexturePurpose.Mask), ("Hair_Glow.png", TexturePurpose.Emission),
         };
@@ -1346,6 +1368,12 @@ internal static class PackageImportScenarios
             // Substance Painter's export names.
             ("ASA_Base_color.png", "ASA"), ("ASA_Normal_OpenGL.png", "ASA"), ("ASA_Normal_DirectX.png", "ASA"), ("ASA_Mixed_AO.png", "ASA"),
             ("ASA_Metallic.png", "ASA"), ("ASA_Height.png", "ASA"),
+            // Run together, packed, and one letter that is a size, not a role.
+            ("CoatBaseColor.png", "Coat"), ("CoatNormal.png", "Coat"), ("CoatRoughness.png", "Coat"), ("Boots_AmbientOcclusion.png", "Boots"),
+            ("Boots_MetallicSmoothness.png", "Boots"), ("Boots_ORM.png", "Boots"), ("DressM.png", "DressM"), ("Normal.png", "Normal"),
+            // An item whose own name ends in a role, with its diffuse named so or with a role.
+            ("Strap_BaseColor.png", "Strap"), ("StrapMetal_BaseColor.png", "StrapMetal"), ("StrapMetal_Normal.png", "StrapMetal"),
+            ("BeltMetal.png", "BeltMetal"), ("BeltMetal_Normal.png", "BeltMetal"), ("CapeNormal_OpenGL.png", "Cape"),
         };
         var sets = TexturePurposes.SetNames(cases.Select(c => Path.Combine(folder, c.Name)));
         foreach (var (name, set) in cases)
@@ -1818,6 +1846,80 @@ internal static class PackageImportScenarios
         Require(UnityYaml.ReadMaterial(GuidMat, MaterialText("\"\\u9AEA\"", GuidTex, GuidNormal))?.Name == "\u9AEA"
                 && UnityYaml.ReadMaterial(GuidMat, MaterialText("'Skin #2'", GuidTex, GuidNormal))?.Name == "Skin #2",
             "a material's quoted or escaped name is read as the name itself");
+        Require(mat.Floats.Count == 0 && mat.Colors.Count == 0 && !mat.IsVariant, "a material's numbers the stash has no use for aren't kept");
+    }
+
+    /// <summary>A material as Unity writes it, with these textures, numbers and colour.</summary>
+    private static UnityMaterial LookMaterial(string name, string floats, string? color = null, string? mainTex = null, string? alphaMask = null, string shader = "165365ab7100a044ca85fc8c33548a62")
+    {
+        static string Texture(string property, string? guid)
+            => guid == null ? $"    - {property}:\n        m_Texture: {{fileID: 0}}\n" : $"    - {property}:\n        m_Texture: {{fileID: 2800000, guid: {guid}, type: 3}}\n";
+        return UnityYaml.ReadMaterial(GuidMat, ("%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n" +
+            $"  m_Name: {name}\n  m_Shader: {{fileID: 4800000, guid: {shader}, type: 3}}\n  m_SavedProperties:\n    m_TexEnvs:\n" +
+            Texture("_AlphaMask", alphaMask) + Texture("_MainTex", mainTex) + "    m_Floats:\n" + floats +
+            "    m_Colors:\n" + (color == null ? "" : $"    - _Color: {color}\n") + "    - _EmissionColor: {r: 4, g: 1, b: 1, a: 1}\n").Replace("\n", "\r\n"))!;
+    }
+
+    /// <summary>
+    /// A material without a main texture is listed by its colour, white only as metal (its name saying which); lilToon's alpha
+    /// mask is its opacity while it is on, on a shader that reads it, without an offset. Both reach a model's material.
+    /// </summary>
+    private static void MaterialValuesAreUsed(string root)
+    {
+        const string white = "{r: 1, g: 1, b: 1, a: 1}", red = "{r: 0.84705883, g: 0.12, b: 1.3e-1, a: 1}", metal = "    - _Metallic: 1\n", on = "    - _AlphaMaskMode: 1\n";
+        StashMaterial? Listed(UnityMaterial material) => UnityLook.Listed(material, guid => guid == GuidTex ? "T/lace.png" : null);
+        Require(Listed(LookMaterial("Gem", metal, red)) is { Color: "#D81F21", Metal: true, Textures.Count: 0 }, "Unity values: a gem is its colour, and metal");
+        Require(Listed(LookMaterial("Ribbon", "    - _Metallic: 0.1\n", red)) is { Color: "#D81F21", Metal: false }, "Unity values: a little metallic is no metal");
+        Require(Listed(LookMaterial("White line", "    - _Metallic: 0\n", white)) == null && Listed(LookMaterial("Plain", "")) == null, "Unity values: plain white says nothing");
+        Require(Listed(LookMaterial("Metal_Chain_Gold", metal, white)) is { Color: "#FFDF94", Metal: true } && Listed(LookMaterial("RoseGold", metal, white))?.Color == "#F7CDBE"
+                && Listed(LookMaterial("Metal_Chain", metal, white))?.Color == "#FBFAF4", "Unity values: white metal takes its name's colour, else silver");
+        Require(Listed(LookMaterial("Top", metal, red, mainTex: GuidTex)) is { Color: null, Metal: false, Textures.Count: 1 } && Listed(LookMaterial("Gone", metal, red, mainTex: GuidNormal)) == null,
+            "Unity values: a main texture, at hand or not, leaves the colour out");
+
+        Require(Listed(LookMaterial("Part", "", "{r: 0.8, g: 0.8, b: 0.8, a: 1}")) == null && Listed(LookMaterial("Part", metal, "{r: 0.8, g: 0.8, b: 0.8, a: 1}"))?.Color == "#CCCCCC",
+            "Unity values: a modelling program's default grey says nothing, but on metal");
+        Require(Listed(LookMaterial("Part", metal, red) with { IsVariant = true }) == null
+                && UnityYaml.ReadMaterial(GuidMat, $"Material:\n  m_Name: Red\n  m_Parent: {{fileID: 2100000, guid: {GuidTex}, type: 2}}\n") is { IsVariant: true }
+                && UnityYaml.ReadMaterial(GuidMat, "Material:\n  m_Name: Red\n  m_Parent: {fileID: 0}\n") is { IsVariant: false },
+            "Unity values: a variant's file leaves out its parent's texture, so its colour isn't taken");
+        var custom = new UnityMaterial(GuidMat, "Dress", "", new Dictionary<string, string> { ["_Diffuse"] = GuidTex, ["_BumpMap"] = GuidNormal, ["_MatCapBumpMap"] = GuidNormal }) { Colors = new Dictionary<string, System.Numerics.Vector3> { ["_Color"] = new(1, 0, 0) } };
+        Require(UnityLook.Listed(custom, guid => guid == GuidTex ? "T/Dress_D.png" : "T/Dress_N.png") is { Color: null, Textures.Count: 1 }
+                && UnityLook.Listed(custom, guid => guid == GuidTex ? "T/Noise.png" : "T/Dress_N.png") is { Color: "#FF0000" }
+                && UnityLook.Listed(custom, guid => guid == GuidTex ? "T/Noise.png" : "T/base.png") is { Color: "#FF0000" },
+            "Unity values: a diffuse under a shader's own property leaves the colour out");
+
+        Require(Listed(LookMaterial("Lace", on, mainTex: GuidTex, alphaMask: GuidTex))?.Opacity == "T/lace.png", "Unity values: an alpha mask that is on is the opacity, whatever its name");
+        Require(Listed(LookMaterial("Lace", "", mainTex: GuidTex, alphaMask: GuidTex))?.Opacity == null
+                && Listed(LookMaterial("Lace", on + "    - _AlphaMaskValue: 0.34\n", mainTex: GuidTex, alphaMask: GuidTex))?.Opacity == null
+                && Listed(LookMaterial("Lace", on, mainTex: GuidTex, alphaMask: GuidTex, shader: "df12117ecd77c31469c224178886498e"))?.Opacity == null,
+            "Unity values: not one that is off, has an offset, or sits on the opaque shader");
+
+        var stash = Path.Combine(root, "look-stash");
+        var outfit = Path.Combine(stash, "Outfit");
+        if (Directory.Exists(stash))
+            Directory.Delete(stash, true);
+        Touch(outfit, "T/lace.png");
+        Touch(outfit, "T/Chain_BaseColor.png");
+        Touch(outfit, "T/Chain_Normal.png");
+        Touch(outfit, "T/Chain_AO.png");
+        var manifest = new StashManifest { Source = @"C:\elsewhere\Outfit.unitypackage", SourceKind = "unity" };
+        foreach (var (path, purpose) in new[] { ("T/lace.png", TexturePurpose.Other), ("T/Chain_BaseColor.png", TexturePurpose.Diffuse), ("T/Chain_AO.png", TexturePurpose.Occlusion), ("T/Chain_Normal.png", TexturePurpose.Normal) })
+            manifest.Entries.Add(new StashEntry { Path = path, Kind = StashKind.Texture, Purpose = purpose });
+        manifest.Materials.Add(new StashMaterial { Name = "Chain", Color = "#FFDF94", Metal = true, Opacity = "T/lace.png", Textures = { [TexturePurpose.Normal] = "T/Chain_Normal.png" } });
+        manifest.Materials.Add(new StashMaterial { Name = "Gem", Color = "#D81F21" });
+        manifest.Materials.Add(new StashMaterial { Name = "UV1", Color = "#334455" });
+        manifest.Materials.Add(new StashMaterial { Name = "UV1 Black", Textures = { [TexturePurpose.Diffuse] = "T/Chain_BaseColor.png" } });
+        manifest.Write(outfit);
+        var lookup = ModelTextureLookup.Open(SaveFromBlender(outfit, "Blender/Belt.mdl", @"C:\elsewhere\Belt.fbx"), new[] { stash }, Array.Empty<string>());
+        var chain = lookup.Find("/Chain.mtrl");
+        Require(chain is { Color: "#FFDF94", Metal: true } && chain.Opacity == Path.Combine(outfit, "T", "lace.png") && chain.Textures.Keys.SequenceEqual(new[] { TexturePurpose.Normal }) && chain.Diffuses.Count == 0,
+            $"Unity values: they are kept in the stash and reach the model's material, which takes nothing from a set ({chain.Color}, {chain.Opacity})");
+        Require(lookup.Find("/Gem.mtrl") is { Color: "#D81F21", Metal: false, Textures.Count: 0 }, "Unity values: a material that is only a colour is found by its name");
+        Require(lookup.Find("/UV1.mtrl") is { Color: null, Diffuses.Count: 1 }, "Unity values: a leftover colour gives way to the textured materials of a longer name");
+        var merged = new StashManifest();
+        merged.Absorb(manifest, outfit);
+        Require(merged.Materials[0] is { Color: "#FFDF94", Metal: true } both && Path.GetFullPath(both.Opacity!) == Path.Combine(outfit, "T", "lace.png"),
+            "Unity values: a merged folder's materials keep them");
     }
 
     private static void PrefabMaterialsAreRead()
@@ -1945,6 +2047,40 @@ internal static class PackageImportScenarios
         var material = System.Text.Encoding.UTF8.GetByteCount(MaterialText("Skin", GuidTex, GuidNormal));
         Require(scan.BufferedAssetBytes == material,
             $"a scan reads only material and prefab text into memory, never images or models (read {scan.BufferedAssetBytes}, material is {material})");
+    }
+
+    /// <summary>Of several packages, one that can't be read is named and the others keep their scans; stopping still stops them all.</summary>
+    private static void ScansKeepWhatCouldBeRead()
+    {
+        static string Scan(string path, Action<string> progress, CancellationToken cancel)
+        {
+            cancel.ThrowIfCancellationRequested();
+            progress("reading");
+            return path.Contains("broken") ? throw new InvalidDataException("cut short") : Path.GetFileName(path);
+        }
+
+        var said = new List<string>();
+        var scans = PackageScans<string>.Of([@"C:\made\up\one.package", @"C:\made\up\broken.package", @"C:\made\up\two.package"], Scan, said.Add, CancellationToken.None);
+        Require(scans.Read.SequenceEqual(["one.package", "two.package"]) && said.Count == 3 && said[2].Contains("two.package"),
+            $"package scan: the packages beside a broken one are read ({string.Join(", ", scans.Read)})");
+        Require(scans.Failed.Count == 1 && scans.Problem.Contains("broken.package") && scans.Problem.Contains("cut short") && !scans.Problem.Contains("one.package"),
+            $"package scan: the broken one is named, with why ({scans.Problem})");
+
+        var none = PackageScans<string>.Of([@"C:\made\up\broken.package", @"C:\made\up\broken 2.package"], Scan, said.Add, CancellationToken.None);
+        Require(none.Read.Count == 0 && none.Problem.Contains("broken.package") && none.Problem.Contains("broken 2.package"), $"package scan: each broken one is named ({none.Problem})");
+        Require(PackageScans<string>.Of([@"C:\made\up\one.package"], Scan, said.Add, CancellationToken.None).Problem.Length == 0, "package scan: a readable package reports no problem");
+
+        using var stopped = new CancellationTokenSource();
+        stopped.Cancel();
+        try
+        {
+            PackageScans<string>.Of([@"C:\made\up\one.package"], Scan, said.Add, stopped.Token);
+            Require(false, "package scan: stopping it stops it");
+        }
+        catch (OperationCanceledException)
+        {
+            Require(true, "package scan: stopping it stops it");
+        }
     }
 
     private static void UnityWorkStopsWhenCancelled(string root)

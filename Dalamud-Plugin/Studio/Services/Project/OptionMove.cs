@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -12,7 +13,8 @@ namespace InstantEdit.Studio.Services.Project;
 internal readonly record struct MoveSource(OptionRef Option, string? GamePath);
 
 /// <summary>Where it is dropped: on an option (or the default files), or on a group. Exactly one is set.</summary>
-internal readonly record struct MoveDrop(OptionRef? Option, string? GroupId);
+/// <param name="At">Beside it instead of into it: a whole option beside an option, a group beside a group.</param>
+internal readonly record struct MoveDrop(OptionRef? Option, string? GroupId, DropAt At = DropAt.Into);
 
 /// <summary>
 /// One file entry a move takes into the target. <see cref="KeepInSource"/>: a used file another
@@ -95,6 +97,15 @@ internal static class OptionMove
             return CantTake;
         if (source.GamePath != null && !meta.TryGetFile(source.Option, source.GamePath, out _))
             return "That file is no longer in the option.";
+        if (Place(meta, source, drop) is { } place)
+        {
+            if (!TakesMoves(meta, place.Group) || meta.FindGroupView(place.Group) is not { } into)
+                return CantTake;
+            if (into.Options.Any(o => o.Ref == source.Option))
+                return drop.Option == source.Option ? "It is already here." : null;
+            return SameName(into, meta.OptionName(source.Option)) != null ? $"{into.Name} already has an option named {meta.OptionName(source.Option)}."
+                 : PenumbraModMeta.WhyNoNewOption(into);
+        }
 
         if (drop.Option is { } option)
         {
@@ -115,14 +126,30 @@ internal static class OptionMove
             return "Drop on an option.";   // the default files have no option name to match
         var name = meta.OptionName(source.Option);
         if (SameName(group, name) is not { } match)
-            return $"{group.Name} has no option named {name}. Drop on an option.";
+            return $"{group.Name} has no option named {name}. Drop on an option.";   // a file: it needs an option to go into
         return match == source.Option ? "It is already here." : null;
     }
 
-    /// <summary>The option a drop goes into, or null when it can't be dropped there.</summary>
+    /// <summary>
+    /// The place a whole option takes as an option of its own, counted with it still where it is: beside the option it is dropped at the
+    /// edge of, or last in a group without an option of its name. Null when the drop joins it to another option.
+    /// </summary>
+    public static (string Group, int Index)? Place(PenumbraModMeta meta, MoveSource source, MoveDrop drop)
+    {
+        if (source.GamePath != null || source.Option.IsDefault)
+            return null;
+        if (drop is { At: not DropAt.Into, Option: { IsDefault: false } beside } && meta.FindGroupView(beside.Group) is { } theirs
+            && theirs.Options.FirstOrDefault(o => o.Ref == beside) is { } at)
+            return (theirs.Id, drop.At == DropAt.After ? at.Index + 1 : at.Index);
+        return drop.GroupId is { } id && meta.FindGroupView(id) is { } group && SameName(group, meta.OptionName(source.Option)) == null
+            ? (group.Id, group.Options.Count)
+            : null;
+    }
+
+    /// <summary>The option a drop goes into, or null when it can't be dropped there or becomes an option of its own (<see cref="Place"/>).</summary>
     public static OptionRef? Resolve(PenumbraModMeta meta, MoveSource source, MoveDrop drop)
     {
-        if (WhyNot(meta, source, drop) != null)
+        if (WhyNot(meta, source, drop) != null || Place(meta, source, drop) != null)
             return null;
         return drop.Option ?? SameName(meta.FindGroupView(drop.GroupId!)!, meta.OptionName(source.Option));
     }
@@ -490,6 +517,19 @@ internal static class OptionMove
         foreach (var i in sidecar.AddedItems)
             Set(i.Option, Whole(i.Option) || i.Models.Count > 0 && i.Models.All(m => EntryAt(i.Option, m) != null), now => i.Option = now);
         return changed;
+    }
+
+    /// <summary>Two address changes as one, old to new: <paramref name="first"/>, then <paramref name="then"/>. An option back where it was is left out.</summary>
+    public static IReadOnlyDictionary<OptionRef, OptionRef> Then(IReadOnlyDictionary<OptionRef, OptionRef> first, IReadOnlyDictionary<OptionRef, OptionRef> then)
+    {
+        var both = new Dictionary<OptionRef, OptionRef>();
+        foreach (var (from, to) in first)
+            both[from] = then.TryGetValue(to, out var now) ? now : to;
+        var moved = first.Values.ToHashSet();
+        foreach (var (from, to) in then)
+            if (!moved.Contains(from))
+                both.TryAdd(from, to);
+        return both.Where(p => p.Key != p.Value).ToDictionary(p => p.Key, p => p.Value);
     }
 
     /// <summary>

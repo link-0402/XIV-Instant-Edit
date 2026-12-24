@@ -565,7 +565,7 @@ internal static class ModOptionGroups
         return false;
     }
 
-    private static bool MapsFile(JsonNode? container, string relative)
+    internal static bool MapsFile(JsonNode? container, string relative)
         => container is JsonObject value && value["Files"] is JsonObject files &&
            files.Any(pair => string.Equals(JsonString(pair.Value)?.Replace('\\', '/').TrimStart('/'), relative,
                StringComparison.OrdinalIgnoreCase));
@@ -621,7 +621,8 @@ internal static class ModOptionGroups
     }
 
     /// <summary>
-    /// The mod's enabled Eqp, Eqdp, Imc, Est and Atr manipulations. With a <paramref name="modelGamePath"/> that names
+    /// The mod's enabled Eqp, Eqdp, Imc, Est and Atr manipulations; of several about the same thing the one Penumbra applies, in the
+    /// order <see cref="EffectiveFiles"/> takes files. With a <paramref name="modelGamePath"/> that names
     /// a model, only the entries about that model (<see cref="ModelManipulations.TargetsModel"/>), so a mod that
     /// changes a whole character's gear stays under the size cap; without one, every entry.
     /// </summary>
@@ -635,7 +636,7 @@ internal static class ModOptionGroups
         var groups = ReadAllVariantGroups(modFolder)
             .Select((group, index) => (Group: group, Index: index))
             .OrderByDescending(item => JsonInt(item.Group["Priority"]))
-            .ThenBy(item => item.Index)
+            .ThenByDescending(item => item.Index)
             .ToArray();
         var result = new JsonArray();
         var identities = new HashSet<string>(StringComparer.Ordinal);
@@ -709,13 +710,8 @@ internal static class ModOptionGroups
 
             if (selected.Count == 0 || group["Options"] is not JsonArray options)
                 continue;
-            foreach (var selectedName in selected)
-            {
-                var container = options.OfType<JsonObject>().FirstOrDefault(option =>
-                    string.Equals(JsonString(option["Name"]), selectedName, StringComparison.OrdinalIgnoreCase));
-                if (container is not null)
-                    Append(container);
-            }
+            foreach (var option in PickedOptions(group, options, selected))
+                Append(option);
         }
 
         Append(meta["DefaultData"]);
@@ -776,13 +772,27 @@ internal static class ModOptionGroups
         return loose;
     }
 
+    /// <summary>
+    /// The options of a Single or Multi group that are on, in the order Penumbra applies them: a Single's picked one, a Multi's picked
+    /// ones highest option priority first (of equal priority the one listed first).
+    /// </summary>
+    private static IEnumerable<JsonObject> PickedOptions(JsonObject group, JsonArray options, IReadOnlyList<string> selected)
+    {
+        var picked = options.OfType<JsonObject>().Where(option => selected.Contains(JsonString(option["Name"]) ?? "", StringComparer.OrdinalIgnoreCase));
+        return string.Equals(JsonString(group["Type"]), "Single", StringComparison.OrdinalIgnoreCase)
+            ? picked.Take(1)
+            : picked.OrderByDescending(option => JsonInt(option["Priority"]));
+    }
+
     private static HashSet<string> GroupNames(IEnumerable<JsonObject> groups)
         => groups.Select(group => JsonString(group["Name"])).OfType<string>().ToHashSet(StringComparer.Ordinal);
 
-    private static ulong DefaultSetting(JsonNode? node)
+    internal static ulong DefaultSetting(JsonNode? node)
         => node is not JsonValue value ? 0
             : value.TryGetValue<ulong>(out var bits) ? bits
             : value.TryGetValue<long>(out var signed) && signed > 0 ? (ulong)signed
+            // A value set in memory reads only as the type it was set with.
+            : value.TryGetValue<int>(out var number) && number > 0 ? (ulong)number
             : 0;
 
     /// <summary>
@@ -824,6 +834,79 @@ internal static class ModOptionGroups
                             paths.Add(gamePath);
         return paths;
     }
+
+    /// <summary>
+    /// Every game path the mod maps under any option, with the files each mapping points at (null for a swap).
+    /// Keys as in <see cref="AllGamePaths"/>; no file is checked to exist.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, IReadOnlyList<string?>> AllFileMappings(string modFolder)
+    {
+        var result = new Dictionary<string, List<string?>>(StringComparer.Ordinal);
+        foreach (var container in AllContainers(LoadV4ModMetadata(modFolder)))
+            foreach (var (table, swap) in new[] { (container?["Files"], false), (container?["FileSwaps"], true) })
+                if (table is JsonObject mappings)
+                    foreach (var (key, value) in mappings)
+                        if (PathRules.NormalizeGamePath(key).ToLowerInvariant() is { Length: > 0 } gamePath)
+                        {
+                            if (!result.TryGetValue(gamePath, out var files))
+                                result[gamePath] = files = [];
+                            files.Add(swap ? null : JsonString(value)?.Replace('\\', '/'));
+                        }
+        return result.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string?>)pair.Value, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// The entries of <paramref name="manipulations"/> the mod doesn't already set under some option: its own
+    /// manipulations and IMC groups. A new group above the mod's groups would otherwise freeze those entries.
+    /// </summary>
+    internal static JsonArray ManipulationsMissingFromMod(JsonArray? manipulations, string modFolder)
+    {
+        var meta = LoadV4ModMetadata(modFolder);
+        var known = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var container in AllContainers(meta))
+            foreach (var item in container?["Manipulations"] as JsonArray ?? [])
+                if (ManipulationIdentity(item) is { } identity)
+                    known.Add(identity);
+        var imcGroups = (meta["Groups"] as JsonArray ?? [])
+            .OfType<JsonObject>()
+            .Where(group => string.Equals(JsonString(group["Type"]), "Imc", StringComparison.OrdinalIgnoreCase))
+            .Select(group => (Identifier: group["Identifier"] as JsonObject, AllVariants: group["AllVariants"]?.GetValueKind() == JsonValueKind.True))
+            .Where(group => group.Identifier is not null)
+            .ToArray();
+
+        var result = new JsonArray();
+        foreach (var item in manipulations ?? [])
+        {
+            if (ManipulationIdentity(item) is { } identity && known.Contains(identity))
+                continue;
+            if (item is JsonObject value &&
+                string.Equals(JsonString(value["Type"]), "Imc", StringComparison.OrdinalIgnoreCase) &&
+                value["Manipulation"] is JsonObject imc &&
+                imcGroups.Any(group => SameImcTarget(group.Identifier!, imc, group.AllVariants)))
+                continue;
+            result.Add(item?.DeepClone());
+        }
+        return result;
+    }
+
+    private static string? ManipulationIdentity(JsonNode? item)
+    {
+        if (item is not JsonObject value || value["Manipulation"] is not JsonObject manipulation)
+            return null;
+        var keys = manipulation
+            .Where(pair => !string.Equals(pair.Key, "Entry", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => $"{pair.Key.ToLowerInvariant()}={pair.Value?.ToJsonString()}");
+        return $"{JsonString(value["Type"])?.ToLowerInvariant()}|{string.Join("|", keys)}";
+    }
+
+    private static bool SameImcTarget(JsonObject identifier, JsonObject manipulation, bool allVariants)
+        => string.Equals(JsonString(identifier["ObjectType"]), JsonString(manipulation["ObjectType"]), StringComparison.OrdinalIgnoreCase) &&
+           JsonIntFlexible(identifier["PrimaryId"]) == JsonIntFlexible(manipulation["PrimaryId"]) &&
+           JsonIntFlexible(identifier["SecondaryId"]) == JsonIntFlexible(manipulation["SecondaryId"]) &&
+           string.Equals(JsonString(identifier["EquipSlot"]), JsonString(manipulation["EquipSlot"]), StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(JsonString(identifier["BodySlot"]), JsonString(manipulation["BodySlot"]), StringComparison.OrdinalIgnoreCase) &&
+           (allVariants || JsonIntFlexible(identifier["Variant"]) == JsonIntFlexible(manipulation["Variant"]));
 
     /// <summary>Whether the mod carries meta manipulations (EQP, EQDP, IMC and the like) under any option: in its default data or any option or container.</summary>
     internal static bool HasManipulations(string modFolder)
@@ -881,28 +964,22 @@ internal static class ModOptionGroups
             var selected = GroupPicks(enabledOptions, JsonString(group["Name"]), groupNames);
             if (selected is null || group["Options"] is not JsonArray options)
                 continue;
-            bool Picked(JsonObject option)
-                => selected.Contains(JsonString(option["Name"]) ?? "", StringComparer.OrdinalIgnoreCase);
 
-            var type = JsonString(group["Type"]);
-            if (string.Equals(type, "Combining", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(JsonString(group["Type"]), "Combining", StringComparison.OrdinalIgnoreCase))
             {
                 if (group["Containers"] is not JsonArray containers)
                     continue;
                 var containerIndex = 0;
                 for (var optionIndex = 0; optionIndex < options.Count && optionIndex < 31; ++optionIndex)
-                    if (options[optionIndex] is JsonObject option && Picked(option))
+                    if (options[optionIndex] is JsonObject option &&
+                        selected.Contains(JsonString(option["Name"]) ?? "", StringComparer.OrdinalIgnoreCase))
                         containerIndex |= 1 << optionIndex;
                 if (containerIndex < containers.Count)
                     Apply(containers[containerIndex]);
                 continue;
             }
 
-            var picked = options.OfType<JsonObject>().Where(Picked);
-            picked = string.Equals(type, "Single", StringComparison.OrdinalIgnoreCase)
-                ? picked.Take(1)
-                : picked.OrderByDescending(option => JsonInt(option["Priority"]));
-            foreach (var option in picked)
+            foreach (var option in PickedOptions(group, options, selected))
                 Apply(option);
         }
         Apply(meta["DefaultData"]);

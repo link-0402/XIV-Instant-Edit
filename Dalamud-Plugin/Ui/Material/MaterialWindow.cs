@@ -56,6 +56,8 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
     private string? openingPath, openingFile;
     private (ResourceView Row, ActorView Actor, IModFileCopies? Copies)? pendingOpen;
     private bool openSwitchPopup;
+    // The switch question is asked over a file written since it was read: Save first replaces that newer file.
+    private bool switchFileChanged;
     private bool openNewModPopup;
     private bool openAfterSave;
     private string newModName = string.Empty;
@@ -147,11 +149,69 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
                || (opening != null && string.Equals(openingFile, row.ActualPath, StringComparison.OrdinalIgnoreCase));
     }
 
+    // ---- What the tours read ----
+
+    /// <summary>The last material opened here: the tours mark this window's controls only.</summary>
+    internal bool TourFocus { get; set; }
+
+    /// <summary>Edits, undos and redos so far.</summary>
+    internal int Edits { get; private set; }
+
+    /// <summary>The window shows its material, read.</summary>
+    internal bool Loaded => IsOpen && session != null && opening == null;
+
+    internal bool Dirty => session?.History.Dirty == true;
+
+    /// <summary>The material comes from the game's files: Save writes a new mod.</summary>
+    internal bool SourceIsGame => session?.Source.IsGameData == true;
+
+    /// <summary>The Presets button can open: the material has a character shader.</summary>
+    internal bool PresetsAvailable => session?.Current is { Editable: true } doc && ShaderPackages.Get(doc.ShaderPackage) != null;
+
+    internal bool Saving => working != null;
+
+    /// <summary>What the tour's edit step points at: a colour row's Base colour, else the first value; null when there is neither.</summary>
+    internal string? TourEditTarget => session?.Current is not { Editable: true } doc ? null
+        : RowsShowEdits(doc) ? Tours.TourTargetIds.MatRowBaseColour
+        : TourValue(ValueRows(doc, ShaderPackages.Get(doc.ShaderPackage))) != null ? Tours.TourTargetIds.MatFirstValue
+        : null;
+
+    // The tab a tour step last opened, so it opens it once as the step starts.
+    private string? tourTab;
+
+    // The frame the new mod's name popup last drew.
+    private int newModPopupFrame = int.MinValue / 2;
+
+    /// <summary>Save waits for the new mod's name.</summary>
+    internal bool NamingMod => openNewModPopup || ImGui.GetFrameCount() - newModPopupFrame <= 1;
+
+    // The name Save offered for a game material's new mod, which a tour may replace with its own.
+    private string newModOffered = string.Empty;
+
+    /// <summary>A tour's name for that new mod, put in while the field is empty or still holds the name offered.</summary>
+    internal void PrefillModName(string name)
+    {
+        if (NamingMod)
+            newModName = Tours.TourCatalog.Prefill(newModName, newModOffered, name);
+    }
+
+    /// <summary>Opens the window again when it was closed; it still holds its material.</summary>
+    internal void Reopen()
+    {
+        if (IsOpen)
+            return;
+        IsOpen = true;
+        BringToFront();
+    }
+
+    private void TourMark(string id)
+    {
+        if (TourFocus)
+            Tours.TourTargets.Mark(id);
+    }
+
     /// <summary>Another material can open here without losing anything: no job running, and empty or closed with nothing unsaved.</summary>
     public bool Free => opening == null && working == null && pendingOpen == null && !historyUndo.Pending && (session == null || (!IsOpen && !session.History.Dirty));
-
-    /// <summary>Opens a row's material; asks first when another one has unsaved changes.</summary>
-    public void Open(ResourceView row, ActorView actor) => Open(row, actor, null);
 
     /// <summary>Opens a row's material; <paramref name="copies"/> is the mod window it came from, which a copy can be saved into.</summary>
     public void Open(ResourceView row, ActorView actor, IModFileCopies? copies)
@@ -167,11 +227,15 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         if (session != null && (session.History.Dirty || working != null) && SameFile(session.Source, row) && opening == null)
         {
             this.copies = copies ?? this.copies;
-            return;
+            // Written since by an undo or another tool, the file refuses a save of these edits: ask which one stays.
+            if (working != null || !session.FileChanged())
+                return;
+            copies = this.copies;
         }
         if (session is { History.Dirty: true })
         {
             pendingOpen = (row, actor, copies);
+            switchFileChanged = session.FileChanged();
             openSwitchPopup = true;
             return;
         }
@@ -184,7 +248,8 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         => string.Equals(source.GamePath, PathRules.NormalizeGamePath(row.GamePath), StringComparison.OrdinalIgnoreCase)
            && string.Equals(source.ActualPath, row.ActualPath, StringComparison.OrdinalIgnoreCase);
 
-    private void Load(ResourceView row, ActorView actor, IModFileCopies? copies)
+    /// <summary>Reads a row's material and shows it; <paramref name="discard"/> puts it over the open one's unsaved edits, once it is read.</summary>
+    private void Load(ResourceView row, ActorView actor, IModFileCopies? copies, bool discard = false)
     {
         if (opening != null)
             return;
@@ -197,12 +262,24 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
                 ? (await data.GetFileAsync<Lumina.Data.FileResource>(row.GamePath, life.Token).ConfigureAwait(false))?.Data
                   ?? throw new IOException("Could not read the game file.")
                 : await File.ReadAllBytesAsync(row.ActualPath, life.Token).ConfigureAwait(false);
-            return await ReadAsync(MaterialSource.FromRow(row, actor, bytes), bytes, copies, ModelsFor(row, actor)).ConfigureAwait(false);
+            return (await ReadAsync(MaterialSource.FromRow(row, actor, bytes), bytes, copies, ModelsFor(row, actor)).ConfigureAwait(false)) with { Restored = discard };
         });
     }
 
-    /// <summary>Reads the session's own file again, after a restore put an older one back.</summary>
-    private void Reload(MaterialSource source)
+    /// <summary>
+    /// An undo this window didn't start (the History tab's, another window's) put files back: without unsaved edits the window reads its
+    /// file again when it was among them. With edits they stay, and opening the material again asks (<see cref="Open"/>).
+    /// </summary>
+    internal void FilesRestored()
+    {
+        if (!IsOpen || Busy || session is not { History.Dirty: false } current || !current.FileChanged())
+            return;
+        Reload(current.Source, restored: false);
+        Say(FeedbackSeverity.Info, "Loaded the file the undo restored.");
+    }
+
+    /// <summary>Reads the session's own file again, after a restore put an older one back; <paramref name="restored"/> puts it over edits made meanwhile.</summary>
+    private void Reload(MaterialSource source, bool restored = true)
     {
         if (opening != null)
             return;
@@ -210,7 +287,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         opening = Task.Run(async () =>
         {
             var bytes = await File.ReadAllBytesAsync(source.ActualPath, life.Token).ConfigureAwait(false);
-            return (await ReadAsync(source with { Sha256 = PreviewSource.Hash(bytes) }, bytes, from, models).ConfigureAwait(false)) with { Restored = true };
+            return (await ReadAsync(source with { Sha256 = PreviewSource.Hash(bytes) }, bytes, from, models).ConfigureAwait(false)) with { Restored = restored };
         });
     }
 
@@ -234,6 +311,9 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         // A pick already clicked still lands in the clipboard (see PollClosed).
         pick.Cancel();
         previewDue = 0;
+        // A material waiting for the question or for a save doesn't open in a closed window.
+        openSwitchPopup = openAfterSave = false;
+        pendingOpen = null;
         ReleaseDyeable();
         // The previews show unsaved edits; closing puts the character's own look back. The edits stay until another material opens.
         RestoreLive();
@@ -380,12 +460,24 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         using var tabs = ImRaii.TabBar("##material-tabs");
         if (!tabs.Success)
             return;
-        if (ImGui.BeginTabItem("Colour rows###material-rows"))
+        var wanted = !TourFocus ? null
+            : Tours.TourTargets.Store.Wants(Tours.TourTargetIds.MatRowBaseColour) ? Tours.TourTargetIds.MatRowsTab
+            : Tours.TourTargets.Store.Wants(Tours.TourTargetIds.MatFirstValue) ? Tours.TourTargetIds.MatValuesTab : null;
+        var select = wanted != tourTab ? wanted : null;
+        tourTab = wanted;
+        // The tour's colour row is one the index texture uses, so the edit shows on the character.
+        if (select == Tours.TourTargetIds.MatRowsTab && usage is { RowUsed.Length: ColorTable.DtRowCount } read && !read.PairUsed(selectedPair))
+            selectedPair = Enumerable.Range(0, PairCount).MaxBy(read.PairShare);
+        var rows = ImGui.BeginTabItem("Colour rows###material-rows", select == Tours.TourTargetIds.MatRowsTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None);
+        TourMark(Tours.TourTargetIds.MatRowsTab);
+        if (rows)
         {
             DrawRows(current, doc);
             ImGui.EndTabItem();
         }
-        if (ImGui.BeginTabItem("Values###material-values"))
+        var values = ImGui.BeginTabItem("Values###material-values", select == Tours.TourTargetIds.MatValuesTab ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None);
+        TourMark(Tours.TourTargetIds.MatValuesTab);
+        if (values)
         {
             DrawValues(current, doc);
             ImGui.EndTabItem();
@@ -437,11 +529,10 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
             if (openAfterSave)
             {
                 openAfterSave = false;
-                if (work.IsCompletedSuccessfully && session is { History.Dirty: false } && pendingOpen is { } next)
-                {
-                    pendingOpen = null;
+                var waiting = pendingOpen;
+                pendingOpen = null;
+                if (work.IsCompletedSuccessfully && session is { History.Dirty: false } && waiting is { } next)
                     Load(next.Row, next.Actor, next.Copies);
-                }
             }
         }
     }
@@ -496,6 +587,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
     /// </summary>
     private Task OnEdit(MaterialDocument doc, EditClass kind)
     {
+        Edits++;
         if (kind == EditClass.Structural)
             ResolveTextures(doc);
         else if (WriteLive(doc))
@@ -618,6 +710,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         {
             if (ImGui.Button("Save"))
                 StartSave(current, afterwards: false);
+            TourMark(Tours.TourTargetIds.MatSave);
         }
         Tip(current.Source.IsGameData ? "Saves into a new mod." : $"Saves the material to {current.Source.ModName} and backs up the old file.");
         ImGui.SameLine();
@@ -632,6 +725,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         var presets = doc.Editable && ShaderPackages.Get(doc.ShaderPackage) != null;
         if (Lu.IconButton("##material-presets", FontAwesomeIcon.Magic, null, presets && working == null))
             OpenPresets(current);
+        TourMark(Tours.TourTargetIds.MatPresets);
         Tip(presets ? "Presets: metal, glow, scrolling patterns, glass and more." : "Presets require a character shader.");
         DrawPresets(current);
         ImGui.SameLine();
@@ -639,6 +733,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         ImGui.SameLine();
         if (Lu.GhostIconButton("##material-more", FontAwesomeIcon.EllipsisH, "More"))
             ImGui.OpenPopup(MenuPopup);
+        TourMark(Tours.TourTargetIds.MatMenu);
         DrawMenu(current, doc);
         // A pick only reads, so it doesn't hold the other buttons back.
         if (Busy || pick.Running)
@@ -689,13 +784,16 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         // Undoing again goes further back, past the backups the earlier undos took.
         var target = PreviewBackups.UndoTarget(backups);
         var otherUndo = historyUndo.OtherRunning;
-        using (ImRaii.Disabled(target == null || Busy || otherUndo))
+        // The file is read again afterwards, which would drop newer edits.
+        var newEdits = current.History.Dirty;
+        using (ImRaii.Disabled(target == null || Busy || otherUndo || newEdits))
         {
             if (ImGui.MenuItem("Undo last save") && target != null && !UndoThroughHistory(current, target))
                 UndoSave(current, target);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(target != null ? otherUndo ? HistoryButton.OtherRunningText : $"Restores the file from before {target.Created.ToLocalTime():d MMM, HH:mm}."
+            ImGui.SetTooltip(target != null ? otherUndo ? HistoryButton.OtherRunningText : newEdits ? "Undo your new edits first."
+                    : $"Restores the file from before {target.Created.ToLocalTime():d MMM, HH:mm}."
                 : backups.Count > 0 ? "No older save to restore." : "No backup of this material yet.");
         ImGui.Separator();
         if (ImGui.MenuItem("Copy game path"))
@@ -733,7 +831,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         openAfterSave = afterwards;
         if (current.Source.IsGameData)
         {
-            newModName = UiText.Sanitize("Material Edit " + Path.GetFileNameWithoutExtension(current.Source.FileName));
+            newModName = newModOffered = UiText.Sanitize("Material Edit " + Path.GetFileNameWithoutExtension(current.Source.FileName));
             openNewModPopup = true;
             return;
         }
@@ -859,6 +957,9 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
 
     private void DrawSwitchPopup()
     {
+        // Dismissed by a click beside it, or the save it asked for didn't start: that material no longer waits.
+        if (!ImGui.IsPopupOpen(SwitchPopup) && !openSwitchPopup && !openAfterSave)
+            pendingOpen = null;
         using var popup = ImRaii.Popup(SwitchPopup);
         if (!popup.Success)
             return;
@@ -868,22 +969,25 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
             return;
         }
         ImGui.TextColored(Theme.Text, $"{current.Source.FileName} has unsaved changes.");
-        ImGui.TextColored(Theme.Muted, $"Open {Path.GetFileName(next.Row.GamePath)} anyway?");
+        ImGui.TextColored(Theme.Muted, switchFileChanged ? "Its file has changed since you opened it." : $"Open {Path.GetFileName(next.Row.GamePath)} anyway?");
         using (ImRaii.Disabled(Busy))
         {
-            if (ImGui.Button("Save first##material-switch-save"))
+            if (ImGui.Button(switchFileChanged ? "Save over it##material-switch-save" : "Save first##material-switch-save"))
             {
                 ImGui.CloseCurrentPopup();
+                if (switchFileChanged)
+                    current.SaveOverFile();
                 StartSave(current, afterwards: true);
             }
         }
+        if (switchFileChanged)
+            Tip("Replaces the newer file and backs it up.");
         ImGui.SameLine();
         if (ImGui.Button("Discard##material-switch-discard"))
         {
             ImGui.CloseCurrentPopup();
             pendingOpen = null;
-            current.History.MarkSaved();
-            Load(next.Row, next.Actor, next.Copies);
+            Load(next.Row, next.Actor, next.Copies, discard: true);
         }
         ImGui.SameLine();
         if (ImGui.Button("Cancel##material-switch-cancel"))
@@ -898,6 +1002,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         ImGui.SetNextWindowSizeConstraints(Theme.Scaled(440, 0), Theme.Scaled(640, 400));
         if (!ImGui.BeginPopupModal(NewModPopup, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        newModPopupFrame = ImGui.GetFrameCount();
         Lu.SectionHeader("Save a game material");
         Lu.HintWrapped("Saves the material into a new mod with this name and enables it in the character's collection.");
         ImGui.Spacing();
@@ -905,6 +1010,7 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
         if (ImGui.IsWindowAppearing())
             ImGui.SetKeyboardFocusHere();
         var enter = ImGui.InputTextWithHint("##material-mod-name", "Mod name", ref newModName, 120, ImGuiInputTextFlags.EnterReturnsTrue);
+        TourMark(Tours.TourTargetIds.MatNewModName);
         newModName = PathRules.PlainDashes(newModName);
         var name = newModName.Trim();
         var valid = ModPaths.IsSafeNewModName(name);
@@ -931,13 +1037,11 @@ internal sealed partial class MaterialWindow : LinkUi.ToolWindow, IDisposable
     private void HandleShortcuts(MaterialSession current)
     {
         // The Make dyeable popup counts as the window's focus, and its parts are for the material as it was opened.
-        if (!ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) || ImGui.GetIO().WantTextInput || !ImGui.GetIO().KeyCtrl || working != null
-            || dyeableFor != null)
+        if (!ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) || working != null || dyeableFor != null)
             return;
-        if (ImGui.IsKeyPressed(ImGuiKey.Z))
-            _ = current.Undo();
-        else if (ImGui.IsKeyPressed(ImGuiKey.Y))
-            _ = current.Redo();
+        keys.Claim();
+        if (keys.UndoRedo() is { } undo)
+            _ = undo ? current.Undo() : current.Redo();
     }
 
     // ---- Shared helpers ----

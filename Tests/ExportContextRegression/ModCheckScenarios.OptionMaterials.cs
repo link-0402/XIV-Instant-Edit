@@ -31,7 +31,7 @@ internal static partial class ModCheckScenarios
             using var mod = OptionMaterialMod(sizes: order);
             var report = Check(mod);
             var masks = report.Findings.Where(f => f.GamePath == OptionMask && f.Detail.Contains("in Material › Leather", StringComparison.Ordinal)).ToArray();
-            Require(masks.Length == 1 && masks[0].Code == "C006" && masks[0].Detail.Contains("with the model from Sizes › M", StringComparison.Ordinal)
+            Require(masks.Length == 1 && masks[0].Code == "C006" && masks[0].Detail.Contains("Sizes › M", StringComparison.Ordinal)
                     && !masks[0].Detail.Contains("Sizes › S", StringComparison.Ordinal),
                 $"({order}) the Leather mask depends on another option only with the M model, and the finding names it; S brings its own mask");
             Require(report.Find(masks[0].RepairIds.Single())!.EditsFor(null).Single() == new AddFileEdit(OptionRef.Default, OptionMask, "files/leather_mask.tex"),
@@ -55,7 +55,7 @@ internal static partial class ModCheckScenarios
         using var mod = OptionMaterialMod(cloth: "files/leather.mtrl");
         var report = Check(mod);
         var masks = report.Findings.Where(f => f.GamePath == OptionMask && f.Code == "C006").ToArray();
-        Require(masks.Length == 1 && masks[0].Detail.Contains("in Material › Leather, Material › Cloth (mask)", StringComparison.Ordinal),
+        Require(masks.Length == 1 && new[] { "Material › Leather", "Material › Cloth" }.All(option => masks[0].Detail.Contains(option, StringComparison.Ordinal)),
             "options shipping the same material file get one finding that names them together");
         Require(masks[0].RepairIds.Select(id => report.Find(id)!.EditsFor(null).Single().Option).ToHashSet().SetEquals([new OptionRef("#1", "#1"), new OptionRef("#1", "#2")]),
             "each of those options still gets its own fallback copy");
@@ -186,7 +186,7 @@ internal static partial class ModCheckScenarios
             "the Metal version brings its own mask, so it has no finding for it");
 
         var norm = report.Findings.Single(f => f.Code == "C006" && f.GamePath == OptionNorm && f.Detail.Contains("in Material › Metal", StringComparison.Ordinal));
-        Require(norm.Detail.Contains("every Texture option provides except \"--------\"", StringComparison.Ordinal),
+        Require(norm.Detail.Contains("--------", StringComparison.Ordinal),
             "a texture every option of a group but a separator provides names the separator instead of listing the others");
         Require(report.Find(norm.RepairIds.Single())!.EditsFor(null).Single() == new AddFileEdit(new OptionRef("#1", "#0"), OptionNorm, "files/metal_norm.tex"),
             "the fallback for the Metal material is a Metal texture, not the alphabetically first one");

@@ -28,7 +28,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
         switch (cut.Target)
         {
             case TimelineCutTarget.Part when cut.Index >= 0 && cut.Index < cuts.Parts.Length:
-                DrawPartPanel(current, cuts, cut.Index);
+                DrawPartPanel(current, cuts, cut.Index, decoded);
                 break;
             case TimelineCutTarget.Join when cut.Index >= 0 && cut.Index < cuts.Joins.Length:
                 DrawJoinPanel(current, cuts, cut.Index, decoded);
@@ -43,7 +43,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
         }
     }
 
-    private void DrawPartPanel(TimelineEditor current, MotionCuts cuts, int index)
+    private void DrawPartPanel(TimelineEditor current, MotionCuts cuts, int index, MotionClip? decoded)
     {
         var doc = current.Document;
         var readOnly = session.ReadOnly;
@@ -54,7 +54,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
         Lu.HintWrapped(part.Blend ? TimelineWindowViews.BlendRange(start, end) : TimelineWindowViews.PartRange(part, start, end, cuts.Repeats(index)));
         ImGui.Spacing();
         if (part.Blend)
-            DrawBlendLength(current, index, start, end, readOnly);
+            DrawBlendPart(current, part, index, start, end, decoded, readOnly);
         else
             DrawPlaysOver(current, part, index, start, end, readOnly);
         var key = $"{index}|{TimelineSnap.Round(start)}|{TimelineSnap.Round(end)}";
@@ -64,6 +64,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
             (removeFrom, removeTo) = (TimelineSnap.Round(start), TimelineSnap.Round(end));
             (repeatFrom, repeatTo, repeatCopy) = (removeFrom, removeTo, false);
         }
+        var row = ImGui.GetCursorScreenPos();
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Remove frames");
         ImGui.SameLine(0, Theme.Gap);
@@ -82,8 +83,10 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
             if (ImGui.Button("Remove"))
                 current.RemoveRange(removeFrom, removeTo);
         }
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.CutRemoveFrames, row);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("Remove these frames and shift what follows earlier.");
+        row = ImGui.GetCursorScreenPos();
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Repeat frames");
         ImGui.SameLine(0, Theme.Gap);
@@ -102,10 +105,11 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
             if (ImGui.Button("Repeat"))
                 current.Repeat(repeatFrom, repeatTo, repeatCopy);
         }
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.CutRepeatFrames, row);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("Play these frames again right after and shift what follows later.");
         using (ImRaii.Disabled(readOnly))
-            ImGui.Checkbox("Copy events and keys##repeat-copy", ref repeatCopy);
+            Lu.Checkbox("Copy events and keys##repeat-copy", ref repeatCopy);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("Also repeat events and bone layer keys in these frames.");
         ImGui.Spacing();
@@ -123,16 +127,91 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
             if (ImGui.Button(part.Blend ? TimelineWindowViews.PlayItsMotion : TimelineWindowViews.ReplaceWithBlend))
                 current.ToggleSelectedBlend();
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.CutReplaceBlend);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(TimelineWindowViews.BlendTip(part.Blend, can));
+    }
+
+    /// <summary>A blend part's length and how it goes from pose to pose, each change one undo step, then what a natural one came out as.</summary>
+    private void DrawBlendPart(TimelineEditor current, MotionPart part, int index, double start, double end, MotionClip? decoded, bool readOnly)
+    {
+        var held = readOnly || current.Gesture != TimelineGesture.None;
+        var result = part.Natural && decoded != null ? decode.Transition(current, decoded, index) : null;
+        using (var facts = ImRaii.Table("##blend-part", 2, ImGuiTableFlags.SizingFixedFit))
+        {
+            if (facts.Success)
+            {
+                ImGui.TableSetupColumn("##fact", ImGuiTableColumnFlags.WidthFixed);
+                ImGui.TableSetupColumn("##value", ImGuiTableColumnFlags.WidthStretch);
+                TimelineUi.Fact(TimelineWindowViews.BlendFrames);
+                DrawBlendLength(current, index, start, end, readOnly);
+                using (ImRaii.Disabled(held))
+                {
+                    TimelineUi.Fact(TimelineWindowViews.Transition);
+                    if (Choose("##transition", Naturals, part.Natural, TimelineWindowViews.TransitionName, TimelineWindowViews.TransitionTip, held, out var natural))
+                        current.SetTransition(index, natural, part.First);
+                    // A step chosen earlier can go back to Auto even where nothing steps.
+                    if (result is { Route: TransitionRoute.Steps, Steps.Choice: true } || part.Natural && part.First != FirstStep.Auto)
+                    {
+                        TimelineUi.Fact(TimelineWindowViews.FirstStep);
+                        if (Choose("##first-step", Enum.GetValues<FirstStep>(), part.First, TimelineWindowViews.FirstStepName, null, held, out var first))
+                            current.SetTransition(index, true, first);
+                    }
+                }
+            }
+        }
+        if (part.Natural && decoded == null)
+            decode.DrawNote();
+        else if (result is { Route: TransitionRoute.NeedsGuides } && decode.ReadingGuides)
+        {
+            Lu.Spinner();
+            ImGui.SameLine(0, Theme.Gap);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Theme.Muted, TimelineWindowViews.TransitionLoading);
+        }
+        else if (result != null)
+        {
+            var (text, tooShort) = TimelineWindowViews.TransitionLine(result);
+            if (!tooShort)
+                Lu.HintWrapped(text);
+            else
+            {
+                using (ImRaii.TextWrapPos(0f))
+                    ImGui.TextColored(Theme.Warning, text);
+                using (ImRaii.Disabled(held))
+                    if (ImGui.Button(TimelineWindowViews.UseFrames(result.Shortest) + "##use-frames"))
+                        current.SetBlendLength(index, result.Shortest, atLeast: true);
+            }
+        }
+        ImGui.Spacing();
+    }
+
+    private static readonly bool[] Naturals = [true, false];
+
+    /// <summary>A dropdown of a few choices, which the wheel goes through too; true when another was picked.</summary>
+    private static bool Choose<T>(string id, T[] choices, T now, Func<T, string> name, string? tip, bool readOnly, out T picked) where T : struct
+    {
+        picked = now;
+        var changed = false;
+        ImGui.SetNextItemWidth(Theme.Scaled(120));
+        using (var combo = ImRaii.Combo(id, name(now)))
+        {
+            if (combo.Success)
+            {
+                foreach (var choice in choices)
+                    if (ImGui.Selectable(name(choice), choice.Equals(now)) && !choice.Equals(now))
+                        (picked, changed) = (choice, true);
+                return changed;
+            }
+        }
+        if (tip != null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(tip);
+        return !readOnly && LinkUi.ComboWheel.Scroll(choices, now, out picked);
     }
 
     /// <summary>A blend part's length in frames; a change moves what follows, and each is one undo step.</summary>
     private static void DrawBlendLength(TimelineEditor current, int index, double start, double end, bool readOnly)
     {
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Muted, TimelineWindowViews.BlendFrames);
-        ImGui.SameLine(0, Theme.Gap);
         var frames = TimelineSnap.Round(end - start);
         ImGui.SetNextItemWidth(Theme.Scaled(90));
         using (ImRaii.Disabled(readOnly || current.Gesture != TimelineGesture.None))
@@ -147,7 +226,6 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
             if (ImGui.IsItemDeactivated())
                 current.EndFieldEdit();
         }
-        ImGui.Spacing();
     }
 
     /// <summary>
@@ -164,6 +242,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
         using (ImRaii.Disabled(readOnly || current.Gesture != TimelineGesture.None))
         {
             var changed = ImGui.InputInt("##plays-over", ref frames, 1, 6);
+            Tours.TourTargets.Mark(Tours.TourTargetIds.CutPlaysOver);
             if (ImGui.IsItemActivated())
                 current.BeginFieldEdit();
             if (changed)
@@ -180,6 +259,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
         {
             if (ImGui.Button(TimelineWindowViews.NormalSpeed))
                 current.ResetPartSpeed(index);
+            Tours.TourTargets.Mark(Tours.TourTargetIds.CutNormalSpeed);
         }
         ImGui.Spacing();
     }
@@ -264,6 +344,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
                 using (ImRaii.Disabled(readOnly))
                 {
                     var changed = ImGui.InputInt("##blend", ref frames, 1, 6);
+                    Tours.TourTargets.Mark(Tours.TourTargetIds.CutBlend);
                     if (ImGui.IsItemActivated())
                         current.BeginFieldEdit();
                     if (changed)
@@ -274,6 +355,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
                 ImGui.SameLine(0, Theme.Gap);
                 ImGui.TextColored(Theme.Muted, "frames");
                 TimelineUi.Fact("Placement");
+                Tours.TourTargets.MarkNext(Tours.TourTargetIds.CutPlacement, Theme.Scaled(120));
                 ImGui.SetNextItemWidth(Theme.Scaled(120));
                 using var combo = ImRaii.Combo("##place", TimelineWindowViews.PlacementName(blend.Placement));
                 if (combo.Success)

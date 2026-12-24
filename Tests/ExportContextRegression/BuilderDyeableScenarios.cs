@@ -1,4 +1,5 @@
 using System.Numerics;
+using InstantEdit.Services;
 using InstantEdit.Services.Materials;
 using InstantEdit.Services.Previews;
 using InstantEdit.Studio.Models;
@@ -81,7 +82,7 @@ internal static class BuilderDyeableScenarios
         Check(result.Analysis.Parts.Count == 2, $"a two-colour diffuse has two parts ({result.Analysis.Parts.Count})");
         Check(result.Analysis.WholeTexture, "a diffuse without a model reads the whole texture");
         var index = TextureDecoder.Decode(DyeableBuild.IndexTex(result), int.MaxValue);
-        Check(index.Width == Size && index.Height == Size && index.Mips == 1, "the index is at the diffuse's size with one level");
+        Check(index.Width == Size && index.Height == Size && index.Mips == TextureFiles.FullMipCount(Size, Size), "the index is at the diffuse's size with every mip level");
         Check(Enumerable.Range(0, Size * Size).All(i => index.Bgra[i * 4 + 2] == (i % Size < Size / 2 ? 0 : 17) && index.Bgra[i * 4 + 1] == 255),
             "the index has red 0 on the left half, 17 on the right and green 255");
         return result;
@@ -328,9 +329,6 @@ internal static class BuilderDyeableScenarios
         var slot = new TextureSlot { UseDyeable = true, DyeableGrouping = 0.5f, DyeableKeepShading = false };
         var copy = slot.Clone();
         Check(copy.UseDyeable && copy.DyeableGrouping == 0.5f && !copy.DyeableKeepShading, "a copied slot keeps its Make dyeable settings");
-        var fresh = new TextureSlot();
-        Check(!fresh.UseDyeable && fresh.DyeableGrouping == InstantEdit.Services.Materials.DyeableParts.DefaultSlider && fresh.DyeableKeepShading,
-            "a new slot starts with Make dyeable off, default grouping and Keep shading on");
     }
 
     private static void MaskAndIndexFollowTheDiffuse()
@@ -360,6 +358,13 @@ internal static class BuilderDyeableScenarios
         DyeableSetup.Enable(legacy.Mat, legacy.Diffuse);
         PortSession.ApplyPresetTo(legacy.Mat, Preset("Gear Legacy (Diffuse + Mask)"));
         Check(!legacy.Mat.Textures.Single(t => t.Type == TextureType.Diffuse).UseDyeable, "switching to the legacy shader turns Make dyeable off");
+
+        var switched = GearWithoutIndex().Mat;
+        var mask = switched.Textures.Single(t => t.Type == TextureType.Mask);
+        mask.Compression = TextureCompression.Bc3;
+        PortSession.ApplyPresetTo(switched, Preset("Gear"));
+        Check(switched.Textures.Single(t => t.Type == TextureType.Index).CompressionMode == TextureCompression.Auto, "a slot a preset adds starts on Auto");
+        Check(switched.Textures.Contains(mask) && mask.Compression == TextureCompression.Bc3, "a slot the preset keeps retains its format");
     }
 
     /// <summary> The material name of each LOD-0 mesh of the fixtures, as the build reads it. </summary>

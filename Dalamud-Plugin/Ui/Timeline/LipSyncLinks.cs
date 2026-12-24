@@ -69,6 +69,18 @@ internal static class LipSyncLinks
     }
 
     /// <summary>
+    /// <paramref name="doc"/> with lips for the sound <paramref name="copy"/> as <paramref name="sound"/>, which it was copied from, has them:
+    /// their length, Mouth open and weight; the same instance when it has none.
+    /// </summary>
+    public static TimelineDocument CopyLips(TimelineDocument doc, string sound, string copy)
+    {
+        if (LipsFor(doc, sound) is not { } lips || TimelineEdits.Find(doc, copy) is not { } to)
+            return doc;
+        var next = Add(doc, to, lips.Duration, out var key);
+        return TimelineEdits.Find(next, key) is { } made ? TimelineEdits.Replace(next, made with { MouthOpen = lips.MouthOpen, Weights = lips.Weights }) : doc;
+    }
+
+    /// <summary>
     /// <paramref name="next"/>, an edit of <paramref name="from"/>, with its lips on their sounds: lips moved on their own take their
     /// sound (and the sound's group) with them, lips whose sound is gone go, and the rest start <see cref="LeadFrames"/> before their sound and last as long as it
     /// (<paramref name="soundFrames"/>; 0 while unknown keeps their length). The same instance when nothing changes.

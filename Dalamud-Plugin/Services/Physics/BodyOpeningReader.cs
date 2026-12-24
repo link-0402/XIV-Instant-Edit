@@ -17,9 +17,6 @@ namespace InstantEdit.Services.Physics;
 internal sealed class BodyOpeningReader(PenumbraIpc penumbra, ModelSkeletonResolver skeletons, PhysicsCustomizePlus customizePlus, IFramework framework,
     IObjectTable objects, IClientState clientState, IDataManager data, IPluginLog log)
 {
-    /// <summary>How often the reader asks Penumbra for a drawn model's file in all, and how long it waits between asks, in ms.</summary>
-    private const int ResolveTries = 4, ResolveWait = 500;
-
     /// <summary>
     /// Reads GPose actor <paramref name="actor"/>'s drawn body-slot models (gear in them too, no accessories) and measures both openings
     /// on <paramref name="skeleton"/> (the clip's skeleton), with the Customize+ profile <paramref name="profile"/> when given (a spawned
@@ -68,29 +65,17 @@ internal sealed class BodyOpeningReader(PenumbraIpc penumbra, ModelSkeletonResol
         var models = capture.Models.Where(model => !PhysicsPaths.IsAccessory(model.Slot)).ToList();
         if (models.Count == 0)
             throw new IOException("The character has no visible body right now.");
-        var files = new (string Actual, string GamePath)?[models.Count];
-        for (var attempt = 1; ; attempt++)
-        {
-            for (var i = 0; i < models.Count; i++)
-                files[i] ??= PhysicsPaths.ResolveDrawn(resolved, models[i].File, models[i].Slot);
-            var missing = Array.FindIndex(files, file => file is null);
-            if (missing < 0)
-                break;
-            if (attempt == ResolveTries)
-                throw new IOException($"Penumbra doesn't list the character's {PhysicsPaths.SlotName(models[missing].Slot)} model.");
-            await Task.Delay(ResolveWait, token).ConfigureAwait(false);
-            resolved = await framework.RunOnFrameworkThread(() => penumbra.GetResourcePaths(actor)).ConfigureAwait(false);
-        }
+        var (files, _) = await PhysicsDrawnFiles.ResolveAsync(models, resolved, async () => await penumbra.GetResourcePathsAsync(actor).ConfigureAwait(false),
+            "the character", token).ConfigureAwait(false);
         var (scaling, _) = await skeletons.RacialScalingAsync(capture.ObjectIndex, capture.Address, token).ConfigureAwait(false);
         var meshes = new List<SkinnedMesh>();
         var read = 0;
         for (var i = 0; i < models.Count; i++)
         {
             var drawn = models[i];
+            // No accessories here, so each has its file and its bytes.
             var (actual, gamePath) = files[i]!.Value;
-            var bytes = await Task.Run(() => PhysicsBuilderService.ReadModel(data, log, actual), token).ConfigureAwait(false);
-            if (bytes is null)
-                throw new IOException($"Couldn't read the character's {PhysicsPaths.SlotName(drawn.Slot)} model.");
+            var bytes = (await PhysicsDrawnFiles.ReadAsync(drawn, () => PhysicsBuilderService.ReadModel(data, log, actual), "the character", token).ConfigureAwait(false))!;
             RacialDeformer? deformer = null;
             try { deformer = scaling?.For(gamePath.Length > 0 ? gamePath : Path.GetFileName(actual))?.Deformer; }
             catch (InvalidDataException e) { log.Debug(e, "Reading {Path} for a body's openings without racial scaling.", actual); }

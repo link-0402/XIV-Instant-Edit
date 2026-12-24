@@ -262,6 +262,9 @@ internal sealed class TimelinePickers(TimelineSession session, SoundFiles soundF
         installedTask = Task.Run(() => service.ActiveFaceLibrariesAsync(wanted.CollectionId, wanted.RaceCode, wanted.Face, CancellationToken.None));
     }
 
+    /// <summary>The picker for a sound drew this frame or the last, for the guided tours.</summary>
+    public bool SoundPickerShown => pickerKind == TimelineAddKind.Sound && pickerShownFrame >= ImGui.GetFrameCount() - 1;
+
     public void Draw(TimelineEditor current)
     {
         if (pickerOpenRequested)
@@ -326,9 +329,13 @@ internal sealed class TimelinePickers(TimelineSession session, SoundFiles soundF
         {
             var rows = PickerRows();
             ImGui.TextColored(Theme.Muted, rows.Count == 1 ? "1 item" : rows.Count.ToString("N0", CultureInfo.InvariantCulture) + " items");
-            using var list = ImRaii.Child("##timeline-picker-list", new Vector2(width, Theme.Scaled(300)), true);
-            if (list.Success)
-                picked = DrawPickerList(current, rows);
+            using (var list = ImRaii.Child("##timeline-picker-list", new Vector2(width, Theme.Scaled(300)), true))
+            {
+                if (list.Success)
+                    picked = DrawPickerList(current, rows);
+            }
+            if (pickerKind == TimelineAddKind.Sound)
+                Tours.TourTargets.Mark(Tours.TourTargetIds.PickerList);
         }
         if (fromMod && propTask != null && propPick is { } reading)
         {
@@ -1324,14 +1331,6 @@ internal sealed class TimelinePickers(TimelineSession session, SoundFiles soundF
     /// <summary>The sound picker's title for layer <paramref name="layerKey"/>'s hit sound: per stroke, or per hit for an impact layer.</summary>
     private static string StrokeTitle(TimelineDocument? doc, string layerKey) =>
         doc != null && MotionEdits.Find(doc, layerKey) is { Kind: MotionLayerKind.Impact } ? "Choose the sound for each hit" : "Choose the sound for each stroke";
-
-    /// <summary> The name the picker lists a face or lip motion by, else the motion's own. </summary>
-    private string FaceLabel(string motion)
-    {
-        var data = session.Catalog.Data;
-        return data.Expressions.Concat(data.LipShapes).Concat(installedFaces).Concat(installedLips)
-            .FirstOrDefault(item => string.Equals(item.Path, motion, StringComparison.Ordinal))?.Label ?? motion;
-    }
 
     private bool Replace(TimelineEditor current, TimelineAddKind kind, string key, string path, TimelinePackChoice choice, TimelinePropModel? prop)
     {

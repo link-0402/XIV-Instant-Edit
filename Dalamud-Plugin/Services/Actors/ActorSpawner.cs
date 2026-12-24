@@ -1,4 +1,5 @@
 using System.Numerics;
+using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Event;
@@ -10,11 +11,14 @@ namespace InstantEdit.Services.Actors;
 /// Makes partner actors with the game's own calls: a client battle character copied from your GPose character, named,
 /// put on its spot and added to GPose. Addresses are kept as identity keys only; each call looks the object up again and
 /// touches it only while its client slot still holds that address. Every member runs on the framework thread.
+/// <para>In water the game sets how high a character floats (<see cref="FloatDetour"/>). On an actor spawned after GPose began there
+/// that crashes, so the partners are left out of it while they live, and none spawns when the game's function wasn't found.</para>
 /// </summary>
 internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
 {
-    // GPose copies the player into this slot.
-    public const ushort GPoseCharacter = 201;
+    // A call to the function that sets a character's floating height (EffectContainer.CurrentFloatHeight) from the water's, found
+    // through its callers in the 2026-12-01 build.
+    private const string FloatSignature = "E8 ?? ?? ?? ?? 84 DB 74 ?? 48 8B 47 08 48 8B 98 ?? ?? ?? ?? 48 85 DB 74 ?? 48 8B 8B";
     private const uint NoSlot = 0xFFFFFFFF;
     private static readonly TimeSpan FrameworkWait = TimeSpan.FromSeconds(2);
 
@@ -23,18 +27,27 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
     private readonly IObjectTable _objects;
     private readonly IPluginLog _log;
 
-    private static readonly DrawDataContainer.WeaponSlot[] WeaponSlots =
-        [DrawDataContainer.WeaponSlot.MainHand, DrawDataContainer.WeaponSlot.OffHand, DrawDataContainer.WeaponSlot.System];
-    // The characters SetVisible hid, by actor index: the character and draw object it hid, which another actor at the index or a
-    // redraw (a new, shown draw object) no longer matches, and the weapons it hid.
-    private readonly Dictionary<ushort, (nint Character, nint Drawn, List<nint> Weapons)> _hidden = [];
+    private delegate void FloatDelegate(EffectContainer* effects, float waterHeight);
+    private readonly Hook<FloatDelegate>? _floatHook;
+    // The partners alive, and their addresses for the hook, which may run off the framework thread.
+    private readonly List<SpawnedActor> _spawned = [];
+    private volatile nint[] _spawnedAddresses = [];
 
-    public ActorSpawner(IFramework framework, IClientState clientState, IObjectTable objects, IPluginLog log)
+    // The weapon slots, one bit each: main hand, off hand, system and the unnamed fourth.
+    private const int WeaponSlots = 4;
+    private const byte AllWeapons = (1 << WeaponSlots) - 1;
+    // The characters SetVisible hid, by actor index: the character and draw object it hid, which another actor at the index or a
+    // redraw (a new, shown draw object) no longer matches, and the weapon slots that were hidden already.
+    private readonly Dictionary<ushort, (nint Character, nint Drawn, byte Weapons)> _hidden = [];
+
+    public ActorSpawner(IFramework framework, IClientState clientState, IObjectTable objects, IGameInteropProvider interop, IPluginLog log)
     {
         _framework = framework;
         _clientState = clientState;
         _objects = objects;
         _log = log;
+        try { _floatHook = interop.HookFromSignature<FloatDelegate>(FloatSignature, FloatDetour); }
+        catch (Exception e) { log.Warning(e, "Could not hook the game's floating height; partners can't be spawned."); }
         _framework.Update += OnUpdate;
     }
 
@@ -46,7 +59,9 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
 
     public (SpawnedActor? Actor, string? Problem) Spawn(string name)
     {
-        var source = _objects[GPoseCharacter]?.Address ?? 0;
+        if (_floatHook == null)
+            return (null, "Partners need an update for this game version");
+        var source = _objects[YourCopy.Index]?.Address ?? 0;
         if (source == 0 || ((GameObject*)source)->DrawObject == null)
             return (null, "Your GPose character isn't loaded yet");
 
@@ -63,6 +78,9 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
             if (made == null)
                 return (null, "Could not create partner");
             actor = new SpawnedActor(slot, made->GameObject.ObjectIndex, (nint)made);
+            // Before the copy, which may already float it.
+            _spawned.Add(actor);
+            SpawnedChanged();
         }
         catch (Exception e)
         {
@@ -156,7 +174,7 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
     /// </summary>
     public string? MoveToYou(SpawnedActor actor)
     {
-        var source = _objects[GPoseCharacter]?.Address ?? 0;
+        var source = _objects[YourCopy.Index]?.Address ?? 0;
         var you = source == 0 ? null : ((GameObject*)source)->DrawObject;
         if (you == null)
             return "Your GPose character isn't loaded yet";
@@ -180,7 +198,7 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
 
     public (Vector3 Offset, float Yaw)? Placement(SpawnedActor actor)
     {
-        var source = _objects[GPoseCharacter]?.Address ?? 0;
+        var source = _objects[YourCopy.Index]?.Address ?? 0;
         var you = source == 0 ? null : ((GameObject*)source)->DrawObject;
         var character = Held(actor);
         if (you == null || character == null || character->GameObject.DrawObject == null)
@@ -197,7 +215,7 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
     /// </summary>
     public string? Place(SpawnedActor actor, Vector3 offset, float yaw)
     {
-        var source = _objects[GPoseCharacter]?.Address ?? 0;
+        var source = _objects[YourCopy.Index]?.Address ?? 0;
         var you = source == 0 ? null : ((GameObject*)source)->DrawObject;
         if (you == null)
             return "Your GPose character isn't loaded yet";
@@ -216,6 +234,13 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
         drawn->Object.Position = spot;
         drawn->Object.Rotation = PartnerPlacement.Turn(facing);
         return null;
+    }
+
+    public void Rename(SpawnedActor actor, string name)
+    {
+        var character = Held(actor);
+        if (character != null)
+            character->GameObject.SetName(name);
     }
 
     /// <summary>Takes the actor out of GPose and deletes it while its slot still holds it; never throws.</summary>
@@ -253,34 +278,26 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
     }
 
     /// <summary>
-    /// Flips the draw object's visible flag, which the game leaves alone until the actor is redrawn (in game, 2026-11-18).
-    /// Showing turns back on only the weapons hiding turned off, so one the game hides itself stays hidden. What was hidden is
-    /// kept for the character and draw object it was hidden on: another actor at the index, or a redraw, starts over.
+    /// Flips the draw object's visible flag, which the game leaves alone until the actor is redrawn (in game, 2026-11-18), and hides
+    /// the weapons by their slots' hide bit: the game sets a weapon's own visible flag again every frame. Showing puts the slots back
+    /// as they were, so a weapon hidden before stays hidden. What was hidden is kept for the character and draw object it was hidden
+    /// on: another actor at the index, or a redraw, starts over.
     /// </summary>
     public void SetVisible(ushort objectIndex, bool visible)
     {
         var character = CharacterAt(objectIndex);
         if (character == null || character->GameObject.DrawObject == null)
             return;
-        if (_hidden.TryGetValue(objectIndex, out var was) && !Hid(character, was))
-            _hidden.Remove(objectIndex);
+        var hidden = StillHidden(objectIndex, character);
         character->GameObject.DrawObject->IsVisible = visible;
         if (!visible)
         {
-            var hidden = _hidden.TryGetValue(objectIndex, out var kept) ? kept.Weapons : [];
-            foreach (var slot in WeaponSlots)
-            {
-                var weapon = character->DrawData.Weapon(slot).DrawData.DrawObject;
-                if (weapon != null && weapon->IsVisible)
-                {
-                    weapon->IsVisible = false;
-                    hidden.Add((nint)weapon);
-                }
-            }
-            _hidden[objectIndex] = ((nint)character, (nint)character->GameObject.DrawObject, hidden);
+            if (!hidden)
+                _hidden[objectIndex] = ((nint)character, (nint)character->GameObject.DrawObject, HiddenWeapons(character));
+            HideWeapons(character, AllWeapons);
         }
-        else if (_hidden.Remove(objectIndex, out var shown))
-            ShowWeapons(character, shown.Weapons);
+        else if (hidden && _hidden.Remove(objectIndex, out var was))
+            HideWeapons(character, was.Weapons);
     }
 
     /// <summary>
@@ -289,15 +306,16 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
     /// </summary>
     public void ShowAll()
     {
-        foreach (var (index, hidden) in _hidden)
+        foreach (var index in _hidden.Keys.ToArray())
         {
             try
             {
                 var character = CharacterAt(index);
-                if (character == null || !Hid(character, hidden))
+                if (!StillHidden(index, character))
                     continue;
-                character->GameObject.DrawObject->IsVisible = true;
-                ShowWeapons(character, hidden.Weapons);
+                if (character->GameObject.DrawObject != null)
+                    character->GameObject.DrawObject->IsVisible = true;
+                HideWeapons(character, _hidden[index].Weapons);
             }
             catch (Exception e)
             {
@@ -307,20 +325,56 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
         _hidden.Clear();
     }
 
-    // Whether `character` is still the one `hidden` hid, on the same draw object.
-    private static bool Hid(Character* character, (nint Character, nint Drawn, List<nint> Weapons) hidden) =>
-        (nint)character == hidden.Character && character->GameObject.DrawObject != null && (nint)character->GameObject.DrawObject == hidden.Drawn;
-
-    // Turns back on the weapons of `character` among `hidden`.
-    private static void ShowWeapons(Character* character, List<nint> hidden)
+    /// <summary>
+    /// Whether <paramref name="character"/>, now at the index, is still as <see cref="SetVisible"/> hid it, or between two bodies. A
+    /// redraw shows it again: its weapon slots go back as they were. That and another character at the index end the hiding.
+    /// </summary>
+    private bool StillHidden(ushort objectIndex, Character* character)
     {
-        foreach (var slot in WeaponSlots)
+        if (!_hidden.TryGetValue(objectIndex, out var was))
+            return false;
+        if ((nint)character == was.Character)
         {
-            var weapon = character->DrawData.Weapon(slot).DrawData.DrawObject;
-            if (weapon != null && hidden.Contains((nint)weapon))
-                weapon->IsVisible = true;
+            var drawn = character->GameObject.DrawObject;
+            if (drawn == null || (nint)drawn == was.Drawn && !drawn->IsVisible)
+                return true;
+            HideWeapons(character, was.Weapons);
+        }
+        _hidden.Remove(objectIndex);
+        return false;
+    }
+
+    // Each frame: a Glamourer redraw of a weapon shows its slot again.
+    private void KeepHidden()
+    {
+        if (_hidden.Count == 0)
+            return;
+        foreach (var index in _hidden.Keys.ToArray())
+        {
+            var character = CharacterAt(index);
+            if (StillHidden(index, character))
+                HideWeapons(character, AllWeapons);
         }
     }
+
+    private static byte HiddenWeapons(Character* character)
+    {
+        byte slots = 0;
+        for (var slot = 0; slot < WeaponSlots; slot++)
+            if (WeaponAt(character, slot).IsHidden)
+                slots |= (byte)(1 << slot);
+        return slots;
+    }
+
+    // Hides the weapon slots in `slots` and shows the others. The bits alone: Glamourer refuses the game's HideWeapons.
+    private static void HideWeapons(Character* character, byte slots)
+    {
+        for (var slot = 0; slot < WeaponSlots; slot++)
+            WeaponAt(character, slot).IsHidden = (slots & 1 << slot) != 0;
+    }
+
+    private static ref DrawObjectData WeaponAt(Character* character, int slot) =>
+        ref slot < 3 ? ref character->DrawData.WeaponData[slot] : ref character->DrawData.UnkWeaponData[slot - 3];
 
     private Character* CharacterAt(ushort objectIndex)
     {
@@ -337,8 +391,31 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
         return (nint)character == actor.Address && character != null ? (Character*)character : null;
     }
 
+    private void SpawnedChanged()
+    {
+        _spawnedAddresses = [.. _spawned.Select(actor => actor.Address)];
+        if (_spawned.Count > 0)
+            _floatHook?.Enable();
+        else
+            _floatHook?.Disable();
+    }
+
+    private void FloatDetour(EffectContainer* effects, float waterHeight)
+    {
+        if (!_spawnedAddresses.Contains((nint)effects->OwnerObject))
+            _floatHook!.Original(effects, waterHeight);
+    }
+
     private void OnUpdate(IFramework framework)
     {
+        try
+        {
+            KeepHidden();
+            // Deleted, or gone by itself: another actor may take its place.
+            if (_spawned.RemoveAll(actor => Held(actor) == null) > 0)
+                SpawnedChanged();
+        }
+        catch (Exception e) { _log.Warning(e, "Actor update failed"); }
         try { Updated?.Invoke(); }
         catch (Exception e) { _log.Warning(e, "Partner update failed"); }
     }
@@ -346,6 +423,7 @@ internal sealed unsafe class ActorSpawner : IPartnerActors, IDisposable
     public void Dispose()
     {
         _framework.Update -= OnUpdate;
+        _floatHook?.Dispose();
         // Nothing stays hidden once the plugin is gone.
         if (_hidden.Count == 0)
             return;

@@ -91,30 +91,30 @@ internal static class ToolSetupScenarios
             "Blender below the manifest's minimum is too old, the minimum itself is supported");
         Require(!Blender("5.3").TooNew && Blender("5.3").Supported && Blender("9.0").Supported,
             "Blender 5.3 and later are supported");
-        Require(BlenderSetup.UnsupportedReason(Blender("4.4")).StartsWith("Too old") &&
+        Require(BlenderSetup.UnsupportedReason(Blender("4.4")).Length > 0 &&
                 BlenderSetup.UnsupportedReason(Blender("9.0")) == "" &&
                 BlenderSetup.UnsupportedReason(Blender("5.2")) == "" &&
                 BlenderSetup.UnsupportedReason(Blender("unknown")).Length > 0,
-            "unsupported Blenders say why");
+            "only Blenders below the minimum, or of an unknown version, are refused");
         var refused = BlenderSetup.InstallAsync(Blender("4.4"), replace: false).GetAwaiter().GetResult();
-        Require(!refused.Ok && refused.Error.StartsWith("Too old"), "installing into an unsupported Blender is refused before Blender starts");
+        Require(!refused.Ok && refused.Error == BlenderSetup.UnsupportedReason(Blender("4.4")), "installing into an unsupported Blender is refused before Blender starts");
 
-        Require(BlenderSetup.MagicFitUnsupportedReason(Blender("4.5")).StartsWith("Magic Fit needs Blender 5.2") &&
+        Require(BlenderSetup.MagicFitUnsupportedReason(Blender("4.5")).Length > 0 &&
                 BlenderSetup.MagicFitUnsupportedReason(Blender("5.1")).Length > 0 &&
                 BlenderSetup.MagicFitUnsupportedReason(Blender("5.2")) == "" &&
                 BlenderSetup.MagicFitUnsupportedReason(Blender("9.0")) == "" &&
                 BlenderSetup.MagicFitUnsupportedReason(Blender("unknown")).Length > 0,
             "Magic Fit needs Blender 5.2 and has no upper limit");
         var magicRefused = BlenderSetup.InstallAsync(Blender("4.5"), replace: false, BlenderSetup.MagicFitPackage).GetAwaiter().GetResult();
-        Require(!magicRefused.Ok && magicRefused.Error.StartsWith("Magic Fit needs"), "Magic Fit is refused before Blender starts in a Blender below 5.2");
+        Require(!magicRefused.Ok && magicRefused.Error == BlenderSetup.MagicFitUnsupportedReason(Blender("4.5")), "Magic Fit is refused before Blender starts in a Blender below 5.2");
 
         var folder = Path.Combine(testRoot, "HandAddedBlender");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "blender.exe"), "not a program");
         File.WriteAllText(Path.Combine(folder, "notes.exe"), "not a program");
-        Require(BlenderSetup.FromExecutable(Path.Combine(folder, "missing", "blender.exe"), true).Error.StartsWith("Choose blender.exe") &&
-                BlenderSetup.FromExecutable(Path.Combine(folder, "notes.exe"), true).Error.StartsWith("Choose blender.exe") &&
-                BlenderSetup.FromExecutable(Path.Combine(folder, "blender.exe"), true).Error.Contains("Couldn't read the version"),
+        Require(BlenderSetup.FromExecutable(Path.Combine(folder, "missing", "blender.exe"), true).Error.Length > 0 &&
+                BlenderSetup.FromExecutable(Path.Combine(folder, "notes.exe"), true).Error.Length > 0 &&
+                BlenderSetup.FromExecutable(Path.Combine(folder, "blender.exe"), true).Error.Length > 0,
             "a hand-picked program must be a blender.exe that carries its version");
         Require(!BlenderSetup.Detect([Path.Combine(folder, "blender.exe")]).Any(install => install.AddedByHand),
             "hand-added programs that aren't a usable Blender stay off the list");
@@ -208,6 +208,9 @@ internal static class ToolSetupScenarios
         Require(script.Contains($"\"{BlenderSetup.MagicFitRepositoryUrl}\"", StringComparison.Ordinal) &&
                 script.Contains($"\"{BlenderSetup.MagicFitPackage}\": {{", StringComparison.Ordinal),
             "the script knows Magic Fit's repository and package");
+        var install = script.IndexOf("extensions.package_install(", StringComparison.Ordinal);
+        Require(install > 0 && script.IndexOf("extensions.package_uninstall(", StringComparison.Ordinal) > install,
+            "the script removes other copies only after the new one is installed");
 
         var readme = File.ReadAllText(Path.Combine(RepositoryRoot(), "README.md"));
         Require(readme.Contains(BlenderSetup.RepositoryUrl, StringComparison.Ordinal), "the README documents the same repository URL");

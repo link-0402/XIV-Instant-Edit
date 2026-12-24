@@ -30,9 +30,6 @@ internal enum JiggleSide : byte
 /// </summary>
 internal static class BodyJiggleBones
 {
-    /// <summary>Every area, in the order a picker lists them.</summary>
-    public static readonly ImmutableArray<JiggleArea> Areas = [JiggleArea.Breasts, JiggleArea.Butt, JiggleArea.Thighs, JiggleArea.Belly];
-
     /// <summary>The sides <paramref name="area"/> has bones on, left first.</summary>
     public static ImmutableArray<JiggleSide> Sides(JiggleArea area) =>
         area == JiggleArea.Belly ? [JiggleSide.Left, JiggleSide.Right, JiggleSide.Middle] : [JiggleSide.Left, JiggleSide.Right];

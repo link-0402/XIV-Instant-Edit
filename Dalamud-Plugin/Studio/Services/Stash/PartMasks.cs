@@ -30,7 +30,7 @@ internal static class PartMasks
 
     /// <summary>
     /// Whether the file is named as a part mask: a word of its name is "mask" or "masks", ends in either ("Coat_ButtonMasks") or starts
-    /// with "mask" ("MaskBelt"), and no word is a shader effect's or a map's (see <see cref="SetMaps.IsMapWord"/>), nor does the rest of
+    /// with "mask" ("MaskBelt"), and no word is a shader effect's or a map's (see <see cref="MapNames.IsMapWord"/>), nor does the rest of
     /// such a word (before a trailing mask, after a leading one) start with one: "Outline_Mask", "ShadowStrengthMask", "AOMask" are not.
     /// </summary>
     public static bool NamedAsMask(string file)
@@ -55,7 +55,7 @@ internal static class PartMasks
         return leading != null && Enumerable.Range(1, leading.Length).Any(n => NamesOther(leading[..n]));
     }
 
-    private static bool NamesOther(string word) => EffectWords.Contains(word) || SetMaps.IsMapWord(word);
+    private static bool NamesOther(string word) => EffectWords.Contains(word) || MapNames.IsMapWord(word);
 
     /// <summary>
     /// Whether the image is black and white: looked at no larger than <see cref="Side"/> on its long side, at least 98% of

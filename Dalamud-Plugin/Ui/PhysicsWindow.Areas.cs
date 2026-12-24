@@ -37,6 +37,13 @@ internal sealed partial class PhysicsWindow
     {
         focus = PhysicsNavigation.Validate(current.File, focus);
         SyncSelectionFromFocus();
+        // Again after the toolbar: its Undo and Redo change the file in this frame.
+        ShowSimple(current);
+        if (SimpleShown)
+        {
+            DrawSimple(current, height);
+            return;
+        }
 
         if (listWidth <= 0)
             listWidth = Theme.Scaled(260);
@@ -66,7 +73,9 @@ internal sealed partial class PhysicsWindow
         var skeleton = target?.Character.Skeleton;
 
         // Areas header + compact "+ Add" button
-        DrawOutlineHeader("Areas", simulators.Count, "+ Add##open-add-area", "Add a physics area for your skeleton or import from a file", () => openAddArea = true);
+        var areasTop = ImGui.GetCursorScreenPos();
+        DrawOutlineHeader("Areas", simulators.Count, "+ Add##open-add-area", "Add a physics area for your skeleton or import from a file", () => openAddArea = true,
+            Tours.TourTargetIds.PhysicsAddArea);
 
         var outsideChest = allIssues.Where(issue => issue.Fix == PhysicsFix.ChestGroup).Select(issue => issue.Simulator).Distinct().ToList();
         if (body && outsideChest.Count > 1)
@@ -116,13 +125,14 @@ internal sealed partial class PhysicsWindow
                     else
                         expandedAreas.Add(s);
                 }
+                Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsExpand);
             }
             else
                 ImGui.Dummy(new Vector2(Theme.Scaled(18), ImGui.GetFrameHeight()));
 
             ImGui.SameLine(0, Theme.Scaled(2));
             var on = !sim.Excluded;
-            if (ImGui.Checkbox("##on", ref on))
+            if (Lu.Checkbox("##on", ref on))
                 Change(current, () => sim.Excluded = !on);
             Tip(on ? "Enabled. Untick to leave this area out of the file." : "Disabled and left out of the file. Tick to enable.");
 
@@ -133,6 +143,8 @@ internal sealed partial class PhysicsWindow
                 warning: !sim.Excluded && level == PhysicsIssueLevel.Warning,
                 error: !sim.Excluded && level == PhysicsIssueLevel.Error,
                 descendantDot: hasSelectedDescendant);
+            if (!isSelected)
+                Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsArea);
             if (clicked)
                 SetFocus(PhysicsFocus.ForArea(s));
             if (ImGui.IsItemHovered())
@@ -186,6 +198,7 @@ internal sealed partial class PhysicsWindow
                         badge: chainMirrored ? "L/R" : $"{chain.Nodes.Count} pt",
                         descendantDot: chainHasDescendant))
                     SetFocus(PhysicsFocus.ForChain(s, c));
+                Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsChain);
                 Lights(PhysicsOverlayPart.Chain, chain: (s, c));
                 if (ImGui.IsItemHovered())
                 {
@@ -255,6 +268,8 @@ internal sealed partial class PhysicsWindow
                 ImGui.GetWindowDrawList().AddLine(new Vector2(guideX1, listStartY1), new Vector2(guideX1, listEndY1), ImGui.GetColorU32(Theme.TreeLine), 1f);
         }
 
+        Tours.TourTargets.MarkVisibleRect(Tours.TourTargetIds.PhysicsAreas, areasTop, new Vector2(areasTop.X + ImGui.GetContentRegionAvail().X, ImGui.GetCursorScreenPos().Y));
+
         // Collision shapes section
         ImGui.Spacing();
         var collision = file.Collision;
@@ -263,7 +278,8 @@ internal sealed partial class PhysicsWindow
             .ToList();
         var displayNames = PhysicsNavigation.ShapeDisplayNames(collision, editableShapes.Select(s => s.Name).ToList(), skeleton);
 
-        DrawOutlineHeader("Collision shapes", editableShapes.Count, "+ New##open-new-shape", "Create a new collision capsule or sphere", () => openNewShape = true);
+        DrawOutlineHeader("Collision shapes", editableShapes.Count, "+ New##open-new-shape", "Create a new collision capsule or sphere", () => openNewShape = true,
+            Tours.TourTargetIds.PhysicsNewShape);
 
         if (editableShapes.Count == 0)
             Lu.Hint("No collision shapes in this file.");
@@ -284,6 +300,7 @@ internal sealed partial class PhysicsWindow
                     leadingDot: used ? Theme.Success : Theme.Inactive,
                     badge: shape.Kind))
                 SetFocus(PhysicsFocus.ForShape(shape.Name));
+            Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsShape);
             Lights(PhysicsOverlayPart.Shape, shape.Name);
             if (ImGui.IsItemHovered())
             {
@@ -308,7 +325,7 @@ internal sealed partial class PhysicsWindow
     private static string VisibleLabel(string text)
         => text.IndexOf("##", StringComparison.Ordinal) is var at and >= 0 ? text[..at] : text;
 
-    private static void DrawOutlineHeader(string title, int count, string actionLabel, string actionTip, Action onAction)
+    private static void DrawOutlineHeader(string title, int count, string actionLabel, string actionTip, Action onAction, string tourTarget)
     {
         var buttonText = VisibleLabel(actionLabel);
         var buttonWidth = ImGui.CalcTextSize(buttonText).X + ImGui.GetStyle().FramePadding.X * 2;
@@ -320,6 +337,7 @@ internal sealed partial class PhysicsWindow
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - buttonWidth));
         if (ImGui.SmallButton(actionLabel))
             onAction();
+        Tours.TourTargets.Mark(tourTarget);
         Tip(actionTip);
         ImGui.Separator();
     }
@@ -641,7 +659,9 @@ internal sealed partial class PhysicsWindow
             var areaLabels = PhysicsAreas.Labels(file);
             if (focus.Kind is PhysicsFocusKind.Chain or PhysicsFocusKind.Point && focus.Area >= 0 && focus.Area < areaLabels.Count)
             {
-                if (BreadcrumbLink($"{areaLabels[focus.Area]}##bc-area"))
+                var toArea = BreadcrumbLink($"{areaLabels[focus.Area]}##bc-area");
+                Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsBreadcrumb);
+                if (toArea)
                     SetFocus(PhysicsFocus.ForArea(focus.Area), scrollOutline: true);
                 BreadcrumbChevron();
             }
@@ -695,11 +715,13 @@ internal sealed partial class PhysicsWindow
                 var navWidth = btn * 2 + ImGui.GetStyle().ItemSpacing.X;
                 ImGui.SameLine();
                 ImGui.SetCursorScreenPos(new Vector2(Math.Max(ImGui.GetCursorScreenPos().X, rightEdge - navWidth), ImGui.GetCursorScreenPos().Y));
+                var arrows = ImGui.GetCursorScreenPos();
                 if (Lu.IconButton("##pt-prev", FontAwesomeIcon.ChevronLeft, "Previous point along chain", prev != null) && prev is { } pPrev)
                     SetFocus(PhysicsFocus.ForPoint(pPrev), scrollOutline: true);
                 ImGui.SameLine();
                 if (Lu.IconButton("##pt-next", FontAwesomeIcon.ChevronRight, "Next point along chain", next != null) && next is { } pNext)
                     SetFocus(PhysicsFocus.ForPoint(pNext), scrollOutline: true);
+                Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsPointStep, arrows);
             }
             else if (focus.Kind == PhysicsFocusKind.Shape && focus.Shape is { Length: > 0 } shapeName)
             {
@@ -726,14 +748,17 @@ internal sealed partial class PhysicsWindow
             Lu.Icon(scope.MirrorActive ? FontAwesomeIcon.ExchangeAlt : FontAwesomeIcon.Bullseye, scope.MirrorActive ? Theme.Accent : Theme.Muted);
             ImGui.SameLine(0, Theme.Gap);
             ImGui.TextColored(scope.MirrorActive ? Theme.Accent : Theme.Muted, scope.Affects);
+            Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsAffects);
 
+            canMirror = scope.CanMirror;
             if (scope.CanMirror)
             {
                 var toggleLabel = "Mirror L/R";
                 var toggleW = ImGui.CalcTextSize(toggleLabel).X + ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X + Theme.Scaled(4);
                 ImGui.SameLine();
                 ImGui.SetCursorScreenPos(new Vector2(Math.Max(ImGui.GetCursorScreenPos().X, rightEdge - toggleW), ImGui.GetCursorScreenPos().Y));
-                ImGui.Checkbox($"{toggleLabel}##physics-mirror", ref bothSides);
+                Lu.Checkbox($"{toggleLabel}##physics-mirror", ref bothSides);
+                Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsMirror);
                 Tip("Keep left and right sides in sync. Changes apply to both sides together.");
             }
         }
@@ -782,11 +807,11 @@ internal sealed partial class PhysicsWindow
         {
             case PhysicsFocusKind.Area:
                 areaTab = Math.Clamp(areaTab, 0, AreaTabs.Length - 1);
-                Lu.TabStrip("##area-tabs", AreaTabs, ref areaTab);
+                Lu.TabStrip("##area-tabs", AreaTabs, ref areaTab, MarkAreaTab);
                 break;
             case PhysicsFocusKind.Chain:
                 chainTab = Math.Clamp(chainTab, 0, ChainTabs.Length - 1);
-                Lu.TabStrip("##chain-tabs", ChainTabs, ref chainTab);
+                Lu.TabStrip("##chain-tabs", ChainTabs, ref chainTab, MarkAreaTab);
                 break;
             case PhysicsFocusKind.Point when focus.Point is { } pt && pt.Node > 0:
                 var links = PhysicsLinks.For(current.File, pt);
@@ -797,7 +822,7 @@ internal sealed partial class PhysicsWindow
                     $"Links ({links.Links.Count})",
                 ];
                 pointTab = Math.Clamp(pointTab, 0, tabs.Length - 1);
-                Lu.TabStrip("##point-tabs", tabs, ref pointTab);
+                Lu.TabStrip("##point-tabs", tabs, ref pointTab, MarkPointTab);
                 break;
         }
     }
@@ -932,12 +957,14 @@ internal sealed partial class PhysicsWindow
         ImGui.TextColored(Theme.Label, "Point shape");
         ImGui.SameLine(LabelWidth);
         var capsule = file.Simulators[s0].Chains[c0].Type == 1;
+        var choices = ImGui.GetCursorScreenPos();
         if (ImGui.RadioButton("Balls##shape-balls", !capsule) && capsule)
             Change(current, () => { foreach (var (s, c) in targets) file.Simulators[s].Chains[c].Type = 0; });
         Tip("Only the points themselves collide.");
         ImGui.SameLine();
         if (ImGui.RadioButton("Capsules##shape-caps", capsule) && !capsule)
             Change(current, () => { foreach (var (s, c) in targets) file.Simulators[s].Chains[c].Type = 1; });
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsPointShape, choices);
         Tip("Also collides along the lines between consecutive points.");
 
         KnobSlider(current, targets, PhysicsKnob.Friction, "Slows it while sliding along a collision shape.", 0, 1, "%.3f", part: PhysicsOverlayPart.Tip);
@@ -1020,6 +1047,8 @@ internal sealed partial class PhysicsWindow
                     if (ImGui.Selectable($"{ptLabel}##point", false))
                         SetFocus(PhysicsFocus.ForPoint(point), scrollOutline: true);
                 }
+                if (n > 0)
+                    Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsPointRow);
                 Lights(n == 0 ? PhysicsOverlayPart.Cone : PhysicsOverlayPart.Tip, point: point);
                 if (ImGui.IsItemHovered() && !node.Bone.IsEmpty)
                     ImGui.SetTooltip($"{ptLabel} ({node.Bone.Text})\nClick to edit this point");
@@ -1065,6 +1094,7 @@ internal sealed partial class PhysicsWindow
         SectionDot("Forces", Theme.Muted, null, "World gravity and wind direction");
         var gravity = simulator.Gravity;
         var down = MathF.Abs(gravity.X) < 1e-4f && MathF.Abs(gravity.Z) < 1e-4f && gravity.Y < 0;
+        var gravityRow = ImGui.GetCursorScreenPos();
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Label, "Gravity");
         Tip("Direction and strength of gravity on this area.");
@@ -1075,6 +1105,7 @@ internal sealed partial class PhysicsWindow
         ImGui.SameLine(0, Theme.Gap);
         if (ImGui.SmallButton(gravityOpen ? "Done##gravity-change" : "Customise##gravity-change"))
             gravityOpen = !gravityOpen;
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsGravity, gravityRow);
         if (!down)
         {
             ImGui.SameLine(0, Theme.Gap);
@@ -1085,14 +1116,17 @@ internal sealed partial class PhysicsWindow
             LabeledVec3(current, "", "##gravity", "X", "Y", "Z", "Direction and strength of gravity on this area.",
                 gravity, 0.05f, -50, 50, "%.2f", value => simulator.Gravity = value);
 
+        var windRow = ImGui.GetCursorScreenPos();
         LabeledVec3(current, "Wind direction", "##wind-vector", "X", "Y", "Z",
             "Direction and strength of wind blowing on this area. All zero means no wind.",
             simulator.Wind, 0.05f, -50, 50, "%.2f", value => simulator.Wind = value);
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsWind, windRow);
 
         ImGui.Spacing();
         SectionDot("Solver & collision", Theme.Muted, null, "Simulation accuracy and collision switches");
 
         var constraintSteps = (int)simulator.ConstraintLoop;
+        var passes = ImGui.GetCursorScreenPos();
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Label, "Solver passes");
         Tip("More passes per frame increase stability at a small CPU cost.");
@@ -1111,6 +1145,7 @@ internal sealed partial class PhysicsWindow
         ImGui.SetNextItemWidth(Theme.Scaled(80));
         if (ImGui.InputInt("##collision-loop", ref collisionSteps))
             Change(current, () => simulator.CollisionLoop = (short)Math.Clamp(collisionSteps, 1, 8));
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsPasses, passes);
         Tip("Collision passes per frame. Game default is 1.");
 
         ImGui.Spacing();
@@ -1124,6 +1159,7 @@ internal sealed partial class PhysicsWindow
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Label, "Turns off with");
         ImGui.SameLine(LabelWidth);
+        Tours.TourTargets.MarkNext(Tours.TourTargetIds.PhysicsGroup, Theme.Scaled(220));
         ImGui.SetNextItemWidth(Theme.Scaled(220));
         using (var combo = ImRaii.Combo("##group", PhysicsGroups.Label(simulator.Group)))
         {
@@ -1404,6 +1440,7 @@ internal sealed partial class PhysicsWindow
         ImGui.SameLine(LabelWidth);
         ImGui.SetNextItemWidth(Math.Min(Theme.Scaled(300), Math.Max(Theme.Scaled(120), ImGui.GetContentRegionAvail().X - Theme.Scaled(58))));
         var changed = ImGui.SliderFloat($"##{knob?.ToString() ?? label}", ref value, min, max, format, flags);
+        MarkKnob(knob);
         if (ImGui.IsItemActivated())
             current.Checkpoint();
         if (ImGui.IsItemDeactivatedAfterEdit())
@@ -1494,7 +1531,11 @@ internal sealed partial class PhysicsWindow
                 _ => 0u,
             };
             var display = displayNames[name];
-            if (ImGui.CheckboxFlags($"{display}##check", ref bits, 3u))
+            bool clicked;
+            // Lu.Checkbox has no half-ticked state, so this one takes its outline by hand.
+            using (ImRaii.PushColor(ImGuiCol.Border, LinkUi.Theme.Current.Palette.Outline))
+                clicked = ImGui.CheckboxFlags($"{display}##check", ref bits, 3u);
+            if (clicked)
             {
                 var on = bits == 3u;
                 if (!PhysicsCollisions.HasPoints(file, targets))
@@ -1510,6 +1551,7 @@ internal sealed partial class PhysicsWindow
                             PhysicsCollisions.Remove(file, targets, name);
                     });
             }
+            Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsCollides);
             Lights(PhysicsOverlayPart.Shape, name);
             if (state == PhysicsBumps.Some)
                 Tip($"{display} ({name})\nOnly some points collide with this shape ({string.Join(", ", Bumping(file, targets, name))}). Tick to apply to all.");
@@ -1528,6 +1570,7 @@ internal sealed partial class PhysicsWindow
                 var comboW = Theme.Scaled(120);
                 ImGui.SameLine();
                 ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), rightX - comboW - btn - Theme.Gap));
+                Tours.TourTargets.MarkNext(Tours.TourTargetIds.PhysicsCollideType, comboW);
                 ImGui.SetNextItemWidth(comboW);
                 using var combo = ImRaii.Combo("##type", TypeLabel(references[0].Type));
                 if (combo.Success)
@@ -1619,7 +1662,7 @@ internal sealed partial class PhysicsWindow
     private void Flag(PhysicsDocument current, PhybSimulator simulator, PhybSimulatorFlags flag, string label, string tip)
     {
         var on = simulator.Flags.HasFlag(flag);
-        if (ImGui.Checkbox($"{label}##flag-{flag}", ref on))
+        if (Lu.Checkbox($"{label}##flag-{flag}", ref on))
             Change(current, () => simulator.Flags = on ? simulator.Flags | flag : simulator.Flags & ~flag);
         Tip(tip);
     }

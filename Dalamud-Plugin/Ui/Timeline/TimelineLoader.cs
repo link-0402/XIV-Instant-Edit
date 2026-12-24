@@ -12,12 +12,13 @@ namespace InstantEdit.Ui.Timeline;
 /// The loader: any emote, idle, sitting or lying pose, movement track, expression or other timeline,
 /// played on the GPose actor. Once the listener hears it, its timeline opens (<paramref name="open"/>).
 /// Only GPose actors are touched, and Stop or leaving GPose puts them back as the preview does. Its search and group are the
-/// window's (<see cref="WindowLayout"/>), the same for every actor.
+/// window's (<see cref="WindowLayout"/>), the same for every actor. With Append ticked a click adds the animation to the end of the
+/// open timeline instead (<paramref name="motion"/>), and nothing is played or opened.
 /// </summary>
 /// <param name="open">Opens the timeline of a capture's clip, or of its startup.</param>
 /// <param name="afterStop">Told after the loader's play stopped the preview whether that ended Live, which then ends on every actor.</param>
-internal sealed class TimelineLoader(TimelineSession session, TimelinePreview timelinePreview, WindowLayout layout, Action<AnimationCapture, bool> open,
-    Action<bool> afterStop)
+internal sealed class TimelineLoader(TimelineSession session, TimelinePreview timelinePreview, WindowLayout layout, BlenderMotionPanel motion,
+    Action<AnimationCapture, bool> open, Action<bool> afterStop)
 {
     // How long the loader waits before it says the listener hasn't heard the animation.
     private static readonly TimeSpan LoaderPatience = TimeSpan.FromSeconds(6);
@@ -84,11 +85,14 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
         EnsureLibrary();
         PollLibrary();
         var start = ImGui.GetCursorPosY();
+        var top = ImGui.GetCursorScreenPos();
         var available = timelinePreview.PlaybackAvailable(out var reason);
         ImGui.SetNextItemWidth(-1);
         ImGui.InputTextWithHint("##loader-search", "Search all animations", ref layout.LoaderSearch, 128);
         var searching = layout.LoaderSearch.Trim().Length > 0;
-        ImGui.SetNextItemWidth(-1);
+        // Append sits to the right of the group, on its line.
+        var toggle = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X + ImGui.CalcTextSize("Append").X;
+        ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(60), ImGui.GetContentRegionAvail().X - toggle - ImGui.GetStyle().ItemSpacing.X));
         using (ImRaii.Disabled(searching))
         {
             using (var combo = ImRaii.Combo("##loader-group", AnimationLibrary.GroupName(layout.LoaderGroup), ImGuiComboFlags.HeightLarge))
@@ -107,15 +111,28 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(searching ? "Search includes all groups." : GroupTip(layout.LoaderGroup));
         }
+        ImGui.SameLine();
+        Lu.Checkbox("Append##loader-append", ref layout.LoaderAppend);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Add the animation you click to the end of the timeline.");
+        if (layout.LoaderAppend)
+        {
+            Lu.Checkbox("Add transition##loader-transition", ref layout.LoaderTransition);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Put a natural blend before the added animation.");
+        }
 
-        var footer = available ? 0 : ImGui.GetFrameHeightWithSpacing() * 2;
+        // An append plays nothing by itself: what keeps the list from playing doesn't hold it, and what does is on the rows.
+        var append = layout.LoaderAppend;
+        var footer = append || available ? 0 : ImGui.GetFrameHeightWithSpacing() * 2;
         var listHeight = Math.Max(ImGui.GetFrameHeight() * 3, height - (ImGui.GetCursorPosY() - start) - footer);
         using (var list = ImRaii.Child("##loader-list", new Vector2(0, listHeight), true))
         {
             if (list.Success)
-                DrawLoaderList(available);
+                DrawLoaderList(append, append ? motion.AppendUnavailable(session.Editor) : null, available);
         }
-        if (!available)
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.Loader, top);
+        if (footer > 0)
         {
             using var wrap = ImRaii.TextWrapPos(0f);
             ImGui.TextColored(Theme.Warning, reason);
@@ -127,7 +144,7 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
 
     private static string GroupTip(AnimationLibraryGroup group) => group switch
     {
-        AnimationLibraryGroup.Dances => "All dance and cheer emotes, including start animations.",
+        AnimationLibraryGroup.Dances => "All dances, cheers and other rhythmic emotes (such as Hum and Songbird), including start animations.",
         AnimationLibraryGroup.Idles => "Standing idle and /changepose idles, including start animations.",
         AnimationLibraryGroup.GroundSits => "Sitting on the ground and /changepose versions, including start animations.",
         AnimationLibraryGroup.ChairSits => "Sitting in a chair and /changepose versions, including start animations.",
@@ -140,8 +157,11 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
 
     private static readonly string LoopGlyph = FontAwesomeIcon.SyncAlt.ToIconString();
 
-    /// <summary>The rows of the chosen group, or every match while searching.</summary>
-    private void DrawLoaderList(bool available)
+    /// <summary>
+    /// The rows of the chosen group, or every match while searching. With <paramref name="append"/> a click appends, and the rows are greyed
+    /// with <paramref name="blocked"/> while nothing can be; without it a click plays, while it can (<paramref name="available"/>).
+    /// </summary>
+    private void DrawLoaderList(bool append, string? blocked, bool available)
     {
         if (libraryTask != null)
         {
@@ -198,15 +218,21 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
                     var full = ImGui.GetContentRegionAvail().X;
                     var room = Math.Max(1, full - markWidth - Theme.Gap);
                     var both = detail.Length == 0 || ImGui.CalcTextSize(item.Name).X + Theme.Gap + detailWidth <= room;
-                    using (ImRaii.Disabled(!available))
+                    var refused = append ? blocked ?? TimelineWindowViews.AppendRefused(item) : null;
+                    using (ImRaii.Disabled(append ? refused != null : !available))
                     {
                         if (ImGui.Selectable(item.Name, waiting, ImGuiSelectableFlags.None,
                                 new Vector2(Math.Max(1, both && detail.Length > 0 ? room - detailWidth - Theme.Gap : room), 0)))
-                            PlayFromLoader(item);
+                        {
+                            if (!append)
+                                PlayFromLoader(item);
+                            else if (session.Editor is { } current)
+                                motion.Append(current, item, layout.LoaderTransition);
+                        }
                     }
                     if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                        ImGui.SetTooltip(both ? $"{(shownDetail is null ? item.Detail + " · " : "")}{item.Key} · timeline {item.Timeline}"
-                            : $"{item.Name}\n{detail}\n{item.Key} · timeline {item.Timeline}");
+                        ImGui.SetTooltip(refused ?? (both ? $"{(shownDetail is null ? item.Detail + " · " : "")}{item.Key} · timeline {item.Timeline}"
+                            : $"{item.Name}\n{detail}\n{item.Key} · timeline {item.Timeline}"));
                     if (both && detail.Length > 0)
                     {
                         ImGui.SameLine(0, Theme.Gap);
@@ -300,16 +326,16 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
     /// <summary>Every frame: opens what the loader played once the listener has heard it.</summary>
     public void Poll()
     {
+        // Another GPose target, or GPose left: the click no longer applies.
+        if (loaderChecking is { } click && ActorNow() is var now && now != click.Actor)
+        {
+            loaderChecking = null;
+            loaderWaiting = null;
+            loaderMessage = now == null ? "Enter GPose to load an animation." : null;
+            return;
+        }
         if (loaderChecking is { Problem: null } redraw && session.Animations is { } checker)
         {
-            // Another GPose target, or GPose left: the click no longer applies.
-            if (ActorNow() is not { } now || now != redraw.Actor)
-            {
-                loaderChecking = null;
-                loaderWaiting = null;
-                loaderMessage = ActorNow() == null ? "Enter GPose to load an animation." : null;
-                return;
-            }
             // The clicked actor, once the stop's redraw is over.
             var drawn = timelinePreview.ActorDrawn(redraw.Actor);
             if (!drawn || timelinePreview.Stopping is { IsCompleted: false })

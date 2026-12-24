@@ -20,6 +20,9 @@ namespace InstantEdit.Services.PenumbraMods;
 internal sealed class TextureModBackend : ITextureEditBackend
 {
     internal const string OriginalTextureOptionName = "Original";
+    /// <summary>The extension of a conversion's file until it is done.</summary>
+    internal const string ConvertingExtension = ".converting";
+    private static readonly TimeSpan ConvertTimeout = TimeSpan.FromMinutes(3);
 
     private readonly PenumbraIpc _ipc;
     private readonly IFramework _framework;
@@ -59,11 +62,68 @@ internal sealed class TextureModBackend : ITextureEditBackend
         if (string.Equals(Path.GetFullPath(input), Path.GetFullPath(output), StringComparison.OrdinalIgnoreCase))
             throw new IOException("Texture conversions require a separate output file.");
         if (File.Exists(output)) File.Delete(output);
-        Task conversion;
-        // Penumbra does the conversion: while it is unloaded a save waits for it, as the checks after this do.
-        try { conversion = _ipc.ConvertTextureFile(input, output, format, mipMaps); }
-        catch (IpcNotReadyError) { throw new TextureWaitException("Penumbra isn't available right now."); }
-        await conversion.ConfigureAwait(false);
+        await ConvertableAsync(input, output, format, mipMaps, source => ConvertWithinAsync(output, file =>
+        {
+            // Penumbra does the conversion: while it is unloaded a save waits for it, as the checks after this do.
+            try { return _ipc.ConvertTextureFile(source, file, format, mipMaps); }
+            catch (IpcNotReadyError) { throw new TextureWaitException("Penumbra isn't available right now."); }
+        }, ConvertTimeout)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs a conversion on what Penumbra can take: it fails on a TEX that has mipmaps when the new TEX is to have none, so it gets
+    /// the texture without them, from a file beside <paramref name="output"/> that is deleted after.
+    /// </summary>
+    internal static async Task ConvertableAsync(string input, string output, TextureType format, bool mipMaps, Func<string, Task> convert)
+    {
+        if (mipMaps || format is TextureType.Targa || !string.Equals(Path.GetExtension(input), ".tex", StringComparison.OrdinalIgnoreCase) ||
+            TextureFiles.WithoutMips(await File.ReadAllBytesAsync(input).ConfigureAwait(false)) is not { } single)
+        {
+            await convert(input).ConfigureAwait(false);
+            return;
+        }
+        var file = Path.Combine(Path.GetDirectoryName(output)!, Guid.NewGuid().ToString("N") + ".tex");
+        try
+        {
+            await File.WriteAllBytesAsync(file, single).ConfigureAwait(false);
+            await convert(file).ConfigureAwait(false);
+        }
+        finally
+        {
+            try { File.Delete(file); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* goes with its work folder */ }
+        }
+    }
+
+    /// <summary>
+    /// Runs a conversion into a file of its own beside <paramref name="output"/>, which gets it once it is done. One that hangs is
+    /// given up on, so what waits for it goes on; whatever it still writes never becomes the output and is deleted when it ends.
+    /// </summary>
+    internal static async Task ConvertWithinAsync(string output, Func<string, Task> convert, TimeSpan timeout)
+    {
+        // Not a TGA by name: a session's watched folder takes those for variants.
+        var file = Path.Combine(Path.GetDirectoryName(output)!, Guid.NewGuid().ToString("N") + ConvertingExtension);
+        var conversion = convert(file);
+        try
+        {
+            if (await Task.WhenAny(conversion, Task.Delay(timeout)).ConfigureAwait(false) != conversion)
+                throw new TimeoutException("Penumbra took too long to convert the texture.");
+            await conversion.ConfigureAwait(false);
+            File.Move(file, output, true);
+        }
+        catch
+        {
+            _ = DeleteOnceEndedAsync(conversion, file);
+            throw;
+        }
+    }
+
+    private static async Task DeleteOnceEndedAsync(Task conversion, string file)
+    {
+        try { await conversion.ConfigureAwait(false); }
+        catch { /* its caller has the error, or gave up on it */ }
+        try { File.Delete(file); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* goes with its work folder */ }
     }
 
     async Task<TextureSource> ITextureEditBackend.CaptureAsync(TextureEditRequest request, CancellationToken token)
@@ -220,13 +280,18 @@ internal sealed class TextureModBackend : ITextureEditBackend
     private string ActorLabel(Dalamud.Game.ClientState.Objects.Types.IGameObject obj)
         => Actors.ActorLabels.Label(obj.Name.ToString(), _objects.LocalPlayer?.Name.ToString());
 
+    /// <summary> The session's actor when it is there, whatever its address: that changes with every game start. Call on the framework thread. </summary>
     /// <remarks> Sessions saved before your character was called You hold its real name, which still matches. </remarks>
-    private bool MatchesTextureActor(TextureEditSession session)
+    private Dalamud.Game.ClientState.Objects.Types.IGameObject? FindTextureActor(TextureEditSession session)
     {
         var obj = session.ObjectIndex is { } i ? _objects[i] : null;
-        return obj is not null && obj.Address.ToInt64() == session.ActorAddress && obj.GameObjectId == session.ActorId &&
-            (ActorLabel(obj) == session.ActorName || obj.Name.ToString() == session.ActorName);
+        return obj is not null && obj.GameObjectId == session.ActorId &&
+            (ActorLabel(obj) == session.ActorName || obj.Name.ToString() == session.ActorName) ? obj : null;
     }
+
+    /// <summary> Whether a save should say that the session's actor is gone. Your character is redrawn with every save, so it never is. </summary>
+    internal static bool WarnsMissingActor(TextureEditSession session, string? playerName)
+        => session.ObjectIndex.HasValue && Actors.ActorLabels.Label(session.ActorName, playerName) != Actors.ActorLabels.You;
 
     /// <summary>
     /// Checks, when a session opens, that the actor draws the session's texture from the expected file.
@@ -237,7 +302,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         if (!session.ObjectIndex.HasValue) return;
         await _framework.RunOnFrameworkThread(() =>
         {
-            if (!MatchesTextureActor(session))
+            if (FindTextureActor(session) is not { } actor || actor.Address.ToInt64() != session.ActorAddress)
                 throw new TextureConflictException("The selected character changed. Refresh and reopen the texture.");
             // Penumbra has no paths for an actor without a draw object.
             var shown = _ipc.GetResourcePaths((ushort)session.ObjectIndex.Value)?
@@ -259,19 +324,11 @@ internal sealed class TextureModBackend : ITextureEditBackend
         var meta = LoadV4ModMetadata(root);
         var file = ModRelativeKey(relativePath);
         var gamePaths = new SortedSet<string>(StringComparer.Ordinal);
-        void Add(JsonNode? container)
-        {
-            if (container is not JsonObject value || value["Files"] is not JsonObject files)
-                return;
-            foreach (var (gamePath, mapped) in files)
-                if (JsonString(mapped) is { } path && string.Equals(ModRelativeKey(path), file, StringComparison.OrdinalIgnoreCase))
-                    gamePaths.Add(PathRules.NormalizeGamePath(gamePath).ToLowerInvariant());
-        }
-        Add(meta["DefaultData"]);
-        foreach (var group in (meta["Groups"] as JsonArray ?? []).OfType<JsonObject>())
-            foreach (var key in new[] { "Options", "Containers" })
-                foreach (var container in (group[key] as JsonArray ?? []).OfType<JsonObject>())
-                    Add(container);
+        foreach (var container in DataContainers(meta))
+            if (container["Files"] is JsonObject files)
+                foreach (var (gamePath, mapped) in files)
+                    if (JsonString(mapped) is { } path && string.Equals(ModRelativeKey(path), file, StringComparison.OrdinalIgnoreCase))
+                        gamePaths.Add(PathRules.NormalizeGamePath(gamePath).ToLowerInvariant());
         return gamePaths;
     }
 
@@ -287,7 +344,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         => MappingFingerprintVersion + TextureFiles.Hash(Encoding.UTF8.GetBytes(string.Join('\n', gamePaths)));
 
     /// <summary>Penumbra writes a mod's relative paths with backslashes and in lower case; sessions keep them as found on disk.</summary>
-    private static string ModRelativeKey(string path)
+    internal static string ModRelativeKey(string path)
     {
         var normalized = path.Replace('\\', '/').Trim();
         while (normalized.StartsWith("./", StringComparison.Ordinal))
@@ -500,12 +557,12 @@ internal sealed class TextureModBackend : ITextureEditBackend
                 {
                     try
                     {
-                        if (MatchesTextureActor(session))
+                        if (FindTextureActor(session) is not null)
                         {
                             if (session.ObjectIndex != _objects.LocalPlayer?.ObjectIndex && redrawn.Add(session.ObjectIndex!.Value))
                                 _redrawObject.Invoke(session.ObjectIndex!.Value);
                         }
-                        else if (session.ObjectIndex.HasValue) warnings.Add("The selected character is missing, so its redraw was skipped.");
+                        else if (WarnsMissingActor(session, _objects.LocalPlayer?.Name.ToString())) warnings.Add("The selected character is missing, so its redraw was skipped.");
                     }
                     catch (Exception error) { warnings.Add("Selected character redraw failed: " + error.Message); }
                 }
@@ -540,7 +597,10 @@ internal sealed class TextureModBackend : ITextureEditBackend
         WriteJsonAtomic(Path.Combine(staging, "meta.json"), meta);
     }
 
-    /// <summary> Adds a vanilla texture override to an existing mod's default option (a Painter project's shared mod). </summary>
+    /// <summary>
+    /// Adds a vanilla texture override to an existing mod's default option (a Painter project's shared mod). Refused when the mod
+    /// already uses the file; when meta.json can't be written, the file goes again.
+    /// </summary>
     internal static void AddGameTextureToMod(string modRoot, string gamePath, byte[] bytes)
     {
         if (!IsSafeGameResourcePath(gamePath, ".tex")) throw new IOException("Invalid vanilla texture destination.");
@@ -557,10 +617,23 @@ internal sealed class TextureModBackend : ITextureEditBackend
                 files = new JsonObject();
                 defaults["Files"] = files;
             }
-            WriteBytesAtomic(modRoot, relative, bytes);
-            files[gamePath] = relative;
-            TouchV4ModMetadata(meta);
-            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+            var target = Path.GetFullPath(Path.Combine(modRoot, relative.Replace('/', Path.DirectorySeparatorChar)));
+            var existed = File.Exists(target);
+            // One nothing maps was left by a save that stopped before meta.json: it is written over.
+            var unused = existed && !MappedModFiles(meta).Any(file => string.Equals(ModRelativeKey(file), relative, StringComparison.OrdinalIgnoreCase));
+            try
+            {
+                WriteBytesAtomic(modRoot, relative, bytes, overwrite: unused);
+                files[gamePath] = relative;
+                TouchV4ModMetadata(meta);
+                WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+            }
+            catch
+            {
+                if (!existed)
+                    DeleteCreated(modRoot, target);
+                throw;
+            }
         }
     }
 
@@ -630,7 +703,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         }
         catch
         {
-            if (created && File.Exists(target)) File.Delete(target);
+            if (created) DeleteCreated(session.ModRoot, target);
             throw;
         }
     }

@@ -26,6 +26,12 @@ internal static class HairPhysicsPresets
     /// <summary>The presets' version, kept with each hair skeleton; physics written under an older one starts from these.</summary>
     public const int Version = 2;
 
+    /// <summary>
+    /// The largest radius a node grows to when the hair it carries reaches past it toward the body (<see cref="HairSkeletonChainRequest.Reach"/>).
+    /// The presets' radii are the smallest.
+    /// </summary>
+    public const float MaxRadius = 0.03f;
+
     // Every vanilla hair chain has these.
     public const float MaxSpeed = 4;
     public const float Friction = 0;

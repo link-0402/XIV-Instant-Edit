@@ -174,9 +174,9 @@ internal static class MaterialVariants
 
     /// <summary>
     /// A Single group laid out the way Penumbra writes one, above every other group of the mod, with
-    /// "Original" first and picked by default, so collections that never chose keep the mod's own material.
+    /// "Original" first and picked by default, so collections that never chose keep the mod's own file.
     /// </summary>
-    private static JObject NewGroup(PenumbraModMeta meta, string id, string name, string gamePath)
+    internal static JObject NewGroup(PenumbraModMeta meta, string id, string name, string gamePath)
     {
         var highest = meta.Root["Groups"] is JArray groups
             ? groups.OfType<JObject>().Select(group => group["Priority"]?.Type == JTokenType.Integer ? (int)group["Priority"]! : 0).DefaultIfEmpty(0).Max()

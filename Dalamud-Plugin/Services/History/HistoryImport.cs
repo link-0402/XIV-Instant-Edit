@@ -28,6 +28,8 @@ internal static partial class HistoryImport
         TextureBackupJournal compression, IReadOnlyList<TextureEditSession> sessions, IReadOnlyList<(PreviewSource Source, ManagedBackup Backup)> mainStore,
         Func<string, string> hashOf, DateTimeOffset now, TimeSpan retention, IReadOnlyList<HistoryEntry> existing, Action<Exception>? skipped = null)
     {
+        // One kept only for its layers can't be undone: it has expired as far as the history goes.
+        journals = [.. journals.Where(journal => journal is not { LayersOnly: true })];
         var rows = new List<HistoryEntry>();
         var known = existing.Select(entry => (entry.Source, entry.Record)).ToHashSet();
         void Keep(HistoryEntry? row, HistoryState state = HistoryState.Done, DateTimeOffset? undoneAt = null, bool listedOnce = true)

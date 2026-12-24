@@ -165,10 +165,10 @@ internal static class MotionLinks
 
     /// <summary>
     /// Whether <paramref name="layer"/> follows a partner track: a link layer, a look-at layer that follows a partner, a pin layer with a pin
-    /// on a partner's bone, a penetration layer, or an impact layer a partner hits.
+    /// on a partner's bone, a penetration layer, an impact layer a partner hits, or a Fix clipping layer that keeps out of a partner's body.
     /// </summary>
     public static bool Tracked(MotionLayer layer) => layer.Kind == MotionLayerKind.Link || MotionLooks.FollowsPartner(layer) || MotionPins.FollowsPartner(layer) ||
-                                                     MotionPenetrations.FollowsPartner(layer) || MotionImpacts.FollowsPartner(layer);
+                                                     MotionPenetrations.FollowsPartner(layer) || MotionImpacts.FollowsPartner(layer) || ClipPartners.FollowsPartner(layer);
 
     /// <summary>
     /// The keys of the partner tracks <paramref name="layer"/> follows: a link's, a look's or a penetration's own key, a pin layer's
@@ -180,7 +180,7 @@ internal static class MotionLinks
 
     /// <summary>
     /// The partner tracks in <paramref name="links"/> that change what active <paramref name="layer"/> does, by track key: a link's or a
-    /// look's, and the track of each acting pin on a partner's bone (<see cref="PinChains.Acting"/>).
+    /// look's, and the track of each acting pin on a partner's bone (<see cref="PinLayers.Acting"/>).
     /// </summary>
     private static IEnumerable<(string Key, LinkTrack Track)> Following(MotionLayer layer, MotionLinkSet links)
     {
@@ -188,12 +188,12 @@ internal static class MotionLinks
             yield break;
         if (layer.Kind != MotionLayerKind.Pin)
         {
-            // An impact layer also hit by its own hands is on without its partner's track.
+            // An impact layer also hit by its own hands, and a Fix clipping layer, are on without their partner's track.
             if (links.For(layer.Key) is { } track)
                 yield return (layer.Key, track);
             yield break;
         }
-        foreach (var pin in PinChains.Acting(layer))
+        foreach (var pin in PinLayers.Acting(layer))
             if (pin.Partner != null && links.For(MotionPins.TrackKey(layer.Key, pin.Bone)) is { } track)
                 yield return (MotionPins.TrackKey(layer.Key, pin.Bone), track);
     }
@@ -266,7 +266,7 @@ internal static class MotionLinks
         if (link.Owner)
             return [MotionEvaluator.Index(skeleton).TryGetValue(link.Bone, out var own) ? own : throw MotionEvaluator.Missing(link.Bone)];
         if (link.Bone != PinChains.Hips)
-            return [.. PinChains.Changed(skeleton, AsPin(link)).Order()];
+            return [.. PinLayers.Changed(skeleton, AsPin(link)).Order()];
         var index = MotionEvaluator.Index(skeleton);
         var bones = new SortedSet<int> { index.TryGetValue(PinChains.Hips, out var hips) ? hips : throw MotionEvaluator.Missing(PinChains.Hips) };
         if (HipSolver.Carried(skeleton) is >= 0 and var carried)
@@ -294,6 +294,8 @@ internal static class MotionLinks
     /// The partner's own edits, what a link carries: its layers above <paramref name="linkBack"/> (all of them when it is null), in
     /// order, without links, looks at a partner, penetrations or pins on a partner's bone. Links never carry what follows a partner track,
     /// so two links between the same clips, or a link and a look, a pin or a penetration, can't feed each other.
+    /// A Fix clipping layer stays in, and keeps out of its partner when <see cref="Track"/> gets its body track: that one is built from
+    /// <see cref="MotionLooks.PartnerOwn"/> with no track at all (<see cref="ClipPartners.Track"/>), so it never comes back round.
     /// </summary>
     public static ImmutableArray<MotionLayer> Own(IReadOnlyList<MotionLayer> partnerLayers, MotionLayer? linkBack)
     {
@@ -314,10 +316,11 @@ internal static class MotionLinks
     /// as played and with the partner's <paramref name="own"/> edits, positions times <paramref name="ratio"/> (partner size over this
     /// character's). Leaves <paramref name="played"/> as it was. Throws <see cref="MotionEvaluator.Missing"/> for a bone the partner's
     /// skeleton lacks. With <paramref name="buffer"/> the edits apply to the clip it holds when that fits (<see cref="MotionClip.CloneInto"/>),
-    /// and it then holds the clip they applied to, for the next build.
+    /// and it then holds the clip they applied to, for the next build. <paramref name="fixes"/> holds the body tracks the partner's Fix
+    /// clipping layers follow, so its hands are where it shows and saves them.
     /// </summary>
     public static LinkTrack Track(MotionClip played, IReadOnlyList<MotionLayer> own, string partnerBone, float ratio, CancellationToken token,
-        System.Runtime.CompilerServices.StrongBox<MotionClip?>? buffer = null)
+        System.Runtime.CompilerServices.StrongBox<MotionClip?>? buffer = null, MotionLinkSet? fixes = null)
     {
         if (!float.IsFinite(ratio) || ratio <= 0)
             throw new ArgumentOutOfRangeException(nameof(ratio), "The partners' size ratio is invalid.");
@@ -325,7 +328,7 @@ internal static class MotionLinks
         var edited = played.CloneInto(buffer?.Value);
         if (buffer != null)
             buffer.Value = edited;
-        MotionEvaluator.Apply(edited, own, token);
+        MotionEvaluator.Apply(edited, own, token, fixes);
         return new LinkTrack(Sampled(played, bone, ratio, token), Sampled(edited, bone, ratio, token), played.Duration);
     }
 

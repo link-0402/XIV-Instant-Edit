@@ -288,6 +288,7 @@ internal sealed partial class AnimationEditService
         if (plan.DonorPath is not { } path)
             return await Own(plan.Note);
         var model = $"c{race:D4}";
+        await keptLayers.WaitAsync(token);
         // A save wrote this race's motion into the actor's file already: read as saved, so its edits aren't dropped for that race's file again.
         if (RaceLoads.SavedAs(Recovery, capture.CollectionId, startup, resource.GamePath, resource.Hash, model))
             return (await LoadTimelineAsync(capture, startup, token)) with { LoadedAs = new(model, actor!, null), AsRaceNote = RaceLoads.Saved(race) };
@@ -525,7 +526,16 @@ internal sealed partial class AnimationEditService
     public async Task<AnimationTimelineSource> LoadTimelineAfterUndoAsync(AnimationCapture capture, bool startup, CancellationToken token, ushort? asRace = null)
     {
         var loaded = await LoadTimelineAsync(capture, startup, token, asRace);
-        if (loaded.LoadedAs is { DonorPath: not null } || SavedLayersJournal(Recovery, loaded) is not { } journal)
+        if (loaded.LoadedAs is { DonorPath: not null })
+            return loaded;
+        var found = SavedLayersJournal(Recovery, loaded);
+        if (found == null)
+        {
+            // Older than any record there already, so waited for only when none of those saved this file.
+            await keptLayers.WaitAsync(token);
+            found = SavedLayersJournal(Recovery, loaded);
+        }
+        if (found is not { } journal)
             return loaded;
         try { return await WithEditAgainAsync(journal, loaded, token); }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -592,7 +602,7 @@ internal sealed partial class AnimationEditService
     /// another, as a first wind-up adds its startup.
     /// </summary>
     private static bool Wrote(AnimationEditJournal journal, string gamePath, string hash) =>
-        journal.Files.Any(f => f.GamePath == gamePath && f.AfterHash == hash);
+        journal.Files.Any(f => (f.GamePath == gamePath || f.EveryMapping && !f.Twin) && f.AfterHash == hash);
 
     /// <summary><paramref name="loaded"/> with <paramref name="journal"/>'s layers back on its kept motion; throws when they can't come back.</summary>
     private async Task<AnimationTimelineSource> WithEditAgainAsync(AnimationEditJournal journal, AnimationTimelineSource loaded,
@@ -853,6 +863,23 @@ internal sealed partial class AnimationEditService
             face ? 1 : TimelineDocument.MinLength, playing);
     }
 
+    /// <summary>
+    /// Mirror animation: <paramref name="playing"/>, the motion the clip's layers apply to, mirrored left to right by <paramref name="flip"/> as the
+    /// clip's motion, at its length. Nothing is saved and nothing in game changes.
+    /// </summary>
+    public async Task<MotionReplacement> MirrorMotionAsync(AnimationTimelineSource source, MotionClip playing, MotionFlip flip,
+        Action<string> status, CancellationToken token)
+    {
+        source = source.MotionTarget;
+        if (source.Standalone) throw new InvalidOperationException("An expression's face has no motion to replace.");
+        if (source.Rebuild != null) throw new InvalidOperationException("A rebuilt or repaired clip can't be mirrored yet. Choose Keep its own first.");
+        if (source.Clip.Resolution is not { State: SkeletonResolutionState.Matched, Selected: { } selected })
+            throw new InvalidOperationException(source.Clip.Resolution?.Reason ?? "Choose the skeleton this animation was made for first.");
+        status("Mirroring the animation");
+        var motion = await Task.Run(() => flip.Clip(playing, token), token);
+        return await ReplaceMotionAsync(source, selected, motion, "", "", null, ReplacementKind.Mirrored, status, token, 1, playing);
+    }
+
     /// <summary>What a neutral face's <see cref="MotionReplacement.Action"/> says.</summary>
     public const string NeutralFaceAction = "neutral face";
 
@@ -892,6 +919,8 @@ internal sealed partial class AnimationEditService
             throw new InvalidDataException(kind switch
             {
                 ReplacementKind.Blender => "The Blender motion has too few or too many frames.",
+                ReplacementKind.Mirrored => "The mirrored motion has too few or too many frames.",
+                ReplacementKind.Appended => "The timeline would be too long.",
                 _ => "The pose is held for too few or too many frames.",
             });
         var skeleton = (await resources.ReadSkeletonAsync(source.Capture.CollectionId, selected.Source, token)).Bytes;
@@ -1022,6 +1051,8 @@ internal sealed partial class AnimationEditService
     /// <see cref="ModPackTarget"/>), with the lips' records in its <see cref="ModLipRecords"/> file.
     /// <paramref name="ownFiles"/> are added files the saved mod holds itself, whatever another mod gives there (the library sounds and
     /// effects copied into it and the textures and sounds the effects need, <see cref="TimelineLibraryCopies.OwnFiles"/>; see <see cref="AddedFilesAsync"/>).
+    /// <paramref name="modFile"/>, in place: the source is that file of a mod, read and written as it is whether or not its option is on, at every
+    /// place the mod maps it (<see cref="AnimationFileChange.EveryMapping"/>); an emote's no-target pair is a file of its own then and stays as it is.
     /// </summary>
     /// <returns>The job's id, which <see cref="LastResult"/> carries once it ends; null when another job is running.</returns>
     public Guid? EditTimeline(AnimationTimelineSource source, TimelineDocument document, AnimationDestination destination,
@@ -1033,16 +1064,17 @@ internal sealed partial class AnimationEditService
         bool allRaces = false, IReadOnlySet<ushort>? skipRaces = null, (string Race, string Face)? faces = null,
         IReadOnlyList<TimelineLibraryFile>? libraryFiles = null, AnimationOptionTarget? option = null, Guid? batch = null,
         IReadOnlyDictionary<string, byte[]>? lipSounds = null, bool facesIntoMod = false, IReadOnlySet<string>? ownFiles = null,
-        IReadOnlyList<Guid>? batchCollections = null, bool silentTwin = true)
+        IReadOnlyList<Guid>? batchCollections = null, bool silentTwin = true, PinnedModFile? modFile = null)
     {
         if (Busy) return null;
         var request = TimelineRequest(source, document, destination, modName.Trim(), repair, cutSounds, links) with { Option = option, Batch = batch, SilentTwin = silentTwin };
-        Launch(async token =>
+        var started = Launch(async token =>
         {
             RequireRecovery();
             // A save of Save every actor reads a file an earlier save of the batch wrote as the one from before (BatchSources).
             var batchSources = batch is { } batchId ? SourcesOf(batchId) : null;
             AnimationResources.Batch = batchSources;
+            AnimationResources.ModFile = modFile;
             if (destination == AnimationDestination.NewMod && !ModPaths.IsSafeNewModName(request.ModName))
                 throw new InvalidDataException("Choose a valid mod name before saving.");
             if (source.Document == null) throw new InvalidOperationException(source.ReadOnlyReason ?? "This timeline can't be edited.");
@@ -1085,14 +1117,17 @@ internal sealed partial class AnimationEditService
             // The copies start from the edit as made, with every layer: the edited file below may keep only those its race's standard holds.
             var copyRequest = request;
             var copyDocument = document;
+            sbyte blendHint = 0;
             if (everyRace)
             {
+                blendHint = await framework.RunOnFrameworkThread(() =>
+                    AnimationRuntime.InspectPapBlendHints(source.MotionSource).GetValueOrDefault(source.MotionClip.BindingIndex));
                 var chosenRepair = request.RepairModel == null ? request.RepairTarget : null;
                 racePlan = RaceCopies.Without(await RaceCopyPlanAsync(source, request.ExcludedBones, document.Motion, chosenRepair, token), skipRaces);
                 // The edited file is built for the race in its path too, whichever race the character is.
                 if (RaceCopies.EditedRebuilds(racePlan.Files[0], chosenRepair, source.FileModel, AnimationSkeletonIndex.ModelFromPath(source.Clip.SkeletonPath)))
                 {
-                    request = RaceCopies.CopyRequest(request, racePlan.Files[0]);
+                    request = RaceCopies.CopyRequest(request, racePlan.Files[0], EditedOn(source), blendHint);
                     if (document.MotionChanged)
                         document = document with { Motion = request.Timeline!.Motion };
                 }
@@ -1213,7 +1248,7 @@ internal sealed partial class AnimationEditService
             {
                 // Each copy plays its own file's faces and lips when the save made them for every race, else the faces as placed.
                 var raceBuilds = await BuildRaceCopiesAsync(copyRequest, source, path => raceBuild?.Documents.GetValueOrDefault(path) ?? copyDocument,
-                    _ => motionFrames, racePlan, manifest, manifest.Files[edited], request.RepairTarget == null ? built : null, token);
+                    _ => motionFrames, racePlan, manifest, manifest.Files[edited], request.RepairTarget == null ? built : null, blendHint, token);
                 outputs = outputs.SetItems(raceBuilds.Outputs).SetItems(halfBuilds?.Outputs ?? ImmutableDictionary<string, byte[]>.Empty);
                 raceOwners = raceBuilds.Owners.SetItems(halfBuilds?.Owners ?? ImmutableDictionary<string, (string, string)>.Empty);
                 files = files.Concat(raceBuilds.Added).Concat(halfBuilds?.Added ?? ImmutableDictionary<string, byte[]>.Empty).ToDictionary(StringComparer.Ordinal);
@@ -1244,6 +1279,8 @@ internal sealed partial class AnimationEditService
                 outputs = outputs.SetItems(faceRaces.Outputs);
                 raceOwners = (raceOwners ?? ImmutableDictionary<string, (string GamePath, string File)>.Empty).ToImmutableDictionary().SetItems(faceRaces.Owners);
                 files = files.Concat(faceRaces.Added).ToDictionary(StringComparer.Ordinal);
+                if (faceFile != null)
+                    owners = owners.Concat(faceRaces.Added.Keys.Select(path => KeyValuePair.Create(path, faceFile))).ToDictionary(StringComparer.Ordinal);
                 var read = faceRaces.Read.Where(file => !manifest.Resources.Any(r => r.GamePath == file.Resource.GamePath)).ToList();
                 manifest = manifest with
                 {
@@ -1255,14 +1292,13 @@ internal sealed partial class AnimationEditService
                 if (!faceRaces.Added.IsEmpty && faceFile != null && !outputs.ContainsKey(faceFile))
                     outputs = outputs.SetItem(faceFile, faceAsLoaded);
             }
-            // Added files go beside the file the save writes: an expression's face when only the face is written or its copies are added,
-            // else the edited file.
-            var addedFor = faceFile != null && outputs.ContainsKey(faceFile) && (!outputs.ContainsKey(edited) || faceRaces is { Added.IsEmpty: false })
-                ? faceFile : edited;
+            // Added files go beside the file the save writes: an expression's face when only the face is written, else the edited file (the
+            // face's copies beside the face all the same, their owner). The two may be in different mods.
+            var addedFor = faceFile != null && outputs.ContainsKey(faceFile) && !outputs.ContainsKey(edited) ? faceFile : edited;
             // The emote's no-target pair (/dote alone plays sp04_no_target.pap): the saved motion goes into it too, beside the edited file in the
             // same mod and option, its own timeline kept. In place it is written over the option's own file as a race copy is, or added beside.
             // Only the edited file's pair: the race copies' stay as they are.
-            var (pair, pairNote) = await NoTargetPairAsync(source, document, built, destination,
+            var (pair, pairNote) = modFile != null ? (null, "") : await NoTargetPairAsync(source, document, built, destination,
                 path => outputs.ContainsKey(path) || files.ContainsKey(path), token);
             if (pair != null)
             {
@@ -1354,7 +1390,10 @@ internal sealed partial class AnimationEditService
                 files.Count > 0 ? (addedFor, files, owners, copies, kept) : null,
                 attachOverrides.IsEmpty && imc.IsEmpty ? null : (built.GamePath, attachOverrides), mixed?.Library, libraryRoots, imc, dropSlots,
                 raceLibraries: raceBuild?.Files, raceOwners: raceOwners, facePacks: facePacks.Count > 0 ? facePacks : null, facePacksFor: edited,
-                ownFiles: ownFiles, besideOwnFile: retimed.Added.IsEmpty ? null : retimed.Added.Keys.ToHashSet(StringComparer.Ordinal));
+                ownFiles: ownFiles, besideOwnFile: retimed.Added.IsEmpty ? null : retimed.Added.Keys.ToHashSet(StringComparer.Ordinal), everyMapping: modFile != null);
+            // The commit saves it before it writes anything.
+            if (intoModSave && recordsRead && !mergeRecords && destination == AnimationDestination.InPlace && source.Resource.ModRoot is { Length: > 0 } lipRoot)
+                journal.LipRecords = ModLipRecords.Edit(lipRoot, timelines, heldRecords, LipRecordsFor(timelines, mixed?.LipRecords ?? []));
             if (motionBase != null)
                 KeepMotionBase(journal.Id, motionBase);
             foreach (var (set, file) in propBases)
@@ -1375,7 +1414,7 @@ internal sealed partial class AnimationEditService
                         journal.ReusedFrom.TryAdd(path, mod);
                 journals.Save(journal);
             }
-            recovery = recovery.Insert(0, journal);
+            AddRecovery(journal);
             // Save every actor: another actor's collection may inherit the one this option goes on in, and then play these files. They are
             // read there first, as that collection's files from before; its picks inherited from here leave out the batch's other options.
             if (batchSources != null && AnimationBakeRules.IsCopy(destination) && batchCollections is { Count: > 0 })
@@ -1405,19 +1444,29 @@ internal sealed partial class AnimationEditService
                         : s).ToImmutableArray();
                 await framework.RunOnFrameworkThread(() => Observer.UpdateSources(capture.Id, updated));
             }
-            // Every library file the save wrote: the library's own, and an All races save's file for each other race and face.
-            if (mixed?.Library is { } library)
-                await FaceLibraries.UpdateAsync(library.ModDirectory, library.Marker.Name, library.ModRoot, LibraryPaths(journal));
-            // The library notes which sound made each lip clip, so the timeline links them again when opened; the saved mod does in its
-            // lip records, for every timeline the save wrote.
-            if (intoModSave)
+            var notesNote = "";
+            try
             {
-                if (recordsRead)
-                    await WriteModLipRecordsAsync(AnimationBakeRules.IsCopy(destination) ? journal.ModRoot : source.Resource.ModRoot, mergeRecords, timelines,
-                        heldRecords, mixed?.LipRecords ?? []);
+                // Every library file the save wrote: the library's own, and an All races save's file for each other race and face.
+                if (mixed?.Library is { } library)
+                    await FaceLibraries.UpdateAsync(library.ModDirectory, library.Marker.Name, library.ModRoot, LibraryPaths(journal));
+                // The library notes which sound made each lip clip, so the timeline links them again when opened; the saved mod does in its
+                // lip records, for every timeline the save wrote.
+                if (intoModSave)
+                {
+                    if (recordsRead)
+                        await WriteModLipRecordsAsync(AnimationBakeRules.IsCopy(destination) ? journal.ModRoot : source.Resource.ModRoot, mergeRecords, timelines,
+                            heldRecords, mixed?.LipRecords ?? []);
+                }
+                else if (mixed != null)
+                    await WriteLipRecordsAsync(mixed.LibraryRoot, mixed.LipRecords);
             }
-            else if (mixed != null)
-                await WriteLipRecordsAsync(mixed.LibraryRoot, mixed.LipRecords);
+            catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
+            {
+                // The save is live by now, so failing it here would call a finished save failed.
+                log.Warning(e, "The timeline was saved, but its expression list or lip sync notes weren't.");
+                notesNote = " Its lip sync notes couldn't be saved.";
+            }
             // A face pack is no clip's source: a later save of the batch reads the pack as it is now.
             if (AnimationBakeRules.IsCopy(destination))
                 batchSources?.Wrote(journal.Files.Where(file => !file.FacePack));
@@ -1432,10 +1481,11 @@ internal sealed partial class AnimationEditService
             if (faceRaces != null && !tooSmall)
                 savedLine = ExpressionUse.RacesMessage(savedLine, SavedForEveryRace, faceRaces.Others, faceRaces.Problem);
             journal.Message = savedLine
-                + (mixed == null ? "" : MixedMessage(mixed)) + (raceBuild?.Note ?? "") + (built.Note == null ? "" : " " + built.Note) + retimed.Note + pairNote;
+                + (mixed == null ? "" : MixedMessage(mixed)) + (raceBuild?.Note ?? "") + (built.Note == null ? "" : " " + built.Note) + retimed.Note + pairNote + notesNote;
             journals.Save(journal); Status = journal.Message;
         }, request.Id, source.Clip);
-        return request.Id;
+        // Another job may have begun since Busy was read; this one never runs then.
+        return started != null ? request.Id : null;
     }
 
     /// <summary>
@@ -1629,11 +1679,18 @@ internal sealed partial class AnimationEditService
         // A copy an All races save wrote is another race's, and a no-target pair it wrote another clip: the kept motion and layers are the edited file's.
         edit.RaceCopies.Contains(loaded.Resource.GamePath, StringComparer.OrdinalIgnoreCase) ||
         string.Equals(edit.NoTargetPair, loaded.Resource.GamePath, StringComparison.OrdinalIgnoreCase) ||
-        !journal.Files.Any(f => f.AddedFor == null && !f.Twin && f.GamePath == loaded.Resource.GamePath && f.AfterHash == loaded.Resource.Hash) ||
+        !journal.Files.Any(f => HoldsLayers(edit, f) && (f.GamePath == loaded.Resource.GamePath || f.EveryMapping) && f.AfterHash == loaded.Resource.Hash) ||
         // An edit of prop layers alone left the clip's file as it was: the prop files it wrote must still be the mod's too.
         edit.PropFileHashes is { } slotFiles && slotFiles.Any(slot => loaded.PropFileHashes.GetValueOrDefault(slot.Key) != slot.Value)
             ? "The animation was changed after this edit."
             : null;
+
+    /// <summary>
+    /// Whether <paramref name="file"/>, one <paramref name="edit"/>'s save wrote, is one whose layers and kept motion the record holds: not a file added
+    /// beside the clip or its twin, nor a copy for another race or a no-target pair's other half, which are other clips.
+    /// </summary>
+    internal static bool HoldsLayers(AnimationTimelineEdit edit, AnimationFileChange file) => file.AddedFor == null && !file.Twin &&
+        !edit.RaceCopies.Contains(file.GamePath, StringComparer.OrdinalIgnoreCase) && !string.Equals(edit.NoTargetPair, file.GamePath, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// <paramref name="loaded"/> with <paramref name="edit"/>'s layers and cuts back, on the motion from before

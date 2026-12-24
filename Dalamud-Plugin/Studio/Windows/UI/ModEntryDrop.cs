@@ -1,5 +1,7 @@
 using System;
+using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Windows.UI;
@@ -14,6 +16,23 @@ internal readonly record struct ModEntry(OptionRef Option, string? GamePath, str
 {
     /// <summary>A whole group, dragged onto another group to merge into it.</summary>
     public static ModEntry OfGroup(string groupId, string name) => new(OptionRef.Default, null, name, Group: groupId);
+}
+
+/// <summary>What shows where a drag would land: an outline around a row it goes into, a line between two rows.</summary>
+internal static class DropMark
+{
+    public static void Draw(Vector2 min, Vector2 max, DropAt at, bool takes)
+    {
+        var draw = ImGui.GetWindowDrawList();
+        uint color = ImGui.GetColorU32(takes ? Theme.Accent : Theme.Bad);
+        if (at == DropAt.Into)
+        {
+            draw.AddRect(min, max, color, ImGui.GetStyle().FrameRounding, ImDrawFlags.None, 2f);
+            return;
+        }
+        float y = at == DropAt.Before ? min.Y : max.Y;
+        draw.AddLine(new Vector2(min.X, y), new Vector2(max.X, y), color, Theme.S(3));
+    }
 }
 
 /// <summary>
@@ -63,6 +82,13 @@ internal static class ModEntryDrop
     /// the frame it lands, else null (always inside a <see cref="ReadOnlyUi"/> scope).
     /// </summary>
     public static ModEntry? Target(Func<ModEntry, string?> reject, Func<ModEntry, string>? hint = null)
+        => ReadOnlyUi.Active || !IsDragging ? null : Target((e, _) => reject(e), hint == null ? null : (e, _) => hint(e), null)?.Entry;
+
+    /// <summary>
+    /// <see cref="Target(Func{ModEntry, string?}, Func{ModEntry, string}?)"/> on a row of a list: for an entry <paramref name="edges"/>
+    /// takes, its upper and lower edge mean the place before and after it, shown as a line.
+    /// </summary>
+    public static (ModEntry Entry, DropAt At)? Target(Func<ModEntry, DropAt, string?> reject, Func<ModEntry, DropAt, string>? hint, Func<ModEntry, bool>? edges)
     {
         if (ReadOnlyUi.Active || !IsDragging || _dragging is not { } hovering)
             return null;
@@ -72,20 +98,20 @@ internal static class ModEntryDrop
         if (!ImGui.BeginDragDropTarget())
             return null;
 
-        var reason = reject(hovering);
-        ImGui.GetWindowDrawList().AddRect(min, max, ImGui.GetColorU32(reason == null ? Theme.Accent : Theme.Bad),
-            ImGui.GetStyle().FrameRounding, ImDrawFlags.None, 2f);
+        var at = edges?.Invoke(hovering) == true ? DropPlaces.At(min.Y, max.Y, ImGui.GetMousePos().Y) : DropAt.Into;
+        var reason = reject(hovering, at);
+        DropMark.Draw(min, max, at, reason == null);
 
-        ModEntry? landed = null;
+        (ModEntry, DropAt)? landed = null;
         if (reason == null && !ImGui.AcceptDragDropPayload(Label, ImGuiDragDropFlags.AcceptNoDrawDefaultRect).IsNull)
         {
-            landed = hovering;
+            landed = (hovering, at);
             _dragging = null;
         }
         ImGui.EndDragDropTarget();
 
         // Last: a tooltip opens a window of its own, which would change what "the last item" is.
-        if ((reason ?? hint?.Invoke(hovering)) is { Length: > 0 } text)
+        if ((reason ?? hint?.Invoke(hovering, at)) is { Length: > 0 } text)
             ImGui.SetTooltip(text);
         return landed;
     }

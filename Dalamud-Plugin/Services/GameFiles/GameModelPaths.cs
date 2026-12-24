@@ -27,8 +27,6 @@ internal static partial class GameModelPaths
     public static readonly ImmutableArray<string> EquipmentSlots = ["met", "top", "glv", "dwn", "sho"];
     public static readonly ImmutableArray<string> AccessorySlots = ["ear", "nek", "wrs", "rir", "ril"];
 
-    public static readonly ImmutableArray<GameFileCategory> Categories = [.. Enum.GetValues<GameFileCategory>()];
-
     [GeneratedRegex(@"^chara/human/c(?<race>\d{4})/obj/(?<folder>hair|face|tail|zear)/(?<letter>[hftz])(?<id>\d{4})/model/c\k<race>\k<letter>\k<id>_(?<slot>[a-z]{3})\.mdl$",
         RegexOptions.CultureInvariant)]
     private static partial Regex HumanModel();

@@ -65,6 +65,11 @@ internal static class ItemFingerprint
         // Sets and maps in a fixed order: an edit adds to them in its own order.
         foreach (var changes in json.SelectTokens("Materials[*].Textures[*].Changes").OfType<JArray>().ToList())
             changes.Replace(new JArray(changes.Children<JObject>().OrderBy(c => c[nameof(TextureChange.Place)]?.ToString(), StringComparer.Ordinal)));
+        // An option added to a timeline changes nothing until it has a file.
+        foreach (var changes in json.SelectTokens("Animation.Timelines[*].Changes").OfType<JArray>().ToList())
+            changes.Replace(new JArray(changes.Children<JObject>()
+                .Where(c => c[nameof(AnimationChange.PapSource)]?.ToString() is { Length: > 0 } || c[nameof(AnimationChange.TmbSource)]?.ToString() is { Length: > 0 })
+                .OrderBy(c => c[nameof(AnimationChange.Place)]?.ToString(), StringComparer.Ordinal)));
         var meta = (JObject)json["Meta"]!;
         if (meta[nameof(ItemMeta.VanillaModelsOff)] is JArray off)
             meta[nameof(ItemMeta.VanillaModelsOff)] = new JArray(off.Select(t => t.ToString()).Order(StringComparer.Ordinal));

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using InstantEdit.Studio.Services.Project;
 
@@ -29,11 +30,14 @@ internal sealed class PenumbraCollectionView : ICollectionView
         // The object table and Penumbra's collection lookup belong to the framework thread.
         return await StudioServices.Framework.RunOnFrameworkThread(() =>
         {
-            if (ipc.PlayerCollection() is not { } collection)
+            if (ipc.CharacterCollection() is not { } collection)
                 return (ICollectionView?)null;
             var state = ipc.ModState(collection.Id, modFolderName);
-            return new PenumbraCollectionView(ipc, ipc.GetModDirectory(), new CollectionContext(collection.Name, state?.Enabled ?? false, state?.Priority,
-                state is null ? "The mod has no settings in this collection." : null));
+            var note = state is null ? "The mod's settings in this collection could not be read." : state.Value.Priority is null ? "The mod has no settings in this collection." : null;
+            bool? anywhere = state?.Enabled == false && ipc.GetCollections() is { } all
+                ? CollectionContext.Anywhere(all.Keys.Select(id => ipc.ModState(id, modFolderName)?.Enabled))
+                : null;
+            return new PenumbraCollectionView(ipc, ipc.GetModDirectory(), new CollectionContext(collection.Name, state?.Enabled, state?.Priority, note, anywhere));
         }).ConfigureAwait(false);
     }
 

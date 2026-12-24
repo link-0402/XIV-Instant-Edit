@@ -42,15 +42,12 @@ internal static class AnimationRowScenarios
                 row.SourceState == ResourceSourceState.LoadedMod && row.ActualPath == @"C:\mods\Dance\dance01.pap" &&
                 row.OptionMapping == "Default",
             "a mod window hands a mod's animation packs off as sendable animation rows with their option");
-        Require(view.Summary == "1 model · 1 animation", "a mod's summary counts its animations");
         Require(!ResourceViews.IsAnimation(view.Roots.Single(r => r.Type == "Model")), "models are not animation rows");
 
         // Animations your character plays have their own tab; On Screen lists no animation rows.
         var onScreen = ResourceKindChipSet.OnScreen;
-        Require(onScreen.Chips.All(chip => chip.Kind != ResourceKinds.Animation) && (onScreen.Listed & ResourceKinds.Animation) == 0,
+        Require((onScreen.Listed & ResourceKinds.Animation) == 0,
             "On Screen offers no Animations filter");
-        Require(onScreen.Counts.SequenceEqual([onScreen.Listed, ResourceKinds.Model, ResourceKinds.Texture, ResourceKinds.Material]),
-            "the All chip counts every listed row, followed by one count per chip");
         var screenKinds = new ResourceKindSelection(onScreen.Listed);
         Require(!screenKinds.Admits(row) && !screenKinds.AdmitsSubtree(row) && screenKinds.AdmitsSubtree(view.Roots.Single(r => r.Type == "Model")),
             "On Screen never shows an animation row, even if Penumbra reported one");

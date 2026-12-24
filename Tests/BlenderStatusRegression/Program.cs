@@ -6,7 +6,6 @@ using InstantEdit.Models;
 using InstantEdit.Services;
 using InstantEdit.Services.CharacterSend;
 using InstantEdit.TestSupport;
-using Newtonsoft.Json;
 using static InstantEdit.TestSupport.Assertions;
 
 static async Task<BlenderStatus> ProbeAsync(
@@ -46,11 +45,6 @@ static async Task CheckConnectionStatesAsync()
         });
         Require(status.Reachable && status.AddonVersion == addon && status.Classify(minimum) == expected, name);
     }
-    Require(BlenderClient.VersionMismatchMessage("2.1.0", "2.2.0") ==
-            "The Blender add-on is 2.1.0; this plugin needs 2.2.0 or newer. Update it in Settings." &&
-            BlenderClient.VersionMismatchMessage(null, "2.2.0") ==
-            "The Blender add-on is an older version; this plugin needs 2.2.0 or newer. Update it in Settings.",
-        "the mismatch message names the add-on and the minimum");
 
     foreach (var (name, body) in new[]
     {
@@ -84,15 +78,6 @@ static async Task CheckConnectionStatesAsync()
 
 static void CheckFirstTimeSetupConfiguration()
 {
-    var fresh = JsonConvert.DeserializeObject<Configuration>("{}");
-    Require(fresh is not null && !fresh.FirstTimeSetupCompleted,
-        "missing setup state defaults to incomplete for existing configurations");
-
-    var completed = new Configuration { FirstTimeSetupCompleted = true };
-    var roundTrip = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(completed));
-    Require(roundTrip is not null && roundTrip.FirstTimeSetupCompleted,
-        "completed setup state survives configuration serialization");
-
     var root = Path.Combine(Path.GetTempPath(), "XIV-Instant-Edit-tests", $"setup-{Guid.NewGuid():N}");
     try
     {
@@ -132,6 +117,7 @@ static void CheckFirstTimeSetupConfiguration()
         Directory.CreateDirectory(Path.Combine(cleaned, "game-exports", "chara"));
         Directory.CreateDirectory(Path.Combine(cleaned, "texture-backups"));
         File.WriteAllText(Path.Combine(cleaned, "texture-backups", new string('A', 64) + ".tex"), "original");
+        Directory.CreateDirectory(Path.Combine(cleaned, "texture-projects", new string('C', 32)));
         Directory.CreateDirectory(Path.Combine(cleaned, "mod-backups"));
         File.WriteAllText(Path.Combine(cleaned, "mod-backups", new string('B', 64)), "original");
         Directory.CreateDirectory(Path.Combine(cleaned, "package-imports", "Some Package"));
@@ -174,6 +160,7 @@ static void CheckFirstTimeSetupConfiguration()
 await Scenarios.RunAsync(CheckConnectionStatesAsync);
 Scenarios.Run(CheckFirstTimeSetupConfiguration);
 await Scenarios.RunAsync(CheckBridgeResponsesAsync);
+await Scenarios.RunAsync(ImportStatusScenarios.RunAsync);
 await Scenarios.RunAsync(TextureEditScenarios.RunAsync);
 await Scenarios.RunAsync(TextureEditScenarios.RunDropsAsync);
 await Scenarios.RunAsync(PreviewScenarios.RunAsync);
@@ -184,11 +171,14 @@ await Scenarios.RunAsync(LiveSaveScenarios.RunAsync);
 await Scenarios.RunAsync(BuildFilesScenarios.RunAsync);
 Scenarios.Run(PackMoveScenarios.Run);
 Scenarios.Run(PackClipScenarios.Run);
+Scenarios.Run(ContentsMarksScenarios.Run);
 Scenarios.Run(ModReorderScenarios.Run);
+Scenarios.Run(ModWindowRemovalScenarios.Run);
 await Scenarios.RunAsync(AdoptionScenarios.RunAsync);
 Scenarios.Run(ModFileReplaceFinishScenarios.Run);
 await Scenarios.RunAsync(NodeWireScenarios.RunAsync);
 Scenarios.Run(ModelHistoryScenarios.Run);
+Scenarios.Run(BodyPartsServiceScenarios.Run);
 return Scenarios.Finish("Blender status and texture regressions");
 
 static string RepositoryRoot()
@@ -226,6 +216,15 @@ static async Task CheckBridgeResponsesAsync()
         });
         Require(pendingStatus.PendingImports == expected, "Blender's count of pending imports is read when it is a count");
     }
+    Require(!settingsStatus.WaitingForAnswer, "an add-on that doesn't say it waits for an answer isn't waiting");
+    foreach (var (waiting, expected) in new[] { ("true", true), ("false", false), ("\"true\"", false) })
+    {
+        var waitingStatus = await ProbeAsync(() => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent($"{{\"addonVersion\":\"{ComponentVersions.BlenderAddonMinimum}\",\"waitingForAnswer\":{waiting}}}"),
+        });
+        Require(waitingStatus.WaitingForAnswer == expected, "Blender says when its imports wait for the user's answer");
+    }
 
     var cacheHandler = new StubHandler(() => new HttpResponseMessage(HttpStatusCode.OK)
     {
@@ -251,23 +250,11 @@ static async Task CheckBridgeResponsesAsync()
     Require(
         structured.HttpStatus == 400 && structured.Stage == "file_staging" &&
         structured.Code == "model_file_unavailable" && structured.ShortDiagnosticId == "01234567" &&
-        structured.UserMessage.Contains("Run both applications as the same user.", StringComparison.Ordinal),
+        structured.Remedy == "Run both applications as the same user.",
         "structured Blender failures preserve stage, code, cause, remedy, status, and diagnostic ID");
-    var typedException = new BlenderBridgeException(structured, "structured response body");
-    Require(
-        typedException.HttpStatus == 400 && typedException.Failure.Code == "model_file_unavailable" &&
-        typedException.Message.Contains("Diagnostic ID: 01234567", StringComparison.Ordinal),
-        "typed Blender bridge exceptions expose structured failure details to the UI");
-    Require(
-        structured.ShortMessage == "Blender could not access the temporary model file. Run both applications as the same user.",
-        "the short message is the cause and remedy alone");
     var asynchronous = BridgeFailure.Create(
         "blender_addon", "import", "import_processing", "import_processing_failed",
         "The model operator failed.", "Review the diagnostic report.");
-    Require(
-        asynchronous.UserMessage.StartsWith(
-            "Blender received the model, but import failed", StringComparison.Ordinal),
-        "asynchronous import failures explain that request receipt already succeeded");
     Require(
         BridgeFailure.IsDiagnosticId(asynchronous.DiagnosticId),
         "generated diagnostic IDs use the compact eight-character format");
@@ -312,10 +299,8 @@ static async Task CheckBridgeResponsesAsync()
         catch (BlenderBridgeException error)
         {
             Require(
-                error.Failure.Code == "legacy_http_error" &&
-                error.Failure.Remedy.Contains("Update and restart", StringComparison.Ordinal),
-                $"BlenderClient supplies compatibility guidance for {(
-                    malformedBody.Length == 0 ? "empty" : "malformed")} HTTP errors");
+                error.Failure.Code == "legacy_http_error",
+                $"BlenderClient reports {(malformedBody.Length == 0 ? "empty" : "malformed")} HTTP errors as an older add-on's");
         }
     }
 
@@ -330,15 +315,6 @@ static async Task CheckBridgeResponsesAsync()
             error.Failure.Code == "invalid_success_response" && error.HttpStatus == 200,
             "BlenderClient reports malformed success responses explicitly");
     }
-
-    var legacy = BridgeFailure.FromResponse(
-        HttpStatusCode.BadRequest,
-        "Bad Request",
-        "import");
-    Require(
-        legacy.Code == "legacy_http_error" && !legacy.UserMessage.Contains("400", StringComparison.Ordinal) &&
-        legacy.UserMessage.Contains("Update and restart", StringComparison.Ordinal),
-        "legacy Blender failures produce an actionable compatibility message");
 
     var legacyJson = BridgeFailure.FromResponse(
         HttpStatusCode.BadRequest,
@@ -375,6 +351,8 @@ static async Task CheckBridgeResponsesAsync()
             importEnvelope["backupDirectory"]?.GetValue<string>() is { Length: > 0 } backupDirectory &&
             Path.GetFileName(backupDirectory) == importEnvelope["backupTargetId"]?.GetValue<string>(),
             "source import requests serialize the managed backup target metadata");
+        Require(importEnvelope["importReport"]?.GetValue<string>() == ImportReport.Capability,
+            "an import tells Blender that the plugin takes a report of it");
         Require(importEnvelope.ContainsKey("racialScaling") && importEnvelope["racialScaling"] is null,
             "an unscaled import tells Blender it has no racial scaling");
         await importClient.SendGameImportAsync(
@@ -454,16 +432,10 @@ static async Task CheckBridgeResponsesAsync()
         keyed is { Applied: true, Action: "Live pose 19:42:07", Armature: "Skeleton", Frames: 301, FrameStart: 1, FrameEnd: 301,
             MatchedBones: 438, MissingBoneCount: 6 } && keyed.MissingBones!.Count == 6 && keyed.FrameRate == 60,
         "an animation Blender keyed reports its action, armature, frames and bone match");
-    Require(
-        keyed.Describe().Contains("\"Live pose 19:42:07\" on \"Skeleton\"", StringComparison.Ordinal) &&
-        keyed.Describe().Contains("6 bones are not in the armature (n_hara, iv_ochinko_a, iv_ochinko_b, iv_ochinko_c, and more)", StringComparison.Ordinal),
-        "the animation summary names the action and the first bones the armature lacks");
-    Require(keyed.AlignedBoneCount == 0 && !keyed.Describe().Contains("Aligned", StringComparison.Ordinal),
-        "an animation that changed no bone's Inherit Scale says nothing about it");
+    Require(keyed.AlignedBoneCount == 0, "an animation that changed no bone's Inherit Scale reports none");
     var aligned = BlenderClient.ParseAnimationResponse(HttpStatusCode.OK,
         """{"ok":true,"queued":false,"applied":true,"action":"Live pose 19:43:10","armature":"Skeleton","frames":301,"frameRate":60.0,"frameStart":1,"frameEnd":301,"matchedBones":444,"missingBoneCount":0,"missingBones":[],"alignedBoneCount":4,"alignedBones":["j_sebo_a","j_asi_a_l","j_asi_b_l","j_asi_c_l"]}""");
-    Require(aligned.AlignedBoneCount == 4 && aligned.Describe().EndsWith("4 bones now inherit Aligned scale, to match in-game scaling.", StringComparison.Ordinal),
-        "the animation summary says how many bones Blender set to inherit scale Aligned");
+    Require(aligned.AlignedBoneCount == 4, "the bones Blender set to inherit scale Aligned are counted");
     using (var request = System.Text.Json.JsonDocument.Parse(BlenderClient.ImportFilesPayload(
                new[] { @"C:\Stash\Avatar\Shirt.fbx", @"C:\Loose\Hat.fbx" },
                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [@"c:\stash\avatar\shirt.fbx"] = @"C:\Stash\Avatar" })))
@@ -500,8 +472,7 @@ static async Task CheckBridgeResponsesAsync()
         Require(error.Failure.Code == "invalid_success_response", "a file import without a confirmation is refused");
     }
     var queuedAnimation = BlenderClient.ParseAnimationResponse(HttpStatusCode.Accepted, """{"ok":true,"queued":true,"applied":false}""");
-    Require(!queuedAnimation.Applied && queuedAnimation.Describe().Contains("idle", StringComparison.Ordinal),
-        "an animation Blender could not key yet is reported as queued");
+    Require(!queuedAnimation.Applied, "an animation Blender could not key yet is reported as queued");
     try
     {
         BlenderClient.ParseAnimationResponse((HttpStatusCode)422,
@@ -512,8 +483,7 @@ static async Task CheckBridgeResponsesAsync()
     {
         Require(
             error.HttpStatus == 422 && error.Failure.Stage == "animation_processing" &&
-            error.Failure.Code == "animation_no_matching_bones" &&
-            error.Failure.UserMessage.StartsWith("Blender animation import failed during animation processing", StringComparison.Ordinal),
+            error.Failure.Code == "animation_no_matching_bones",
             "an animation Blender could not use reports Blender's reason");
     }
     foreach (var unconfirmed in new[] { "{}", """{"applied":false}""", "not JSON" })

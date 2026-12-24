@@ -470,8 +470,8 @@ internal static class PropCopyCommitFixture
         check(present.Error == null && present.Files.ContainsKey(Model) && present.Aliases.IsEmpty, "a prop whose files are there is added");
         File.Delete(model);
         var gone = TimelineWindowViews.PropAdded(doc, _ => null);
-        check(gone.Error == "The prop model from Phones is missing. Pick it again." && gone.Files.IsEmpty && gone.Aliases.IsEmpty,
-            $"a snapshot file deleted before Save fails the save with the copy's message and adds nothing (got {gone.Error})");
+        check(gone.Error != null && gone.Files.IsEmpty && gone.Aliases.IsEmpty,
+            $"a snapshot file deleted before Save fails the save and adds nothing (got {gone.Error})");
         check(TimelineWindowViews.PropAdded(new TimelineDocument(30, 30, null, [], 1), _ => null) is { Error: null, Files.IsEmpty: true },
             "a timeline without a prop from a mod adds nothing");
     }

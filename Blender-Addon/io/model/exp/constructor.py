@@ -10,7 +10,7 @@ from .shapes          import create_shape_data, submesh_to_mesh_shapes, create_f
 from .weights         import sort_weights, normalise_weights, empty_vertices
 from .streams         import create_stream_arrays, get_corner_vertices, get_submesh_streams, update_mesh_streams
 from .accessors       import get_weights, get_xiv_uv_layers
-from .validators      import clean_material_path, USHORT_LIMIT
+from .validators      import clean_material_path, BONE_LIMIT, USHORT_LIMIT
 from .                import vertex_rules
 from ..handler        import exportable_shape_keys
 from ..com.schema     import get_array_type
@@ -36,18 +36,20 @@ def get_material_idx(obj: Object, material_list: list[str]) -> int:
     return material_idx
 
 def bone_bounding_box(positions: NDArray, blend_indices: NDArray, nonzero_mask: NDArray, bone_list: list[str], lod_bones: list[str], bone_bboxes: list[BoundingBox]) -> None:
+    table_index = {name: index for index, name in enumerate(lod_bones)}
+    # Each bone's vertices, in ascending order: the mask is read row by row, and the sort is stable.
+    table_indices = blend_indices[nonzero_mask]
+    vertices      = np.nonzero(nonzero_mask)[0][np.argsort(table_indices, kind="stable")]
+    ends          = np.cumsum(np.bincount(table_indices, minlength=len(lod_bones)))
     for bone_idx, bone_name in enumerate(bone_list):
-        if bone_name not in lod_bones:
+        table_idx = table_index.get(bone_name)
+        if table_idx is None:
+            continue
+        start = ends[table_idx - 1] if table_idx else 0
+        if start == ends[table_idx]:
             continue
 
-        table_idx    = lod_bones.index(bone_name)
-        bone_indices = (blend_indices == table_idx) & nonzero_mask
-        valid_verts  = np.any(bone_indices, axis=1)
-        if not np.any(valid_verts):
-            continue 
-        
-        bone_pos  = positions[valid_verts]
-        bone_bbox = BoundingBox.from_array(bone_pos)
+        bone_bbox = BoundingBox.from_array(positions[vertices[start: ends[table_idx]]])
         
         if bone_bboxes[bone_idx]:
             bone_bboxes[bone_idx].merge(bone_bbox)
@@ -488,13 +490,7 @@ class CreateLOD:
     def _create_blend_arrays(self, obj: Object, streams: dict[int, NDArray], source_vertices: NDArray) -> tuple[int, int]:
 
         def check_empty() -> list[int]:
-            empty_groups: list[int] = []
-            for v_group in obj.vertex_groups:
-                if not np.any(weight_matrix[:, v_group.index] > 0.0):
-                    empty_groups.append(v_group.index)
-                    continue
-                
-            return empty_groups
+            return np.flatnonzero(~np.any(weight_matrix > 0.0, axis=0)).tolist()
 
         def vgroup_to_bone_list(idx_with_weights: set[int]) -> dict[int, int]:
             vgroup_to_table: dict[int, int] = {}
@@ -507,6 +503,8 @@ class CreateLOD:
                     self.model.bones.append(vgroup.name)
                 
                 if vgroup.name not in self.lod_bones:
+                    if len(self.lod_bones) == BONE_LIMIT:
+                        raise XIVMeshError(f"{obj.name} takes the model past {BONE_LIMIT} bones. Weight it to fewer bones.")
                     vgroup_to_table[vgroup.index] = len(self.lod_bones)
                     self.lod_bones.append(vgroup.name)
                 else:
@@ -515,14 +513,12 @@ class CreateLOD:
             return vgroup_to_table
 
         def submesh_to_model_bone_idx() -> list[int]:
-            bonemap: list[int] = []
-            
+            table_of_group = np.zeros(group_count, dtype=ubyte)
             for group_idx, bone_idx in vgroup_to_table.items():
-                bonemap.append(bone_idx)
-                mask = (top_indices == group_idx) & nonzero
-                blend_indices[:, :bone_limit][mask] = bone_idx
+                table_of_group[group_idx] = bone_idx
+            blend_indices[:, :bone_limit][nonzero] = table_of_group[top_indices[nonzero]]
             
-            return bonemap
+            return list(vgroup_to_table.values())
         
         source_vert_count = len(obj.data.vertices)
         vert_count    = len(source_vertices)

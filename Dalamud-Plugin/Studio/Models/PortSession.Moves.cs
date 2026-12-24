@@ -9,15 +9,16 @@ namespace InstantEdit.Studio.Models;
 internal readonly record struct PackEntry(Guid Group, Guid? Option, string Label);
 
 /// <summary>Where it is dropped: on a place (an option, or the default files as ""), or on a group. Exactly one is set.</summary>
-internal readonly record struct PackDrop(string? Place, Guid? Group);
+/// <param name="At">Beside it instead of into it: an option beside an option, a group beside a group.</param>
+internal readonly record struct PackDrop(string? Place, Guid? Group, DropAt At = DropAt.Into);
 
 /// <summary>
 /// Dragging an option or a group of the modpack onto another option or group, as an open mod's options
 /// are dragged (see <c>OptionMove</c>). What was put into an option goes with it; its variant files go
 /// with it by name (<see cref="PackOption.AlsoKeys"/>). An option dropped on a group joins the group's
-/// option of the same name; a group dropped on a group joins each of its options to the one of the same
+/// option of the same name, or becomes an option of it; a group dropped on a group joins each of its options to the one of the same
 /// name there, or brings it along, and the slots of variants that filled it fill that group. Emptied
-/// options and groups go.
+/// options and groups go. Dropped between two rows (<see cref="PackDrop.At"/>), an option or a group takes that place.
 /// </summary>
 internal sealed partial class PortSession
 {
@@ -27,15 +28,24 @@ internal sealed partial class PortSession
 
     /// <summary>
     /// A move worked out: <see cref="Why"/> it can't happen, or what goes where (<see cref="To"/> null: into the default files;
-    /// an option with <see cref="To"/> and no <see cref="Target"/>: it becomes an option of that group).
+    /// an option with <see cref="To"/> and no <see cref="Target"/>: it becomes an option of that group). <see cref="At"/>: it goes
+    /// beside <see cref="Beside"/>, or a group beside <see cref="To"/>.
     /// </summary>
-    private sealed record PackMove(string? Why, PackGroup? From = null, PackOption? Option = null, PackGroup? To = null, PackOption? Target = null);
+    private sealed record PackMove(string? Why, PackGroup? From = null, PackOption? Option = null, PackGroup? To = null, PackOption? Target = null,
+        DropAt At = DropAt.Into, PackOption? Beside = null);
 
-    /// <summary>
-    /// Why <paramref name="entry"/> can't be dropped on <paramref name="drop"/>, or null. Asked every frame a drag hovers.
-    /// <paramref name="bring"/> (a cut option pasted, never a drag): a group without an option of its name takes it as a new option.
-    /// </summary>
-    public string? WhyNotMove(PackEntry entry, PackDrop drop, bool bring = false) => PlanMove(entry, drop, bring).Why;
+    /// <summary>Why <paramref name="entry"/> can't be dropped on <paramref name="drop"/>, or null. Asked every frame a drag hovers.</summary>
+    public string? WhyNotMove(PackEntry entry, PackDrop drop) => PlanMove(entry, drop).Why;
+
+    /// <summary>What to ask before a drop that empties an option or a group into another one, or null when nothing goes that way.</summary>
+    public string? AskBeforeMove(PackEntry entry, PackDrop drop) => PlanMove(entry, drop) switch
+    {
+        { Why: not null } or { At: not DropAt.Into }              => null,
+        { Option: null, From: { } from, To: { } to }              => $"Merge {from.Name} into {to.Name}? {from.Name} is removed.",
+        { Option: { } option, Target: { } target }                => $"Merge {option.Name} into {target.Name}? {option.Name} is removed.",
+        { Option: { } option, To: null }                          => $"Move everything in {option.Name} into the default files? {option.Name} is removed.",
+        _                                                         => null,
+    };
 
     /// <summary>What dropping <paramref name="entry"/> on <paramref name="drop"/> does, for its tooltip.</summary>
     public string MoveHint(PackEntry entry, PackDrop drop)
@@ -44,29 +54,39 @@ internal sealed partial class PortSession
         return plan switch
         {
             { Why: not null }                => string.Empty,
+            { At: not DropAt.Into, Option: null } => "Move here",
+            { At: not DropAt.Into } p        => p.To == p.From ? "Move here" : $"Move here, into {p.To!.Name}",
             { Option: null, To: { } to }     => $"Merge into {to.Name}",
             { To: null }                     => "Move into the default files",
-            { To: { } to, Target: { } t }    => $"Move into {to.Name} › {t.Name}",
-            _                                => string.Empty,
+            { To: { } to, Target: { } t }    => $"Merge into {to.Name} › {t.Name}",
+            { To: { } to }                   => $"Move into {to.Name}",
         };
     }
 
-    /// <summary>Moves <paramref name="entry"/> onto <paramref name="drop"/>, or says in the status why it can't. <paramref name="bring"/>: see <see cref="WhyNotMove"/>.</summary>
-    public void Move(PackEntry entry, PackDrop drop, bool bring = false)
+    /// <summary>Moves <paramref name="entry"/> onto <paramref name="drop"/>, or says in the status why it can't.</summary>
+    public void Move(PackEntry entry, PackDrop drop)
     {
         RefreshVariantFiles();
-        var plan = PlanMove(entry, drop, bring);
+        var plan = PlanMove(entry, drop);
         if (plan.Why != null || plan.From is not { } from)
         {
             Notify(plan.Why ?? OptionGone, Severity.Warning);
             return;
         }
+        // Between two rows of the list it is in: only the order changes.
+        if (plan.At != DropAt.Into && (plan.Option == null || plan.To == from))
+        {
+            if (plan.Option is { } reordered ? DropPlaces.Put(from.Options, reordered, plan.Beside!, plan.At) : DropPlaces.Put(Groups, from, plan.To!, plan.At))
+                MarkDirty();
+            return;
+        }
 
         Dictionary<string, string> places;
+        int leftOut = 0;
         if (plan.Option is not { } option)
         {
             var to = plan.To!;
-            places = MergeGroup(from, to);
+            places = MergeGroup(from, to, ref leftOut);
             // Every slot pointing at it, those on a placeholder for now too (as RemoveGroup counts them).
             foreach (var item in Items)
             {
@@ -81,16 +101,21 @@ internal sealed partial class PortSession
         else
         {
             if (plan.To is { } to && plan.Target is { } target)
-                places = MergeOption(from, option, to, target);
+                places = MergeOption(from, option, to, target, ref leftOut);
             else if (plan.To is { } into)
             {
                 from.Options.Remove(option);
                 into.Options.Add(option);
+                if (!into.Multi)
+                    option.OnByDefault = false;   // that group starts on its own pick
+                if (plan.Beside is { } beside)
+                    DropPlaces.Put(into.Options, option, beside, plan.At);
                 places = new() { [PackPlace.Of(from.Id, option.Id)] = PackPlace.Of(into.Id, option.Id) };
             }
             else
             {
                 from.Options.Remove(option);
+                leftOut = _store.Extras.Take(option.Extras);
                 places = new() { [PackPlace.Of(from.Id, option.Id)] = PackPlace.Default };
             }
         }
@@ -114,6 +139,9 @@ internal sealed partial class PortSession
             }
             foreach (var rows in item.Meta.InPlaces)
                 rows.Place = Moved(rows.Place) ?? rows.Place;
+            foreach (var change in AnimationChanges(item))
+                change.Place = Moved(change.Place) ?? change.Place;
+            JoinOwnAnimations(item);
         }
         if (Selection is { Kind: TargetKind.Option } picked && Moved(picked.Option) is { } pickedPlace)
             Selection = Target.ForPackOption(pickedPlace);
@@ -123,12 +151,40 @@ internal sealed partial class PortSession
             RemoveGroup(from);
         MarkDirty();
         SyncVariantGroups();
-        Notify(plan.Option == null ? $"Merged {from.Name} into {plan.To!.Name}." : $"Moved {plan.Option.Name} into {Label(places.Values.First())}.", Severity.Info);
+        Notify((plan.Option == null ? $"Merged {from.Name} into {plan.To!.Name}." : $"Moved {plan.Option.Name} into {Label(places.Values.First())}.")
+            + (leftOut > 0 ? $" Dropped {leftOut} added file(s) or entries it already had." : string.Empty), Severity.Info);
 
         string? Moved(string? place) => place != null && places.TryGetValue(place, out var to) ? to : null;
     }
 
-    private PackMove PlanMove(PackEntry entry, PackDrop drop, bool bring = false)
+    /// <summary>Moves several options onto one place, in their order: between two rows, one after the other. The place itself, when it is one of them, stays.</summary>
+    public void Move(IReadOnlyList<PackEntry> entries, PackDrop drop)
+    {
+        foreach (var entry in entries)
+        {
+            if (entry.Option is { } own && drop.Place == PackPlace.Of(entry.Group, own))
+                continue;
+            bool goes = WhyNotMove(entry, drop) == null;
+            Move(entry, drop);
+            if (goes && drop.At != DropAt.Into && entry.Option is { } id && Groups.Find(g => g.Find(id) != null) is { } now)
+                drop = new PackDrop(PackPlace.Of(now.Id, id), null, DropAt.After);
+        }
+    }
+
+    /// <summary>Why no option can be put into a group whose options follow its choices, or null for any other.</summary>
+    private static string? WhyNotInto(PackGroup into) => into.Imc != null ? NoFiles : into.Combining ? FixedCombination : null;
+
+    /// <summary>Why <paramref name="option"/> can't become an option of <paramref name="into"/>, or null when it can.</summary>
+    private string? WhyNotBring(PackGroup from, PackOption option, PackGroup into)
+        => WhyNotInto(into) is { } fixedGroup ? fixedGroup
+         : HasVariantFiles(from, option) ? $"Its variant files fill {from.Name}. Drag the whole group."
+         : into.Options.Exists(o => string.Equals(o.Name.Trim(), option.Name.Trim(), StringComparison.OrdinalIgnoreCase))
+                                         ? $"{into.Name} already has an option named {option.Name}."
+         : into.Multi && into.Options.Count >= MaxMultiOptions
+                                         ? $"{into.Name} can't take more than {MaxMultiOptions} options."
+         : null;
+
+    private PackMove PlanMove(PackEntry entry, PackDrop drop)
     {
         if (FindGroup(entry.Group) is not { } from)
             return new(GroupGone);
@@ -144,26 +200,38 @@ internal sealed partial class PortSession
                 return new(HereAlready);
             if (FindGroup(groupId) is not { } into)
                 return new(GroupGone);
+            if (drop.At != DropAt.Into)
+                return new(null, from, null, into, At: drop.At);
+            if (from.Imc != null || into.Imc != null)
+                return new("An IMC group can't be merged.");
+            if (from.Combining || into.Combining)
+                return new("A combining group can't be merged.");
             int made = from.Options.Count(o => Match(into, o) == null);
             if (into.Multi && into.Options.Count + made > MaxMultiOptions)
                 return new($"{into.Name} can have at most {MaxMultiOptions} options.");
             return Checked(new(null, from, null, into));
         }
 
+        if (from.Combining)
+            return new(FixedCombination);
+
+        if (drop.At != DropAt.Into && Find(drop.Place) is { } next)
+        {
+            var move = new PackMove(null, from, option, next.Group, At: drop.At, Beside: next.Option);
+            return next.Option == option                                    ? new(HereAlready)
+                 : next.Group == from                                       ? move
+                 : WhyNotBring(from, option, next.Group) is { } refused     ? new(refused)
+                 : Checked(move);
+        }
+
         if (drop.Group is { } dropGroup)
         {
             if (FindGroup(dropGroup) is not { } into)
                 return new(GroupGone);
+            if (WhyNotInto(into) is { } fixedGroup)
+                return new(fixedGroup);
             if (Match(into, option) is not { } match)
-            {
-                if (!bring)
-                    return new($"{into.Name} has no option named {option.Name}. Drop onto an option instead.");
-                if (HasVariantFiles(from, option))
-                    return new($"Its variant files fill {from.Name}. Drag the whole group.");
-                return into.Multi && into.Options.Count >= MaxMultiOptions
-                    ? new($"{into.Name} can't take more than {MaxMultiOptions} options.")
-                    : Checked(new(null, from, option, into));
-            }
+                return WhyNotBring(from, option, into) is { } refused ? new(refused) : Checked(new(null, from, option, into));
             if (match == option)
                 return new(HereAlready);
             return into != from && HasVariantFiles(from, option)
@@ -196,8 +264,9 @@ internal sealed partial class PortSession
         var from = plan.From!.Clone();
         var to = plan.To == plan.From ? from : plan.To.Clone();
         Dictionary<string, string> places;
+        int leftOut = 0;
         if (plan.Option == null)
-            places = MergeGroup(from, to);
+            places = MergeGroup(from, to, ref leftOut);
         else if (plan.Target == null)
         {
             var brought = from.Find(plan.Option.Id)!;
@@ -206,7 +275,7 @@ internal sealed partial class PortSession
             places = new() { [PackPlace.Of(from.Id, brought.Id)] = PackPlace.Of(to.Id, brought.Id) };
         }
         else
-            places = MergeOption(from, from.Find(plan.Option.Id)!, to, to.Find(plan.Target.Id)!);
+            places = MergeOption(from, from.Find(plan.Option.Id)!, to, to.Find(plan.Target.Id)!, ref leftOut);
 
         foreach (var slot in VariantSlots().Where(s => s.Group == plan.From!.Id || s.Group == plan.To!.Id))
         {
@@ -237,7 +306,7 @@ internal sealed partial class PortSession
     private bool SharesAnOption(PackGroup group, object slot)
     {
         var files = VariantFiles(slot);
-        var keys = VariantKeys(files);
+        var keys = VariantKeysOf(slot);
         var seen = new HashSet<Guid>();
         foreach (var file in files)
             if (!group.IsLeftOut(keys[file]) && OptionFor(group, keys[file]) is { } option && !seen.Add(option.Id))
@@ -247,12 +316,7 @@ internal sealed partial class PortSession
 
     /// <summary>Whether a variant file goes into <paramref name="option"/> of <paramref name="group"/>.</summary>
     private bool HasVariantFiles(PackGroup group, PackOption option)
-        => VariantSlots().Where(s => s.Group == group.Id).Any(s =>
-        {
-            var files = VariantFiles(s.Slot);
-            var keys = VariantKeys(files);
-            return files.Any(f => OptionFor(group, keys[f]) == option);
-        });
+        => VariantSlots().Where(s => s.Group == group.Id).Any(s => FilesIn(group, option, s.Slot).Any());
 
     /// <summary>The option of <paramref name="group"/> another option joins: the one its variant files go into, else the one of its name.</summary>
     private static PackOption? Match(PackGroup group, PackOption option)
@@ -260,23 +324,24 @@ internal sealed partial class PortSession
         ?? group.Options.FirstOrDefault(o => string.Equals(o.Name.Trim(), option.Name.Trim(), StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Joins <paramref name="option"/> to <paramref name="target"/>: its variant names go along and it leaves its group. Returns where its place went.</summary>
-    private static Dictionary<string, string> MergeOption(PackGroup from, PackOption option, PackGroup to, PackOption target)
+    private static Dictionary<string, string> MergeOption(PackGroup from, PackOption option, PackGroup to, PackOption target, ref int leftOut)
     {
         foreach (var key in option.AlsoKeys.Prepend(option.Key).Where(k => k.Length > 0 && !target.Takes(k)))
             target.AlsoKeys.Add(key);
+        leftOut += target.Extras.Take(option.Extras);
         from.Options.Remove(option);
         return new() { [PackPlace.Of(from.Id, option.Id)] = PackPlace.Of(to.Id, target.Id) };
     }
 
     /// <summary>Joins each option of <paramref name="from"/> to the one of <paramref name="to"/> it matches, or moves it there. Returns where their places went.</summary>
-    private static Dictionary<string, string> MergeGroup(PackGroup from, PackGroup to)
+    private static Dictionary<string, string> MergeGroup(PackGroup from, PackGroup to, ref int leftOut)
     {
         var places = new Dictionary<string, string>();
         foreach (var option in from.Options.ToList())
         {
             if (Match(to, option) is { } target)
             {
-                foreach (var moved in MergeOption(from, option, to, target))
+                foreach (var moved in MergeOption(from, option, to, target, ref leftOut))
                     places[moved.Key] = moved.Value;
                 continue;
             }

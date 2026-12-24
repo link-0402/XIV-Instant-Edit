@@ -2,9 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace InstantEdit.Studio.Services.Project;
+
+/// <summary>
+/// A split file of the old layout whose contents aren't part of the mod as read. <paramref name="Damaged"/>: it opened, but isn't
+/// valid JSON. <paramref name="NotMerged"/>: it can be read, but meta.json was merged without it.
+/// </summary>
+internal sealed record UnreadableFile(string Name, string Reason, bool Damaged, bool NotMerged = false);
 
 /// <summary>
 /// Reads the layout Penumbra used before meta.json version 4: the mod's descriptive fields in
@@ -39,8 +46,11 @@ internal static class LegacyMetaReader
         }
     }
 
-    /// <summary>Builds the merged document. <paramref name="legacyFiles"/> lists the split files that went into it.</summary>
-    public static JObject Merge(string folder, JObject? meta, out List<string> legacyFiles)
+    /// <summary>
+    /// Builds the merged document. <paramref name="legacyFiles"/> lists the split files that went into it, and
+    /// <paramref name="unreadable"/> takes those that should have, but can't be read.
+    /// </summary>
+    public static JObject Merge(string folder, JObject? meta, out List<string> legacyFiles, List<UnreadableFile>? unreadable = null)
     {
         legacyFiles = new List<string>();
         var root = meta != null ? (JObject)meta.DeepClone() : new JObject();
@@ -59,7 +69,7 @@ internal static class LegacyMetaReader
         if (File.Exists(defaultPath))
         {
             legacyFiles.Add(DefaultModFile);
-            var dd = TryRead(defaultPath);
+            var dd = TryRead(defaultPath, unreadable);
             if (dd != null)
                 root["DefaultData"] = Carrier(dd);
         }
@@ -73,7 +83,7 @@ internal static class LegacyMetaReader
         foreach (var file in groupFiles)
         {
             legacyFiles.Add(file);
-            var g = TryRead(Path.Combine(folder, file));
+            var g = TryRead(Path.Combine(folder, file), unreadable);
             if (g == null)
                 continue;
 
@@ -140,15 +150,40 @@ internal static class LegacyMetaReader
         return carrier;
     }
 
-    private static JObject? TryRead(string path)
+    /// <summary>
+    /// The split files left beside an already merged meta.json that never went into it: those that can't be read, which
+    /// <see cref="PenumbraModMeta.Save"/> leaves where they are, and those put right since, which point at files of the mod that
+    /// meta.json doesn't. One that was merged and couldn't be set aside points at nothing else.
+    /// </summary>
+    public static List<UnreadableFile> LeftOut(string folder, JObject? meta)
+    {
+        var left = new List<UnreadableFile>();
+        HashSet<string>? used = null;
+        foreach (var file in Backups.MetaFiles.LegacyFiles(folder))
+            if (TryRead(Path.Combine(folder, file), left) is { } split
+                && FilesIn(split).Any(rel => !(used ??= FilesIn(meta).Select(PathNormalizer.RelKey).ToHashSet(StringComparer.Ordinal)).Contains(PathNormalizer.RelKey(rel))
+                    && PathNormalizer.IsSafeRel(rel) && File.Exists(PathNormalizer.ToDiskPath(folder, rel))))
+                left.Add(new UnreadableFile(file, "its options are missing from meta.json", Damaged: false, NotMerged: true));
+        return left;
+    }
+
+    /// <summary>Every file the redirections anywhere in a document point at.</summary>
+    private static IEnumerable<string> FilesIn(JObject? document)
+        => (document?.DescendantsAndSelf() ?? []).OfType<JProperty>().Where(property => property.Name == "Files").Select(property => property.Value).OfType<JObject>()
+            .SelectMany(files => files.Properties()).Where(file => file.Value.Type == JTokenType.String).Select(file => (string)file.Value!);
+
+    private static JObject? TryRead(string path, List<UnreadableFile>? unreadable)
     {
         try
         {
             return PenumbraModMeta.ParseObject(File.ReadAllText(path));
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            return null;   // a damaged split file contributes nothing; Penumbra would not load it either
+            // A damaged split file contributes nothing; Penumbra would not load it either.
+            var name = Path.GetFileName(path);
+            unreadable?.Add(new UnreadableFile(name, ex.Message.Replace(path, name, StringComparison.OrdinalIgnoreCase), ex is JsonException or InvalidDataException));
+            return null;
         }
     }
 }

@@ -170,8 +170,13 @@ internal static class SaveBatchRules
             return "Tick an actor to save.";
         if (ticked.Any(row => row.Actor.Loading))
             return Reading;
-        if (d == AnimationDestination.NewMod && modName.Trim() is var trimmed && (trimmed.Length == 0 || !modNameFree(trimmed)))
-            return "Enter a valid mod name.";
+        if (d == AnimationDestination.NewMod && modName.Trim() is var trimmed)
+        {
+            if (!ModPaths.IsSafeNewModName(trimmed))
+                return "Enter a valid mod name.";
+            if (!modNameFree(trimmed))
+                return "This mod already exists. Pick In place or another name.";
+        }
         if (d is not (AnimationDestination.NewMod or AnimationDestination.NewOption))
             return null;
         var meta = d == AnimationDestination.NewMod ? null : targetMeta;

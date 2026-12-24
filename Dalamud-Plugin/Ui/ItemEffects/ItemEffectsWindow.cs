@@ -29,6 +29,7 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
 {
     private const string WindowId = "###InstantEditItemEffects";
     private const string SavePopup = "Save item effect##item-effects-save";
+    private const string DiscardPopup = "Discard changes##item-effects-discard";
     private const int GizmoId = 0x1E60;
     private const int NoGizmoId = -1;
     private const int ShownPerGroup = 200;
@@ -81,16 +82,23 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
 
     private bool previewOn = true;
     private int previewedRevision = -1;
-    private Task? previewTask;
+    private Task<string?>? previewTask;
     private string? previewError;
     private Task? soundTask;
 
-    private Task<string?>? saving;
-    private bool saveIntoMod = true;
-    private string optionKey = string.Empty;
-    private IReadOnlyList<ModHandoffOption> options = [];
+    // What a save says, whether that is a warning, and the mod it made.
+    private sealed record SaveDone(string Text, bool Warning, ItemEffectMod? Made = null);
+    private Task<SaveDone>? saving;
+    // The mods the save popup offers, and the one picked; null saves a mod of its own.
+    private IReadOnlyList<SavePlace> places = [];
+    private SavePlace? saveInto;
+    // The mod a save made for the item open now.
+    private ItemEffectMod? madeMod;
     private string newModName = string.Empty;
     private bool openSave;
+    // What a "Discard changes" answer does next.
+    private Action? afterDiscard;
+    private bool openDiscard;
 
     private bool showGizmo = true;
     private bool gizmoDragging;
@@ -123,12 +131,15 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
     {
         if (ItemEffectTarget.FromModel(row.GamePath) is not { } item || actor.Entity is not { } entity)
             return;
-        Begin(item, row, entity.ObjectIndex, null);
-        var index = objectIndex;
-        loading = Task.Run(async () =>
+        Ask(() =>
         {
-            await service.StopAsync(redraw: true).ConfigureAwait(false);
-            return await service.ReadWornAsync(index, item).ConfigureAwait(false);
+            Begin(item, row, entity.ObjectIndex, null);
+            var index = objectIndex;
+            loading = Task.Run(async () =>
+            {
+                await service.StopAsync(redraw: true).ConfigureAwait(false);
+                return await service.ReadWornAsync(index, item).ConfigureAwait(false);
+            });
         });
     }
 
@@ -137,13 +148,51 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
     {
         if (ItemEffectTarget.FromModel(row.GamePath) is not { } item)
             return;
-        Begin(item, row, mod.ImportObjectIndex, modCopies);
-        var folder = modFolder!;
-        var option = modOption;
-        loading = Task.Run(async () =>
+        Ask(() =>
         {
-            await service.StopAsync(redraw: true).ConfigureAwait(false);
-            return service.ReadMod(folder, item, option);
+            Begin(item, row, mod.ImportObjectIndex, modCopies);
+            var folder = modFolder!;
+            var option = modOption;
+            loading = Task.Run(async () =>
+            {
+                await service.StopAsync(redraw: true).ConfigureAwait(false);
+                return service.ReadMod(folder, item, option);
+            });
+        });
+    }
+
+    /// <summary>Changes another item or a close would lose. The read after a save replaces the ones it saved.</summary>
+    private bool Unsaved => loading == null && view is { Changed: true };
+
+    /// <summary>Runs <paramref name="next"/> now, or after "Discard changes" when something is unsaved; refused while a save runs.</summary>
+    private void Ask(Action next)
+    {
+        if (saving != null)
+        {
+            BringToFront();
+            Show("Wait for the save to finish.", false, warning: true);
+            return;
+        }
+        if (Unsaved)
+        {
+            BringToFront();
+            afterDiscard = next;
+            openDiscard = true;
+            return;
+        }
+        next();
+    }
+
+    /// <summary>Closing with unsaved changes asks first; a save on its way finishes before the window can close.</summary>
+    public override void PreOpenCheck()
+    {
+        if (IsOpen || (saving == null && !Unsaved))
+            return;
+        IsOpen = true;
+        Ask(() =>
+        {
+            view = null;
+            IsOpen = false;
         });
     }
 
@@ -175,6 +224,7 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         previewError = null;
         previewedRevision = -1;
         message = string.Empty;
+        madeMod = null;
         newModName = $"{Path.GetFileNameWithoutExtension(row.GamePath)} effect";
     }
 
@@ -239,6 +289,8 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         DrawFooter(current, busy);
         DrawSavePopup(current);
         PumpPreview(current);
+        // Last: its answer may drop the edit drawn above.
+        DrawDiscard();
     }
 
     private void Poll()
@@ -255,7 +307,11 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
                 previewedRevision = view.Revision;
             }
             else
-                loadError = read.Exception?.GetBaseException() is IOException e ? e.Message : "The item can't be read.";
+            {
+                // After a save, whose message comes first: its edits are in the mod, so they don't stay open as unsaved.
+                view = null;
+                loadError = $"{message} {(read.Exception?.GetBaseException() is IOException e ? e.Message : "The item can't be read.")}".Trim();
+            }
         }
         if (choosing is { IsCompleted: true } chosen)
         {
@@ -268,7 +324,7 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         if (previewTask is { IsCompleted: true } previewed)
         {
             previewTask = null;
-            previewError = previewed.IsCompletedSuccessfully ? null : previewed.Exception?.GetBaseException().Message;
+            previewError = previewed.IsCompletedSuccessfully ? previewed.Result : previewed.Exception?.GetBaseException().Message;
         }
         if (importing is { IsCompleted: true } imported)
         {
@@ -302,11 +358,16 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
             saving = null;
             if (saved.IsCompletedSuccessfully)
             {
-                Show(saved.Result ?? "Saved.", false);
+                Show(saved.Result.Text, false, saved.Result.Warning);
+                madeMod = saved.Result.Made ?? madeMod;
                 Reload();
             }
             else
+            {
                 Show(saved.Exception?.GetBaseException().Message ?? "Nothing was saved.", true);
+                // The save took the preview off: it shows the edit again.
+                previewedRevision = -1;
+            }
         }
     }
 
@@ -325,10 +386,16 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
             : Task.Run(() => service.ReadWornAsync(index, item));
     }
 
-    private void Show(string text, bool error)
+    private void Show(string text, bool error, bool warning = false)
     {
         message = text;
-        messageColour = error ? Theme.Error : Theme.Muted;
+        messageColour = error ? Theme.Error : warning ? Theme.Warning : Theme.Muted;
+    }
+
+    private static void Wrapped(Vector4 colour, string text)
+    {
+        using var wrap = ImRaii.TextWrapPos(0);
+        ImGui.TextColored(colour, text);
     }
 
     // ── Effect ───────────────────────────────────────────────────────────────
@@ -353,7 +420,7 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
                 withSound = null;
             }
             Lu.SearchBox("##item-effect-search", ref search, "Search effects");
-            ImGui.Checkbox("Has sound##item-effect-has-sound", ref onlyWithSound);
+            Lu.Checkbox("Has sound##item-effect-has-sound", ref onlyWithSound);
             if (current.State.Effect != null && ImGui.Selectable("This item's effect", current.Chosen == null && !current.Removed))
                 current.KeepOwn();
             if (ImGui.Selectable(ItemEffectsView.SoundOnlyLabel, current.SoundOnly))
@@ -469,7 +536,7 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
             if (Lu.IconButton("item-effect-move-reset", FontAwesomeIcon.Undo, "Reset", current.Move != Vector3.Zero))
                 current.SetMove(Vector3.Zero);
             Lu.Label(string.Empty);
-            ImGui.Checkbox("Show gizmo", ref showGizmo);
+            Lu.Checkbox("Show gizmo", ref showGizmo);
             ImGui.SameLine();
             if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove effect", enabled: current.CanRemove))
                 current.Remove();
@@ -807,14 +874,19 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
 
     private void DrawPreview(ItemEffectsView current)
     {
-        ImGui.Checkbox("Preview", ref previewOn);
+        if (Lu.Checkbox("Preview", ref previewOn) && previewOn)
+        {
+            // Ticked again: tries again after a failed preview.
+            previewedRevision = -1;
+            previewError = null;
+        }
         ImGui.SameLine();
         if (!previewOn)
             Lu.Muted("Off");
         else if (previewError != null)
-            ImGui.TextColored(Theme.Error, previewError);
+            Wrapped(Theme.Error, previewError);
         else if (current.Plan().Error is { } planError)
-            ImGui.TextColored(Theme.Error, planError);
+            Wrapped(Theme.Error, planError);
         else if (!CanPreview(current))
             Lu.Muted("Wear the item to see it.");
         else if (previewTask != null)
@@ -837,8 +909,14 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         else if (!wanted && service.Previewing)
         {
             previewedRevision = -1;
-            previewTask = service.StopAsync(redraw: true);
+            previewTask = EndPreview();
         }
+    }
+
+    private async Task<string?> EndPreview()
+    {
+        await service.StopAsync(redraw: true).ConfigureAwait(false);
+        return null;
     }
 
     // ── Save ─────────────────────────────────────────────────────────────────
@@ -860,7 +938,7 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
             Lu.Muted("Saving");
         }
         if (message.Length > 0)
-            ImGui.TextColored(messageColour, message);
+            Wrapped(messageColour, message);
         if (openSave)
         {
             openSave = false;
@@ -868,35 +946,64 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         }
     }
 
+    /// <summary>A mod a save can go into: its folder's name in Penumbra (null saves through the mod window), its options and the one picked.</summary>
+    private sealed class SavePlace(string name, string? directory, IReadOnlyList<ModHandoffOption> options, string optionKey)
+    {
+        public string Name => name;
+        public string? Directory => directory;
+        public IReadOnlyList<ModHandoffOption> Options => options;
+        public string OptionKey { get; set; } = optionKey;
+        public ModHandoffOption? Option => options.FirstOrDefault(option => option.Key == OptionKey);
+    }
+
     private void StartSave()
     {
-        options = [];
-        saveIntoMod = modFolder != null;
-        if (modFolder != null && target is { } item && view?.Plan().Write is { } write)
+        var found = new List<SavePlace>();
+        if (view is { } current && current.Plan().Write is { } write)
         {
+            var item = current.Target;
+            // The mod the effect comes from wins over the gear's, so a save into the gear's wouldn't show.
+            if (ItemEffectMod.Above(current.State.Mod, madeMod, modDirectory) is { } above &&
+                Place(above.Name, above.Directory, above.Folder, OptionRef.Default, item, meta =>
+                    ModHandoffCopies.Options(meta, [item.EffectPath(current.State.EffectId)], above.RelPath, (_, _) => false)) is { } first)
+                found.Add(first);
             var paths = write.Files.Keys.DefaultIfEmpty(item.ImcPath).ToList();
-            try
-            {
-                PenumbraModMeta meta;
-                lock (global::InstantEdit.Studio.Services.Project.ModFiles.Gate)
-                    meta = PenumbraModMeta.Load(modFolder);
-                options = copies != null
-                    ? copies.Options(paths, string.Empty)
-                    : ModHandoffCopies.Options(meta, paths, string.Empty, (_, _) => false);
-                // An option the item's IMC rows can't be saved into (the save checks again) shows why.
-                options = [.. options.Select(option => option.Block == null && ItemEffectModWrite.Problem(meta, OptionRef.Parse(option.Key), item) is { } problem
+            if (modFolder != null &&
+                Place(modName, copies == null ? modDirectory : null, modFolder, modOption, item, meta =>
+                    copies != null ? copies.Options(paths, string.Empty) : ModHandoffCopies.Options(meta, paths, string.Empty, (_, _) => false)) is { } gear)
+                found.Add(gear);
+        }
+        places = found;
+        saveInto = found.FirstOrDefault();
+        openSave = true;
+    }
+
+    /// <summary>
+    /// The mod in <paramref name="folder"/> as a place to save, on the option with the item's effect file, else <paramref name="own"/>;
+    /// null when it can't be read.
+    /// </summary>
+    private SavePlace? Place(string name, string? directory, string folder, OptionRef own, ItemEffectTarget item,
+        Func<PenumbraModMeta, IReadOnlyList<ModHandoffOption>> read)
+    {
+        try
+        {
+            PenumbraModMeta meta;
+            lock (global::InstantEdit.Studio.Services.Project.ModFiles.Gate)
+                meta = PenumbraModMeta.Load(folder);
+            // An option the item's IMC rows can't be saved into (the save checks again) shows why.
+            List<ModHandoffOption> options = [.. read(meta).Select(option =>
+                option.Block == null && ItemEffectModWrite.Problem(meta, OptionRef.Parse(option.Key), item) is { } problem
                     ? option with { Block = problem }
                     : option)];
-            }
-            catch (Exception e) when (e is IOException or InvalidDataException or Newtonsoft.Json.JsonException)
-            {
-                log.Debug(e, "The item effect editor couldn't read the options of {Mod}.", modFolder);
-            }
-            var own = modOption.Serialize();
-            optionKey = options.Any(option => option.Key == own) ? own : options.FirstOrDefault()?.Key ?? string.Empty;
-            saveIntoMod = options.Count > 0;
+            var key = own.Serialize();
+            var start = options.FirstOrDefault(option => option.UsesSource) ?? options.FirstOrDefault(option => option.Key == key) ?? options.FirstOrDefault();
+            return start == null ? null : new SavePlace(name, directory, options, start.Key);
         }
-        openSave = true;
+        catch (Exception e) when (e is IOException or InvalidDataException or Newtonsoft.Json.JsonException)
+        {
+            log.Debug(e, "The item effect editor couldn't read the options of {Mod}.", folder);
+            return null;
+        }
     }
 
     private void DrawSavePopup(ItemEffectsView current)
@@ -904,39 +1011,40 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         ImGui.SetNextWindowSize(new Vector2(Theme.Scaled(380), 0));
         if (!ImGui.BeginPopupModal(SavePopup, ImGuiWindowFlags.AlwaysAutoResize))
             return;
-        if (options.Count > 0)
+        for (var i = 0; i < places.Count; i++)
         {
-            if (ImGui.RadioButton($"Into {modName}", saveIntoMod))
-                saveIntoMod = true;
-            using (Lu.Disabled(!saveIntoMod))
+            var place = places[i];
+            using var id = ImRaii.PushId(i);
+            if (ImGui.RadioButton($"Into {place.Name}", saveInto == place))
+                saveInto = place;
+            using (Lu.Disabled(saveInto != place))
             {
-                var chosen = options.FirstOrDefault(option => option.Key == optionKey);
                 ImGui.SetNextItemWidth(-1);
-                if (ImGui.BeginCombo("##item-effect-option", chosen?.Label ?? "Choose an option"))
+                if (ImGui.BeginCombo("##item-effect-option", place.Option?.Label ?? "Choose an option"))
                 {
-                    foreach (var option in options)
+                    foreach (var option in place.Options)
                     {
                         using (Lu.Disabled(option.Block != null))
-                            if (ImGui.Selectable(option.Label, option.Key == optionKey))
-                                optionKey = option.Key;
+                            if (ImGui.Selectable(option.Label, option.Key == place.OptionKey))
+                                place.OptionKey = option.Key;
                         if (option.Block != null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                             Lu.Tooltip(option.Block);
                     }
                     ImGui.EndCombo();
                 }
-                else if (ComboWheel.Scroll(options, chosen ?? options[0], out var picked))
-                    optionKey = picked.Key;
+                else if (ComboWheel.Scroll(place.Options, place.Option ?? place.Options[0], out var picked))
+                    place.OptionKey = picked.Key;
             }
         }
-        if (ImGui.RadioButton("As its own mod", !saveIntoMod))
-            saveIntoMod = false;
-        using (Lu.Disabled(saveIntoMod))
+        if (ImGui.RadioButton("As its own mod", saveInto == null))
+            saveInto = null;
+        using (Lu.Disabled(saveInto != null))
         {
             ImGui.SetNextItemWidth(-1);
             ImGui.InputTextWithHint("##item-effect-mod-name", "Mod name", ref newModName, 100);
         }
         ImGui.Spacing();
-        var ready = saveIntoMod ? options.Any(option => option.Key == optionKey && option.Block == null) : newModName.Trim().Length > 0;
+        var ready = saveInto != null ? saveInto.Option is { Block: null } : newModName.Trim().Length > 0;
         if (Lu.IconTextButton(FontAwesomeIcon.Save, "Save", enabled: ready) && current.Plan().Write is { } write)
         {
             Save(current, write);
@@ -948,6 +1056,41 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         ImGui.EndPopup();
     }
 
+    /// <summary>Before another item opens or the window closes with unsaved changes.</summary>
+    private void DrawDiscard()
+    {
+        if (openDiscard)
+        {
+            openDiscard = false;
+            ImGui.OpenPopup(DiscardPopup);
+        }
+        if (!ImGui.BeginPopupModal(DiscardPopup, ImGuiWindowFlags.AlwaysAutoResize))
+            return;
+        ImGui.TextColored(Theme.Text, "Discard your unsaved changes?");
+        ImGui.Spacing();
+        if (ImGui.Button("Discard"))
+        {
+            var next = afterDiscard;
+            afterDiscard = null;
+            ImGui.CloseCurrentPopup();
+            next?.Invoke();
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Keep editing"))
+        {
+            afterDiscard = null;
+            ImGui.CloseCurrentPopup();
+        }
+        ImGui.EndPopup();
+    }
+
+    /// <summary>What a save says: <paramref name="saved"/>, then its warnings.</summary>
+    private static SaveDone Done(string saved, IEnumerable<string?> warnings, ItemEffectMod? made = null)
+    {
+        var told = warnings.OfType<string>().ToList();
+        return new SaveDone(string.Join(" ", told.Prepend(saved)), told.Count > 0, made);
+    }
+
     private void Save(ItemEffectsView current, ItemEffectWrite write)
     {
         message = string.Empty;
@@ -956,11 +1099,11 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         var item = current.Target;
         var rows = current.State.Rows;
         var change = current.Change();
-        if (saveIntoMod && copies != null)
+        if (saveInto is { Directory: null } window && copies != null)
         {
             // The mod window writes on this thread, after the preview is gone.
             var into = copies;
-            var key = optionKey;
+            var key = window.OptionKey;
             saving = Task.Run(async () =>
             {
                 await service.StopAsync(redraw: false).ConfigureAwait(false);
@@ -968,23 +1111,20 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
                 var copy = await framework.RunOnFrameworkThread(() => into.SaveItemEffect(key, save)).ConfigureAwait(false);
                 if (copy.Error != null)
                     throw new IOException(copy.Error);
-                if (wears)
-                    await service.RedrawAsync(index).ConfigureAwait(false);
-                return (string?)$"Saved into {copy.OptionLabel}.";
+                var redraw = wears ? await service.RedrawAsync(index).ConfigureAwait(false) : null;
+                return Done($"Saved into {copy.OptionLabel}.", [redraw]);
             });
             return;
         }
-        if (saveIntoMod && modDirectory != null)
+        if (saveInto is { Directory: { } directory } place)
         {
-            var directory = modDirectory;
-            var option = OptionRef.Parse(optionKey);
-            var label = options.FirstOrDefault(o => o.Key == optionKey)?.Label ?? modName;
+            var option = OptionRef.Parse(place.OptionKey);
+            var label = place.Options.Count > 1 ? place.Option?.Label ?? place.Name : place.Name;
             saving = Task.Run(async () =>
             {
                 await service.StopAsync(redraw: false).ConfigureAwait(false);
                 var warning = await service.SaveIntoModAsync(directory, option, new ItemEffectSave(rows, change, service.GameImc(item))).ConfigureAwait(false);
-                await service.RedrawAsync(index).ConfigureAwait(false);
-                return (string?)(warning ?? $"Saved into {label}.");
+                return Done($"Saved into {label}.", [warning, await service.RedrawAsync(index).ConfigureAwait(false)]);
             });
             return;
         }
@@ -993,9 +1133,8 @@ internal sealed class ItemEffectsWindow : LinkUi.ToolWindow, IDisposable
         saving = Task.Run(async () =>
         {
             await service.StopAsync(redraw: false).ConfigureAwait(false);
-            var warnings = await service.SaveNewModAsync(name, itemLabel, write, index).ConfigureAwait(false);
-            await service.RedrawAsync(index).ConfigureAwait(false);
-            return (string?)(warnings.Count > 0 ? string.Join(" ", warnings) : $"Saved as {name}.");
+            var (made, warnings) = await service.SaveNewModAsync(name, itemLabel, write, index).ConfigureAwait(false);
+            return Done($"Saved as {name}.", [.. warnings, await service.RedrawAsync(index).ConfigureAwait(false)], made);
         });
     }
 

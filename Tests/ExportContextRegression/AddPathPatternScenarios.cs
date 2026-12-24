@@ -36,6 +36,50 @@ internal static class AddPathPatternScenarios
         ARaceCodedFileTakesItsTwinsPath();
         TwoFilesForOneOptionShareNoModPath();
         AFileNamedLikeAModFileKeepsItsGuess();
+        FoldersOnDiskGiveTheGamePath();
+        ADroppedFolderAddsItsFiles(root);
+        ATypedPathTheGameLacksGetsANote();
+    }
+
+    private static void FoldersOnDiskGiveTheGamePath()
+    {
+        (string Path, bool Sure)? Of(string file, params string[] game) => DroppedGamePaths.Of(file, game.Contains);
+
+        Require(Of(@"D:\Export\chara\equipment\e0001\model\C0201e0001_top.mdl") == (ModelPath, true),
+            "a file under chara/ goes where its folders say, in lower case");
+        Require(Of(@"D:\Export\chara\equipment\e0001\texture\mt_c0201e0001_top_a_mask.png") == (MaskPath, true), "an image there becomes a .tex");
+        Require(Of(@"D:\vfx\Export\chara\weapon\w0101\obj\body\b0001\vfx\eff\vw0001.avfx") == ("chara/weapon/w0101/obj/body/b0001/vfx/eff/vw0001.avfx", true),
+            "the vfx folder inside chara/, or one of the user's own before it, starts no path");
+        const string Effect = "chara/weapon/w0101/obj/body/b0001/vfx/texture/glow.atex";
+        Require(Of(@"D:\Export\chara\weapon\w0101\obj\body\b0001\vfx\texture\glow.png", Effect) == (Effect, true), "an image of a VFX texture goes to the game's .atex");
+        Require(Of(@"D:\My mods\chara\new\top.mdl") == null && Of(@"D:\Export\top.mdl") == null && Of(@"D:\sound\top.mdl") == null,
+            "a folder that only has the name of one of the game's gives none");
+        Require(Of(@"D:\UI\sound\vfx\ability\se_a.scd", "sound/vfx/ability/se_a.scd") == ("sound/vfx/ability/se_a.scd", true), "sound/vfx/ is the game's own");
+        Require(Of(@"D:\Export\ui\icon\000000\000001.tex", "ui/icon/000000/000001.tex") == ("ui/icon/000000/000001.tex", true)
+                && Of(@"D:\Export\bgcommon\hou\indoor\a.mdl", "bgcommon/hou/indoor/a.mdl") == ("bgcommon/hou/indoor/a.mdl", true), "ui/ and bgcommon/ give theirs");
+        Require(Of(@"D:\Work\vfx\red\glow.avfx") == ("vfx/red/glow.avfx", false), "a path only the folder's name speaks for is a guess");
+    }
+
+    private static void ADroppedFolderAddsItsFiles(string root)
+    {
+        var folder = Path.Combine(root, "Dropped");
+        Directory.CreateDirectory(Path.Combine(folder, "chara", "inner"));
+        foreach (var name in new[] { "b.png", "a.mdl", "notes.txt", "list.json", Path.Combine("chara", "inner", "c.scd") })
+            File.WriteAllBytes(Path.Combine(folder, name), [1]);
+        var files = DroppedGamePaths.FilesIn([folder], out bool more);
+        Require(!more && files.Select(Path.GetFileName).SequenceEqual(["a.mdl", "b.png", "c.scd"]),
+            $"a dropped folder adds the files a mod can use, those in folders under it too ({string.Join(", ", files.Select(Path.GetFileName))})");
+        Require(DroppedGamePaths.FilesIn([folder], out more, max: 3).Count == 3 && !more, "as many as fit leaves none out");
+        Require(DroppedGamePaths.FilesIn([folder, folder], out more, max: 2).Count == 2 && more, "past the most, it says some were left out");
+        Require(DroppedGamePaths.FilesIn([Path.Combine(root, "gone")], out more).Count == 0 && !more, "a folder that is gone adds nothing");
+    }
+
+    private static void ATypedPathTheGameLacksGetsANote()
+    {
+        string? Note(string typed) => DroppedGamePaths.Note(typed, path => path == NormalPath, path => path == ModelPath);
+        Require(Note(MaskPath) != null, "a path the game has no file at gets a note");
+        Require(Note(ModelPath.ToUpperInvariant()) == null && Note(NormalPath) == null, "one the game has, or the mod uses, gets none");
+        Require(Note("") == null && Note("chara/equipment") == null && Note("chara/../a.tex") == null, "nor does one that isn't a path yet");
     }
 
     private static void AFileNamedLikeAModFileKeepsItsGuess()

@@ -44,15 +44,17 @@ internal enum LinkState : byte
 /// What a workspace shows the others' links: its key, its actor's name, the open clip's game path and binding, the clip as it
 /// plays (cut and stretched, the basis Live builds from), the document (its reference is its revision), whether edits wait now,
 /// the actor's drawn size, null while it isn't drawn, the skin openings read from the actor's drawn body for penetration layers, null
-/// while none is read, and whether a read of them runs. Built on the framework thread; immutable.
+/// while none is read, and whether a read of them runs. <paramref name="Fixes"/> are the body tracks its Fix clipping layers follow, added by
+/// <see cref="PartnerLinks"/>, null without any. Built on the framework thread; immutable.
 /// </summary>
 internal sealed record LinkView(WorkspaceKey Key, string Name, string GamePath, int Binding, MotionClip Played, TimelineDocument Document,
-    bool ReadOnly, float? Size, BodyOpenings? Openings = null, bool OpeningsPending = false);
+    bool ReadOnly, float? Size, BodyOpenings? Openings = null, bool OpeningsPending = false, MotionLinkSet? Fixes = null);
 
 /// <summary>
 /// What follows a partner track: a link layer, a look-at layer (<see cref="MotionLooks.AsLink"/>), a pin on a partner's bone
-/// (<see cref="MotionPins.AsLink"/>), a penetration layer's giving or receiving side (<see cref="MotionPenetrations.AsLink"/>), or an
-/// impact layer a partner hits (<see cref="MotionImpacts.AsLink"/>).
+/// (<see cref="MotionPins.AsLink"/>), a penetration layer's giving or receiving side (<see cref="MotionPenetrations.AsLink"/>), an
+/// impact layer a partner hits (<see cref="MotionImpacts.AsLink"/>), or a Fix clipping layer that keeps out of a partner's body
+/// (<see cref="ClipPartners.AsLink"/>).
 /// </summary>
 internal enum LinkFollow : byte
 {
@@ -62,6 +64,7 @@ internal enum LinkFollow : byte
     Giving,
     Receiving,
     Impact,
+    Clipping,
 }
 
 /// <summary>
@@ -72,20 +75,27 @@ internal enum LinkFollow : byte
 /// changed on this side builds nothing), its played clip <paramref name="OwnPlayed"/> (by reference), the opening
 /// <paramref name="Target"/> and its clip's game path <paramref name="OwnClip"/> and binding <paramref name="OwnBinding"/>, which the
 /// partner's giving layer has to name. A giving or receiving side's inputs carry the opening's <paramref name="Target"/> and her skin
-/// opening <paramref name="Skin"/> (compared by content), null while her body isn't read. Equal inputs give the same track.
+/// opening <paramref name="Skin"/> (compared by content), null while her body isn't read. A Fix clipping layer's carry the partner's
+/// measured body <paramref name="Body"/> (by reference). A link's, look's, pin's or impact's carry the tracks the partner's own Fix clipping
+/// layers follow, <paramref name="Fixes"/> (track by track by reference), so they follow its hands as corrected. Equal inputs give the same track.
 /// </summary>
 internal sealed record LinkInputs(TimelineDocument PartnerDocument, MotionClip Played, MotionLink Link, float Ratio, Guid? Self, LinkFollow Follow = LinkFollow.Link,
     ImmutableArray<MotionLayer> OwnMotion = default, MotionClip? OwnPlayed = null, PenetrationTarget Target = default, string? OwnClip = null, int OwnBinding = 0,
-    SkinPoint? Skin = null)
+    SkinPoint? Skin = null, ClipBody? Body = null, MotionLinkSet? Fixes = null)
 {
     public bool Equals(LinkInputs? other) =>
         other is not null && (ReferenceEquals(this, other) ||
             ReferenceEquals(PartnerDocument, other.PartnerDocument) && ReferenceEquals(Played, other.Played) && SameLink(Link, other.Link) &&
             Ratio.Equals(other.Ratio) && Self == other.Self && Follow == other.Follow && Target == other.Target &&
             ReferenceEquals(OwnPlayed, other.OwnPlayed) && SameOwn(OwnMotion, other.OwnMotion) &&
-            string.Equals(OwnClip, other.OwnClip, StringComparison.Ordinal) && OwnBinding == other.OwnBinding && Equals(Skin, other.Skin));
+            string.Equals(OwnClip, other.OwnClip, StringComparison.Ordinal) && OwnBinding == other.OwnBinding && Equals(Skin, other.Skin) &&
+            ReferenceEquals(Body, other.Body) && SameFixes(Fixes, other.Fixes));
 
-    // The own layers are left out: equal inputs still hash the same.
+    /// <summary>Whether both hold the same track instances: a rebuild to the same content keeps its instance (<see cref="PartnerLinks"/>).</summary>
+    private static bool SameFixes(MotionLinkSet? a, MotionLinkSet? b) => ReferenceEquals(a, b) ||
+        a != null && b != null && a.Tracks.Count == b.Tracks.Count && a.Tracks.All(pair => ReferenceEquals(b.For(pair.Key), pair.Value));
+
+    // The own layers and the fixes' tracks are left out: equal inputs still hash the same.
     public override int GetHashCode() =>
         HashCode.Combine(RuntimeHelpers.GetHashCode(PartnerDocument), RuntimeHelpers.GetHashCode(Played), Link.Bone, Link.PartnerBone, Ratio, Self, Follow,
             HashCode.Combine(RuntimeHelpers.GetHashCode(OwnPlayed), Target, Skin));
@@ -182,6 +192,15 @@ internal sealed class PartnerLinks : IDisposable
         public bool Seen;
     }
 
+    /// <summary>What one update found for a workspace's links: their tracks and states by key, whether a build runs, and whether one waits for a skin opening.</summary>
+    private sealed class Side(LinkTarget target)
+    {
+        public readonly LinkTarget Target = target;
+        public readonly ImmutableDictionary<string, LinkTrack>.Builder Tracks = ImmutableDictionary.CreateBuilder<string, LinkTrack>(StringComparer.Ordinal);
+        public readonly ImmutableDictionary<string, LinkState>.Builder States = ImmutableDictionary.CreateBuilder<string, LinkState>(StringComparer.Ordinal);
+        public bool Building, Awaiting;
+    }
+
     /// <summary>The workspaces' ready views from the last update, for the picker.</summary>
     public IReadOnlyList<LinkView> Views { get; private set; } = [];
 
@@ -194,7 +213,8 @@ internal sealed class PartnerLinks : IDisposable
     /// as its link (<see cref="MotionLooks.AsLink"/>) with the same states and size ratio, its inputs marked as a look: the
     /// partner's bone sits at its model position times the partner's size over this actor's, in this character's space. A penetration
     /// layer plans as its link (<see cref="MotionPenetrations.AsLink"/>) too, marked by its role, and an impact layer a partner hits as
-    /// its (<see cref="MotionImpacts.AsLink"/>), sized as a look. Pure.
+    /// its (<see cref="MotionImpacts.AsLink"/>), sized as a look, and so does a Fix clipping layer with a partner
+    /// (<see cref="ClipPartners.AsLink"/>). Pure.
     /// </summary>
     public static (LinkState State, LinkInputs? Inputs) Plan(WorkspaceKey self, MotionLayer layer, LinkView? me, LinkView? partner, bool gposing,
         bool presetExists, bool selfFailed = false, bool partnerFailed = false)
@@ -204,6 +224,11 @@ internal sealed class PartnerLinks : IDisposable
                 gposing, presetExists, selfFailed, partnerFailed, penetration.Target);
         if (layer.Link == null && MotionImpacts.FollowsPartner(layer))
             return Plan(self, MotionImpacts.AsLink(layer), LinkFollow.Impact, me, partner, gposing, presetExists, selfFailed, partnerFailed);
+        if (ClipPartners.FollowsPartner(layer))
+        {
+            var (state, inputs) = Plan(self, ClipPartners.AsLink(layer), LinkFollow.Clipping, me, partner, gposing, presetExists, selfFailed, partnerFailed);
+            return (state, inputs == null ? null : inputs with { Body = layer.Fix!.Partner!.Body });
+        }
         var look = layer.Link == null && MotionLooks.FollowsPartner(layer);
         if ((layer.Link ?? (look ? MotionLooks.AsLink(layer) : null)) is not { } link)
             return (LinkState.NotOpen, null);
@@ -245,14 +270,16 @@ internal sealed class PartnerLinks : IDisposable
                 me.GamePath, me.Binding, me.Openings?.For(target)),
             LinkFollow.Giving => new LinkInputs(partner.Document, partner.Played, link, 1 / (mine / theirs), self.Preset, follow, Target: target,
                 Skin: partner.Openings?.For(target)),
-            _ => new LinkInputs(partner.Document, partner.Played, link, theirs / mine, self.Preset, follow),
+            // The partner's body as it is without any track: its hands may follow the ones this layer corrects.
+            LinkFollow.Clipping => new LinkInputs(partner.Document, partner.Played, link, theirs / mine, self.Preset, follow),
+            _ => new LinkInputs(partner.Document, partner.Played, link, theirs / mine, self.Preset, follow, Fixes: partner.Fixes),
         });
     }
 
     /// <summary>
     /// The partner tracks a layer that may change the motion follows, by track key: a link layer's own link, a look at a partner's or a
     /// penetration's as a link (<see cref="MotionLooks.AsLink"/>, <see cref="MotionPenetrations.AsLink"/>, with its opening) or an impact's a
-    /// partner hits (<see cref="MotionImpacts.AsLink"/>), all under the layer's key, and each pin on a partner's bone (<see cref="MotionPins.Followed"/>). None for every other layer, and for one that is off itself.
+    /// partner hits (<see cref="MotionImpacts.AsLink"/>) or a Fix clipping's (<see cref="ClipPartners.AsLink"/>), all under the layer's key, and each pin on a partner's bone (<see cref="MotionPins.Followed"/>). None for every other layer, and for one that is off itself.
     /// </summary>
     private static IEnumerable<(string Key, MotionLink Link, LinkFollow Follow, PenetrationTarget Target)> Followed(MotionLayer layer)
     {
@@ -265,6 +292,8 @@ internal sealed class PartnerLinks : IDisposable
                 layer.Penetration.Target);
         else if (MotionImpacts.Searches(layer) && MotionImpacts.FollowsPartner(layer))
             yield return (layer.Key, MotionImpacts.AsLink(layer), LinkFollow.Impact, default);
+        else if (ClipPartners.MayChange(layer))
+            yield return (layer.Key, ClipPartners.AsLink(layer), LinkFollow.Clipping, default);
         else
             foreach (var (key, link) in MotionPins.Followed(layer))
                 yield return (key, link, LinkFollow.Pin, default);
@@ -335,7 +364,11 @@ internal sealed class PartnerLinks : IDisposable
         return wanted;
     }
 
-    /// <summary><see cref="Update(IReadOnlyCollection{TimelineWorkspace}, bool, Func{Guid, bool})"/> on the workspaces' candidates and views.</summary>
+    /// <summary>
+    /// <see cref="Update(IReadOnlyCollection{TimelineWorkspace}, bool, Func{Guid, bool})"/> on the workspaces' candidates and views. Every
+    /// workspace's Fix clipping tracks go first, built from its partner's edits alone; then the rest, which run those layers with them, so a
+    /// link, look, pin or hit follows hands as they are shown and saved, and nothing goes round.
+    /// </summary>
     internal void UpdateViews(IReadOnlyList<LinkTarget> targets, bool gposing, Func<Guid, bool> presetExists)
     {
         var now = clock();
@@ -346,7 +379,6 @@ internal sealed class PartnerLinks : IDisposable
         foreach (var target in targets)
             if (target.Candidate != null && wanted.Contains(target.Key) && target.View() is { } view)
                 views[target.Key] = view;
-        Views = [.. views.Values];
         // The workspaces whose motion couldn't be read: their views won't come.
         var failed = Candidates.Where(candidate => candidate.ReadFailed).Select(candidate => candidate.Key).ToHashSet();
         var candidates = new Dictionary<WorkspaceKey, LinkCandidate>();
@@ -357,20 +389,43 @@ internal sealed class PartnerLinks : IDisposable
         foreach (var entry in entries.Values)
             entry.Seen = false;
 
-        foreach (var target in targets)
+        var sides = targets.Select(target => new Side(target)).ToArray();
+        // The workspaces whose Fix clipping layers' tracks still build: what follows their hands isn't what a save will bake either.
+        var fixing = new HashSet<WorkspaceKey>();
+        // The Fix clipping layers' tracks first: what follows a workspace's hands reads them, and they read nobody's.
+        foreach (var side in sides)
+            Follow(side, true);
+        foreach (var side in sides)
         {
-            var tracks = ImmutableDictionary.CreateBuilder<string, LinkTrack>(StringComparer.Ordinal);
-            var states = ImmutableDictionary.CreateBuilder<string, LinkState>(StringComparer.Ordinal);
-            var building = false;
-            var awaiting = false;
+            if (side.Tracks.Count > 0 && views.TryGetValue(side.Target.Key, out var view))
+                views[side.Target.Key] = view with { Fixes = new MotionLinkSet(side.Tracks.ToImmutable()) };
+            if (side.Building)
+                fixing.Add(side.Target.Key);
+        }
+        Views = [.. views.Values];
+        foreach (var side in sides)
+        {
+            Follow(side, false);
+            Hand(side.Target.Session, side.Tracks, side.States, side.Building);
+            side.Target.Session.LinksAwaitOpenings = side.Awaiting;
+        }
+
+        // Plans and builds a workspace's Fix clipping tracks, or with clipping off the others.
+        void Follow(Side side, bool clipping)
+        {
+            var (target, tracks, states) = (side.Target, side.Tracks, side.States);
             // A workspace whose view isn't read (alone, or its motion still read) plans with none: its links are off, saying why.
             if (target.Candidate is { } candidate)
                 foreach (var layer in candidate.Document.Motion)
                 foreach (var (key, followed, follow, opening) in Followed(layer))
                 {
+                    if (follow == LinkFollow.Clipping != clipping)
+                        continue;
                     var partnerKey = new WorkspaceKey(followed.Partner);
                     var (state, inputs) = Plan(target.Key, followed, follow, views.GetValueOrDefault(target.Key), views.GetValueOrDefault(partnerKey), gposing,
                         partnerKey.Preset is not { } preset || presetExists(preset), candidate.ReadFailed, failed.Contains(partnerKey), opening);
+                    if (inputs != null && follow == LinkFollow.Clipping)
+                        inputs = inputs with { Body = layer.Fix!.Partner!.Body };
                     // A view nobody asked for (alone, no partner to link to) isn't being read: the partner's clip isn't open.
                     if (state == LinkState.Reading && !wanted.Contains(target.Key))
                         state = LinkState.NotOpen;
@@ -399,8 +454,8 @@ internal sealed class PartnerLinks : IDisposable
                             state = entry.FailedState;
                         else
                         {
-                            // Another bone or partner: the last track is another bone's, so it goes now, with a build for it.
-                            if (entry.Built is { } built && !LinkInputs.SameJoin(built.Link, inputs.Link))
+                            // Another bone or partner, or a body measured again: the last track is another's, so it goes now, with a build for it.
+                            if (entry.Built is { } built && (!LinkInputs.SameJoin(built.Link, inputs.Link) || !ReferenceEquals(built.Body, inputs.Body)))
                             {
                                 entry.Built = null;
                                 entry.Track = null;
@@ -412,7 +467,7 @@ internal sealed class PartnerLinks : IDisposable
                                 // One build at a time, the next as soon as it ended: a track holds no native memory to wait for.
                                 if (entry.Task == null)
                                     Start(entry, inputs);
-                                building = true;
+                                side.Building = true;
                             }
                             // While a newer track builds the last one stands, so Live doesn't drop the link between builds.
                             if (entry.Track != null)
@@ -423,22 +478,20 @@ internal sealed class PartnerLinks : IDisposable
                             }
                             // A track standing without the skin opening its inputs now carry isn't what the save will bake, while
                             // the build that takes it in runs.
-                            awaiting |= inputs.Skin != null && !Equals(entry.Built?.Skin, inputs.Skin) && entry.Task != null;
+                            side.Awaiting |= inputs.Skin != null && !Equals(entry.Built?.Skin, inputs.Skin) && entry.Task != null;
                         }
-                        building |= entry.Task != null;
+                        side.Building |= entry.Task != null || follow is LinkFollow.Link or LinkFollow.Look or LinkFollow.Pin or LinkFollow.Impact && fixing.Contains(partnerKey);
                         // The body whose skin opening the track reads (the partner's for a giving side, this one's for a receiving
                         // side) is still being read: a save or Preview waits for it as for a build.
                         if (follow is LinkFollow.Giving && views.GetValueOrDefault(partnerKey) is { OpeningsPending: true } ||
                             follow is LinkFollow.Receiving && views.GetValueOrDefault(target.Key) is { OpeningsPending: true })
                         {
-                            building = true;
-                            awaiting = true;
+                            side.Building = true;
+                            side.Awaiting = true;
                         }
                     }
                     states[key] = state;
                 }
-            Hand(target.Session, tracks, states, building);
-            target.Session.LinksAwaitOpenings = awaiting;
         }
 
         List<(WorkspaceKey, string)>? gone = null;
@@ -471,7 +524,9 @@ internal sealed class PartnerLinks : IDisposable
     /// link back, for a look, a pin or a giving side every partner layer but links, looks at a partner, penetrations and pins on one.
     /// A giving side's is the partner's skin opening (<see cref="MotionPenetrations.OpeningTrack"/>). A receiving side's is the partner's
     /// shaft (<see cref="MotionPenetrations.ShaftTrack"/>), its giving layer run against this side's skin opening. An impact layer's is the
-    /// partner's hitters (<see cref="MotionImpacts.HitterTrack"/>), from the partner's edits as a look's.
+    /// partner's hitters (<see cref="MotionImpacts.HitterTrack"/>), from the partner's edits as a look's, and so is a Fix clipping layer's,
+    /// the partner's body (<see cref="ClipPartners.Track"/>). All but that one, an opening's and a shaft's, which no arm moves, run the
+    /// partner's Fix clipping layers with the tracks they follow.
     /// </summary>
     private static void Start(Entry entry, LinkInputs inputs)
     {
@@ -495,12 +550,17 @@ internal sealed class PartnerLinks : IDisposable
         }
         if (inputs.Follow == LinkFollow.Impact)
         {
-            entry.Task = Task.Run(() => MotionImpacts.HitterTrack(inputs.Played, MotionLooks.PartnerOwn(layers), inputs.Ratio, token, buffer), token);
+            entry.Task = Task.Run(() => MotionImpacts.HitterTrack(inputs.Played, MotionLooks.PartnerOwn(layers), inputs.Ratio, token, buffer, inputs.Fixes), token);
+            return;
+        }
+        if (inputs.Follow == LinkFollow.Clipping)
+        {
+            entry.Task = Task.Run(() => ClipPartners.Track(inputs.Played, MotionLooks.PartnerOwn(layers), inputs.Body!, inputs.Ratio, token, buffer), token);
             return;
         }
         var own = inputs.Follow is LinkFollow.Look or LinkFollow.Pin ? MotionLooks.PartnerOwn(layers)
             : MotionLinks.Own(layers, MotionLinks.LinkBack(layers, inputs.Link, inputs.Self));
-        entry.Task = Task.Run(() => MotionLinks.Track(inputs.Played, own, inputs.Link.PartnerBone, inputs.Ratio, token, buffer), token);
+        entry.Task = Task.Run(() => MotionLinks.Track(inputs.Played, own, inputs.Link.PartnerBone, inputs.Ratio, token, buffer, inputs.Fixes), token);
     }
 
     /// <summary>Takes the finished builds: a track, or why it failed, which stays until the inputs change.</summary>

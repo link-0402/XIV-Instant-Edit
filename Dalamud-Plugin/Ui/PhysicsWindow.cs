@@ -28,6 +28,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     private readonly Action saveConfig;
     private readonly IPluginLog log;
     private readonly IFramework framework;
+    private readonly Timeline.ShortcutKeys keys;
     private readonly FileDialogManager fileDialog = new();
     private readonly CancellationTokenSource life = new();
 
@@ -37,7 +38,8 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     private bool findAgain;
     private string? findProblem;
     private PhysicsDocument? document;
-    private Task<PhysicsDocument>? loading;
+    // Fresh: the character as a load that ended the open slot's preview read it.
+    private Task<(PhysicsTarget? Fresh, PhysicsDocument Document)>? loading;
     private Task<PhybFile>? importing;
     private string importName = string.Empty;
     private PhybFile? importFile;
@@ -50,7 +52,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     private bool openDiscard;
     // The body's file loads by itself once each time the window opens.
     private bool autoLoaded;
-    // A load that stopped the preview of another file, whose tab still says so until the character is read again.
+    // A load that stopped the preview, whose tab still says so until the character is read again.
     private bool loadStoppedPreview;
     // The open document is a hair the hair export manages.
     private bool documentManagedHair;
@@ -60,6 +62,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     // source and saved file before it, which the document goes back to.
     private Services.PenumbraMods.PhysicsOwnerEdit? lastOwnerEdit;
     private string lastOwnerName = string.Empty;
+    private bool lastOwnerTurnedOff;
     private (PhysicsDocument Document, PhysicsSource Source, byte[] Saved)? beforeOwnerEdit;
     // The last save into your own mod that replaced its file, which only the save history undoes, that mod's name, and the
     // document's source and saved file before it.
@@ -82,12 +85,13 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     private long autoPreviewDue;
     private int issuesRevision = -1;
     private PhysicsDocument? issuesDocument;
+    private PhysicsSkeleton? issuesSkeleton;
     private IReadOnlyList<PhysicsIssue> issues = [];
     private string lastFolder = string.Empty;
     private string saveName = string.Empty;
 
     internal PhysicsWindow(PhysicsBuilderService service, AnimationPlayback playback, Configuration config, Action saveConfig, IPluginLog log,
-        IFramework framework)
+        IFramework framework, Timeline.ShortcutKeys keys)
         : base("Physics###InstantEditPhysics")
     {
         this.service = service;
@@ -96,6 +100,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         this.saveConfig = saveConfig;
         this.log = log;
         this.framework = framework;
+        this.keys = keys;
         overlayWindow = new PhysicsOverlay(this);
         Size = new Vector2(1020, 680);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -108,6 +113,8 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     {
         IsOpen = true;
         autoLoaded = false;
+        tourSimple = null;
+        UseLastMode(document);
         Find();
     }
 
@@ -174,6 +181,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         if (current.Race != target?.Character.Race && target != null)
             Lu.Banner("##physics-race", LinkUi.Severity.Warning,
                 $"This physics file is for c{current.Race:D4}, but your character is c{target.Character.Race:D4} now. Pick {PhysicsSlots.Label(current.Slot)} again to edit it for your race.");
+        ShowSimple(current);
         DrawToolbar(current);
         ImGui.Separator();
         var bottom = ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().ItemSpacing.Y * 2;
@@ -268,7 +276,8 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
             loadStoppedPreview = false;
             if (loaded.IsCompletedSuccessfully)
             {
-                document = loaded.Result;
+                document = loaded.Result.Document;
+                target = loaded.Result.Fresh ?? target;
                 // Undo belongs to the document it was saved from.
                 lastOwnerEdit = null;
                 beforeOwnerEdit = null;
@@ -283,6 +292,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
                 chainTab = 0;
                 pointTab = 0;
                 SetFocus(PhysicsNavigation.Default(document.File));
+                UseLastMode(document);
                 Say(FeedbackSeverity.Info, $"Started from {document.Source.Label}.");
             }
             else
@@ -381,16 +391,37 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - button));
         if (Lu.IconButton("##physics-refresh", FontAwesomeIcon.Sync, "Read your character and its mods again", finding == null))
             Find();
+        Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsRefresh);
     }
 
     private void DrawToolbar(PhysicsDocument current)
     {
+        var history = ImGui.GetFrameHeight() * 2 + ImGui.GetStyle().ItemSpacing.X;
+        var right = OverlayButtonWidth + Theme.Gap * 2 + MotionsWidth + Theme.Gap * 2 + history;
+        DrawModeSwitch();
+        ImGui.SameLine(0, Theme.Gap * 2);
+        var source = ImGui.GetCursorScreenPos();
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Source");
         ImGui.SameLine(0, Theme.Gap);
-        ImGui.TextColored(Theme.Text, current.Source.Label);
-        if (ImGui.IsItemHovered() && current.Source.Path.Length > 0)
-            ImGui.SetTooltip(current.Source.Path);
+        // A long name is cut off where the buttons after it need the room.
+        var room = ImGui.GetWindowContentRegionMax().X - ImGui.GetCursorPosX() - right - FitButtonWidth(current) - ImGui.CalcTextSize("Unsaved").X - Theme.Gap * 8;
+        var cut = ImGui.CalcTextSize(current.Source.Label).X > room;
+        if (!cut)
+            ImGui.TextColored(Theme.Text, current.Source.Label);
+        else
+        {
+            var at = ImGui.GetCursorScreenPos();
+            var shown = new Vector2(Math.Max(Theme.Scaled(40), room), ImGui.GetFrameHeight());
+            ImGui.Dummy(shown);
+            var drawList = ImGui.GetWindowDrawList();
+            drawList.PushClipRect(at, at + shown, true);
+            drawList.AddText(at with { Y = at.Y + ImGui.GetStyle().FramePadding.Y }, ImGui.GetColorU32(Theme.Text), current.Source.Label);
+            drawList.PopClipRect();
+        }
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsSource, source);
+        if (ImGui.IsItemHovered() && (cut || current.Source.Path.Length > 0))
+            ImGui.SetTooltip(cut ? $"{current.Source.Label}\n{current.Source.Path}".TrimEnd() : current.Source.Path);
         if (current.Dirty)
         {
             ImGui.SameLine(0, Theme.Gap);
@@ -400,40 +431,43 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         DrawFitButton(current);
 
         ImGui.SameLine();
-        var history = ImGui.GetFrameHeight() * 2 + ImGui.GetStyle().ItemSpacing.X;
-        var right = OverlayButtonWidth + Theme.Gap * 2 + MotionsWidth + Theme.Gap * 2 + history;
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - right));
         DrawOverlayToggle();
         ImGui.SameLine(0, Theme.Gap * 2);
         DrawMotions();
         ImGui.SameLine(0, Theme.Gap * 2);
+        var undo = ImGui.GetCursorScreenPos();
         if (Lu.IconButton("##physics-undo", FontAwesomeIcon.Undo, null, current.CanUndo))
             Undo(current);
         HistoryTip(current, undo: true);
         ImGui.SameLine();
         if (Lu.IconButton("##physics-redo", FontAwesomeIcon.Redo, null, current.CanRedo))
             Redo(current);
+        Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsHistory, undo);
         HistoryTip(current, undo: false);
     }
 
     /// <summary>
-    /// Starts editing a slot's file. One of another slot than the open document's stops the preview
-    /// first, since that shows the file it leaves.
+    /// Starts editing a slot's file. Stops the preview first, since that shows the file it leaves; for the
+    /// open slot the character is read again, as its row names the preview.
     /// </summary>
     internal void Load(PhysicsSlot slot, PhysicsSourceKind kind = PhysicsSourceKind.Loaded)
     {
         if (target is not { } found || loading != null)
             return;
-        var stop = service.Preview.Active && document != null && document.Slot != slot;
+        var stop = service.Preview.Active && document != null;
+        var again = stop && document!.Slot == slot;
         loadStoppedPreview = stop;
         autoPreviewDue = 0;
         // A save still running offers no Undo; the last one's stays until the load succeeds.
         ownerEditGeneration++;
-        loading = Task.Run(async () =>
+        loading = Task.Run<(PhysicsTarget?, PhysicsDocument)>(async () =>
         {
+            if (again)
+                return await service.ReloadAsync(found, slot, kind, life.Token).ConfigureAwait(false);
             if (stop)
                 await service.StopPreviewAsync(found).ConfigureAwait(false);
-            return await service.LoadAsync(found, slot, kind).ConfigureAwait(false);
+            return (null, await service.LoadAsync(found, slot, kind).ConfigureAwait(false));
         });
     }
 
@@ -544,13 +578,17 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
             Edited(current);
     }
 
+    /// <summary> Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z redo, while the window has the focus and nothing is held or typed. </summary>
     private void HandleShortcuts(PhysicsDocument current)
     {
-        if (!ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) || ImGui.GetIO().WantTextInput || !ImGui.GetIO().KeyCtrl)
+        if (!ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
             return;
-        if (ImGui.IsKeyPressed(ImGuiKey.Z))
+        keys.Claim();
+        if (keys.UndoRedo() is not { } undo)
+            return;
+        if (undo)
             Undo(current);
-        else if (ImGui.IsKeyPressed(ImGuiKey.Y))
+        else
             Redo(current);
     }
 
@@ -609,14 +647,16 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         var errors = Issues(current).Count(issue => issue.Level == PhysicsIssueLevel.Error);
         if (Lu.IconTextButton(FontAwesomeIcon.Eye, "Preview", enabled: !(target == null || Busy || errors > 0)))
             StartPreview(current);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsPreview);
         Tip(errors > 0 ? "Fix the problems marked in red first." : "Shows these settings on your character. Your mods aren't changed until you save.");
         ImGui.SameLine();
         var auto = config.PhysicsAutoPreview;
-        if (ImGui.Checkbox("Auto##physics-auto", ref auto))
+        if (Lu.Checkbox("Auto##physics-auto", ref auto))
         {
             config.PhysicsAutoPreview = auto;
             saveConfig();
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsAuto);
         Tip("Previews after every change once you release the control.");
         ImGui.SameLine();
         using (ImRaii.Disabled(!service.Preview.Active || Busy))
@@ -634,9 +674,10 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         var saveClicked = current.Dirty
             ? Lu.PrimaryButton("Save", FontAwesomeIcon.Save, enabled: canSave)
             : Lu.IconTextButton(FontAwesomeIcon.Save, "Save", enabled: canSave);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsSave);
         if (saveClicked)
         {
-            saveName = SuggestedName(current);
+            saveName = TourSaveName ?? SuggestedName(current);
             saveOthers = service.ModsMapping(current.GamePath);
             heldShown = default;
             // Saving into the mod writes a file other options share, so it's never the one picked.
@@ -659,7 +700,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         }
         Tip(current.Slot == PhysicsSlot.Hair ? "Saves into the mod your hair comes from."
             : "Saves as a mod above your other mods. Use a new name for each version you want to keep.");
-        if (working != null || service.Preview.Busy)
+        if (working != null || fitting != null || service.Preview.Busy)
         {
             ImGui.SameLine();
             Lu.Spinner();
@@ -677,7 +718,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
             {
                 using (ImRaii.Disabled(Busy))
                 {
-                    if (ImGui.SmallButton("Undo##physics-owner-undo"))
+                    if (ImGui.SmallButton("Undo save##physics-owner-undo"))
                         UndoOwner();
                 }
                 Tip($"Restores {lastOwnerName}'s previous physics.");
@@ -690,6 +731,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         using var popup = ImRaii.Popup(SavePopup);
         if (!popup.Success)
             return;
+        saveShownFrame = ImGui.GetFrameCount();
         var slot = PhysicsSlots.Label(current.Slot).ToLowerInvariant();
         ImGui.TextColored(Theme.Text, $"Save {slot} physics");
         if (current.Slot == PhysicsSlot.Hair)
@@ -711,6 +753,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
             if (ImGui.IsWindowAppearing())
                 ImGui.SetKeyboardFocusHere();
             enter = ImGui.InputText("##physics-save-name", ref saveName, 100, ImGuiInputTextFlags.EnterReturnsTrue);
+            Tours.TourTargets.MarkRect(Tours.TourTargetIds.PhysicsSaveName, ImGui.GetWindowPos(), ImGui.GetWindowPos() + ImGui.GetWindowSize());
             saveName = Services.PathRules.PlainDashes(saveName);
             name = saveName.Trim();
             var valid = Services.PenumbraMods.ModPaths.IsSafeNewModName(name);
@@ -845,6 +888,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
                 beforeBuilderEdit = (current, current.Source, current.SavedBytes);
             }
             current.MarkSaved(new PhysicsSource(PhysicsSourceKind.Mine, into, into, into), bytes);
+            ownSaves++;
             var off = result is { TurnedOff.Count: > 0 } ? $" {string.Join(", ", result.TurnedOff)} {(result.TurnedOff.Count == 1 ? "is" : "are")} off." : "";
             return (warning ?? $"Saved into {into}. Your character uses it now.") + off;
         });
@@ -883,6 +927,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
             {
                 lastOwnerEdit = done.Edit;
                 lastOwnerName = name;
+                lastOwnerTurnedOff = done.Result.TurnedOff.Count > 0;
                 beforeOwnerEdit = (current, current.Source, current.SavedBytes);
             }
             current.MarkSaved(new PhysicsSource(PhysicsSourceKind.Loaded, name, service.OwnerFile(done.Edit), ""), bytes);
@@ -901,6 +946,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
             return;
         lastOwnerEdit = null;
         var name = lastOwnerName;
+        var off = lastOwnerTurnedOff ? " Mods it turned off stay off." : "";
         var before = beforeOwnerEdit;
         beforeOwnerEdit = null;
         lastBuilderEdit = null;
@@ -910,7 +956,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
             // The mod has the old file again, so the document's edits are unsaved again.
             if (before is { } state)
                 state.Document.MarkSaved(state.Source, state.Saved);
-            return warning ?? $"Restored {name}'s previous physics.";
+            return (warning ?? $"Restored {name}'s previous physics.") + off;
         });
     }
 
@@ -953,10 +999,13 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
 
     private IReadOnlyList<PhysicsIssue> Issues(PhysicsDocument current)
     {
-        if (!ReferenceEquals(issuesDocument, current) || issuesRevision != current.Revision)
+        // Reading the character again may bring another skeleton.
+        var skeleton = target?.Character.Skeleton;
+        if (!ReferenceEquals(issuesDocument, current) || issuesRevision != current.Revision || !ReferenceEquals(issuesSkeleton, skeleton))
         {
-            issues = PhysicsValidation.Check(current.File, target?.Character.Skeleton, GameBody(current));
+            issues = PhysicsValidation.Check(current.File, skeleton, GameBody(current));
             issuesDocument = current;
+            issuesSkeleton = skeleton;
             issuesRevision = current.Revision;
         }
         return issues;

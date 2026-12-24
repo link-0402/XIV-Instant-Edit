@@ -25,7 +25,7 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
     TimelinePlayGroup group, Action<Guid> moved, Action<TimelineWorkspace> retarget, Action<Exception, string> warn,
     Func<(Configuration Config, Action Save)?> settings)
 {
-    private enum Stage : byte { Idle, Asking, Checking, Spawning, CheckingSpawned, Restoring }
+    internal enum Stage : byte { Idle, Asking, Checking, Spawning, CheckingSpawned, Restoring }
 
     private const string Filter = "Save states{" + TimelineSaveStateFile.Extension + "}";
     private Stage stage;
@@ -38,7 +38,7 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
     private Guid own;
     // The Partners the load spawns: their clips are checked once they are there.
     private HashSet<Guid> spawning = [];
-    private DateTime spawnStarted, spawnedCheckStarted, restoreStarted;
+    private DateTime checkStarted, spawnStarted, spawnedCheckStarted, restoreStarted;
     private bool settled;
     // The workspaces whose clips a load restores, their actor's name, and the emote it plays over its base once its clip is back.
     private readonly List<(TimelineWorkspace Workspace, string Name, ushort Overlay)> restoring = [];
@@ -61,7 +61,7 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
             Load();
     }
 
-    /// <summary>The error of the last save or load, and the question before unsaved edits are lost.</summary>
+    /// <summary>The error of the last save or load, a running load's progress with Cancel, and the question before unsaved edits are lost.</summary>
     public void Draw()
     {
         if (Error is { } error)
@@ -83,6 +83,20 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
             ImGui.SameLine();
             if (ImGui.Button("Keep##save-state"))
                 replacing = null;
+            ImGui.Spacing();
+        }
+        if (SaveStateSteps.Progress(stage) is { } progress)
+        {
+            Lu.Spinner();
+            ImGui.SameLine(0, Theme.Gap);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Theme.Muted, progress);
+            if (SaveStateSteps.Cancelled(stage) is { } cancelled)
+            {
+                ImGui.SameLine(0, Theme.Gap);
+                if (ImGui.SmallButton("Cancel##save-state"))
+                    Fail(cancelled);
+            }
             ImGui.Spacing();
         }
         if (stage != Stage.Asking)
@@ -240,7 +254,7 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
             return;
         }
         stage = Stage.Checking;
-        var selfIndex = workspace(WorkspaceKey.Self).Session.ActorIndex ?? ActorSpawner.GPoseCharacter;
+        var selfIndex = workspace(WorkspaceKey.Self).Session.ActorIndex ?? (ushort)YourCopy.Index;
         var presets = partners.Store.Presets;
         var later = spawning = scene.Actors.Where(a => a.Preset is { } id && partners.Find(id) == null).Select(a => a.Preset!.Value).ToHashSet();
         var kept = keptDone != null;
@@ -265,6 +279,7 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
                 skips = [.. skips, .. await SaveStateCheck.ClipProblemsAsync(checkedScene, preset, collection ?? Guid.Empty, read, here)];
             return (problem, collection ?? Guid.Empty, skips);
         });
+        checkStarted = DateTime.UtcNow;
     }
 
     /// <summary>Kept edits: the actors <paramref name="skips"/> names come back without their clip, and the popup says why.</summary>
@@ -355,8 +370,14 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
 
     private void Checked()
     {
-        if (check is not { IsCompleted: true } done || state is not { } scene)
+        if (state is not { } scene)
             return;
+        if (check is not { IsCompleted: true } done)
+        {
+            if (SaveStateSteps.CheckWait(partners.Actors.InGPose, DateTime.UtcNow - checkStarted) is { } stopped)
+                Fail(stopped);
+            return;
+        }
         check = null;
         if (!done.IsCompletedSuccessfully)
         {
@@ -505,6 +526,9 @@ internal sealed class SaveStateLoad(PartnerService partners, Func<WorkspaceKey, 
         Stop();
         done?.Invoke(problem, left);
     }
+
+    /// <summary>The window closed: a load under way or waiting for an answer is dropped. Partners it already spawned stay.</summary>
+    public void Closed() => Stop();
 
     private void Stop()
     {

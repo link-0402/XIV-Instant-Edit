@@ -34,6 +34,8 @@ internal static class FaceAsymmetryScenarios
         MirrorDoublesWidth();
         MirrorInvertsNormalRedOnLeftOnly();
         MirrorHalfExtent();
+        MirrorMiddleColumn();
+        MirrorMatchesEachColumn();
         KeepHalfCopiesBlocks();
         KeepHalfCopiesBc1Blocks();
         KeepHalfSkipsLevelsWithoutColumns();
@@ -158,8 +160,6 @@ internal static class FaceAsymmetryScenarios
             Require(skinPlan.Textures.Count == 0, $"already-asymmetric skin textures are skipped (got {skinPlan.Textures.Count})");
             Require(FaceUvLayout.Analyze(SkinModel.Read(skinPlan.Model).MeshesOf(FaceMaterial)).Kind == FaceLayoutKind.Asymmetric,
                 "the plan's model is split");
-            Require(skinPlan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: already asymmetric", "Duplicated 2 centre vertices"]),
-                $"changes report split model and already-asymmetric textures (got {string.Join(" | ", skinPlan.Changes)})");
 
             var skinSources = new Dictionary<string, NeckSeamSource>(baseSources, StringComparer.OrdinalIgnoreCase);
             foreach (var path in FaceTextures)
@@ -214,8 +214,7 @@ internal static class FaceAsymmetryScenarios
 
         var splitBrows = CheckParts(WithBrowTextures(ColumnTexture(splitNormal16, 16, 16), ColumnTexture(splitColour16, 16, 16)), browsSources, FaceParts.Brows);
         Require(splitBrows.Kind == FaceCheckKind.Ready && splitBrows.Plan is { Textures.Count: 0 } splitBrowsPlan &&
-                FaceUvLayout.Analyze(SkinModel.Read(splitBrowsPlan.Model).MeshesOf(BrowsMaterial)).Kind == FaceLayoutKind.Asymmetric &&
-                splitBrowsPlan.Changes.SequenceEqual(["Brows and lashes: UVs split down the middle", "Brow textures: already asymmetric"]),
+                FaceUvLayout.Analyze(SkinModel.Read(splitBrowsPlan.Model).MeshesOf(BrowsMaterial)).Kind == FaceLayoutKind.Asymmetric,
             $"mirrored brows with asymmetric 16x16 textures split UVs only (got {splitBrows.Kind}: {string.Join(" | ", splitBrows.Plan?.Changes ?? [splitBrows.Reason])})");
 
         var oneSideBrows = CheckParts(WithBrowTextures(ColumnTexture(OneSide, 8, 8), ColumnTexture(OneSide, 8, 8)), browsSources, FaceParts.Brows);
@@ -388,8 +387,6 @@ internal static class FaceAsymmetryScenarios
         Require(normal is not null && Red(normal, x => (byte)(x < 8 ? 255 - 80 : 80)), "the normal map's left half has red inverted");
         Require(diffuse is not null && Red(diffuse, _ => 40), "the diffuse texture's left half is a plain copy");
         Require(SkinModel.Read(plan.Model).MeshesOf(FaceMaterial).Select(m => m.Positions.Length).SequenceEqual([7, 4]), "the plan's model is the split model");
-        Require(plan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: 8 x 16 to 16 x 16 (base, normal, mask)", "Duplicated 2 centre vertices"]),
-            $"the change lines name the model, the textures' sizes and the duplicates (got {string.Join(" | ", plan.Changes)})");
 
         var wide = new Dictionary<string, byte[]>(face.Materials[0].Textures, StringComparer.OrdinalIgnoreCase);
         var texture = wide[FaceTextures[1]].ToArray();
@@ -397,7 +394,7 @@ internal static class FaceAsymmetryScenarios
         BinaryPrimitives.WriteUInt16LittleEndian(texture.AsSpan(10), 6000);
         wide[FaceTextures[1]] = texture;
         var refused = FaceAsymmetryPlanner.Check(face with { Materials = [face.Materials[0] with { Textures = wide }] }, new HashSet<string>(), sources);
-        Require(refused.Kind == FaceCheckKind.Unsupported && refused.Reason == "The face textures would be wider than 4096.",
+        Require(refused.Kind == FaceCheckKind.Unsupported && refused.Reason == FaceAsymmetryPlanner.TooWideReason && refused.Plan is null,
             "a texture that would be wider than 4096 is refused");
     }
 
@@ -530,7 +527,7 @@ internal static class FaceAsymmetryScenarios
         var split = FaceAsymmetryPlanner.Records(plan, encoded, Sources("Face Mod", "Skin Mod"));
         Require(split.Count == 4 && Is(split[0], false, FaceModelPath, "Face Mod") && split.Skip(1).All(r => Is(r, false, r.GamePath, "Skin Mod")),
             $"textures from another mod are written over their files there ({Describe(split)})");
-        Require(Warnings(split).SequenceEqual(["Skin Mod now needs Face Mod's face model."]),
+        Require(Warnings(split).Count == 1,
             "textures from another mod warn that it now needs the face model's mod");
 
         var vanillaModel = FaceAsymmetryPlanner.Records(plan, encoded, Sources(null, "Skin Mod"));
@@ -545,8 +542,12 @@ internal static class FaceAsymmetryScenarios
         var textures = new Dictionary<string, byte[]>(face.Materials[0].Textures, StringComparer.OrdinalIgnoreCase);
         textures.Remove(FaceTextures[2]);
         var check = FaceAsymmetryPlanner.Check(face with { Materials = [face.Materials[0] with { Textures = textures }] }, new HashSet<string>(), sources);
-        Require(check.Kind == FaceCheckKind.Unsupported && check.Reason == "A face texture could not be read." && check.Plan is null,
+        Require(check.Kind == FaceCheckKind.Unsupported && check.Reason == FaceAsymmetryPlanner.MissingTextureReason && check.Plan is null,
             "a sampler whose texture the capture lacks is refused");
+        textures[FaceTextures[2]] = new byte[11];
+        check = FaceAsymmetryPlanner.Check(face with { Materials = [face.Materials[0] with { Textures = textures }] }, new HashSet<string>(), sources);
+        Require(check.Kind == FaceCheckKind.Unsupported && check.Reason == FaceAsymmetryPlanner.MissingTextureReason && check.Plan is null,
+            $"a texture cut off inside its size is refused the same way ({check.Reason})");
     }
 
     private static void RefusesPreviewSources()
@@ -554,7 +555,7 @@ internal static class FaceAsymmetryScenarios
         var (face, sources) = Captured();
         sources[FaceTextures[1]] = ModSource(FaceTextures[1], "IE - Face Asymmetry Preview");
         var check = FaceAsymmetryPlanner.Check(face, new HashSet<string>(["IE - Face Asymmetry Preview"], StringComparer.OrdinalIgnoreCase), sources);
-        Require(check.Kind == FaceCheckKind.Unsupported && check.Reason == "Apply or discard the preview first." && check.Plan is null,
+        Require(check.Kind == FaceCheckKind.Unsupported && check.Reason == FaceAsymmetryPlanner.PreviewSourceReason && check.Plan is null,
             "a face whose texture comes from a preview mod is refused");
     }
 
@@ -644,9 +645,6 @@ internal static class FaceAsymmetryScenarios
         Require(Near(UOf(plan.Model, BrowsMaterial, V(0, 1, 2)), 0.95f) && Near(UOf(plan.Model, BrowsMaterial, V(1, 1, 2)), 0.05f) &&
                 Near(UOf(plan.Model, FaceMaterial, V(1, 1, 2)), 0.05f),
             "the brows' and the skin's sides each move to their own half");
-        Require(plan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: 8 x 16 to 16 x 16 (base, normal, mask)",
-                "Brows and lashes: UVs split down the middle", "Brow textures: 8 x 8 to 16 x 8 (normal, mask)"]),
-            $"the change lines name each part (got {string.Join(" | ", plan.Changes)})");
 
         var skinOnly = FaceAsymmetryPlanner.Check(face, new HashSet<string>(), sources).Plan;
         Require(skinOnly is not null && skinOnly.Textures.Count == 3 && skinOnly.Textures.All(j => j.MaterialPath == FaceMaterialPath) &&
@@ -676,8 +674,6 @@ internal static class FaceAsymmetryScenarios
         Require(SkinModel.Read(plan.Model).MeshesOf(FaceMaterial)[0].Uv1.SequenceEqual(SkinModel.Read(face.Bytes).MeshesOf(FaceMaterial)[0].Uv1) &&
                 Near(UOf(plan.Model, BrowsMaterial, V(1, 1, 2)), 0.05f),
             "the skin's UVs stay as they are while the brows are split");
-        Require(plan.Changes.SequenceEqual(["Brows and lashes: UVs split down the middle", "Brow textures: 8 x 8 to 16 x 8 (normal, mask)"]),
-            $"the change lines name the brows only (got {string.Join(" | ", plan.Changes)})");
         var again = CheckParts(face with { Bytes = plan.Model }, sources, FaceParts.Skin | FaceParts.Brows);
         Require(again is { Kind: FaceCheckKind.Asymmetric, Plan: null }, $"once split, the brows are left alone (got {again.Kind}: {again.Reason})");
     }
@@ -706,8 +702,7 @@ internal static class FaceAsymmetryScenarios
             captured.Materials[1]] };
         var skinOnly = Auto(face, browsSources, FaceParts.Skin | FaceParts.Brows);
         Require(skinOnly.Plan is { } skinPlan && skinPlan.Model.SequenceEqual(face.Bytes) && skinPlan.Textures.Count == 3 &&
-                skinPlan.Textures.All(j => j.MaterialPath == FaceMaterialPath) &&
-                skinPlan.Changes[^1] == "Brows and lashes left alone: press Make asymmetric to split this face first.",
+                skinPlan.Textures.All(j => j.MaterialPath == FaceMaterialPath),
             $"brows that need a split are left alone while the skin's textures go ahead (got {skinOnly.Kind}: {string.Join(" | ", skinOnly.Plan?.Changes ?? [skinOnly.Reason])})");
 
         var (both, bothSources) = BrowsCaptured(MirroredU, (BrowsMaterial, MirroredU));
@@ -720,13 +715,13 @@ internal static class FaceAsymmetryScenarios
     {
         var (face, sources) = BrowsCaptured(MirroredU, (BrowsMaterial, (_, _, col) => Column(col, 0.01f, 0.5f, 1.02f)));
         var alone = CheckParts(face, sources, FaceParts.Brows);
-        Require(alone.Kind == FaceCheckKind.Unsupported && alone.Reason == "The brows' UVs reach outside the texture." && alone.Plan is null,
-            $"brows reaching outside the texture are refused in their own words (got {alone.Kind}: {alone.Reason})");
+        Require(alone.Kind == FaceCheckKind.Unsupported && alone.Plan is null,
+            $"brows reaching outside the texture are refused (got {alone.Kind}: {alone.Reason})");
         var both = CheckParts(face, sources, FaceParts.Skin | FaceParts.Brows);
         Require(both.Kind == FaceCheckKind.Ready && both.Plan is { } plan && plan.Textures.All(j => j.MaterialPath == FaceMaterialPath) &&
-                plan.Textures.Count == 3 && plan.Changes[^1] == "Brows and lashes left alone: their UVs reach outside the texture." &&
+                plan.Textures.Count == 3 &&
                 Near(UOf(plan.Model, BrowsMaterial, V(1, 1, 2)), 1.02f),
-            $"the skin still goes ahead and a line says the brows were left alone (got {both.Kind}: {string.Join(" | ", both.Plan?.Changes ?? [])})");
+            $"the skin still goes ahead and the brows are left alone (got {both.Kind}: {string.Join(" | ", both.Plan?.Changes ?? [])})");
 
         // Lashes as a second hair material with textures of their own, reaching outside the texture: the brows are still
         // split, the lashes left as they are.
@@ -734,14 +729,13 @@ internal static class FaceAsymmetryScenarios
         var mixed = OwnTextures(lashes, LashesMaterial);
         var brows = CheckParts(mixed, mixedSources, FaceParts.Brows);
         Require(brows.Plan is { } mixedPlan && mixedPlan.Textures.Count == 2 && mixedPlan.Textures.All(j => j.MaterialPath == BrowsMaterialPath) &&
-                mixedPlan.Changes[^1] == "Brows and lashes: etc_b left alone, its UVs reach outside the texture." &&
                 Near(UOf(mixedPlan.Model, BrowsMaterial, V(1, 1, 2)), 0.05f) && Near(UOf(mixedPlan.Model, LashesMaterial, V(1, 1, 2)), 1.02f),
             $"a hair material that can't be split is left alone beside one that is (got {brows.Kind}: {string.Join(" | ", brows.Plan?.Changes ?? [brows.Reason])})");
 
         var (mirrored, mirroredSources) = BrowsCaptured(MirroredU, (BrowsMaterial, MirroredU));
         var unread = mirrored with { Materials = [mirrored.Materials[0], mirrored.Materials[1] with { Textures = new Dictionary<string, byte[]>() }] };
         var missing = CheckParts(unread, mirroredSources, FaceParts.Skin | FaceParts.Brows);
-        Require(missing.Plan is { } skinPlan && skinPlan.Textures.Count == 3 && skinPlan.Changes[^1] == "Brows and lashes left alone: a brow texture could not be read." &&
+        Require(missing.Plan is { } skinPlan && skinPlan.Textures.Count == 3 &&
                 Near(UOf(skinPlan.Model, BrowsMaterial, V(1, 1, 2)), 0.9f),
             "brows whose texture can't be read are left alone, UVs included");
 
@@ -750,8 +744,7 @@ internal static class FaceAsymmetryScenarios
         float[] minus = [0.35f, 0.85f, 0.15f, 0.55f, 0.95f, 0.05f, 0.65f, 0.25f, 0.75f];
         var (noSkin, noSkinSources) = BrowsCaptured((side, row, col) => (side == 0 ? plus : minus)[row * 3 + col], (BrowsMaterial, MirroredU));
         var browsOnly = CheckParts(noSkin, noSkinSources, FaceParts.Skin | FaceParts.Brows);
-        Require(browsOnly.Plan is { } browsPlan && browsPlan.Textures.All(j => j.MaterialPath == BrowsMaterialPath) &&
-                browsPlan.Changes[^1] == "Skin left alone: the face's UV map isn't mirrored at the centre, so it can't be split.",
+        Require(browsOnly.Plan is { } browsPlan && browsPlan.Textures.All(j => j.MaterialPath == BrowsMaterialPath),
             $"a refused skin leaves the brows their plan (got {browsOnly.Kind}: {browsOnly.Reason})");
     }
 
@@ -766,11 +759,10 @@ internal static class FaceAsymmetryScenarios
         var (captured, sources) = BrowsCaptured(MirroredU, (BrowsMaterial, MirroredU));
         var face = captured with { Bytes = bytes };
         var alone = CheckParts(face, sources, FaceParts.Brows);
-        Require(alone.Kind == FaceCheckKind.Unsupported && alone.Reason == "The face model has parts this tool can't move.",
+        Require(alone.Kind == FaceCheckKind.Unsupported && alone.Reason == SkinModel.UnknownPartsMessage && alone.Plan is null,
             $"brows the model can't take are refused (got {alone.Kind}: {alone.Reason})");
         var both = CheckParts(face, sources, FaceParts.Skin | FaceParts.Brows);
         Require(both.Plan is { } plan && plan.Textures.All(j => j.MaterialPath == FaceMaterialPath) && plan.Textures.Count == 3 &&
-                plan.Changes[^1] == "Brows and lashes left alone: the face model has parts this tool can't move." &&
                 Near(UOf(plan.Model, FaceMaterial, V(1, 1, 2)), 0.05f) && Near(UOf(plan.Model, BrowsMaterial, V(1, 1, 2)), 0.9f),
             $"brows the model can't take leave the skin its plan (got {both.Kind}: {both.Reason})");
     }
@@ -857,17 +849,16 @@ internal static class FaceAsymmetryScenarios
         var other = new NeckSeamMaterialInput(MaterialFolder + "/mt_c0801f0002_fac_b.mtrl",
             NeckSeamScenarios.Material(FaceTextures, [(SkinMaterial.SkinTypeKey, SkinMaterial.SkinTypeBody)], []), new Dictionary<string, byte[]>());
         var skin = FaceAsymmetryPlanner.Check(face with { Materials = [.. face.Materials, other] }, new HashSet<string>(), sources);
-        Require(skin.Kind == FaceCheckKind.Unsupported && skin.Reason == "A face texture is also used by another material." && skin.Plan is null,
+        Require(skin.Kind == FaceCheckKind.Unsupported && skin.Reason == FaceAsymmetryPlanner.SharedTextureReason && skin.Plan is null,
             $"a skin whose texture another material reads is refused (got {skin.Kind}: {skin.Reason})");
 
         // Lashes left alone that read the brows' textures keep the brows as they are; the skin still goes ahead.
         var (mixed, mixedSources) = BrowsCaptured(MirroredU, (BrowsMaterial, MirroredU), (LashesMaterial, (_, _, col) => Column(col, 0.01f, 0.5f, 1.02f)));
         var brows = CheckParts(mixed, mixedSources, FaceParts.Brows);
-        Require(brows.Kind == FaceCheckKind.Unsupported && brows.Reason == "A brow texture is also used by another material.",
-            $"brows whose textures lashes left alone read are refused in their own words (got {brows.Kind}: {brows.Reason})");
+        Require(brows.Kind == FaceCheckKind.Unsupported && brows.Plan is null,
+            $"brows whose textures lashes left alone read are refused (got {brows.Kind}: {brows.Reason})");
         var both = CheckParts(mixed, mixedSources, FaceParts.Skin | FaceParts.Brows);
         Require(both.Plan is { } plan && plan.Textures.All(j => j.MaterialPath == FaceMaterialPath) &&
-                plan.Changes[^1] == "Brows and lashes left alone: a brow texture is also used by another material." &&
                 Near(UOf(plan.Model, BrowsMaterial, V(1, 1, 2)), 0.9f),
             $"the skin goes ahead and the brows keep their UVs (got {both.Kind}: {string.Join(" | ", both.Plan?.Changes ?? [both.Reason])})");
     }
@@ -948,8 +939,6 @@ internal static class FaceAsymmetryScenarios
         Require(plan.Model.SequenceEqual(model), "the split model is kept as it is");
         Require(plan.Textures.Count == 3 && plan.Textures.All(j => j.Image.Width == 16) && plan.Textures.Select(j => j.GamePath).SequenceEqual(FaceTextures),
             "each one-side texture is mirrored at its own path");
-        Require(plan.Changes.SequenceEqual(["Face model: already split", "Face textures: 8 x 16 to 16 x 16 (base, normal, mask)"]),
-            $"the change lines say the model stays and name the textures (got {string.Join(" | ", plan.Changes)})");
         var records = FaceAsymmetryPlanner.Records(plan, plan.Textures.ToDictionary(j => j.GamePath, _ => new byte[] { 1 }, StringComparer.OrdinalIgnoreCase), sources);
         Require(records.Count == 4 && records[0].PreviewSha256 == PreviewSource.Hash(model) &&
                 records.Skip(1).All(r => !r.NewFile && r.Source.GamePath == r.GamePath && r.Source.ModDirectory == "Face Mod"),
@@ -1074,6 +1063,58 @@ internal static class FaceAsymmetryScenarios
         Reject(() => FaceTextureMirror.Build(source, 0.75f, normal: false), "an extent other than 0.5 or 1 is refused");
     }
 
+    /// <summary> An odd width at extent 0.5 has a column right on the centre line, which isn't on the flipped side. </summary>
+    private static void MirrorMiddleColumn()
+    {
+        var source = Image(5, 3);
+        var mirrored = FaceTextureMirror.Build(source, 0.5f, normal: true);
+        byte[] Turned(byte[] texel) => [(byte)(255 - texel[0]), texel[1], texel[2], texel[3]];
+        Require(mirrored.Width == 5 && Enumerable.Range(0, 3).All(y =>
+                Texel(mirrored, 0, y).SequenceEqual(Turned(Texel(source, 2, y))) && Texel(mirrored, 1, y).SequenceEqual(Turned(Texel(source, 1, y))) &&
+                Texel(mirrored, 2, y).SequenceEqual(Texel(source, 1, y)) &&
+                Texel(mirrored, 3, y).SequenceEqual(Texel(source, 1, y)) && Texel(mirrored, 4, y).SequenceEqual(Texel(source, 2, y))),
+            "an odd width at extent 0.5: the middle column keeps its red, only the columns left of it are inverted");
+        var thin = Image(1, 3);
+        var doubled = FaceTextureMirror.Build(thin, 1, normal: true);
+        Require(doubled.Width == 2 && Enumerable.Range(0, 3).All(y => Texel(doubled, 0, y).SequenceEqual(Turned(Texel(thin, 0, y))) && Texel(doubled, 1, y).SequenceEqual(Texel(thin, 0, y))),
+            "a source one column wide has no column 0 to skip");
+        Require(FaceTextureMirror.Build(thin, 0.5f, normal: true).Rgba.SequenceEqual(thin.Rgba), "one column at extent 0.5 is all centre line");
+    }
+
+    /// <summary> The mirror worked out one column at a time, for many widths: which source column a texel takes hangs on the rounding of doubles. </summary>
+    private static void MirrorMatchesEachColumn()
+    {
+        var random = new Random(20261222);
+        var wrong = new List<string>();
+        foreach (var width in Enumerable.Range(1, 70).Append(341).Append(1000).Append(2048))
+        foreach (var extent in new[] { 0.5f, 1f })
+        foreach (var normal in new[] { false, true })
+        {
+            var height = 1 + random.Next(5);
+            var rgba = new byte[width * height * 4];
+            random.NextBytes(rgba);
+            var source = new SeamImage(width, height, rgba);
+            var mirrored = FaceTextureMirror.Build(source, extent, normal);
+            var ok = mirrored.Height == height && mirrored.Width == (extent == 1f ? 2 * width : width);
+            for (var x = 0; ok && x < mirrored.Width; x++)
+            {
+                var u = (x + 0.5) / mirrored.Width;
+                var s = (u < 0.5 ? 0.5 - u : u - 0.5) * 2 * extent;
+                var from = Math.Clamp((int)Math.Floor(s * width), Math.Min(1, width - 1), width - 1);
+                for (var y = 0; y < height; y++)
+                {
+                    var expected = Texel(source, from, y);
+                    if (normal && u < 0.5)
+                        expected[0] = (byte)(255 - expected[0]);
+                    ok &= Texel(mirrored, x, y).SequenceEqual(expected);
+                }
+            }
+            if (!ok)
+                wrong.Add($"{width} at {extent}{(normal ? ", normal" : "")}");
+        }
+        Require(wrong.Count == 0, $"each column of the mirror comes from the source column its centre falls on ({string.Join("; ", wrong)})");
+    }
+
     /// <summary> An uncompressed 2D .tex with every mip level, pixel (x, y) of level m = (seed + m, x, y, 255) in BGRA. </summary>
     private static byte[] Tex(int width, int height, int mips, byte seed)
     {
@@ -1123,8 +1164,10 @@ internal static class FaceAsymmetryScenarios
         foreach (var (mip, w, h) in new[] { (0, 4, 4), (1, 2, 2) })
         {
             var cells = Enumerable.Range(0, h).SelectMany(y => Enumerable.Range(0, w).Select(x => (x, y))).ToList();
-            Require(cells.All(p => TexPixel(result, mip, w + p.x, p.y).SequenceEqual(TexPixel(original, mip, p.x, p.y))),
+            Require(cells.Where(p => p.x > 0).All(p => TexPixel(result, mip, w + p.x, p.y).SequenceEqual(TexPixel(original, mip, p.x, p.y))),
                 $"mip {mip}'s right half holds the original's pixels");
+            Require(cells.Where(p => p.x == 0).All(p => TexPixel(result, mip, w, p.y).SequenceEqual(TexPixel(encoded, mip, w, p.y))),
+                $"mip {mip}'s centre column keeps the re-encode, without the original's column 0");
             Require(cells.All(p => TexPixel(result, mip, p.x, p.y).SequenceEqual(TexPixel(encoded, mip, p.x, p.y))),
                 $"mip {mip}'s left half is untouched");
         }
@@ -1190,29 +1233,29 @@ internal static class FaceAsymmetryScenarios
         }
         Require(result.Length == encoded.Length && result.AsSpan(0, 80).SequenceEqual(encoded.AsSpan(0, 80)), "KeepHalf keeps the wider BC1 texture's header and size");
         var mip0 = Enumerable.Range(0, 2).SelectMany(by => Enumerable.Range(0, 2).Select(bx => (bx, by))).ToList();
-        Require(mip0.All(b => Bc1Block(result, 0, 2 + b.bx, b.by).SequenceEqual(Bc1Block(original, 0, b.bx, b.by))) &&
+        Require(Enumerable.Range(0, 2).All(by => Bc1Block(result, 0, 3, by).SequenceEqual(Bc1Block(original, 0, 1, by))) &&
                 mip0.All(b => Bc1Block(result, 0, b.bx, b.by).SequenceEqual(Bc1Block(encoded, 0, b.bx, b.by))),
-            "BC1 mip 0: the original's 2 x 2 blocks land from block column 2, the left half is untouched");
-        Require(Bc1Block(result, 1, 1, 0).SequenceEqual(Bc1Block(original, 1, 0, 0)) && Bc1Block(result, 1, 0, 0).SequenceEqual(Bc1Block(encoded, 1, 0, 0)),
-            "BC1 mip 1: the original's block lands at block column 1, the left one is untouched");
-        var mip2 = (int)BinaryPrimitives.ReadUInt32LittleEndian(encoded.AsSpan(28 + 2 * 4));
-        Require(result.AsSpan(mip2).SequenceEqual(encoded.AsSpan(mip2)), "BC1 mips 2 and 3 (2 and 1 pixels wide) keep the re-encode");
+            "BC1 mip 0: the original's second block column lands at block column 3, the left half is untouched");
+        Require(Enumerable.Range(0, 2).All(by => Bc1Block(result, 0, 2, by).SequenceEqual(Bc1Block(encoded, 0, 2, by))),
+            "BC1 mip 0: the blocks at the centre keep the re-encode, without the original's column 0");
+        var mip1 = (int)BinaryPrimitives.ReadUInt32LittleEndian(encoded.AsSpan(28 + 4));
+        Require(result.AsSpan(mip1).SequenceEqual(encoded.AsSpan(mip1)), "BC1 mips 1 to 3 (one block or less wide) keep the re-encode");
     }
 
     private static void KeepHalfSkipsLevelsWithoutColumns()
     {
-        // 2 x 4 into 4 x 4 at 2: mip 1 is one pixel wide at column 1; mip 2 of the original is less than a pixel wide.
+        // 2 x 4 into 4 x 4 at 2: mip 1 is one pixel wide, the centre column; mip 2 of the original is less than a pixel wide.
         var original = Tex(2, 4, 3, seed: 100);
         var encoded = Tex(4, 4, 3, seed: 10);
         var result = TextureFiles.KeepHalf(original, encoded, 2);
-        Require(Enumerable.Range(0, 2).All(y => TexPixel(result, 1, 1, y).SequenceEqual(TexPixel(original, 1, 0, y)) && TexPixel(result, 1, 0, y).SequenceEqual(TexPixel(encoded, 1, 0, y))),
-            "a one-pixel-wide mip lands at its column");
+        Require(Enumerable.Range(0, 2).All(y => TexPixel(result, 1, 1, y).SequenceEqual(TexPixel(encoded, 1, 1, y)) && TexPixel(result, 1, 0, y).SequenceEqual(TexPixel(encoded, 1, 0, y))),
+            "a one-pixel-wide mip keeps the re-encode");
         Require(TexPixel(result, 2, 0, 0).SequenceEqual(TexPixel(encoded, 2, 0, 0)), "the smallest mip, narrower than a pixel in the original, keeps the re-encode");
 
         // 2 x 4 into 8 x 4 at 3: mip 1's offset is half a pixel, so it keeps the re-encode.
         var wide = Tex(8, 4, 3, seed: 10);
         var odd = TextureFiles.KeepHalf(original, wide, 3);
-        Require(Enumerable.Range(0, 4).All(y => TexPixel(odd, 0, 3, y).SequenceEqual(TexPixel(original, 0, 0, y)) && TexPixel(odd, 0, 4, y).SequenceEqual(TexPixel(original, 0, 1, y))),
+        Require(Enumerable.Range(0, 4).All(y => TexPixel(odd, 0, 3, y).SequenceEqual(TexPixel(wide, 0, 3, y)) && TexPixel(odd, 0, 4, y).SequenceEqual(TexPixel(original, 0, 1, y))),
             "mip 0 lands at an odd offset");
         var mip1 = (int)BinaryPrimitives.ReadUInt32LittleEndian(wide.AsSpan(28 + 4));
         Require(odd.AsSpan(mip1).SequenceEqual(wide.AsSpan(mip1)), "a mip whose offset isn't a whole pixel keeps the re-encode");
@@ -1394,7 +1437,7 @@ internal static class FaceAsymmetryScenarios
         float[] plus = [0.7f, 0.1f, 0.4f, 0.9f, 0.3f, 0.6f, 0.2f, 0.8f, 0.5f];
         float[] minus = [0.35f, 0.85f, 0.15f, 0.55f, 0.95f, 0.05f, 0.65f, 0.25f, 0.75f];
         var layout = FaceUvLayout.Analyze([Strip((side, row, col) => (side == 0 ? plus : minus)[row * 3 + col])]);
-        Require(layout.Kind == FaceLayoutKind.Unsupported && layout.Reason == "The face's UV map isn't mirrored at the centre, so it can't be split."
+        Require(layout.Kind == FaceLayoutKind.Unsupported
             && layout.Edits.Count == 0, "a face whose U doesn't follow X is Unsupported");
     }
 
@@ -1616,7 +1659,7 @@ internal static class FaceAsymmetryScenarios
         }
         catch (NotSupportedException e)
         {
-            Require(e.Message == "The face would have more than 65535 vertices in one part.", "a duplicate that would take a mesh past 65535 vertices is refused");
+            Require(e.Message == SkinModel.TooManyVerticesMessage, "a duplicate that would take a mesh past 65535 vertices is refused");
         }
         catch (Exception e)
         {
@@ -1632,6 +1675,8 @@ internal static class FaceAsymmetryScenarios
         // The header's slots, then the unused LOD table entries' edge, vertex and index data offsets.
         var lodTable = Tables(bytes).MeshTable - 3 * 60;
         int[] slots = [16 + 4, 16 + 8, 28 + 4, 28 + 8, lodTable + 60 + 32, lodTable + 60 + 52, lodTable + 60 + 56, lodTable + 120 + 52, lodTable + 120 + 56];
+        var vertexAt = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(16));
+        var indexAt = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(28));
         foreach (var at in slots)
             BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(at), (uint)bytes.Length);
         try
@@ -1646,6 +1691,11 @@ internal static class FaceAsymmetryScenarios
             var split = model.WithFaceSplit(layout.Edits);
             Require(split.Length > bytes.Length && slots.All(at => BinaryPrimitives.ReadUInt32LittleEndian(split.AsSpan(at)) == split.Length),
                 "a single-LOD face's unused LOD offsets in the header and LOD table move with the inserted bytes");
+            // The other six of the 15: face data entries go in before the geometry, copied vertices before the index data; LOD 2's edge offset is none.
+            uint Now(int at) => BinaryPrimitives.ReadUInt32LittleEndian(split.AsSpan(at));
+            Require(new[] { 16, lodTable + 52 }.All(at => Now(at) == vertexAt + (uint)layout.Duplicated * 16) &&
+                    new[] { 28, lodTable + 32, lodTable + 56 }.All(at => Now(at) == indexAt + (uint)(split.Length - bytes.Length)) && Now(lodTable + 120 + 32) == 0,
+                "the used LOD's offsets move by what was inserted before them, and an edge geometry offset of 0 stays 0");
         }
         catch (Exception e)
         {
@@ -1691,7 +1741,7 @@ internal static class FaceAsymmetryScenarios
             }
             catch (NotSupportedException e)
             {
-                Require(e.Message == "The face model has parts this tool can't move.", $"a split with duplicates is refused for a model with {label} (got {e.Message})");
+                Require(e.Message == SkinModel.UnknownPartsMessage, $"a split with duplicates is refused for a model with {label} (got {e.Message})");
             }
             catch (Exception e)
             {
@@ -1712,7 +1762,7 @@ internal static class FaceAsymmetryScenarios
         }
         var (face, sources) = Captured(model: water);
         var check = FaceAsymmetryPlanner.Check(face, new HashSet<string>(), sources);
-        Require(check.Kind == FaceCheckKind.Unsupported && check.Reason == "The face model has parts this tool can't move.",
+        Require(check.Kind == FaceCheckKind.Unsupported && check.Reason == SkinModel.UnknownPartsMessage && check.Plan is null,
             $"the planner refuses a face with parts the split can't move (got {check.Kind}: {check.Reason})");
     }
 

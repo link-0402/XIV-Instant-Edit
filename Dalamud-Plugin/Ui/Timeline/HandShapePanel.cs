@@ -59,7 +59,7 @@ internal sealed class HandShapePanel(TimelineSession session, BonePosing posing)
 
         TimelineUi.Fact(string.Empty);
         var keep = hand.KeepMotion;
-        if (ImGui.Checkbox("Keep finger motion##hand-keep", ref keep))
+        if (Lu.Checkbox("Keep finger motion##hand-keep", ref keep))
             Set(current, layer, hand with { KeepMotion = keep });
         TimelineUi.Tip("Keep the clip's small finger movements on top of the shape.");
     }

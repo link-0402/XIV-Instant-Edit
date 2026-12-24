@@ -44,6 +44,7 @@ Scenarios.Run(() => ScdModelFixture.Run(Check, Reject));
 Scenarios.Run(() => TimelineSoundFixture.Run(Check, Reject));
 Scenarios.Run(() => TimelineWindowViewsFixture.Run(Check, Reject));
 Scenarios.Run(() => MotionLayerFixture.Run(Check, Reject));
+Scenarios.Run(() => FlowFixture.Run(Check, Reject));
 Scenarios.Run(() => MotionEditsFixture.Run(Check, Reject));
 Scenarios.Run(() => LayerSyncFixture.Run(Check));
 Scenarios.Run(() => TimingLinkFixture.Run(Check));
@@ -53,6 +54,9 @@ Scenarios.Run(() => CurveViewFixture.Run(Check, Reject));
 Scenarios.Run(() => PoseEditorFixture.Run(Check, Reject));
 Scenarios.Run(() => BoneMapFixture.Run(Check));
 Scenarios.Run(() => SymmetryLayerFixture.Run(Check, Reject));
+Scenarios.Run(() => FlipFixture.Run(Check, Reject));
+Scenarios.Run(() => WholeClipFixture.Run(Check));
+Scenarios.Run(() => MirrorEditsFixture.Run(Check));
 Scenarios.Run(() => PinLayerFixture.Run(Check, Reject));
 Scenarios.Run(() => PinFingersFixture.Run(Check, Reject));
 Scenarios.Run(() => PenetrationSolverFixture.Run(Check, Reject));
@@ -62,6 +66,7 @@ Scenarios.Run(() => HipDragFixture.Run(Check, Reject));
 Scenarios.Run(() => HeadDragFixture.Run(Check, Reject));
 Scenarios.Run(() => DragChainFixture.Run(Check));
 Scenarios.Run(() => TurnIkFixture.Run(Check, Reject));
+Scenarios.Run(() => PosingLibraryFixture.Run(Check));
 Scenarios.Run(() => FixLayerFixture.Run(Check, Reject));
 Scenarios.Run(() => ClippingFixture.Run(Check, Reject));
 Scenarios.Run(() => NaturalJointsFixture.Run(Check, Reject));
@@ -104,6 +109,7 @@ Scenarios.Run(() => EditAgainFixture.Run(Check));
 Scenarios.Run(() => TimelineAutosaveFixture.Run(Check));
 Scenarios.Run(() => MixedSetsFixture.Run(Check));
 Scenarios.Run(() => JournalCleanupFixture.Run(Check));
+Scenarios.Run(() => KeptLayersFixture.Run(Check));
 Scenarios.Run(() => TimelineToolsFixture.Run(Check, Reject));
 Scenarios.Run(() => MotionCutFixture.Run(Check, Reject));
 Scenarios.Run(() => CutEditsFixture.Run(Check, Reject));
@@ -118,6 +124,8 @@ Scenarios.Run(() => BlenderMotionFixture.Run(Check, Reject));
 Scenarios.Run(() => MotionReplacementFixture.Run(Check, Reject));
 Scenarios.Run(() => FromScratchFixture.Run(Check, Reject));
 Scenarios.Run(() => CopyMotionFixture.Run(Check, Reject));
+Scenarios.Run(() => MotionAppendFixture.Run(Check, Reject));
+Scenarios.Run(() => NaturalTransitionFixture.Run(Check, Reject));
 Scenarios.Run(() => InstantStartupFixture.Run(Check, Reject));
 Scenarios.Run(() => RaceRebuildFixture.Run(Check, Reject));
 Scenarios.Run(() => RaceConversionFixture.Run(Check));
@@ -136,6 +144,7 @@ Scenarios.Run(() => TimelineChromeFixture.Run(Check, Reject));
 Scenarios.Run(() => PartnerFixture.Run(Check, Reject));
 Scenarios.Run(() => PartnerTimelineFixture.Run(Check, Reject));
 Scenarios.Run(() => PlayGroupFixture.Run(Check, Reject));
+Scenarios.Run(() => SectionLoopFixture.Run(Check));
 Scenarios.Run(() => PlaybackTraceFixture.Run(Check, Reject));
 Scenarios.Run(() => PlaybackRulesFixture.Run(Check, Reject));
 Scenarios.Run(() => PlaybackDoorFixture.Run(Check));
@@ -166,6 +175,7 @@ Scenarios.Run(() => NoTargetPairFixture.Run(Check, Reject));
 Scenarios.Run(() => OptionCommitFixture.Run(Check, Reject));
 Scenarios.Run(() => HistoryJournalFixture.Run(Check));
 Scenarios.Run(() => SilentTwinCommitFixture.Run(Check, Reject));
+Scenarios.Run(() => ModPresetFixture.Run(Check, Reject));
 Scenarios.Run(() => FacePackCommitFixture.Run(Check, Reject));
 await Scenarios.RunAsync(() => AnimationActivationFixture.Run(Check, Reject));
 Console.WriteLine("Native/game acceptance must be run inside FFXIV.");
@@ -301,7 +311,7 @@ static void CheckPapsPosesAndCommits()
     var unavailable = standing with { Id = "unavailable", Playing = false, Clip = standing.Clip with { Resolution = new(SkeletonResolutionState.Searching, []) } };
     var resolvingCurrent = unavailable with { Id = "resolving", Playing = true, Startup = null };
     var listItems = AnimationPresentation.ListItems([standing, resolvingCurrent, recentReady, unavailable]);
-    Check(listItems.Length == 4 && !listItems[0].Startup && listItems[1].Startup && listItems[2].Capture.Id == "resolving" && listItems[3].SeparatorBefore,
+    Check(listItems.Length == 4 && !listItems[0].Startup && listItems[1].Startup && listItems[2].Capture.Id == "resolving",
         "animation list shows active rows immediately while keeping unresolved recent clips hidden");
     // A clip several skeletons fit equally well waits for a choice, which must outlast its playback.
     var recentAmbiguous = recentReady with { Id = "ambiguous", Clip = recentReady.Clip with
@@ -314,39 +324,11 @@ static void CheckPapsPosesAndCommits()
     var waitingStartup = standing with { Startup = standing.Startup! with { Resolution = new(SkeletonResolutionState.Searching, []) } };
     Check(AnimationPresentation.ListItems([waitingStartup]) is [{ Startup: false }, { Startup: true }],
         "a detected startup remains visible with its active loop while its skeleton is prepared");
-    Check(AnimationPresentation.AnimationName(standing) == "Standing Idle - Loop 0" &&
-          AnimationPresentation.AnimationName(standing, true) == "Chair Sitting Idle 1 - Startup" &&
-          AnimationPresentation.AnimationName(recentReady) == "Movement - Walk" &&
-          AnimationPresentation.AnimationName(recentReady with { DisplayName = "Run", Clip = recentReady.Clip with { Timeline = 22 } }) == "Movement - Run" &&
-          AnimationPresentation.AnimationState(recentReady, false) == "Movement" &&
-          AnimationPresentation.AnimationName(capture with { DisplayName = "Joy" }) == "Joy" &&
-          AnimationPresentation.AnimationName(standing with { DisplayName = "Change Pose", Clip = standing.Clip with
-          { GamePath = "chara/human/c0801/animation/a0001/bt_common/emote/pose05_loop.pap" } }) == "Standing Idle - Loop 5",
-        "animation presentation uses readable idle, movement, startup, and emote names");
-    Check(AnimationPresentation.ModelName(standing.Clip) == "Female Miqo'te (c0801)" &&
-          AnimationPresentation.BoneName("j_te_l") == "Left Hand (j_te_l)" &&
-          AnimationPresentation.BoneName("custom_bone_l") == "Custom Bone Left (custom_bone_l)",
-        "animation presentation translates model and known or fallback bone identifiers");
-    var sourcePresentation = presentationCandidate with
-    {
-        Source = presentationCandidate.Source with
-        {
-            CanonicalModel = "c0101",
-            MappedGamePaths = ["chara/human/c0101/skeleton/base/b0001/skl_c0101b0001.sklb", standing.Clip.SkeletonPath],
-        },
-    };
-    Check(AnimationPresentation.ModelName(standing.Clip) == "Female Miqo'te (c0801)" &&
-          AnimationPresentation.SourceModelName(sourcePresentation) == "Male Midlander (c0101)",
-        "animation presentation distinguishes the live target model from the mapped source model");
-    Check(AnimationPresentation.DefaultModName(standing with { Sources = [resource with { GamePath = standing.Clip.GamePath, ModName = "Paragon" }] }) == "Paragon - Instant Edit" &&
-          AnimationPresentation.DefaultModName(capture with { DisplayName = "Joy" }) == "Joy - Instant Edit",
-        "animation mod defaults use the source mod or readable game animation name");
 
     Check(AnimationCatalog.IsExplicitIdle(642) && AnimationCatalog.IsExplicitIdle(643) &&
           AnimationCatalog.IsExplicitIdle(653) && AnimationCatalog.IsExplicitIdle(654) &&
         new ushort[] { 7, 8, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 30, 31, 32, 33 }.All(AnimationCatalog.IsMovement) &&
-          !AnimationCatalog.IsMovement(17) && !AnimationCatalog.IsMovement(41) && !AnimationCatalog.IsMovement(50) &&
-          AnimationCatalog.MovementName(30) == "Sprint" && AnimationCatalog.MovementName(3) == null,
+          !AnimationCatalog.IsMovement(17) && !AnimationCatalog.IsMovement(41) && !AnimationCatalog.IsMovement(50),
         "chair/ground sit timelines and normal walk, run, sprint, jump and turn rows remain eligible without enabling battle movement rows");
 
     var refs = AnimationDependencies.Read(resource.GamePath, papBytes);

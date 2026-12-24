@@ -25,10 +25,6 @@ internal readonly record struct TimelineMotionRow(int Layer, string? Bone = null
 /// </summary>
 internal sealed class TimelineLayout
 {
-    /// <summary>Lanes the editor always shows, even empty: the motion and every lane an Add can fill.</summary>
-    public static readonly ImmutableArray<TimelineLane> FixedLanes =
-        [TimelineLane.Motion, TimelineLane.Expression, TimelineLane.LipSync, TimelineLane.Sound, TimelineLane.Effect, TimelineLane.Prop];
-
     /// <summary>How many rows tall the clip band and each layer's own row are; every other row is one.</summary>
     public const float TallRow = 1.5f;
 

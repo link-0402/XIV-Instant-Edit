@@ -12,6 +12,7 @@ internal static class PathRuleScenarios
     public static void Run()
     {
         NetworkPathsInEverySpelling();
+        LinkedFoldersAreRefused();
         DeviceNamesAreNotFileNames();
     }
 
@@ -27,6 +28,38 @@ internal static class PathRuleScenarios
             "local paths and short strings are not network paths");
         Require(network.All(path => Throws(() => TextureFiles.EnsureLocalPath(path))),
             "texture editing refuses a network path before looking at it");
+    }
+
+    private static void LinkedFoldersAreRefused()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "InstantEditPathRuleRegression", Guid.NewGuid().ToString("N"));
+        var real = Path.Combine(root, "real");
+        var link = Path.Combine(root, "link");
+        Directory.CreateDirectory(Path.Combine(real, "sub"));
+        File.WriteAllText(Path.Combine(real, "sub", "a.tex"), "a");
+        try
+        {
+            string[] plain = [real, real + Path.DirectorySeparatorChar, Path.Combine(real, "sub", "a.tex"), Path.Combine(real, "none", "b.tex"),
+                Path.Combine(real, "sub", "a.tex", "under a file"), Path.Combine(real, "bad|name", "c.tex"), Path.GetPathRoot(root)!];
+            Require(plain.All(path => !Throws(() => TextureFiles.EnsureLocalPath(path))),
+                "plain files and folders pass, there or not yet");
+            if (!CacheFolderScenarios.Junction(link, real))
+            {
+                Console.WriteLine("[SKIP] linked folders: no junction could be made here");
+                return;
+            }
+            string[] linked = [link, link + Path.DirectorySeparatorChar, Path.Combine(link, "sub"), Path.Combine(link, "sub", "a.tex"),
+                Path.Combine(link, "none", "b.tex"), Path.Combine(real, "..", "link", "sub", "a.tex")];
+            Require(linked.All(path => Throws(() => TextureFiles.EnsureLocalPath(path))),
+                "a linked folder is refused, and everything below it, there or not yet");
+            Directory.Delete(real, true);
+            Require(Throws(() => TextureFiles.EnsureLocalPath(Path.Combine(link, "a.tex"))), "a link to a folder that is gone is refused too");
+        }
+        finally
+        {
+            if (Directory.Exists(link) || File.Exists(link)) Directory.Delete(link);
+            Directory.Delete(root, true);
+        }
     }
 
     private static void DeviceNamesAreNotFileNames()

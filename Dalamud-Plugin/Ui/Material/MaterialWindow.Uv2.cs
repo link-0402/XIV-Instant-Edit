@@ -122,7 +122,7 @@ internal sealed partial class MaterialWindow
         var fixable = Uv2Fixable(current);
         if (fixable.Count > 0)
         {
-            ImGui.Checkbox("Add a second UV map to the model##material-uv2", ref addUv2);
+            Lu.Checkbox("Add a second UV map to the model##material-uv2", ref addUv2);
             Tip("The pattern needs a second UV map or the part will flash. Copies the first UV map and saves the model with a backup.");
         }
         foreach (var state in missing.Except(fixable))

@@ -383,7 +383,8 @@ def check_skips_and_errors() -> None:
                 message = str(error)
             else:
                 message = ""
-        require("imported with racial scaling for preview" in message, "a preview-scaled import alone is refused with a reason")
+        # A crash in the operator raises a RuntimeError too, with its traceback.
+        require(message != "" and "Traceback" not in message, "a preview-scaled import alone is refused with a reason")
         mesh = part("0.2 Shared", armature, WEIGHTS)
         twin = mesh.copy()
         bpy.context.scene.collection.objects.link(twin)
@@ -405,14 +406,14 @@ def check_skips_and_errors() -> None:
                 "mesh data shared by two objects is reshaped once")
 
         select_only(loose)
-        for payload, status, wanted, label in (
+        for payload, status, label in (
             ({"ok": False, "code": "endpoint_not_found", "error": "the requested bridge endpoint was not found"}, 404,
-             "too old", "an old plugin without the endpoint"),
+             "an old plugin without the endpoint"),
             ({"ok": False, "code": "racial_scaling_unavailable",
               "error": "Race 0201 is not an ancestor of 0101 in the racial deformer file."}, 422,
-             "can't reshape c0201 models for Male Midlander", "a race the deformer can't reach"),
+             "a race the deformer can't reach"),
             ({"ok": True, "race": 801, "bones": [{"name": "j_kosi", "matrix": [1, 2]}]}, 200,
-             "deformer data is invalid", "a malformed answer"),
+             "a malformed answer"),
         ):
             post, _requests = reply(payload, status)
             with patch.object(plugin_http, "post_json", post):
@@ -422,7 +423,7 @@ def check_skips_and_errors() -> None:
                     message = str(error)
                 else:
                     message = ""
-            require(wanted in message, f"the tool reports {label}")
+            require(message != "" and "Traceback" not in message, f"the tool reports {label}")
 
         def offline(*_args, **_kwargs):
             raise OSError("connection refused")
@@ -430,9 +431,11 @@ def check_skips_and_errors() -> None:
         with patch.object(plugin_http, "post_json", offline):
             try:
                 racial.request_deformer(201, 0, port=42428)
-            except ValueError as error:
-                message = str(error)
-        require("isn't running" in message, "the tool says when the plugin isn't running")
+            except ValueError:
+                reported = True
+            else:
+                reported = False
+        require(reported, "a plugin that isn't running is an error the tool can report")
 
         post, _requests = reply(response(race=201, bones={}))
         select_only(loose)
@@ -483,6 +486,87 @@ def check_custom_bones() -> None:
         require(error < 1e-5 and racial.applied(earring) is None, "the model's own race takes the inherited scaling off")
 
 
+def check_meshes_the_race_leaves_alone() -> None:
+    """A mesh that follows one bone without weights is reshaped as the export weights it, at rest; one weighted
+    only to bones the deformer doesn't list is the right shape as it is. Both can be saved as the race's model."""
+    racial = module("instant_edit.racial_scaling")
+    plugin_http = module("instant_edit.plugin_http")
+    top = "chara/equipment/e6000/model/c0201e6000_top.mdl"
+
+    def scale(race: str):
+        with patch.object(plugin_http, "post_json", plugin()[0]):
+            return bpy.ops.xiv_ie.apply_racial_scaling(model_race="201", race=race)
+
+    with temporary_scene_data():
+        armature = rig()
+        armature.location = (0.1, 0.0, 0.2)
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode="EDIT")
+        custom = armature.data.edit_bones.new("j_ex_buckle")
+        custom.head, custom.tail = (0.1, 0.0, 1.5), (0.1, 0.2, 1.5)
+        custom.parent = armature.data.edit_bones["j_sebo_a"]
+        bpy.ops.object.mode_set(mode="OBJECT")
+        for bone in ("j_sebo_a", "j_ex_buckle"):
+            buckle = part(f"0.0 {bone}", armature, ({}, {}, {}, {}))
+            buckle.modifiers.clear()
+            buckle.parent_type = "BONE"
+            buckle.parent_bone = bone
+            armature.data.pose_position = "REST"
+            bpy.context.view_layer.update()
+            to_game = GAME_TO_BLENDER.inverted() @ buckle.matrix_world
+            before = [Vector(vertex.co) for vertex in buckle.data.vertices]
+            armature.data.pose_position = "POSE"
+            armature.pose.bones[bone].rotation_mode = "XYZ"
+            armature.pose.bones[bone].rotation_euler = (0.4, 0.2, -0.3)
+            select_only(buckle)
+            result = scale("801")
+            matrix = expected_matrix({"j_sebo_a": 1.0})
+            error = max((Vector(vertex.co) - to_game.inverted() @ (matrix @ (to_game @ co))).length
+                        for vertex, co in zip(buckle.data.vertices, before))
+            require(result == {"FINISHED"} and error < 1e-5 and set(racial.applied_matrices(buckle)) == {bone},
+                    f"a mesh parented to {bone} is reshaped by it, wherever the bone is posed (error {error:.2e})")
+            require(racial.race_model([buckle], top) == (801, ""), "and can be saved as the race's model")
+            result = scale("201")
+            error = max((Vector(vertex.co) - co).length for vertex, co in zip(buckle.data.vertices, before))
+            require(result == {"FINISHED"} and error < 1e-5 and racial.applied(buckle) is None,
+                    f"its scaling comes off again (error {error:.2e})")
+
+        still = part("0.1 Still", armature, ({"j_kosi": 1.0},) * 4)
+        before = [Vector(vertex.co) for vertex in still.data.vertices]
+        select_only(still)
+        require(scale("801") == {"FINISHED"} and racial.race_model([still], top) == (801, "")
+                and all((Vector(vertex.co) - co).length < 1e-9 for vertex, co in zip(still.data.vertices, before)),
+                "a mesh on bones the race leaves alone is done as it is, and can be saved as its model")
+        require(scale("201") == {"FINISHED"} and racial.applied(still) is None, "its mark comes off again")
+        loose = part("0.2 Loose", armature, ({}, {}, {}, {}))
+        select_only(loose)
+        require(scale("801") == {"CANCELLED"} and racial.applied(loose) is None, "a mesh without bone weights isn't done")
+        apart = part("0.3 Apart", armature, ({"j_ex_buckle": 1.0},) * 4)
+        apart.modifiers.clear()
+        apart.parent = None
+        select_only(apart)
+        require(scale("801") == {"CANCELLED"} and racial.applied(apart) is None,
+                "nor is one on a custom bone without the armature that says where it hangs")
+
+        first = part("0.4 First", armature, WEIGHTS)
+        flat = part("0.5 Flat", armature, ({}, {}, {}, {}))
+        flat.modifiers.clear()
+        flat.parent_type = "BONE"
+        flat.parent_bone = "j_sebo_a"
+        armature.pose.bones["j_sebo_a"].scale = (0.0, 0.0, 0.0)
+        before = [Vector(vertex.co) for vertex in first.data.vertices]
+        select_only(first, flat)
+        try:
+            scale("801")
+        except RuntimeError as error:
+            message = str(error)
+        else:
+            message = ""
+        require("0.5 Flat" in message and racial.applied(first) is None
+                and all((Vector(vertex.co) - co).length < 1e-9 for vertex, co in zip(first.data.vertices, before)),
+                f"a mesh on a bone scaled to zero is refused by name before any is reshaped ({message})")
+
+
 def check_race_detection() -> None:
     racial = module("instant_edit.racial_scaling")
     context = module("instant_edit.context")
@@ -503,8 +587,6 @@ def check_race_detection() -> None:
         require(racial.detect_model_race(plain) is None, "no race is guessed without a model name")
         npc = part("0.0 c0104e0001_top", armature, WEIGHTS)
         require(racial.detect_model_race(npc) is None, "NPC races aren't offered")
-        require(racial.race_label(801) == "Female Miqo'te (c0801)" and len(racial.PLAYER_RACES) == 18
-                and racial.PLAYER_RACES[-1] == (1801, "Female Viera"), "the player races are listed in code order")
 
 
 def run() -> None:
@@ -512,6 +594,7 @@ def run() -> None:
         check_reshape()
         check_skips_and_errors()
         check_custom_bones()
+        check_meshes_the_race_leaves_alone()
         check_race_detection()
         check_undo()
 

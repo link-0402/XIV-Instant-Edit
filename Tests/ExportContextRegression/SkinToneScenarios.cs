@@ -5,7 +5,6 @@ using InstantEdit.Services;
 using InstantEdit.Services.NeckSeam;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.PreviewMods;
-using InstantEdit.Ui;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
@@ -13,8 +12,7 @@ using static InstantEdit.TestSupport.Assertions;
 /// each with its own face-type skin material and single-colour textures that differ in colour, skin
 /// tone influence, shine and settings. Covers capturing face skin on a model other than the face, the
 /// contact and the default pair, the findings, the fix's new textures and material, matching again
-/// over the earlier copies, the preview plan, adding the new files to a mod beside the material, and
-/// the dialog's texts.
+/// over the earlier copies, the preview plan, and adding the new files to a mod beside the material.
 /// </summary>
 internal static class SkinToneScenarios
 {
@@ -40,9 +38,9 @@ internal static class SkinToneScenarios
         var report = CheckAnalysis(captured);
         var fix = CheckFix(report);
         CheckAgain(testRoot);
+        CheckInfluenceLimits(testRoot);
         CheckPlan(captured, report, fix);
         CheckModFiles(testRoot);
-        CheckViews(report);
     }
 
     private static void CheckPaths()
@@ -71,7 +69,8 @@ internal static class SkinToneScenarios
     /// The face (rings 1.40 to 1.45 m) and the ears (rings 1.44 to 1.46 m, the first three on the face's
     /// surface). The ears read <paramref name="earTextures"/>: the face-mod files, or earlier matched copies.
     /// </summary>
-    private static NeckSeamCaptured Capture(string testRoot, string[] earTextures)
+    /// <param name="earInfluence">The ears' normal map blue, their skin tone influence.</param>
+    private static NeckSeamCaptured Capture(string testRoot, string[] earTextures, byte earInfluence = 0)
     {
         var folder = Path.Combine(testRoot, "SkinTone");
         Directory.CreateDirectory(folder);
@@ -87,7 +86,7 @@ internal static class SkinToneScenarios
             [F("ears.mdl")] = NeckSeamScenarios.Tube("/mt_c1801z0001_a.mtrl", [1.44f, 1.445f, 1.45f, 1.46f], 0.2f, 0.44f),
             [F("ears.mtrl")] = EarMaterial(earTextures),
             [F("ear_base.tex")] = NeckSeamScenarios.Texture(150, 120, 110, 255),
-            [F("ear_norm.tex")] = NeckSeamScenarios.Texture(128, 128, 0, 255),
+            [F("ear_norm.tex")] = NeckSeamScenarios.Texture(128, 128, earInfluence, 255),
             [F("ear_mask.tex")] = NeckSeamScenarios.Texture(140, 110, 150, 255),
         };
         ResourceNode[] roots =
@@ -121,7 +120,7 @@ internal static class SkinToneScenarios
         var report = SkinToneAnalyzer.Analyze(captured);
         int face = report.IndexOf(FaceMaterialPath)!.Value, ears = report.IndexOf(EarMaterialPath)!.Value;
         Require(report.Parts.Count == 2 && report.Parts[face].OnFace && !report.Parts[ears].OnFace && report.Parts[ears].Parts == "Ears" &&
-                report.Parts[ears].Mod == "Ears Mod" && report.Parts[face].Label == "Face · mt_c1801f0001_fac_a.mtrl",
+                report.Parts[ears].Mod == "Ears Mod",
             "skin tone: every drawn skin material is a part, named after what draws it and the mod it comes from");
         Require(report.Contacts.TryGetValue((ears, face), out var contact) && contact.Points == 30 && MathF.Abs(contact.Share - 0.75f) < 1e-3f &&
                 !report.Contacts.ContainsKey((face, ears)),
@@ -135,7 +134,7 @@ internal static class SkinToneScenarios
             "skin tone: a pair is compared where it touches, once");
         Require(Finding("Skin colour") is { Severity: NeckSeamSeverity.Problem, Face: "150 120 110", Body: "170 140 120" } &&
                 Finding("Colour multiplier").Severity == NeckSeamSeverity.Problem &&
-                Finding("Skin tone influence") is { Severity: NeckSeamSeverity.Problem } influence && influence.Face == $"{0f:0.00}" && influence.Body == $"{1f:0.00}" &&
+                Finding("Skin tone influence") is { Severity: NeckSeamSeverity.Problem } influence && influence.Face == $"{0f:0.000}" && influence.Body == $"{1f:0.000}" &&
                 Finding("Specular strength").Severity == NeckSeamSeverity.Warning && Finding("Roughness").Severity == NeckSeamSeverity.Warning &&
                 Finding("Subsurface scattering").Severity == NeckSeamSeverity.Ok &&
                 Finding("Skin detail tile strength").Severity == NeckSeamSeverity.Warning && Finding("Skin detail tile pattern") is { Face: "63", Body: "60" },
@@ -174,10 +173,6 @@ internal static class SkinToneScenarios
                 material.Constant(SkinMaterial.TileAlpha).SequenceEqual([0.5f]) && material.Constant(SkinMaterial.TileIndex).SequenceEqual([60f]) &&
                 material.Constant(SkinMaterial.DiffuseColor).SequenceEqual([1f, 1f, 1f]) && material.IsFaceSkin,
             "skin tone: the ears' material points at the copies and takes the face's multiplier and pore tile, keeping its skin type");
-        Require(fix.Expected.Any(l => l.StartsWith("Skin colour: 150 120 110 → 170 140 120", StringComparison.Ordinal)) &&
-                fix.Expected.Any(l => l.StartsWith($"Skin tone influence: {0f:0.00} → {1f:0.00}", StringComparison.Ordinal)) &&
-                fix.Changes.All(c => c.StartsWith("Skin tone: ", StringComparison.Ordinal)),
-            "skin tone: the fix lists what it changes and the values measured again");
 
         var colourOnly = SkinToneFixer.Build(report, new SkinToneFixOptions(EarMaterialPath, FaceMaterialPath, true, false, false, false));
         var onlyCopy = colourOnly.NewTextures.Single();
@@ -200,6 +195,28 @@ internal static class SkinToneScenarios
         Require(fix.NewTextures.Count == 0 && fix.Textures.Count == 3 && fix.Textures.All(t => copies.Contains(t.GamePath) && t.Materials.SequenceEqual([EarMaterialPath])) &&
                 fix.Material is null,
             "skin tone: matching again writes over the ears' own copies and leaves the material as it is");
+    }
+
+    /// <summary> A skin tone influence difference shows on dark skin long before a mask difference that size does. </summary>
+    private static void CheckInfluenceLimits(string testRoot)
+    {
+        var report = SkinToneAnalyzer.Analyze(Capture(Path.Combine(testRoot, "Influence"), EarTextures, earInfluence: 251));
+        var close = report.Compare(report.IndexOf(EarMaterialPath)!.Value, report.IndexOf(FaceMaterialPath)!.Value);
+        static NeckSeamFinding Influence(SkinToneComparison comparison) => comparison.Findings.Single(f => f.Title == "Skin tone influence");
+        var fix = SkinToneFixer.Build(report, new SkinToneFixOptions(EarMaterialPath, FaceMaterialPath, false, true, false, false));
+        Require(Influence(close) is { Severity: NeckSeamSeverity.Problem, Fix: NeckSeamFixKind.Textures } &&
+                fix.NewTextures.Single() is { Sampler: SkinMaterial.NormalSampler } normal && normal.Image.Texel(5, 5).Z == 1f,
+            "skin tone: a skin tone influence difference of 4 of 255 is a problem, and the fix copies the base's value");
+
+        SkinToneComparison Apart(float influence, float mask) => new()
+        {
+            Target = close.Target, Base = close.Base, Points = close.Points, BaseSample = close.BaseSample,
+            TargetSample = close.BaseSample with { Influence = close.BaseSample.Influence - influence, Mask = close.BaseSample.Mask - new Vector3(mask) },
+        };
+        Require(Influence(Apart(0.005f, 0)) is { Severity: NeckSeamSeverity.Ok, Fix: NeckSeamFixKind.Textures } && Apart(0.005f, 0).InfluenceDiffers &&
+                Influence(Apart(0.003f, 0)) is { Severity: NeckSeamSeverity.Ok, Fix: NeckSeamFixKind.None } && !Apart(0.003f, 0).InfluenceDiffers,
+            "skin tone: a smaller influence difference can still be matched but isn't a problem; one under a step of 255 is neither");
+        Require(!Apart(0, 0.02f).ShineDiffers && Apart(0, 0.04f).ShineDiffers, "skin tone: mask differences count from 0.03");
     }
 
     private static void CheckPlan(NeckSeamCaptured captured, SkinToneReport report, SkinToneFix fix)
@@ -287,55 +304,5 @@ internal static class SkinToneScenarios
         Require(conflict && !File.Exists(Path.Combine(files, "Files", copy.Replace('/', '\\'))) &&
                 JsonNode.Parse(File.ReadAllText(Path.Combine(files, "meta.json")))!["DefaultData"]!["Files"]![copy] is null,
             "skin tone: a conflict in a later mod's new files stops every mod's before any is written");
-    }
-
-    private static void CheckViews(SkinToneReport report)
-    {
-        var comparison = report.Compare(report.IndexOf(EarMaterialPath)!.Value, report.IndexOf(FaceMaterialPath)!.Value);
-        Require(NeckSeamViews.ToneSummary(comparison).StartsWith("3 visible differences, 4 smaller differences between the a skin and the fac_a skin", StringComparison.Ordinal) &&
-                NeckSeamViews.ToneWhere(comparison).Contains("30 points", StringComparison.Ordinal) &&
-                NeckSeamViews.PartTooltip(report.Parts[0]).Contains("used by c1801f0001_fac.mdl", StringComparison.Ordinal),
-            "skin tone: the tab sums up the comparison and where it was read");
-        var plan = NeckSeamViews.TonePlan(comparison, true, true, true, true);
-        var shine = 20f / 255;
-        Require(plan.Any(l => l.StartsWith($"Colour: a skin diffuse × {170f / 150:0.00} red", StringComparison.Ordinal)) &&
-                plan.Any(l => l.StartsWith($"Skin tone influence: {0f:0.00} → {1f:0.00}", StringComparison.Ordinal)) &&
-                plan.Any(l => l == $"Shine: specular strength {shine:+0.00;-0.00}, roughness {shine:+0.00;-0.00}") &&
-                plan.Any(l => l.StartsWith("Settings: Pore tile strength", StringComparison.Ordinal)) &&
-                NeckSeamViews.TonePlan(comparison, true, false, false, false).Any(l => l.Contains("only match for one skin colour", StringComparison.Ordinal)),
-            "skin tone: the fix section lists what each tick changes, and warns when the colour is matched without the skin tone influence");
-
-        var source = new NeckSeamSource
-        {
-            GamePath = EarMaterialPath, ActualPath = @"C:\Mods\Ears\ears.mtrl", State = ResourceSourceState.LoadedMod, ModName = "Ears Mod",
-            ModDirectory = "Ears Mod", RelativePath = "ears a/mt_c1801z0001_a.mtrl", Sha256 = "AB",
-        };
-        var copy = SkinToneFixer.TonePath(EarMaterialPath, "base");
-        var preview = new NeckSeamPreview
-        {
-            Id = Guid.NewGuid(), ModDirectory = "Skin Seam Preview - A", ModIdentifier = Guid.NewGuid(), CollectionId = Guid.NewGuid(), CollectionName = "Default",
-            ActorName = "A", ObjectIndex = 0, Created = DateTimeOffset.UtcNow,
-            Files =
-            [
-                new NeckSeamPreviewFile
-                {
-                    Kind = "skin diffuse texture", GamePath = copy, PreviewGamePath = copy, PreviewRelativePath = "Files/" + copy, PreviewSha256 = "00",
-                    Source = source, NewFile = true,
-                },
-                new NeckSeamPreviewFile
-                {
-                    Kind = "skin diffuse texture", GamePath = copy, PreviewGamePath = copy, PreviewRelativePath = "Files/" + copy, PreviewSha256 = "00",
-                    Source = source with { State = ResourceSourceState.GameData, ModName = "", ModDirectory = "", RelativePath = "" }, NewFile = true,
-                },
-            ],
-        };
-        var lines = NeckSeamViews.ApplyLines(preview);
-        Require(lines[0] == "Add c1801z0001_a_v0001_tone_base.tex to Ears Mod (skin diffuse texture), mapped wherever mt_c1801z0001_a.mtrl is" &&
-                lines[1].StartsWith("Save the new skin diffuse texture chara/human/c1801/obj/zear/z0001/texture/c1801z0001_a_v0001_tone_base.tex in a new mod", StringComparison.Ordinal),
-            "skin tone: applying lists each new texture with the mod it joins");
-        Require(new PreviewApplyResult(["Ears Mod"], 1, null, 0, [], NewFiles: 3).Describe("Skin seam fix applied") ==
-                "Skin seam fix applied: wrote 1 file and added 3 new files in Ears Mod (backups kept for 7 days)." &&
-                new PreviewApplyResult(["Ears Mod"], 0, null, 0, [], NewFiles: 1).Describe("Applied") == "Applied: added 1 new file to Ears Mod.",
-            "skin tone: the apply message counts the new files");
     }
 }

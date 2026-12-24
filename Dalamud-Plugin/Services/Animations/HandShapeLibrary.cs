@@ -9,7 +9,8 @@ namespace InstantEdit.Services.Animations;
 /// <summary>
 /// The hand shapes the user captured from a posed hand, by name, kept in the config folder. A shape is each finger
 /// bone's name and its turn from rest, as <see cref="HandShapes.Capture"/> gives them. The Timeline reads the list
-/// on the UI thread while a bake may read a shape, so every member takes the lock.
+/// on the UI thread while a bake may read a shape, so every member takes the lock. Another game client may write the
+/// file too: a change goes onto what is there now (<see cref="SharedFile"/>).
 /// </summary>
 internal sealed class HandShapeLibrary
 {
@@ -18,9 +19,10 @@ internal sealed class HandShapeLibrary
     private static readonly JsonSerializerOptions Json = new() { NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals };
 
     private readonly string? path;
+    private readonly SharedFile? shared;
     private readonly Action<string>? warn;
     private readonly object gate = new();
-    private readonly Dictionary<string, ImmutableDictionary<string, Quaternion>> shapes = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, ImmutableDictionary<string, Quaternion>> shapes = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly record struct Turn(float X, float Y, float Z, float W);
 
@@ -31,25 +33,40 @@ internal sealed class HandShapeLibrary
         if (configDirectory == null)
             return;
         path = Path.Combine(configDirectory, FileName);
+        shared = new SharedFile(path);
+        Refresh();
+    }
+
+    /// <summary>Reads the file when it isn't as last seen here; the caller holds the lock, or is the constructor.</summary>
+    private void Refresh()
+    {
+        string? problem = null;
+        var bytes = shared?.Reread(out problem);
+        if (problem != null)
+            warn?.Invoke("Could not read saved hand shapes: " + problem);
+        if (bytes == null)
+            return;
         try
         {
-            if (!File.Exists(path) || JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllBytes(path), Json) is not { } saved)
+            if (JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(bytes, Json) is not { } saved)
                 return;
             var skipped = 0;
+            var read = new Dictionary<string, ImmutableDictionary<string, Quaternion>>(StringComparer.OrdinalIgnoreCase);
             foreach (var (name, value) in saved)
             {
-                if (Read(value) is { } turns && Check(name, turns, out var trimmed) == null && !shapes.ContainsKey(trimmed))
-                    shapes[trimmed] = turns;
+                if (Read(value) is { } turns && Check(name, turns, out var trimmed) == null && !read.ContainsKey(trimmed))
+                    read[trimmed] = turns;
                 else
                     skipped++;
             }
+            shapes = read;
             if (skipped > 0)
             {
                 Backup();
                 warn?.Invoke($"Skipped {skipped} unreadable hand shape(s); backed up the file as {FileName}.bak.");
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        catch (JsonException e)
         {
             Backup();
             warn?.Invoke("Could not read saved hand shapes: " + e.Message);
@@ -80,7 +97,7 @@ internal sealed class HandShapeLibrary
 
     /// <summary>
     /// Keeps <paramref name="turns"/> as <paramref name="name"/>, replacing a shape of the same name (case ignored).
-    /// False, with a message for the user, when the name or the turns can't be kept.
+    /// False, with a message for the user, when the name or the turns can't be kept or the file can't be written; the shapes stay as they were then.
     /// </summary>
     public bool Save(string name, ImmutableDictionary<string, Quaternion> turns, out string? error)
     {
@@ -89,38 +106,52 @@ internal sealed class HandShapeLibrary
             return false;
         lock (gate)
         {
-            shapes.Remove(trimmed);
-            shapes[trimmed] = turns;
-            Write();
+            Refresh();
+            var changed = new Dictionary<string, ImmutableDictionary<string, Quaternion>>(shapes, StringComparer.OrdinalIgnoreCase);
+            // Removed first so the name takes the new case.
+            changed.Remove(trimmed);
+            changed[trimmed] = turns;
+            error = Write(changed);
+            return error == null;
         }
-        return true;
     }
 
-    /// <summary>Removes the shape called <paramref name="name"/> (case ignored); false when there was none.</summary>
+    /// <summary>Removes the shape called <paramref name="name"/> (case ignored); false when there was none or the file can't be written, and it stays then.</summary>
     public bool Delete(string name)
     {
         lock (gate)
         {
-            if (!shapes.Remove(name.Trim()))
-                return false;
-            Write();
-            return true;
+            Refresh();
+            var changed = new Dictionary<string, ImmutableDictionary<string, Quaternion>>(shapes, StringComparer.OrdinalIgnoreCase);
+            return changed.Remove(name.Trim()) && Write(changed) == null;
         }
     }
 
-    /// <summary>Saves the file; the caller holds the lock. A failed save leaves the shapes in memory for this session.</summary>
-    private void Write()
+    /// <summary>
+    /// Saves <paramref name="changed"/> to the file and keeps it as the shapes; the caller holds the lock. A failed save leaves the shapes
+    /// as they were and gives a message for the user, else null.
+    /// </summary>
+    private string? Write(Dictionary<string, ImmutableDictionary<string, Quaternion>> changed)
     {
-        if (path == null)
-            return;
-        var file = new SortedDictionary<string, Dictionary<string, Turn>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (name, turns) in shapes)
-            file[name] = turns.ToDictionary(pair => pair.Key, pair => new Turn(pair.Value.X, pair.Value.Y, pair.Value.Z, pair.Value.W), StringComparer.Ordinal);
-        try { AnimationJournalStore.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(file, Json)); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        if (shared != null)
         {
-            warn?.Invoke("Could not save hand shapes: " + e.Message);
+            var file = new SortedDictionary<string, Dictionary<string, Turn>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, turns) in changed)
+                file[name] = turns.ToDictionary(pair => pair.Key, pair => new Turn(pair.Value.X, pair.Value.Y, pair.Value.Z, pair.Value.W), StringComparer.Ordinal);
+            try
+            {
+                // Refresh, which couldn't open the file, has warned of it.
+                if (!shared.Write(JsonSerializer.SerializeToUtf8Bytes(file, Json)))
+                    return "Could not save the shape: the file is in use.";
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                warn?.Invoke("Could not save hand shapes: " + e.Message);
+                return "Could not save the shape: " + e.Message;
+            }
         }
+        shapes = changed;
+        return null;
     }
 
     private static ImmutableDictionary<string, Quaternion>? Read(JsonElement value)

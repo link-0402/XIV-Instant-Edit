@@ -17,8 +17,77 @@ internal static class PlayGroupFixture
         Rejoins(check);
         Away(check);
         Leaves(check);
-        Ends(check);
         Sounds(check);
+        Sections(check);
+    }
+
+    /// <summary>
+    /// Loop section: one clip and two of different lengths go round the section, never past its end and never back to frame 0, also when it
+    /// ends with the clip; the shorter clip plays its own part of it. Off, nothing jumps.
+    /// </summary>
+    private static void Sections(Action<bool, string> report)
+    {
+        foreach (var (from, to, fps, speed) in new[] { (30, 60, 60f, 1f), (30, 60, 43f, 2f), (90, 120, 60f, 1f), (90, 120, 24f, 1f), (0, 45, 60f, .5f) })
+            foreach (var two in new[] { false, true })
+            {
+                var calls = new List<string>();
+                var now = 0.0;
+                var group = new TimelinePlayGroup(() => now) { SpeedPercent = speed * 100 };
+                var you = new Sim("you", 4, calls);
+                var her = new Sim("partnerOne", 1.5f, calls);
+                group.Add(you);
+                if (two)
+                    group.Add(her);
+                void Run(float seconds)
+                {
+                    for (var i = 0; i < seconds * fps; i++)
+                    {
+                        you.Tick(speed / fps);
+                        her.Tick(speed / fps);
+                        now += 1 / fps;
+                        group.Update();
+                    }
+                }
+                group.Section.Set(from, to, 120);
+                Run(6 / speed);
+                calls.Clear();
+                var (least, most, rounds, last) = (float.MaxValue, 0f, 0, you.Time);
+                for (var i = 0; i < 6 / speed * fps; i++)
+                {
+                    Run(1 / fps);
+                    least = Math.Min(least, you.Time);
+                    most = Math.Max(most, you.Time);
+                    if (you.Time < last - .1f)
+                        rounds++;
+                    last = you.Time;
+                }
+                var expected = 6f / ((to - from) / 30f);
+                var ok = least >= from / 30f - .001f && most <= to / 30f + .001f && Math.Abs(rounds - expected) <= expected * .12f + 1 &&
+                         !calls.Contains("you again");
+                report(ok, $"loop section: frames {from} to {to} go round at {fps} fps, {(two ? "a shorter clip playing with it" : "alone")}, at {speed * 100}%" +
+                           (ok ? "" : FormattableString.Invariant($" (time {least} to {most}, {rounds} rounds for {expected}; {string.Join(", ", calls.Take(10))})")));
+                if (from >= 45 || !two)
+                    continue;
+                calls.Clear();
+                group.Section.Toggle(120, 0, null);
+                Run(5 / speed);
+                report(!group.Section.On && you.Time >= 0 && !calls.Any(call => call == $"you seek {from / 30f:0.##}"),
+                    $"loop section: off, frames {from} to {to} play on to the clip's end");
+            }
+
+        // Back to the start goes to the section's start: paused clips stay paused there, a shorter one on its end.
+        var log = new List<string>();
+        var paused = new TimelinePlayGroup();
+        var one = new Fake("you", log) { PlayedSeconds = 4, TimeSeconds = 1 };
+        var other = new Fake("partnerOne", log) { PlayedSeconds = 1.5f, TimeSeconds = 1 };
+        paused.Add(one);
+        paused.Add(other);
+        paused.Update();
+        paused.Pause();
+        log.Clear();
+        paused.ToSection(3);
+        report(!paused.Playing && log.SequenceEqual(["you pause", "you seek 3", "partnerOne pause", "partnerOne hold 1.5"]),
+            "loop section: back to the start puts paused clips on its start " + (paused.Playing ? "(playing)" : ""));
     }
 
     /// <summary>
@@ -122,21 +191,6 @@ internal static class PlayGroupFixture
         }
     }
 
-    /// <summary>The ruler's "ends here" marks the clips the rules hold: one two frames shorter than the leader, not one a frame shorter or as long.</summary>
-    private static void Ends(Action<bool, string> check)
-    {
-        foreach (var (leaderFrames, frames, shorter) in new[] { (64, 62, true), (64, 63, false), (65, 64, false), (64, 64, false) })
-        {
-            var group = new TimelinePlayGroup();
-            var calls = new List<string>();
-            group.Add(new Fake("you", calls) { PlayedSeconds = leaderFrames / 30f, TimeSeconds = 1 });
-            group.Add(new Fake("partnerOne", calls) { PlayedSeconds = frames / 30f, TimeSeconds = 1 });
-            group.Update();
-            check(group.ShorterEnds.Count == (shorter ? 1 : 0) && (!shorter || group.ShorterEnds[0] == ("partnerOne", frames / 30f)),
-                $"play group: a {frames}-frame clip beside a {leaderFrames}-frame leader {(shorter ? "shows where it ends" : "shows no end of its own")}");
-        }
-    }
-
     /// <summary>
     /// A pause holds the sounds the clip started (the music kept playing under a paused dance, 2026-11-19): positional ones near
     /// the actor begun since the play, never the zone's (housing, environment, the Orchestrion) or ones older than the play.
@@ -181,6 +235,10 @@ internal static class PlayGroupFixture
                !AnimationPreviewRules.Unstarted(false, [1f]) && !AnimationPreviewRules.Unstarted(false, [0f, 1f]) &&
                !AnimationPreviewRules.Unstarted(paused: true, [0f]) && !AnimationPreviewRules.Unstarted(false, []),
             "seek: a playing clip's newest control at speed 0 isn't started yet; running, paused or without controls it is");
+        // Right after a redraw the game gives a play's control the clip's time from before it, 50 frames in (in game 2026-12-23).
+        report(AnimationPreviewRules.CarriedOver(50 / 30f, played: .05f) && !AnimationPreviewRules.CarriedOver(0, .05f) &&
+               !AnimationPreviewRules.CarriedOver(.05f, .05f) && !AnimationPreviewRules.CarriedOver(float.NaN, .05f),
+            "play from 0: a control that took its time from before a redraw goes back to the start, one that started at 0 is left alone");
 
         var calls = new List<string>();
         var group = new TimelinePlayGroup();

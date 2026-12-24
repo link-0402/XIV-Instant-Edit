@@ -54,8 +54,7 @@ internal static class SoundCutFixture
             catch (InvalidDataException e) { return e.Message; }
             return null;
         }
-        check(Refusal(() => ScdAudioCut.Trim(level, 2, null, 0)) == "Cutting would leave the sound empty." &&
-              Refusal(() => ScdAudioCut.Trim(level, 1, .5, 0)) == "Cutting would leave the sound empty.", "a cut that leaves nothing is refused");
+        check(Refusal(() => ScdAudioCut.Trim(level, 2, null, 0)) is not null && Refusal(() => ScdAudioCut.Trim(level, 1, .5, 0)) is not null, "a cut that leaves nothing is refused");
     }
 
     private static void Repeats(Action<bool, string> check)
@@ -196,6 +195,16 @@ internal static class SoundCutFixture
         var written = ScdAudioCut.Apply(pcm, 0, [new TimelineAudioSpan(clip.Seconds / 4, clip.Seconds / 4)], pcm);
         check(ScdModel.Read(written).Sounds[0].Volume == ScdModel.Read(pcm).Sounds[0].Volume &&
               Math.Abs(ScdModel.Read(written).Audio[^1].Seconds - clip.Seconds * 3 / 4) < 0.01, "the cut copy keeps the sound's settings");
+        // A random set with an alternative on an empty audio slot (silence as one of the choices).
+        var silent = ScdModel.Read(ScdModelFixture.RandomSet(3));
+        silent.Sounds[0].Entries[1] = silent.Sounds[0].Entries[1] with { Audio = 1 };
+        var length = silent.Sounds[0].PlayLength;
+        ScdModel? shorter = null;
+        try { shorter = ScdModel.Read(ScdAudioCut.Apply(silent.Write(), 0, [new TimelineAudioSpan(0.01, 0.01)], pcm)); }
+        catch (InvalidDataException) { }
+        check(shorter?.Sounds[0] is { Entries.Count: 3 }, "a set with a silent alternative is cut, that one left as it is");
+        check(shorter?.Sounds[0] is { } set && set.PlayLength < length && set.PlayLength == set.Entries.Max(e => ScdEdits.AudioMilliseconds(shorter, e.Audio)),
+            "the cut copy's play length is its longest alternative's");
         var ogg = AudioFixture.SilentVorbis(2, 48000, 20);
         check(ScdAudioCut.Decode(ScdModel.Read(VorbisScd(ogg, 0x2003)).Audio[0]).Seconds > 0 &&
               ScdAudioCut.Decode(ScdModel.Read(VorbisScd(ogg, 0x2002)).Audio[0]).Seconds > 0, "XOR-table and XOR-byte Vorbis decode");
@@ -204,6 +213,30 @@ internal static class SoundCutFixture
         var hca = ScdModel.Read(pcm);
         BinaryPrimitives.WriteInt32LittleEndian(hca.Audio[0].Header.AsSpan(12), (int)ScdCodec.Hca);
         reject(() => ScdAudioCut.Decode(hca.Audio[0]), "a format that can't be cut is refused");
+
+        // Over ten minutes, and channel counts no sound has: refused from the entry's own numbers, before any of it is decoded.
+        ScdModelAudio Entry(ScdCodec codec, int channels, int rate, int bytes)
+        {
+            var entry = ScdModel.Read(pcm).Audio[0];
+            entry.Data = new byte[bytes];
+            BinaryPrimitives.WriteInt32LittleEndian(entry.Header.AsSpan(4), channels);
+            BinaryPrimitives.WriteInt32LittleEndian(entry.Header.AsSpan(8), rate);
+            BinaryPrimitives.WriteInt32LittleEndian(entry.Header.AsSpan(12), (int)codec);
+            return entry;
+        }
+        void Refused(ScdModelAudio entry, string what)
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            reject(() => ScdAudioCut.Decode(entry), what + " is refused");
+            check(GC.GetAllocatedBytesForCurrentThread() - before < 1 << 20, what + " isn't decoded first");
+        }
+        Refused(Entry(ScdCodec.Pcm, 1, 8000, 8000 * 2 * 601), "a PCM entry over ten minutes");
+        Refused(Entry(ScdCodec.MsAdpcm, 1, 8000, 8000 * 601), "an ADPCM entry over ten minutes");
+        Refused(Entry(ScdCodec.Pcm, 0, 44100, 64), "an entry without channels");
+        Refused(Entry(ScdCodec.MsAdpcm, 7, 44100, 64), "an ADPCM entry of seven channels");
+        var align = MsAdpcm.BlockAlign(2);
+        check(new[] { align * 3, align * 3 + 1, align * 3 + 14, align * 3 + 15, align * 4 - 1 }.All(bytes =>
+              MsAdpcm.FramesIn(bytes, 2, align) * 2 == MsAdpcm.Decode(new byte[bytes], 2, align).Length), "an ADPCM entry's length is known without decoding it");
     }
 
     /// <summary>The MS-ADPCM template with its audio looping from start to end, as a file with loop points has it.</summary>

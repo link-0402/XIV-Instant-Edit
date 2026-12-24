@@ -22,7 +22,7 @@ internal sealed record PlaybackActor(Func<ICharacter?> GPose, Func<IGameObject?>
 
 /// <summary>
 /// Plays, pauses, speeds up and scrubs a timeline on the GPose actor (the GPose target, else the
-/// posed copy of the player at object 201), following Brio: AnimLock mode, BaseOverride and
+/// posed copy of the player), following Brio: AnimLock mode, BaseOverride and
 /// ActionTimelineSequencer.PlayTimeline. Writes happen only in GPose, whose actors are client-only;
 /// outside it the class only reads (<see cref="CurrentTime"/>). Scrubbing writes LocalTime on the
 /// live Havok controls holding the clip, found by binding fingerprint rather than control index; it
@@ -34,8 +34,6 @@ internal sealed record PlaybackActor(Func<ICharacter?> GPose, Func<IGameObject?>
 /// </summary>
 internal sealed unsafe class AnimationPlayback : IDisposable
 {
-    // GPose copies the player into this slot; the overworld player is hidden while posing.
-    public const int GPosePlayerIndex = 201;
     // GPose characters (the posed copies and actors posing tools add) start here.
     public const int FirstGPoseIndex = 200;
     // ActionTimeline row normal/idle, played after a stop when nothing overrode the base before (Brio does the same).
@@ -112,6 +110,11 @@ internal sealed unsafe class AnimationPlayback : IDisposable
         /// timestamp): the game's start at 0 would undo it, so <see cref="SeekOnStart"/> writes it again once the control runs.
         /// </summary>
         public (float Seconds, long At)? StartSeek { get; set; }
+        /// <summary>
+        /// A play that starts its clip at 0 (<see cref="StartAtZero"/>): when (<see cref="System.Diagnostics.Stopwatch"/> timestamp), and the
+        /// clip's controls from before it. Null once its own control was checked, or a seek or a pause since set another time.
+        /// </summary>
+        public (long At, nint[] Before)? FromZero { get; set; }
         /// <summary> When the last play started (<see cref="System.Diagnostics.Stopwatch"/> timestamp): only sounds begun since are the clip's. </summary>
         public long PlayedAt { get; set; }
         /// <summary> When the last pause that holds sounds came (<see cref="System.Diagnostics.Stopwatch"/> timestamp); 0 for one that doesn't. </summary>
@@ -479,8 +482,11 @@ internal sealed unsafe class AnimationPlayback : IDisposable
     /// sounds held, in this call, before a frame plays it (the pause's own steps, without the time read from a control not bound yet). The
     /// held time goes onto the clip's controls once they bind (<see cref="Apply"/> every frame).
     /// </param>
+    /// <param name="fromZero">
+    /// The clip starts at 0 also right after a redraw, when the game would start its motion where it was before (<see cref="StartAtZero"/>).
+    /// </param>
     public bool Play(ushort timelineId, string? bindingFingerprint = null, ushort? expectedIndex = null, bool face = false, ushort? actorIndex = null,
-        bool ownedReplay = false, float? pausedAt = null)
+        bool ownedReplay = false, float? pausedAt = null, bool fromZero = false)
     {
         RequireFrameworkThread();
         if (timelineId == 0)
@@ -506,6 +512,8 @@ internal sealed unsafe class AnimationPlayback : IDisposable
         session.Paused = pausedAt != null;
         session.Hold = pausedAt;
         session.StartSeek = null;
+        session.FromZero = fromZero && !face && pausedAt == null && bindingFingerprint != null
+            ? (session.PlayedAt, Matching(chara, bindingFingerprint).ToArray()) : null;
         session.SpeedSet |= pausedAt != null;
         // A face played while a redraw's release is pending (a stop's or the poll's let go in the frame the body is back) keeps it, so the
         // body clip still goes back under the face (review F2); a body play replaces it.
@@ -579,11 +587,9 @@ internal sealed unsafe class AnimationPlayback : IDisposable
         session.OffsetBase = null;
     }
 
-    /// <summary> Holds the clip where it is: slot speeds and the matched controls' speed go to 0, and the clip's sounds hold too. </summary>
-    public bool Pause() => Pause(holdSounds: true);
-
     /// <summary>
-    /// <see cref="Pause()"/>; without <paramref name="holdSounds"/> the clip's sounds play on, as when a shorter clip holds its last
+    /// Holds the clip where it is: slot speeds and the matched controls' speed go to 0, and the clip's sounds hold too. Without
+    /// <paramref name="holdSounds"/> the clip's sounds play on, as when a shorter clip holds its last
     /// frame while the play group plays on.
     /// </summary>
     public bool Pause(bool holdSounds)
@@ -617,6 +623,7 @@ internal sealed unsafe class AnimationPlayback : IDisposable
         session.SpeedSet = true;
         session.Hold = hold;
         session.StartSeek = null;
+        session.FromZero = null;
         session.PausedAt = holdSounds ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (holdSounds)
             HoldSounds(session, chara);
@@ -686,6 +693,7 @@ internal sealed unsafe class AnimationPlayback : IDisposable
             return Fail(problem);
         session.Fingerprint = bindingFingerprint;
         session.Hold = PlaybackHold.Sought(session.Hold, paused: session.Paused, away: session.Away, owned: session.OwnedReplay, user: user, seconds: seconds);
+        session.FromZero = null;
         if (WriteTime(chara, bindingFingerprint, seconds) == 0)
         {
             // Paused, the hold puts the time on the clip's controls once they bind (Apply): a seek before then is held, not refused, so the
@@ -731,6 +739,28 @@ internal sealed unsafe class AnimationPlayback : IDisposable
             return;
         session.StartSeek = null;
         WriteTime(chara, fingerprint, pending.Seconds + (float)since);
+    }
+
+    /// <summary>
+    /// A play from 0 right after a redraw (<see cref="Session.FromZero"/>): its sounds, effects and faces start at 0, but the game starts its
+    /// motion at the time the clip had before the redraw (<see cref="AnimationPreviewRules.CarriedOver"/>). Once the play's own control runs,
+    /// it goes to the time since the play. The controls from before the play blend out as they are.
+    /// </summary>
+    private void StartAtZero(Character* chara, Session session, (long At, nint[] Before) play)
+    {
+        var since = System.Diagnostics.Stopwatch.GetElapsedTime(play.At).TotalSeconds;
+        if (session.Paused || session.Fingerprint is not { } fingerprint || since > AnimationPreviewRules.StartSeekWait)
+        {
+            session.FromZero = null;
+            return;
+        }
+        var control = Pick(chara, fingerprint, newest: true);
+        if (control == null || play.Before.Contains((nint)control) || control->PlaybackSpeed == 0)
+            return;
+        session.FromZero = null;
+        var played = (float)since * session.Speed;
+        if (AnimationPreviewRules.CarriedOver(control->LocalTime, played))
+            control->LocalTime = AnimationPreviewRules.ClampTime(played, control->Binding.ptr->Animation.ptr->Duration);
     }
 
     // Whether the clip's matched controls are bound but not started by the game yet (AnimationPreviewRules.Unstarted).
@@ -874,6 +904,8 @@ internal sealed unsafe class AnimationPlayback : IDisposable
             HoldOffset(chara, session);
             if (session.StartSeek is { } pending)
                 SeekOnStart(chara, session, pending);
+            if (session.FromZero is { } play)
+                StartAtZero(chara, session, play);
             // A sound the clip starts a few frames after the pause, as after a redraw's play again, is held too.
             if (session.PausedAt != 0 &&
                 AnimationPreviewRules.HoldsLateSounds(session.Paused, System.Diagnostics.Stopwatch.GetElapsedTime(session.PausedAt).TotalSeconds))
@@ -1201,7 +1233,7 @@ internal sealed unsafe class AnimationPlayback : IDisposable
             return _actor.GPose();
         if (_targets.GPoseTarget is ICharacter { Address: not 0, ObjectIndex: >= FirstGPoseIndex } target)
             return target;
-        return _objects[GPosePlayerIndex] is ICharacter { Address: not 0 } posed ? posed : null;
+        return _objects[Actors.YourCopy.Index] is ICharacter { Address: not 0 } posed ? posed : null;
     }
 
     /// <summary>The character the bone reads are for: the workspace's actor, else the GPose actor, else your own character.</summary>
@@ -1270,7 +1302,7 @@ internal sealed unsafe class AnimationPlayback : IDisposable
     /// </summary>
     private bool PauseHeldExpressions(Session session)
     {
-        if (session.ObjectIndex != GPosePlayerIndex || !HeldExpressionRecords(out var start, out var found))
+        if (session.ObjectIndex != Actors.YourCopy.Index || !HeldExpressionRecords(out var start, out var found))
             return false;
         var controller = new Span<byte>(start, EventGPoseController.StructSize);
         var paused = false;

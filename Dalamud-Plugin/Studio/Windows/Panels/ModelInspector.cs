@@ -229,13 +229,18 @@ internal sealed class ModelInspector
         ImGui.TextUnformatted($"{item.Models.Count} {(subject.HasRaces ? "race model(s)" : "model(s)")}, {item.Materials.Count} material(s), {item.Materials.Sum(m => m.Textures.Count)} texture(s)");
 
         ImGui.Spacing();
-        ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove from modpack", "Its setup is kept if you add it again."))
-            _tree.AskRemoveItem(item);
-        ImGui.PopStyleColor();
+        // An open mod's item is removed with its tile on the left, which takes its files out of the mod.
+        if (!_session.ForMod)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
+            if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove from modpack", "Its setup is kept if you add it again."))
+                _tree.AskRemoveItem(item);
+            ImGui.PopStyleColor();
+        }
         if (_session.CopiedMaterial is { } copied)
         {
-            ImGui.SameLine();
+            if (!_session.ForMod)
+                ImGui.SameLine();
             if (Lu.IconTextButton(FontAwesomeIcon.Paste, "Paste material", $"Paste \"{copied.Name}\" onto this model."))
                 _tree.RequestPaste(item, -1);
         }
@@ -304,7 +309,7 @@ internal sealed class ModelInspector
             // The click changes on, so the pop follows what was pushed.
             bool marked = !on;
             if (marked) ImGui.PushStyleColor(ImGuiCol.Text, Theme.Accent);
-            if (ImGui.Checkbox($"{rg.DisplayName}##vanilla{rg.RaceCode}", ref on))
+            if (Lu.Checkbox($"{rg.DisplayName}##vanilla{rg.RaceCode}", ref on))
                 _session.SetVanillaModel(item, rg, on);
             if (marked) ImGui.PopStyleColor();
         }
@@ -719,7 +724,7 @@ internal sealed class ModelInspector
             PackPlaceUi.VariantGroupRow(_session, "##modelvariantgroup", _session.VariantGroupOf(model), g => _session.SetVariantGroup(model, g));
 
         int remove = -1;
-        var names = PortSession.VariantNames(model.VariantPaths);
+        var names = PortSession.VariantNames(model.VariantPaths, model.VariantNames);
         for (int i = 0; i < model.VariantPaths.Count; i++)
         {
             var path = model.VariantPaths[i];
@@ -791,7 +796,7 @@ internal sealed class ModelInspector
         {
             Lu.Label("Translucent", "Blends see-through parts by opacity instead of cutting them off at 50%.");
             bool translucent = mat.Translucent;
-            if (ImGui.Checkbox("##MatTranslucent", ref translucent))
+            if (Lu.Checkbox("##MatTranslucent", ref translucent))
             {
                 mat.Translucent = translucent;
                 _session.MarkDirty();
@@ -802,7 +807,7 @@ internal sealed class ModelInspector
         {
             Lu.Label("Backfaces", "Draws faces seen from behind.");
             bool backfaces = mat.ShowBackfaces;
-            if (ImGui.Checkbox("##MatBackfaces", ref backfaces))
+            if (Lu.Checkbox("##MatBackfaces", ref backfaces))
             {
                 mat.ShowBackfaces = backfaces;
                 _session.MarkDirty();

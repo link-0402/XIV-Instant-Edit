@@ -27,7 +27,7 @@ internal static class HistoryEntryScenarios
         var ring = Texture("Ring Mod", "Ring Mod", "chara/a/ring_d.tex", "AA", "BB");
         var band = Texture("Ring Mod", "Ring Mod", "chara/a/band_n.tex", "CC", "DD");
         var entry = HistoryEntries.Compression(run, [ring, band], at);
-        Require(entry is { Source: HistorySource.Compression, Label: "Compressed textures", ModDirectory: "Ring Mod", ModName: "Ring Mod", State: HistoryState.Done } &&
+        Require(entry is { Source: HistorySource.Compression, ModDirectory: "Ring Mod", ModName: "Ring Mod", State: HistoryState.Done } &&
                 entry.Record == run.ToString("N") && entry.At == at && entry.LastAt == at && entry.Files.Count == 2 &&
                 entry.Files[0] is { BeforeHash: "AA", AfterHash: "BB", RelativePath: "chara/a/ring_d.tex", ModDirectory: "Ring Mod" } &&
                 entry.Files[0].BackupPath == ring.Backup && entry.Files[1] is { BeforeHash: "CC", AfterHash: "DD" } && entry.Files[1].BackupPath == band.Backup &&
@@ -36,8 +36,8 @@ internal static class HistoryEntryScenarios
             "history entry: a compression run is one entry, keyed by its run, with one file per texture at the texture's own path");
         var other = Texture("Body Mod", "", "chara/b/body_d.tex", "EE", "FF");
         var two = HistoryEntries.Compression(run, [other, ring, band], at);
-        Require(two.ModDirectory == "Body Mod" && two.ModName == "Body Mod and 1 more" && two.Files[0].ModName == "Body Mod",
-            $"history entry: a run over two mods names the first (its folder when it has no name) and how many more ({two.ModName})");
+        Require(two.ModDirectory == "Body Mod" && two.Files[0].ModName == "Body Mod",
+            $"history entry: a run over two mods goes under the first, by its folder when it has no name ({two.ModName})");
 
         var refit = new RefitGroup
         {
@@ -51,7 +51,7 @@ internal static class HistoryEntryScenarios
             ],
         };
         var hair = HistoryEntries.Refit(refit, "Hair Mod", "Hair Mod");
-        Require(hair is { Source: HistorySource.Refit, Label: "Refit", ModDirectory: "Hair Mod", ModName: "Hair Mod", State: HistoryState.Done } &&
+        Require(hair is { Source: HistorySource.Refit, ModDirectory: "Hair Mod", ModName: "Hair Mod", State: HistoryState.Done } &&
                 hair.Record == at.ToString("O") && hair.At == at && hair.Files.Count == 2 &&
                 hair.Files[1] is { BeforeHash: "A2", AfterHash: "B2", RelativePath: "chara/hair_n.tex" } && hair.Files[1].BackupPath == refit.Files[1].Backup &&
                 hair.Files.Select(file => file.FullPath).SequenceEqual(refit.Files.Select(file => file.File), StringComparer.OrdinalIgnoreCase),
@@ -64,11 +64,11 @@ internal static class HistoryEntryScenarios
         var large = File("Ring Mod", "Files/ring Large.mdl", "AA", "BB", "ring Large.mdl.1.bak");
         var small = File("Ring Mod", "Files/ring Small.mdl", "CC", "DD", "ring Small.mdl.1.bak");
         var sizes = HistoryEntries.Model(HistorySource.SizesExport, "Sizes export", [large, small], at);
-        Require(sizes is { Source: HistorySource.SizesExport, Label: "Sizes export", ModDirectory: "Ring Mod", ModName: "Ring Mod", State: HistoryState.Done } &&
+        Require(sizes is { Source: HistorySource.SizesExport, ModDirectory: "Ring Mod", ModName: "Ring Mod", State: HistoryState.Done } &&
                 sizes.At == at && sizes.LastAt == at && sizes.Files.SequenceEqual([large, small]) && sizes.Saves.Count == 0,
             "history entry: a model export is one entry with its files, named after the mod");
         var import = HistoryEntries.Model(HistorySource.ModelImport, "Imported from Blender", [large], at);
-        Require(import is { Source: HistorySource.ModelImport, Label: "Imported from Blender" } &&
+        Require(import.Source == HistorySource.ModelImport &&
                 HistoryEntry.KindOf(import.Source, ".mdl") == HistoryKind.Models,
             "history entry: a Blender import is listed under Models");
     }
@@ -85,7 +85,7 @@ internal static class HistoryEntryScenarios
         var ring = File("Ring Mod", "chara/a/ring.mtrl", "AA", "BB", "ring.mtrl.bak");
         var band = File("Ring Mod", "chara/a/band.tex", "CC", "DD", "band.tex.bak");
         var entry = HistoryEntries.Preview(new HistoryNote(HistorySource.Material, "Saved material"), [ring, band], at);
-        Require(entry.Source == HistorySource.Material && entry.Label == "Saved material" && entry.ModDirectory == "Ring Mod" &&
+        Require(entry.Source == HistorySource.Material && entry.ModDirectory == "Ring Mod" &&
                 entry.ModName == "Ring Mod" && entry.At == at && entry.LastAt == at && entry.State == HistoryState.Done && entry.Files.Count == 2 &&
                 entry.Files[0].BeforeHash == "AA" && entry.Files[0].AfterHash == "BB" && entry.Files[0].BackupName == "ring.mtrl.bak" &&
                 entry.Files[1].BeforeHash == "CC" && entry.Files[1].AfterHash == "DD" && entry.Files[1].BackupName == "band.tex.bak",
@@ -93,8 +93,8 @@ internal static class HistoryEntryScenarios
 
         var other = File("Body Mod", "chara/b/body.mtrl", "EE", "FF", "body.mtrl.bak");
         var two = HistoryEntries.Preview(new HistoryNote(HistorySource.SkinSeam, "Skin seam fix"), [ring, band, other], at);
-        Require(two.ModDirectory == "Ring Mod" && two.ModName == "Ring Mod and 1 more" && two.Files.Count == 3 && two.Source == HistorySource.SkinSeam,
-            $"history entries: a preview save over two mods names the first and how many more ({two.ModName})");
+        Require(two.ModDirectory == "Ring Mod" && two.Files.Count == 3 && two.Source == HistorySource.SkinSeam,
+            "history entries: a preview save over two mods goes under the first, with the files of both");
     }
 
     private static void CheckTexture()
@@ -111,7 +111,7 @@ internal static class HistoryEntryScenarios
         var row = HistoryEntries.TextureSave(null, s, new TextureCommit("BB", Backup(1), "Texture saved"), "AA", false, at, BackupOf);
         row = HistoryEntries.TextureSave(row, s, new TextureCommit("CC", Backup(2), "Texture saved"), "BB", true, at.AddMinutes(1), BackupOf);
         row = HistoryEntries.TextureSave(row, s, new TextureCommit("DD", Backup(3), "Texture saved"), "CC", false, at.AddMinutes(2), BackupOf);
-        Require(row.Source == HistorySource.TextureSession && row.Record == s.Id.ToString("N") && row.Label == "Texture edit" &&
+        Require(row.Source == HistorySource.TextureSession && row.Record == s.Id.ToString("N") &&
                 row.ModDirectory == "Ring Mod" && row.At == at && row.LastAt == at.AddMinutes(2) && row.State == HistoryState.Done && row.Files.Count == 1 &&
                 row.Files[0].BeforeHash == "AA" && row.Files[0].AfterHash == "DD" && row.Files[0].BackupTargetId == "target" &&
                 row.Files[0].BackupName == "ring_d.tex.1.bak" && row.Files[0].GamePath == s.GamePath &&
@@ -128,7 +128,7 @@ internal static class HistoryEntryScenarios
         const string material = "chara/a/mt_ring_a.mtrl";
         var copy = HistoryEntries.TextureCopy(s, new TextureCommit("BB", "", "Texture copy saved",
             Path.Combine("D:\\", "Backups", "m", "mt_ring_a.mtrl.1.bak"), material, "EE", "FF"), at, BackupOf);
-        Require(copy is { Source: HistorySource.TextureCopy, Label: "Texture copy", ModDirectory: "Ring Mod", State: HistoryState.Done, Files.Count: 1 } &&
+        Require(copy is { Source: HistorySource.TextureCopy, ModDirectory: "Ring Mod", State: HistoryState.Done, Files.Count: 1 } &&
                 copy.Record == s.Id.ToString("N") && copy.At == at && copy.LastAt == at && copy.Saves.Count == 0 &&
                 copy.Files[0] is { RelativePath: material, BeforeHash: "EE", AfterHash: "FF", BackupTargetId: "target", BackupName: "mt_ring_a.mtrl.1.bak" } &&
                 string.Equals(copy.Files[0].FullPath, Path.Combine(mods, "Ring Mod", "chara", "a", "mt_ring_a.mtrl"), StringComparison.OrdinalIgnoreCase),
@@ -137,7 +137,7 @@ internal static class HistoryEntryScenarios
         var variant = new TextureVariantCommit("HH", Path.Combine("D:\\", "Backups", "v", "ring_d_Blue.tex.1.bak"), "chara/a/ring_d_Blue.tex",
             Guid.Empty, Guid.Empty, Guid.Empty, "");
         var blue = HistoryEntries.TextureVariantSave(s, variant, "Blue", "GG", at, BackupOf);
-        Require(blue is { Source: HistorySource.TextureVariant, Label: "Texture variant", Files.Count: 1, Saves.Count: 0 } &&
+        Require(blue is { Source: HistorySource.TextureVariant, Files.Count: 1, Saves.Count: 0 } &&
                 blue.Record == s.Id.ToString("N") + "/Blue" && blue.At == at && blue.LastAt == at &&
                 blue.Files[0] is { RelativePath: "chara/a/ring_d_Blue.tex", BeforeHash: "GG", AfterHash: "HH", BackupName: "ring_d_Blue.tex.1.bak" },
             "history entries: a variant overwrite is its own entry, keyed by the session and the variant");

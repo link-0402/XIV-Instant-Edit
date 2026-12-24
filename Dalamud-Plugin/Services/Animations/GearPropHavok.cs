@@ -251,6 +251,8 @@ internal static unsafe class GearPropHavok
         {
             doc.Container->Animations = oldAnimations;
             doc.Container->Bindings = oldBindings;
+            // The arena holds the clip itself; the buffers Havok's compressor made for it are Havok's to free.
+            final->VirtDtor(0);
             if (File.Exists(path)) File.Delete(path);
         }
         return result;

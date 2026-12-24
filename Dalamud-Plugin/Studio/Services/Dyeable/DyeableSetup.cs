@@ -143,7 +143,7 @@ internal static class DyeableSetup
             return null;
         return new DyeableBuildSource(diffuse.SourcePath, diffuse.DyeableGrouping, diffuse.DyeableKeepShading, materialIndex,
             DyeableDomain.ModelsOf(subject, models, materials, materialRace),
-            diffuse.DyeableMasks.Count > 0 ? diffuse.DyeableMasks.Select(m => new DyeableMaskSource(m.Path, m.Dye)).ToList() : null);
+            diffuse.DyeableMasks.Count > 0 ? diffuse.DyeableMasks.Select(m => new DyeableMaskSource(m.Path, m.Dye)).ToList() : null, diffuse.DyeableEdits);
     }
 
     /// <summary>Makes the material dyeable from <paramref name="diffuse"/>; a material without an Index slot gets one on its placeholder.</summary>

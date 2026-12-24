@@ -15,6 +15,100 @@ internal static class HistoryLogScenarios
         CheckPrune(Path.Combine(root, "prune"));
         CheckKindOf();
         CheckThrowingListener();
+        CheckClosed(Path.Combine(root, "closed"));
+        CheckTwoClients(Path.Combine(root, "two-clients"));
+        CheckTwoClientsHeld(Path.Combine(root, "two-clients-held"));
+    }
+
+    private static HistoryEntry Plain(string label, DateTimeOffset at) => new() { Source = HistorySource.Heels, Label = label, At = at, LastAt = at };
+
+    private static string Labels(HistoryLog log) => string.Join(", ", log.Entries.Select(entry => entry.Label).Order(StringComparer.Ordinal));
+
+    /// <summary> Two game clients keep one log open: each one's change goes onto what the other saved. </summary>
+    private static void CheckTwoClients(string folder)
+    {
+        var now = DateTimeOffset.UtcNow;
+        HistoryLog one = new(folder, retention: () => TimeSpan.FromDays(7)), two = new(folder);
+        var a = one.Add(Plain("a", now));
+        two.Add(Plain("b", now));
+        one.Upsert(HistorySource.Material, "c", _ => new HistoryEntry { Source = HistorySource.Material, Record = "c", Label = "c", At = now, LastAt = now });
+        Require(Labels(new HistoryLog(folder)) == "a, b, c" && Labels(one) == "a, b, c", $"history log: entries another game client added since are kept ({Labels(new HistoryLog(folder))})");
+
+        two.MarkUndone(a.Id, now);
+        var changes = 0;
+        one.Changed += () => changes++;
+        one.Refresh();
+        one.Refresh();
+        Require(one.Entries.Single(entry => entry.Id == a.Id).State == HistoryState.Undone && changes == 1,
+            "history log: a refresh takes in another client's undo and says so once");
+        one.Update(a.Id, entry =>
+        {
+            entry.Label = "a again";
+            return entry;
+        });
+        Require(new HistoryLog(folder).Entries.Single(entry => entry.Id == a.Id) is { State: HistoryState.Undone, Label: "a again" },
+            "history log: an update goes onto the entry as another client left it");
+
+        Require(two.AddImported([Plain("imported", now)]) && !one.AddImported([Plain("imported twice", now)]) &&
+                Labels(new HistoryLog(folder)) == "a again, b, c, imported", "history log: old stores another client imported aren't imported again");
+
+        // Pruning looks at the entry as it is now.
+        var old = one.Add(Plain("old", now.AddDays(-9)));
+        two.MarkUndone(old.Id, now);
+        Require(one.Prune(now) == 0 && Labels(two) == "a again, b, c, imported, old", "history log: an old entry another client undid lately isn't pruned");
+
+        // A log broken meanwhile is set aside, and the entries known here are saved again.
+        System.IO.File.WriteAllText(Path.Combine(folder, HistoryLog.FileName), "{not json");
+        one.Add(Plain("d", now));
+        Require(Labels(new HistoryLog(folder)) == "a again, b, c, d, imported, old" && Directory.GetFiles(folder, HistoryLog.FileName + ".unreadable-*").Length == 1,
+            "history log: a log that breaks while open is set aside and written again whole");
+    }
+
+    /// <summary> A log another client changed and holds open: nothing is written over it, and the entries made meanwhile are saved later. </summary>
+    private static void CheckTwoClientsHeld(string folder)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var path = Path.Combine(folder, HistoryLog.FileName);
+        var warnings = new List<string>();
+        HistoryLog one = new(folder, warnings.Add, () => TimeSpan.FromDays(7)), two = new(folder);
+        two.Add(Plain("a", now.AddDays(-9)));
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            one.Add(Plain("b", now));
+            Require(warnings.Count == 1 && Labels(one) == "b" && one.Available, "history log: an entry made while the log is held open stays in memory, with a warning");
+            Require(one.Prune(now) == 0 && !one.AddImported([Plain("imported", now)]) && !one.ImportedOldStores,
+                "history log: nothing is pruned or imported while the log is held open");
+        }
+        Require(Labels(new HistoryLog(folder)) == "a", "history log: a log held open isn't written over");
+        one.Add(Plain("c", now));
+        Require(Labels(new HistoryLog(folder)) == "a, b, c", $"history log: the next save adds what couldn't be saved ({Labels(new HistoryLog(folder))})");
+
+        two.Add(Plain("d", now));
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            one.Add(Plain("e", now));
+        one.Close();
+        Require(Labels(new HistoryLog(folder)) == "a, b, c, d, e", $"history log: closing saves what couldn't be saved before ({Labels(new HistoryLog(folder))})");
+    }
+
+    /// <summary> An unloaded plugin's log no longer touches the file and the kept copies, which the next instance has by then. </summary>
+    private static void CheckClosed(string folder)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var log = new HistoryLog(folder, retention: () => TimeSpan.FromDays(7));
+        var old = log.Add(new HistoryEntry { Source = HistorySource.Material, Label = "old", At = now.AddDays(-8), LastAt = now.AddDays(-8) });
+        var kept = HistoryLog.KeptPath(folder, old.Id);
+        Directory.CreateDirectory(kept);
+        log.Close();
+        var next = new HistoryLog(folder);
+        next.Add(new HistoryEntry { Source = HistorySource.Heels, Label = "next", At = now, LastAt = now });
+
+        log.Add(new HistoryEntry { Source = HistorySource.Heels, Label = "late", At = now, LastAt = now });
+        log.Upsert(HistorySource.TextureSession, "late-session", _ => new HistoryEntry { Source = HistorySource.TextureSession, Record = "late-session" });
+        log.SetImported();
+        log.Prune(now);
+        var read = new HistoryLog(folder);
+        Require(read.Entries.Select(entry => entry.Label).Order(StringComparer.Ordinal).SequenceEqual(["next", "old"]) && !read.ImportedOldStores && Directory.Exists(kept),
+            $"history log: a closed log leaves the next instance's file and kept copies alone ({string.Join(", ", read.Entries.Select(entry => entry.Label))})");
     }
 
     /// <summary> A listener that throws never fails the save that was already written. </summary>
@@ -261,7 +355,7 @@ internal static class HistoryLogScenarios
                 && HistoryEntry.KindOf(HistorySource.ImportedBackup, ".mdl") == HistoryKind.Models
                 && HistoryEntry.KindOf(HistorySource.ImportedBackup, ".pap") == HistoryKind.Fixes
                 && new[] { HistorySource.Compression, HistorySource.Refit, HistorySource.NeckSeam, HistorySource.SkinSeam, HistorySource.FaceAsymmetry,
-                    HistorySource.Heels, HistorySource.ModBrowser }.All(source => HistoryEntry.KindOf(source, ".tex") == HistoryKind.Fixes),
+                    HistorySource.Heels, HistorySource.BodyParts, HistorySource.ModBrowser }.All(source => HistoryEntry.KindOf(source, ".tex") == HistoryKind.Fixes),
             "history log: KindOf maps each source to its kind, an imported backup by extension");
     }
 }

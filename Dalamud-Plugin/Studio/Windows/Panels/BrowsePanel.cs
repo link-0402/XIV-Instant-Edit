@@ -109,10 +109,10 @@ internal sealed class BrowsePanel : IStagePanel
         ImGui.Spacing();
         if (inPack)
         {
-            if (Lu.IconTextButton(FontAwesomeIcon.ArrowRight, "Open in Details", "Show this item's set-up."))
+            if (Lu.IconTextButton(FontAwesomeIcon.ArrowRight, "Open its set-up"))
                 _session.Focus(new Target(TargetKind.Item, subject.Key));
         }
-        else if (Lu.IconTextButton(FontAwesomeIcon.Plus, "Add to modpack"))
+        else if (Lu.IconTextButton(FontAwesomeIcon.Plus, "Add to modpack", $"Adds to {_session.Label(_session.AddInto)}."))
         {
             _session.AddItem(subject);
         }

@@ -5,16 +5,6 @@ using InstantEdit.Services.Animations.Timeline;
 
 namespace InstantEdit.Services.Animations.Motion;
 
-/// <summary>A bone's transform as a value: what the evaluator works with, so its loops never allocate.</summary>
-internal readonly record struct MotionTransform(Vector3 Position, Quaternion Rotation, Vector3 Scale)
-{
-    public static readonly MotionTransform Identity = new(Vector3.Zero, Quaternion.Identity, Vector3.One);
-
-    public static MotionTransform From(BoneTransform value) => new(value.Position, value.Rotation, value.Scale);
-
-    public BoneTransform ToBone() => new(Position, Rotation, Scale);
-}
-
 /// <summary>
 /// A decoded clip: every bone's local transform at each sample, on the skeleton the clip is edited
 /// on, packed as <see cref="Stride"/> floats per bone like <see cref="AnimationTake"/> (position,
@@ -105,6 +95,30 @@ internal sealed class MotionClip
         s[0] = value.Position.X; s[1] = value.Position.Y; s[2] = value.Position.Z;
         s[3] = value.Rotation.X; s[4] = value.Rotation.Y; s[5] = value.Rotation.Z; s[6] = value.Rotation.W;
         s[7] = value.Scale.X; s[8] = value.Scale.Y; s[9] = value.Scale.Z;
+    }
+
+    /// <summary>
+    /// Flips rotations onto the hemisphere of the bone's previous sample (<see cref="MotionEvaluator.Continuity"/>), sample by sample as
+    /// the values lie in memory. <see cref="Version"/> goes up once, when any flipped.
+    /// </summary>
+    internal void KeepHemispheres()
+    {
+        static Quaternion Read(ReadOnlySpan<float> s) => new(s[0], s[1], s[2], s[3]);
+        var row = Bones * Stride;
+        var flipped = false;
+        // Each bone's rotation from the second sample on: three floats in, after its position.
+        for (var at = row + 3; at < data.Length; at += Stride)
+        {
+            var s = data.AsSpan(at, 4);
+            var rotation = Read(s);
+            if (!(Quaternion.Dot(Read(data.AsSpan(at - row, 4)), rotation) < 0))
+                continue;
+            rotation = -rotation;
+            s[0] = rotation.X; s[1] = rotation.Y; s[2] = rotation.Z; s[3] = rotation.W;
+            flipped = true;
+        }
+        if (flipped)
+            Version++;
     }
 
     /// <summary>Every bone's local transform at timeline frame <paramref name="frame"/>, between the two samples around it.</summary>

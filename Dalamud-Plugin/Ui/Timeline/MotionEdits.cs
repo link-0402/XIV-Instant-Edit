@@ -772,7 +772,7 @@ internal static class MotionEdits
     }
 
     /// <summary>
-    /// Adds an A key at full Amount to the mouth shapes layer at <paramref name="frame"/> (kept inside the layer). Unchanged for a layer
+    /// Adds an A key at full Amount to the mouth shapes layer at <paramref name="frame"/> (<see cref="KeyFrame"/>, kept inside the layer). Unchanged for a layer
     /// without mouth shapes, when a key is on that frame already, or past <see cref="MotionMouths.MaxKeys"/>. <paramref name="landed"/>
     /// is the frame inside the layer the key was asked for (<paramref name="frame"/> for a layer without mouth shapes).
     /// </summary>
@@ -782,14 +782,14 @@ internal static class MotionEdits
         var index = IndexOf(doc, key);
         if (index < 0 || doc.Motion[index] is not { Mouth: { } mouth } layer)
             return doc;
-        landed = Math.Clamp(frame, layer.Start, layer.End);
+        landed = Math.Clamp(KeyFrame(doc, frame), layer.Start, layer.End);
         if (mouth.Keys.Length >= MotionMouths.MaxKeys || MouthKeyIndex(layer, landed) >= 0)
             return doc;
         return WithMouth(doc, index, mouth with { Keys = Inserted(mouth.Keys, new MouthKey(landed, MouthShape.A, 1)) });
     }
 
     /// <summary>
-    /// Moves the mouth shapes layer's key at <paramref name="from"/> to <paramref name="to"/> (kept inside the layer), past its neighbours
+    /// Moves the mouth shapes layer's key at <paramref name="from"/> to <paramref name="to"/> (<see cref="KeyFrame"/>, kept inside the layer), past its neighbours
     /// if need be, the keys staying in frame order. Unchanged when no key is at <paramref name="from"/>, or another is at
     /// <paramref name="to"/>, which the move would drop. <paramref name="landed"/> is where the key ends up (<paramref name="from"/> when
     /// nothing moved).
@@ -800,7 +800,7 @@ internal static class MotionEdits
         var index = IndexOf(doc, key);
         if (index < 0 || doc.Motion[index] is not { Mouth: { } mouth } layer || MouthKeyIndex(layer, from) is not (var at and >= 0))
             return doc;
-        to = Math.Clamp(to, layer.Start, layer.End);
+        to = Math.Clamp(KeyFrame(doc, to), layer.Start, layer.End);
         if (to == from || MouthKeyIndex(layer, to) >= 0)
             return doc;
         landed = to;
@@ -1267,20 +1267,28 @@ internal static class MotionEdits
     /// <summary>
     /// Keys <paramref name="copy"/> from <paramref name="frame"/> on in a layer of the kind it was copied from: each bone's
     /// value goes into the key there, a key it starts takes a whole copied key's ease. <paramref name="pasted"/> picks what
-    /// was keyed: a key the paste started whole, else the bones it set. A pin layer takes only its keyed pins' bones.
+    /// was keyed: a key the paste started whole, else the bones it set. A pin layer takes only its keyed pins' bones. Keys that would
+    /// land off the clip, or outside a layer that covers <paramref name="frame"/>, are left out: <paramref name="left"/> of them.
     /// </summary>
-    public static TimelineDocument PasteKeys(TimelineDocument doc, string key, int frame, KeyCopy copy, out ImmutableArray<KeyPick> pasted)
+    public static TimelineDocument PasteKeys(TimelineDocument doc, string key, int frame, KeyCopy copy, out ImmutableArray<KeyPick> pasted, out int left)
     {
         frame = KeyFrame(doc, frame);
         pasted = [];
+        left = 0;
         if (Find(doc, key) is not { } layer || layer.Kind != copy.Kind)
             return doc;
+        var end = Math.Min(TimelineDocument.MaxFrames, doc.Length);
+        if (frame >= layer.Start && frame <= layer.End)
+            end = Math.Min(end, layer.End);
         var picks = ImmutableArray.CreateBuilder<KeyPick>();
         foreach (var item in copy.Keys)
         {
             var at = frame + item.Frame;
-            if (at < 0 || at > TimelineDocument.MaxFrames)
+            if (at < 0 || at > end)
+            {
+                left++;
                 continue;
+            }
             var started = KeyIndex(Find(doc, key)!, at) < 0;
             var set = new List<KeyPick>();
             foreach (var (bone, value) in item.Bones)
@@ -1357,6 +1365,18 @@ internal static class MotionEdits
         if (old.Ease == ease && Equals(old.Curve, curve))
             return doc;
         return doc with { Motion = doc.Motion.SetItem(index, layer with { Keys = layer.Keys.SetItem(at, old with { Ease = ease, Curve = curve }) }) };
+    }
+
+    /// <summary>
+    /// <see cref="SetEase(TimelineDocument, string, int, MotionInterpolation?, MotionCurve?)"/> for the layer's keys at each of
+    /// <paramref name="frames"/>; <see cref="MotionInterpolation.Custom"/> starts each key from the curve it goes by now.
+    /// </summary>
+    public static TimelineDocument SetEase(TimelineDocument doc, string key, IEnumerable<int> frames, MotionInterpolation? ease)
+    {
+        foreach (var frame in frames)
+            if (Find(doc, key) is { } layer && KeyIndex(layer, frame) is var at and >= 0)
+                doc = SetEase(doc, key, frame, ease, ease == MotionInterpolation.Custom ? MotionEvaluator.CurveOf(layer, layer.Keys[at]) : null);
+        return doc;
     }
 
     /// <summary>
@@ -1659,9 +1679,10 @@ internal static class MotionEdits
     public static TimelineDocument SetSync(TimelineDocument doc, string key, string? sync) =>
         Find(doc, key) is { } layer && layer.Sync != sync ? Replace(doc, layer with { Sync = sync }) : doc;
 
-    /// <summary><paramref name="layer"/> without the body a Fix clipping layer was measured on; any other layer as it is.</summary>
-    public static MotionLayer Unmeasured(MotionLayer layer) =>
-        layer.Fix is { Kind: MotionFixKind.Clipping, Body: not null } fix ? layer with { Fix = fix with { Body = null } } : layer;
+    /// <summary><paramref name="layer"/> without the body a Fix clipping layer was measured on and its partner; any other layer as it is.</summary>
+    public static MotionLayer Unmeasured(MotionLayer layer) => Measured(layer) ? layer with { Fix = layer.Fix! with { Body = null, Partner = null } } : layer;
+
+    private static bool Measured(MotionLayer layer) => layer.Fix is { Kind: MotionFixKind.Clipping } fix && (fix.Body != null || fix.Partner != null);
 
     /// <summary>
     /// <paramref name="layer"/> as it lands on another actor's clip: an impact without the skin read from its own actor's body and the hit
@@ -1675,7 +1696,7 @@ internal static class MotionEdits
     /// Fix clipping layer unmeasured, since a measured body is always yours. The same instance when nothing changes.
     /// </summary>
     public static TimelineDocument ForWorkspace(TimelineDocument doc, bool self) =>
-        self || !doc.Motion.Any(layer => layer.Fix is { Kind: MotionFixKind.Clipping, Body: not null }) ? doc
+        self || !doc.Motion.Any(Measured) ? doc
             : doc with { Motion = [.. doc.Motion.Select(Unmeasured)] };
 
     /// <summary>The frames layer drags stick to: every layer's start, end and keys, except <paramref name="except"/>'s.</summary>
@@ -1813,7 +1834,7 @@ internal static class MotionEdits
 
     /// <summary>
     /// Field-by-field equality, keys, bones, pins, weight points, the fix's loop pose, a link's or a penetration's holds, a mouth's keys and bases and the key timing's
-    /// moves compared by content; a clipping fix's measured body by reference.
+    /// moves compared by content; a clipping fix's measured bodies by reference.
     /// </summary>
     public static bool Same(MotionLayer a, MotionLayer b) =>
         ReferenceEquals(a, b) ||
@@ -1825,11 +1846,14 @@ internal static class MotionEdits
         a.Weights.SequenceEqual(b.Weights) &&
         (a.Fix == null ? b.Fix == null
             : b.Fix != null && a.Fix.Kind == b.Fix.Kind && a.Fix.Fade == b.Fix.Fade && a.Fix.Axes == b.Fix.Axes && a.Fix.Placement == b.Fix.Placement && a.Fix.Checks == b.Fix.Checks &&
-              a.Fix.Seam == b.Fix.Seam && a.Fix.Clip == b.Fix.Clip && a.Fix.Gap.Equals(b.Fix.Gap) && ReferenceEquals(a.Fix.Body, b.Fix.Body) && SameBones(a.Fix.LoopFirst, b.Fix.LoopFirst) && SameBones(a.Fix.LoopSecond, b.Fix.LoopSecond) && SameHand(a.Fix.Hand, b.Fix.Hand)) &&
+              a.Fix.Seam == b.Fix.Seam && a.Fix.Clip == b.Fix.Clip && a.Fix.Gap.Equals(b.Fix.Gap) && ReferenceEquals(a.Fix.Body, b.Fix.Body) && SamePartner(a.Fix.Partner, b.Fix.Partner) && SameBones(a.Fix.LoopFirst, b.Fix.LoopFirst) && SameBones(a.Fix.LoopSecond, b.Fix.LoopSecond) && SameHand(a.Fix.Hand, b.Fix.Hand)) &&
         SameIdle(a.Idle, b.Idle) && SameCopy(a.Copy, b.Copy) && MotionExpressionMixes.Same(a.Mix, b.Mix) && MotionMouths.Same(a.Mouth, b.Mouth) && SameTiming(a.Timing, b.Timing) && Equals(a.Swing, b.Swing) && a.Window == b.Window && a.Reach == b.Reach && Equals(a.Noise, b.Noise) && Equals(a.Look, b.Look) &&
         Equals(a.Repeat, b.Repeat) && Equals(a.Balance, b.Balance) && a.Keys.Length == b.Keys.Length &&
         a.Keys.Zip(b.Keys).All(pair => pair.First.Frame == pair.Second.Frame && pair.First.Moved.SequenceEqual(pair.Second.Moved, StringComparer.Ordinal) &&
             pair.First.Ease == pair.Second.Ease && Equals(pair.First.Curve, pair.Second.Curve) && SameBones(pair.First.Bones, pair.Second.Bones));
+
+    private static bool SamePartner(ClipPartner? a, ClipPartner? b) =>
+        ReferenceEquals(a, b) || a != null && b != null && a.Workspace == b.Workspace && a.Clip == b.Clip && a.Binding == b.Binding && ReferenceEquals(a.Body, b.Body);
 
     /// <summary>The links field by field, holds by sequence (a record compares the holds' arrays by reference).</summary>
     private static bool SameLink(MotionLink? a, MotionLink? b) =>

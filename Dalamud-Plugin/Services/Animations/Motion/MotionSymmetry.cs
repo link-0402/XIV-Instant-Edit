@@ -188,10 +188,10 @@ internal static class MotionSymmetry
                     }
                     break;
                 case MotionLayerKind.Pin:
-                    foreach (var pin in PinChains.Acting(layer))
+                    foreach (var pin in PinLayers.Acting(layer))
                         try
                         {
-                            foreach (var bent in PinChains.Changed(skeleton, pin))
+                            foreach (var bent in PinLayers.Changed(skeleton, pin))
                                 Add(bent);
                         }
                         catch (InvalidDataException)
@@ -220,6 +220,12 @@ internal static class MotionSymmetry
                     {
                         // Applying the layers reports the missing bone.
                     }
+                    break;
+                case MotionLayerKind.Fix when layer.Fix is { Kind: MotionFixKind.HandShape, Hand: { } hand }:
+                    // A tip the layer doesn't bend stays at rest.
+                    foreach (var rig in MotionFixes.Rigs(skeleton, hand))
+                        foreach (var finger in rig.Chains.SelectMany(chain => chain.Bones.Take(rig.HasTips && hand.Tips ? 3 : 2)))
+                            Add(finger);
                     break;
                 case MotionLayerKind.Impact:
                     foreach (var jiggled in MotionImpacts.Moved(skeleton, layer))

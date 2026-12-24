@@ -12,18 +12,18 @@ internal static class LimbSwingFixture
     public static void Run(Action<bool, string> check)
     {
         var body = HipDragFixture.Body();
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
-        var leg = PinChains.Chain(body, new MotionPin(PinChains.FootL));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
+        var leg = PinLayers.Chain(body, new MotionPin(PinChains.FootL));
         var armRest = PinSolver.Rest(body, arm);
         var legRest = PinSolver.Rest(body, leg);
         check(armRest.Kind == LimbKind.Arm && !armRest.Right && body.Bones[armRest.Frame].Name == "j_sebo_c" && MathF.Abs(armRest.Normal.Length() - 1) < 1e-5f,
             "an arm's rest: its hinge, its side, the chest as its frame");
-        check(legRest.Kind == LimbKind.Leg && body.Bones[legRest.Frame].Name == "j_kosi" && PinSolver.Rest(body, PinChains.Chain(body, new MotionPin(PinChains.FootR))).Right,
+        check(legRest.Kind == LimbKind.Leg && body.Bones[legRest.Frame].Name == "j_kosi" && PinSolver.Rest(body, PinLayers.Chain(body, new MotionPin(PinChains.FootR))).Right,
             "a leg's rest: the hips as its frame, the right one marked right");
         // A skeleton without the chest: the frame is the upper arm's parent.
         var noChest = body with { Bones = body.Bones.SetItem(15, body.Bones[15] with { Name = "x_chest" }) };
-        check(noChest.Bones[PinSolver.Rest(noChest, PinChains.Chain(noChest, new MotionPin("j_te_l"))).Frame].Name == "j_sako_l", "without the chest bone the frame is the bone above the limb");
-        check(PinSolver.Rest(body, PinChains.Chain(body, new MotionPin("n_sippo_d"))) == LimbRest.None, "a chain that is no limb has no rest");
+        check(noChest.Bones[PinSolver.Rest(noChest, PinLayers.Chain(noChest, new MotionPin("j_te_l"))).Frame].Name == "j_sako_l", "without the chest bone the frame is the bone above the limb");
+        check(PinSolver.Rest(body, PinLayers.Chain(body, new MotionPin("n_sippo_d"))) == LimbRest.None, "a chain that is no limb has no rest");
 
         var I = Quaternion.Identity;
         // Home: an arm aimed out and forward has its elbow down, turned 50 deg outward; a leg aimed down has its knee forward.
@@ -64,7 +64,7 @@ internal static class LimbSwingFixture
     private static void Straight(Action<bool, string> check)
     {
         var body = HipDragFixture.Body();
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
         var armRest = PinSolver.Rest(body, arm);
         // About straight, so the soft zone is a hair wide, and its hinge rolled off the rest's.
         foreach (var turn in new[] { 0f, 60, 120 })
@@ -90,8 +90,8 @@ internal static class LimbSwingFixture
     {
         var body = HipDragFixture.Body();
         var index = MotionEvaluator.Index(body);
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
-        var leg = PinChains.Chain(body, new MotionPin(PinChains.FootL));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
+        var leg = PinLayers.Chain(body, new MotionPin(PinChains.FootL));
         var armRest = PinSolver.Rest(body, arm);
         var legRest = PinSolver.Rest(body, leg);
         var rest = Rest(body);
@@ -124,9 +124,9 @@ internal static class LimbSwingFixture
         // Aims out to the side, across the body (in front of the other shoulder, over the other foot), and in front (the belly, a knee raise).
         var limbs = new (PinChain Chain, LimbRest LimbRest, string Name, PinChain Twin, Vector3[] Aims)[]
         {
-            (arm, armRest, "arm", PinChains.Chain(body, new MotionPin("j_te_r")),
+            (arm, armRest, "arm", PinLayers.Chain(body, new MotionPin("j_te_r")),
                 [shoulder + new Vector3(.4f, .05f, .1f), otherShoulder + new Vector3(0, 0, .15f), new Vector3(.05f, 1.15f, .15f)]),
-            (leg, legRest, "leg", PinChains.Chain(body, new MotionPin(PinChains.FootR)),
+            (leg, legRest, "leg", PinLayers.Chain(body, new MotionPin(PinChains.FootR)),
                 [hip + new Vector3(.45f, -.45f, 0), restModel[index[PinChains.FootR]].Position + new Vector3(0, .15f, .1f), hip + new Vector3(0, -.3f, .35f)]),
         };
 
@@ -308,7 +308,7 @@ internal static class LimbSwingFixture
 
         // 12. A skeleton without the chest, the arm bending from its clavicle: its own spot holds and an aim out of reach stays finite.
         var noChest = body with { Bones = body.Bones.SetItem(index["j_sebo_c"], body.Bones[index["j_sebo_c"]] with { Name = "x_chest" }) };
-        var clavicleArm = PinChains.Chain(noChest, new MotionPin("j_te_l", Top: "j_sako_l"));
+        var clavicleArm = PinLayers.Chain(noChest, new MotionPin("j_te_l", Top: "j_sako_l"));
         var clavicleRest = PinSolver.Rest(noChest, clavicleArm);
         foreach (var (shape, pose) in new[] { ("at rest", rest), ("posed", posed) })
         {
@@ -372,8 +372,8 @@ internal static class LimbSwingFixture
     {
         var body = HipDragFixture.Body();
         var index = MotionEvaluator.Index(body);
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
-        var leg = PinChains.Chain(body, new MotionPin(PinChains.FootL));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
+        var leg = PinLayers.Chain(body, new MotionPin(PinChains.FootL));
         var posed = Posed(body, arm, leg);
         var posedModel = Model(body, posed);
         var restModel = Model(body, Rest(body));
@@ -415,6 +415,24 @@ internal static class LimbSwingFixture
             check(apart < .01, $"a {name} dragged straight to an aim and by way of the side keys the same turns (apart up to {apart:0.0000} deg)");
         }
 
+        // A leg nearly straight, its knee a little forward or backward: the foot's first millimetre toward the hip takes the knee along, not out.
+        foreach (var degrees in new[] { 3f, -3f })
+        {
+            var straight = Bent(body, Rest(body), leg, degrees);
+            var was = Model(body, straight);
+            var toward = Vector3.Normalize(was[leg.Root].Position - was[leg.End].Position);
+            float Knee(float by)
+            {
+                var doc = Doc();
+                doc = PoseEdits.Reach(doc, Keyed(doc), 0, body, straight, straight, PinChains.FootL, was[leg.End].Position + toward * by, 1, start: straight,
+                    limb: PoseEdits.Limb(body, PinChains.FootL));
+                return Vector3.Distance(Model(body, MotionEvaluator.ApplyAt(body, straight, [Keyed(doc)], 0))[leg.Mid].Position, was[leg.Mid].Position);
+            }
+            var (still, first) = (Knee(0), Knee(.001f));
+            check(still < 1e-4f && first < .012f,
+                $"a foot dragged from a leg bent {degrees} degrees takes the knee along (unmoved {still * 1000:0.0} mm, after the first millimetre {first * 1000:0.0} mm)");
+        }
+
         // 4. Hips dragged 10 cm down, holding both feet (alone, and with both hands, whose chains share the back and are solved twice).
         var bent = Rest(body);
         bent[index["j_ude_b_l"]] = bent[index["j_ude_b_l"]] with { Rotation = Q(Vector3.UnitY, -80) };
@@ -422,7 +440,7 @@ internal static class LimbSwingFixture
         var bentModel = Model(body, bent);
         var hips = index[PinChains.Hips];
         var down = bentModel[hips].Position + new Vector3(0, -.1f, 0);
-        var legs = new[] { leg, PinChains.Chain(body, new MotionPin(PinChains.FootR)) };
+        var legs = new[] { leg, PinLayers.Chain(body, new MotionPin(PinChains.FootR)) };
         foreach (var (held, what) in new[] { (new[] { PinChains.FootL, PinChains.FootR }, "both feet"), (HipSolver.Defaults.ToArray(), "both feet and both hands") })
         {
             var anchors = HipSolver.Anchors(body, held);
@@ -457,8 +475,8 @@ internal static class LimbSwingFixture
     {
         var body = HipDragFixture.Body();
         var index = MotionEvaluator.Index(body);
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
-        var leg = PinChains.Chain(body, new MotionPin(PinChains.FootL));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
+        var leg = PinLayers.Chain(body, new MotionPin(PinChains.FootL));
         var (chest, hips) = (index["j_sebo_c"], index[PinChains.Hips]);
         // 40 samples: the upper arm swings 60 degrees forward and 60 back, the chest turns 20 either way, the knee bends from straight to 50 and back.
         var poses = Enumerable.Range(0, 40).Select(i =>
@@ -534,9 +552,9 @@ internal static class LimbSwingFixture
     {
         var body = HipDragFixture.Body();
         var index = MotionEvaluator.Index(body);
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
-        var twin = PinChains.Chain(body, new MotionPin("j_te_r"));
-        var leg = PinChains.Chain(body, new MotionPin(PinChains.FootL));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
+        var twin = PinLayers.Chain(body, new MotionPin("j_te_r"));
+        var leg = PinLayers.Chain(body, new MotionPin(PinChains.FootL));
         var (armRest, twinRest) = (PinSolver.Rest(body, arm), PinSolver.Rest(body, twin));
         var posed = Posed(body, arm, leg);
         var posedModel = Model(body, posed);

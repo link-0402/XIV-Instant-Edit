@@ -15,10 +15,10 @@ namespace InstantEdit.Ui.Timeline;
 /// <summary>
 /// The pose browser's content, drawn for <see cref="PoseBrowserWindow"/>: your pose folders as tiles with their
 /// pictures, browsed like Brio's library. A click on a pose keys it in the Timeline window's selected pose layer
-/// at the playhead, as <see cref="PoseKeyOptions"/> says, and the next click there replaces it within the same
-/// undo step (<see cref="PoseTrial"/>). Folders and poses are read on tasks, so the draw path never reads files.
+/// at the playhead, as <see cref="PoseKeyOptions"/> says, pausing a playing preview, and the next click there replaces it
+/// within the same undo step (<see cref="PoseTrial"/>). Folders and poses are read on tasks, so the draw path never reads files.
 /// </summary>
-internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, BonePosing posing, PoseKeyOptions options, PoseThumbnails thumbnails)
+internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, BonePosing posing, PoseKeyOptions options, PoseThumbnails thumbnails, Action pause)
 {
     private const int SearchLimit = 500;
 
@@ -42,8 +42,8 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
     // A pose being moved to the Recycle Bin.
     private (PoseLibraryEntry Entry, Task Moving)? deleting;
 
-    // The pose clicked last, while its file is read or the motion it keys over is.
-    private (string Path, string Name, Task<PoseFile> Reading, CancellationTokenSource Cancel)? picking;
+    // The pose clicked last, while its file is read or the motion it keys over is, with the clip, layer and frame it was clicked at.
+    private (string Path, string Name, Task<PoseFile> Reading, CancellationTokenSource Cancel, string Clip, (string Layer, int Frame) At)? picking;
     // The pose keyed last, as it was made local: keyed again when a choice changes while it can still be replaced.
     private (string Path, string Name, PoseFile File, PoseImport Import)? picked;
     // Tile names broken into lines, by name and width.
@@ -97,8 +97,8 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
         PollList();
         PollDelete();
         PollSave();
+        PollPick();
         var target = FindTarget(out var blocked);
-        PollPick(target, blocked);
         DrawBar();
         var height = Math.Max(Theme.Scaled(120), ImGui.GetContentRegionAvail().Y - footerHeight - ImGui.GetStyle().ItemSpacing.Y);
         using (var grid = ImRaii.Child("##pose-browser-grid", new Vector2(0, height), false))
@@ -111,8 +111,11 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
         footerHeight = Math.Max(1, ImGui.GetCursorPosY() - start);
     }
 
-    /// <summary>The selected pose layer at the playhead, and why a pose can't be keyed there now; null without one.</summary>
-    private Target? FindTarget(out string? blocked)
+    /// <summary>
+    /// The selected pose layer at the playhead, or the layer and frame a pose was <paramref name="clicked"/> at, and why a pose can't be
+    /// keyed there now; null without one.
+    /// </summary>
+    private Target? FindTarget(out string? blocked, (string Layer, int Frame)? clicked = null)
     {
         blocked = null;
         if (session.Source is not { Document: not null } loaded || session.Editor is not { } current)
@@ -121,11 +124,10 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
             blocked = "A face can't use a body pose.";
         else if (session.EditingSkeleton(loaded) is not { } skeleton)
             blocked = TimelineWindowViews.SkeletonUnknown;
-        else if (current.SelectedLayerValue is not { Kind: MotionLayerKind.Pose } layer)
-            blocked = "Select a pose layer in the timeline.";
+        else if (PoseTrial.Place(current, clicked) is not var (layer, frame))
+            blocked = clicked != null ? "The pose layer is gone." : "Select a pose layer in the timeline.";
         else
         {
-            var frame = current.Playhead;
             blocked = session.ReadOnly ? "Wait for the save to finish."
                 : frame < layer.Start || frame > layer.End ? "Move the playhead into the layer."
                 : null;
@@ -184,11 +186,11 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
         if (deleting is not { Moving.IsCompleted: true } done)
             return;
         deleting = null;
-        if (done.Moving.IsCompletedSuccessfully)
-        {
+        // Its picture may have been kept with the pose gone.
+        if (!File.Exists(done.Entry.Path))
             entries = [.. entries.Where(entry => !string.Equals(entry.Path, done.Entry.Path, StringComparison.OrdinalIgnoreCase))];
+        if (done.Moving.IsCompletedSuccessfully)
             Note($"Moved {done.Entry.Name} to the Recycle Bin.", false);
-        }
         else
             Note($"{done.Entry.Name}: {TimelineSession.ErrorText(done.Moving.Exception)}", true);
     }
@@ -209,7 +211,7 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
             listing = Task.Run(() => at == null
                 ? text.Length == 0
                     ? PoseLibrary.Roots(roots, token)
-                    : roots.Where(Directory.Exists).SelectMany(root => PoseLibrary.Search(root, text, SearchLimit, token)).Take(SearchLimit).ToList()
+                    : PoseLibrary.SearchAll(roots, text, SearchLimit, token)
                 : text.Length == 0 ? PoseLibrary.List(at, token) : PoseLibrary.Search(at, text, SearchLimit, token), token);
         }
         if (listing is not { IsCompleted: true } task)
@@ -231,6 +233,10 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
 
     private void Pick(PoseLibraryEntry entry)
     {
+        if (FindTarget(out _) is not { } at)
+            return;
+        // Playing, the playhead runs on while the pose is read, and the next pick would key another frame.
+        pause();
         picking?.Cancel.Cancel();
         var cancel = new CancellationTokenSource();
         var path = entry.Path;
@@ -239,14 +245,14 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
             if (new FileInfo(path).Length > PoseFiles.MaximumBytes)
                 throw new InvalidDataException("The file is too large for a pose.");
             return PoseFiles.Parse(File.ReadAllBytes(path));
-        }, cancel.Token), cancel);
+        }, cancel.Token), cancel, TimelineSession.ClipKey(at.Loaded), (at.Layer.Key, at.Frame));
         note = null;
         // Another pose: whether positions are keyed follows it again until chosen, as in the pose panel.
         options.NewPose();
     }
 
-    /// <summary>Keys the pose clicked once its file is read and the motion it keys over is.</summary>
-    private void PollPick(Target? target, string? blocked)
+    /// <summary>Keys the pose clicked, where it was clicked, once its file is read and the motion it keys over is.</summary>
+    private void PollPick()
     {
         if (picking is not { Reading: { IsCompleted: true } task } pick)
             return;
@@ -261,6 +267,14 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
             Note($"{pick.Name}: {TimelineSession.ErrorText(task.Exception)}", true);
             return;
         }
+        // Another clip opened meanwhile can have a layer of the same key.
+        if (session.Source is { } open && TimelineSession.ClipKey(open) != pick.Clip)
+        {
+            picking = null;
+            Note($"{pick.Name} wasn't keyed: another animation opened first.", true);
+            return;
+        }
+        var target = FindTarget(out var blocked, pick.At);
         if (Key(target, blocked, pick.Path, pick.Name, task.Result))
             picking = null;
     }
@@ -623,7 +637,7 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
         {
             using var menu = ImRaii.ContextPopupItem("##pose-menu");
             if (menu.Success && ImGui.MenuItem("Move to the Recycle Bin", "", false, deleting == null))
-                deleting = (entry, RecycleBin.MoveAsync(entry.Path));
+                deleting = (entry, Recycle(entry));
         }
         if (!clicked || !enabled)
             return;
@@ -631,6 +645,14 @@ internal sealed class PoseBrowser(TimelineSession session, MotionDecode decode, 
             Open(entry.Path);
         else
             Pick(entry);
+    }
+
+    /// <summary>Moves a pose, then the picture named like it, to the Recycle Bin.</summary>
+    private static async Task Recycle(PoseLibraryEntry entry)
+    {
+        foreach (var file in entry.Files)
+            if (file == entry.Path || File.Exists(file))
+                await RecycleBin.MoveAsync(file).ConfigureAwait(false);
     }
 
     private string TileTooltip(PoseLibraryEntry entry, bool enabled)

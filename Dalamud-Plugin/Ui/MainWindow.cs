@@ -20,6 +20,7 @@ using InstantEdit.Services.Skeletons;
 using InstantEdit.Services.TextureCompression;
 using InstantEdit.Studio;
 using InstantEdit.Ui.Main;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui;
 
@@ -32,7 +33,6 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
 {
     private const string KofiUrl = "https://ko-fi.com/luci_xiv";
     private const string DiscordUrl = "https://discord.gg/w5vzsPXsE7";
-    private const int AutoRefreshDelayMs = 1000;
     private readonly Configuration _config;
     private readonly PenumbraIpc _penumbra;
     private readonly OnScreenService _onScreen;
@@ -68,20 +68,24 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
     private readonly SkinSeamDialog _skinSeams;
     private readonly TextureCompressionCard _compressionCard;
     private readonly HeelsOffsetCard _heelsCard;
+    private readonly BodyPartsCard _bodyPartsCard;
     private readonly FaceAsymmetryCard _faceAsymmetryCard;
-    private readonly PhysicsCard _physicsCard;
     private readonly HeadTrackingCard _headTrackingCard;
     private readonly SendCharacterCard _sendCharacterCard;
     private readonly QuickActionsTab _quickActions;
+    private readonly TourOfferCard _tourOffer;
+    // The Tours window's open, and whether a tour runs; null until attached.
+    private Action? _openTours;
+    private Func<bool>? _touring;
     // Whether the Timeline window keeps the listener running.
     private Func<bool>? _timelineListens;
+    private Func<string?>? _listenerProblem;
     // Opens the Timeline window as it is.
     private Action? _showTimeline;
+    // Opens the Physics window.
+    private Action? _showPhysics;
     private MainTab _activeTab = MainTab.OnScreen;
     private MainTab? _pendingTab;
-    private long _resourcesChangedTicks;
-    // Objects Penumbra redrew since the last frame; whether they concern the snapshot is checked in Draw.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte> _redrawn = new();
 
     internal MainWindow(Configuration config, PenumbraIpc penumbra, SourceMods sourceMods, OnScreenService onScreen,
         ResourceSourceAttributor resourceSources, BlenderClient blender,
@@ -120,8 +124,8 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         _skinSeams = new SkinSeamDialog(onScreen, config, log, _feed, lifetime);
         _compressionCard = new TextureCompressionCard(config, log, _notifications, lifetime);
         _heelsCard = new HeelsOffsetCard(config, saveConfig, _feed);
+        _bodyPartsCard = new BodyPartsCard(config);
         _faceAsymmetryCard = new FaceAsymmetryCard(config, saveConfig, _feed, onScreen);
-        _physicsCard = new PhysicsCard();
         _headTrackingCard = new HeadTrackingCard();
         _sendCharacterCard = new SendCharacterCard(config, saveConfig, onScreen, penumbra, blender, _blenderConnection, _models, _animationHub,
             _animationDelivery, _recorder, resourceSources, chat, log, _feed, lifetime);
@@ -132,16 +136,15 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
             _heelsCard.Card,
             new SkinSeamCard(onScreen, _skinSeams).Card,
             _faceAsymmetryCard.Card,
-            _physicsCard.Card,
             _headTrackingCard.Card,
             new PaintSkinCard(config, onScreen, _painter, openSettings).Card,
             _sendCharacterCard.Card,
+            _bodyPartsCard.Card,
         ]);
+        _tourOffer = new TourOfferCard(config, saveConfig);
 
         _feed.Reported += _notifications.Notify;
-        _penumbra.ResourcesChanged += OnResourcesChanged;
-        _penumbra.ObjectRedrawn += OnObjectRedrawn;
-        Size = new Vector2(880, 640);
+        Size = new Vector2(960, 640);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {
@@ -155,12 +158,12 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         HeaderActions.Add(new LinkUi.HeaderAction(FontAwesomeIcon.Comments, "Join the Discord", () => OpenPage(DiscordUrl, "Discord")));
         HeaderActions.Add(new LinkUi.HeaderAction(FontAwesomeIcon.BookBookmark, "View changelog", () => _openChangelog()));
         HeaderActions.Add(new LinkUi.HeaderAction(FontAwesomeIcon.Cog, "Settings", () => _openSettings()));
+        HeaderActions.Add(new LinkUi.HeaderAction(FontAwesomeIcon.Route, "Tours", () => _openTours?.Invoke(), () => _touring?.Invoke() == true,
+            static (min, max) => TourTargets.MarkRect(TourTargetIds.MainHeaderTours, min, max)));
     }
 
     public void Dispose()
     {
-        _penumbra.ResourcesChanged -= OnResourcesChanged;
-        _penumbra.ObjectRedrawn -= OnObjectRedrawn;
         _feed.Reported -= _notifications.Notify;
         _compressionCard.Detach();
         _skinSeams.Detach();
@@ -176,6 +179,11 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
     public void RequestCacheSynchronization() => _blenderConnection.RequestCacheSynchronization();
 
     public void ReportImportFailure(BridgeFailure failure) => _models.ReportImportFailure(failure);
+
+    public void ReportImport(ImportReport report) => _models.StatusLine.Report(report);
+
+    /// <summary>Why exports from Blender can't arrive, or null, for the Blender dot.</summary>
+    internal void AttachListener(Func<string?> problem) => _listenerProblem = problem;
 
     internal void AttachSkeletons(ModelSkeletonResolver? value) => _models.Skeletons = value;
 
@@ -208,6 +216,7 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
             () => _config.CacheRetentionDays, restoreVersion, _previews, versionFile));
         _historyFlow = flow;
         _heelsCard.AttachHistory(history, flow);
+        _bodyPartsCard.AttachHistory(history, flow);
         _textureTab.AttachReplaceHistory(history, flow);
         _compressionCard.AttachHistory(history, flow);
         _skinSeams.AttachHistory(flow);
@@ -273,9 +282,11 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
 
     internal void AttachHeelsOffset(HeelsOffsetService service) => _heelsCard.Attach(service);
 
+    internal void AttachBodyParts(Services.BodyParts.BodyPartsService service) => _bodyPartsCard.Attach(service);
+
     internal void AttachFaceAsymmetry(Services.FaceAsymmetry.FaceAsymmetryService service) => _faceAsymmetryCard.Attach(service);
 
-    internal void AttachPhysics(Action open) => _physicsCard.Attach(open);
+    internal void AttachPhysics(Action open) => _showPhysics = open;
 
     internal void AttachHeadTracking(Services.Skeletons.HeadTrackingService service) => _headTrackingCard.Attach(service);
 
@@ -293,12 +304,86 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         _handoff.AttachItemEffects(edit, block);
     }
 
+    /// <summary> Model rows of On Screen open the Model parts window. </summary>
+    internal void AttachModelParts(Action<ResourceView, ActorView> edit) => _rows.AttachModelParts(edit);
+
+    /// <summary> Sends a row's model to Blender, as its row's button does. </summary>
+    internal void EditModelInBlender(ResourceView row, ActorView actor) => _models.TryEditNode(row, actor);
+
     /// <summary> Texture rows open the Texture Editor once their session is ready. </summary>
     internal void AttachTextureEditor(Action<Guid, TextureEditRequest, ActorView, ResourceView?> open) => _textureTab.AttachTextureEditor(open);
 
     internal void AttachMaterialHighlight(Services.Materials.MaterialHighlight highlight) => _onScreenTab.AttachMaterialHighlight(highlight);
 
     internal void AttachCharacterDrawState(PainterLiveReader? reader) => _sendCharacterCard.AttachDrawState(reader);
+
+    /// <summary>
+    /// The tours: the header's Tours button opens <paramref name="openTours"/>, lit while <paramref name="touring"/>; the tours card's
+    /// answers start the first tour, open the Tours window or point at its button.
+    /// </summary>
+    internal void AttachTours(Action startFirst, Action openTours, Action pointAtTours, Func<bool> touring)
+    {
+        _openTours = openTours;
+        _touring = touring;
+        _tourOffer.Attach(startFirst, openTours, pointAtTours, touring);
+    }
+
+    // ---- What the tours read and do ----------------------------------------------------------------
+
+    /// <summary> First-time setup finished: the window opens with the tours card. </summary>
+    internal void OpenAfterSetup()
+    {
+        Open();
+        _tourOffer.OfferAfterSetup();
+    }
+
+    /// <summary> The tours card waits for its answer: no window's hint shows meanwhile. </summary>
+    internal bool TourOfferPending => _tourOffer.Pending;
+
+    /// <summary> Switches to <paramref name="tab"/> on the next frame. </summary>
+    internal void ShowTab(MainTab tab) => _pendingTab = tab;
+
+    internal MainTab ActiveTab => _activeTab;
+
+    internal BlenderConnectionState BlenderState => _blenderConnection.State;
+
+    /// <summary> The add-on version the last check found; null when Blender didn't answer. </summary>
+    internal string? BlenderAddonVersion => _blenderConnection.AddonVersion;
+
+    /// <summary> On Screen lists textures. </summary>
+    internal bool OnScreenTexturesPicked => _onScreenTab.TexturesPicked;
+
+    /// <summary> The menu of a texture row of a character is open. </summary>
+    internal bool TextureMenuOpen => _rows.TextureMenuOpen;
+
+    /// <summary> Quick Actions shows a card of the automatic group, or of the one-time group. </summary>
+    internal bool QuickGroupShown(bool automatic) => _quickActions.GroupShown(automatic);
+
+    /// <summary> History lists a save that can be undone. </summary>
+    internal bool HistoryHasRows => _textureTab.HistoryHasRows;
+
+    /// <summary> On Screen lists only this kind of file. </summary>
+    internal void ShowOnly(ResourceKinds kind) => _onScreenTab.ShowOnly(kind);
+
+    /// <summary> The menu of the texture row the tours picked is open. </summary>
+    internal bool PickedTextureMenuOpen => _rows.PickedTextureMenuOpen;
+
+    /// <summary> Edit here on a game texture waits for its new mod's name, and a tour's name for it. </summary>
+    internal bool TextureModNamePending => _textureTab.NamingInGameMod;
+    internal void PrefillTextureModName(string name) => _textureTab.PrefillTourModName(name);
+
+    /// <summary> On Screen marks the Source of this game path's row of your character for the tours. </summary>
+    internal void PointAtSource(string? gamePath) => _onScreenTab.TourSourcePath = gamePath;
+
+    /// <summary> A model row's send ended (see <see cref="ModelSender.Sent"/>); raised on a worker. </summary>
+    internal event Action<bool, string, bool>? ModelSent
+    {
+        add => _models.Sent += value;
+        remove => _models.Sent -= value;
+    }
+
+    /// <summary> Says in the status strip that a tour paused. </summary>
+    internal void TourPaused() => _feed.SetStatus("Tour paused. Open Tours to go on.", FeedbackSeverity.Info);
 
     // ---- The window ------------------------------------------------------------------------------
 
@@ -316,65 +401,6 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         // The Timeline window keeps the listener running while it is open.
         if (_timelineListens?.Invoke() != true)
             _animationHub.Service?.StopObservation();
-    }
-
-    /// <summary> Penumbra reported a mod-setting change, or a redraw that concerns the snapshot; refresh once things settle. </summary>
-    private void OnResourcesChanged()
-        => Volatile.Write(ref _resourcesChangedTicks, Math.Max(1, Environment.TickCount64));
-
-    /// <summary> Penumbra redrew an object, on its thread; <see cref="PumpAutoRefresh"/> checks whose. </summary>
-    private void OnObjectRedrawn(int objectIndex)
-        => _redrawn.TryAdd(objectIndex, 0);
-
-    /// <summary>
-    /// Glamourer changed an actor in place, which Penumbra does not report as a redraw.
-    /// Changes to other players (e.g. applied by sync plugins) are ignored.
-    /// </summary>
-    internal void OnGlamourerAppearanceChanged(nint address)
-    {
-        if (_onScreen.ShowsActor(address))
-            OnResourcesChanged();
-    }
-
-    /// <summary>
-    /// Refreshes the snapshot a second after the last Penumbra change. Changes that arrive while
-    /// a refresh is running keep the timestamp, so one more refresh follows when it finishes.
-    /// </summary>
-    private void PumpAutoRefresh()
-    {
-        // Only redraws of your character, what it owns or what is listed refresh the snapshot: each
-        // refresh costs a framework visit, and other players redraw constantly where sync plugins run.
-        if (!_redrawn.IsEmpty)
-        {
-            var concerns = false;
-            foreach (var index in _redrawn.Keys)
-            {
-                _redrawn.TryRemove(index, out _);
-                concerns |= _onScreen.Concerns(index);
-            }
-            if (concerns)
-                OnResourcesChanged();
-        }
-        var changed = Volatile.Read(ref _resourcesChangedTicks);
-        if (changed == 0)
-            return;
-        if (!_config.AutoRefreshOnScreen)
-        {
-            Volatile.Write(ref _resourcesChangedTicks, 0);
-            return;
-        }
-        if (Environment.TickCount64 - changed < AutoRefreshDelayMs || _onScreen.IsRefreshing)
-            return;
-        if (Interlocked.CompareExchange(ref _resourcesChangedTicks, 0, changed) != changed)
-            return;
-        try
-        {
-            _onScreen.RequestRefresh();
-        }
-        catch (Exception e)
-        {
-            _log.Debug($"Automatic refresh failed: {e.Message}");
-        }
     }
 
     private void RequestRefresh(bool fresh = false) { try { _feed.SetStatus(string.Empty, FeedbackSeverity.Success); _onScreen.RequestRefresh(fresh); } catch (Exception e) { _log.Debug(e.Message); _feed.SetStatus("Refresh unavailable. Is Penumbra running?", FeedbackSeverity.Warning); } }
@@ -400,14 +426,18 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         {
             HistoryPrompt.Draw(flow, HistoryList.PromptId);
             HistoryPrompt.Draw(flow, HeelsOffsetCard.HistoryPromptId);
+            HistoryPrompt.Draw(flow, BodyPartsCard.HistoryPromptId);
             HistoryPrompt.Draw(flow, TextureSessionsTab.ReplacePromptId);
             HistoryPrompt.Draw(flow, TextureCompressionCard.HistoryPromptId);
         }
-        PumpAutoRefresh();
+        if (_config.AutoRefreshOnScreen)
+            _onScreen.KeepFresh();
         _previews.Pump();
         var activeTab = DrawToolbar();
         var stripHeight = ImGui.GetFrameHeight();
         var contentHeight = Math.Max(1, ImGui.GetContentRegionAvail().Y - stripHeight - ImGui.GetStyle().ItemSpacing.Y);
+        var regionMin = ImGui.GetCursorScreenPos();
+        var regionSize = new Vector2(ImGui.GetContentRegionAvail().X, contentHeight);
         using (var region = ImRaii.Child("##instant-edit-tab-region", new Vector2(0, contentHeight), false, ImGuiWindowFlags.NoBackground))
         {
             if (region.Success)
@@ -432,6 +462,10 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
                 }
             }
         }
+        // The tours card sits over the tab; the status strip keeps its place below.
+        var belowRegion = ImGui.GetCursorScreenPos();
+        _tourOffer.Draw(regionMin, regionSize);
+        ImGui.SetCursorScreenPos(belowRegion);
 
         _activeTab = activeTab;
         // The listener runs only while the Timeline window is open, or Quick Actions waits to send your
@@ -445,6 +479,7 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         _skinSeams.Draw();
         // After every question this window draws (the History tab's too): undos that ended without running, and Restore originals' next row.
         _heelsCard.PollHistory();
+        _bodyPartsCard.PollHistory();
         _textureTab.PollHistory();
         _compressionCard.PollHistory();
         DrawStatusStrip(GetFeedback(activeTab));
@@ -454,7 +489,7 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
     protected override void DrawExtraOptions()
     {
         var keepVisible = _config.KeepVisibleWhenUiHidden;
-        if (ImGui.Checkbox("Keep window visible when hiding UI", ref keepVisible))
+        if (Lu.Checkbox("Keep window visible when hiding UI", ref keepVisible))
         {
             _config.KeepVisibleWhenUiHidden = keepVisible;
             _uiBuilder.DisableUserUiHide = keepVisible;
@@ -471,25 +506,30 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         var style = ImGui.GetStyle();
         var frame = ImGui.GetFrameHeight();
 
-        // The Animations button follows the two strips and is never a tab.
+        // The Animations and Physics buttons follow the two strips and are never tabs.
         var firstIndex = Array.IndexOf(FirstTabs, active);
         var unfinished = _animationHub.Service is { } animations ? TimelineWindow.RecoveryAttention(animations) : 0;
-        if (Lu.TabStrip("##main-tabs", ["On Screen", "Mod Browser", "Game Files", _textureTab.SessionsTabLabel(unfinished)], ref firstIndex))
+        if (Lu.TabStrip("##main-tabs", ["On Screen", "Mod Browser", "Game Files", _textureTab.SessionsTabLabel(unfinished)], ref firstIndex, MarkFirstTab))
             active = FirstTabs[firstIndex];
         ImGui.SameLine(0, Theme.Gap);
         var quickIndex = active == MainTab.QuickActions ? 0 : -1;
-        if (Lu.TabStrip("##main-tabs-quick", ["Quick Actions"], ref quickIndex))
+        if (Lu.TabStrip("##main-tabs-quick", ["Quick Actions"], ref quickIndex, MarkQuickTab))
             active = MainTab.QuickActions;
         ImGui.SameLine(0, Theme.Gap);
         DrawAnimationsButton(unfinished);
+        ImGui.SameLine(0, Theme.Gap);
+        DrawPhysicsButton();
 
         var penumbra = false;
         try { penumbra = _penumbra.Available; } catch (Exception e) { _log.Debug(e.Message); }
         _blenderConnection.StartCheckIfNeeded();
         var blender = _blenderConnection.State;
         var penumbraValue = penumbra ? "OK" : "Unavailable";
+        var listenerProblem = blender == BlenderConnectionState.Online ? _listenerProblem?.Invoke() : null;
         var (blenderValue, blenderDetail) = blender switch
         {
+            BlenderConnectionState.Online when listenerProblem is not null => ("No exports", $"Exports from Blender can't reach the game. {listenerProblem}"),
+            BlenderConnectionState.Online when _blenderConnection.WaitingForAnswer => ("Waiting", $"{BlenderStatus.WaitingText}."),
             BlenderConnectionState.Online => ("Online", "Connected to the XIV Instant Edit add-on."),
             BlenderConnectionState.VersionMismatch => ("Mismatch", BlenderClient.VersionMismatchMessage(_blenderConnection.AddonVersion, ComponentVersions.BlenderAddonMinimum)),
             _ => ("Offline", "Start Blender and enable the XIV Instant Edit add-on to edit models."),
@@ -507,9 +547,13 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         ImGui.AlignTextToFramePadding();
         Lu.StatusDot("Penumbra", penumbra ? Theme.Online : Theme.Offline, penumbraValue,
             penumbra ? "Penumbra is running and connected." : "Penumbra is not available. Install or enable it to browse and edit resources.");
+        TourTargets.Mark(TourTargetIds.MainDotPenumbra);
+        var dotsMin = ImGui.GetItemRectMin();
         ImGui.SameLine(0, Theme.Scaled(10));
         ImGui.AlignTextToFramePadding();
-        Lu.StatusDot("Blender", ConnectionColour(blender), blenderValue, blenderDetail);
+        Lu.StatusDot("Blender", listenerProblem is null ? ConnectionColour(blender) : Theme.Mismatch, blenderValue, blenderDetail);
+        TourTargets.Mark(TourTargetIds.MainDotBlender);
+        TourTargets.MarkRect(TourTargetIds.MainDots, dotsMin, ImGui.GetItemRectMax());
         ImGui.SameLine(0, Theme.Scaled(10));
         if (_painter.Enabled)
         {
@@ -541,10 +585,22 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
         // "###" keeps the button's id when its label gains or loses the count, so a click then isn't dropped.
         using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning, unfinished > 0))
             clicked = ImGui.Button((unfinished > 0 ? $"Animations ({unfinished})" : "Animations") + "###main-animations");
+        TourTargets.Mark(TourTargetIds.MainAnimations);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(unfinished > 0 ? TimelineWindowViews.UnfinishedText(unfinished) : "Open the Timeline window.");
         if (clicked)
             _showTimeline?.Invoke();
+    }
+
+    /// <summary> The Physics button: opens the Physics window, and like Animations never becomes the active tab. </summary>
+    private void DrawPhysicsButton()
+    {
+        var clicked = ImGui.Button("Physics##main-physics");
+        TourTargets.Mark(TourTargetIds.MainPhysics);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Open the Physics window.");
+        if (clicked)
+            _showPhysics?.Invoke();
     }
 
     private static Vector4 ConnectionColour(BlenderConnectionState state)
@@ -566,6 +622,9 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
 
     private FeedbackState GetFeedback(MainTab tab)
     {
+        // Sends would otherwise look stuck: Blender runs none of them until it is answered.
+        if (ChannelOf(tab) == StatusChannel.Models && _blenderConnection.WaitingForAnswer)
+            return new FeedbackState($"{BlenderStatus.WaitingText}.", FeedbackSeverity.Info);
         var latest = _feed.Latest(ChannelOf(tab));
         return latest is null
             ? new FeedbackState(string.Empty, FeedbackSeverity.Success)
@@ -587,12 +646,17 @@ public sealed class MainWindow : LinkUi.ToolWindow, IDisposable
 
     private static readonly MainTab[] FirstTabs = [MainTab.OnScreen, MainTab.ModBrowser, MainTab.GameFiles, MainTab.TextureEdits];
 
-    private enum MainTab
-    {
-        OnScreen,
-        ModBrowser,
-        TextureEdits,
-        GameFiles,
-        QuickActions,
-    }
+    // The tabs by position for the tours, so their ids stay put while the labels change.
+    private static readonly Action<int, Vector2, Vector2> MarkFirstTab = static (index, min, max) => TourTargets.MarkRect(TourTargetIds.MainTabs[index], min, max);
+    private static readonly Action<int, Vector2, Vector2> MarkQuickTab = static (_, min, max) => TourTargets.MarkRect(TourTargetIds.MainTabQuick, min, max);
+}
+
+/// <summary> The main window's tabs. </summary>
+internal enum MainTab
+{
+    OnScreen,
+    ModBrowser,
+    TextureEdits,
+    GameFiles,
+    QuickActions,
 }

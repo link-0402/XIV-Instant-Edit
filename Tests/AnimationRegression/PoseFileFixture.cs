@@ -21,6 +21,7 @@ internal static class PoseFileFixture
         Keys(check);
         Trial(check);
         Library(check);
+        Tiles(check);
         Saving(check, reject);
     }
 
@@ -116,6 +117,10 @@ internal static class PoseFileFixture
             "a pose saved in model space comes back as the same local pose on the skeleton");
         check(pose.Moved.SetEquals(["n_hara"]) && !pose.OtherProportions && pose.Missing == 0,
             "only the bone the pose moved counts as moved, on a body of the same proportions");
+        // Standing where the body stands at rest is a place too: over a clip that sits, the hips go there.
+        check(PoseImports.FromModel(body, File(body, Rest(body)), posed).Moved.SetEquals(["n_hara"]) &&
+              PoseImports.FromLocal(body, body.Bones.Select((bone, i) => (bone.Name, Rest(body)[i], bone.Reference.Position))).Moved.SetEquals(["n_hara"]),
+            "the body's place counts as moved at its rest height too");
 
         // The file lacks the spine: it takes the clip's own pose, and the arm below still turns as saved.
         file.Remove("j_sebo_a");
@@ -165,7 +170,7 @@ internal static class PoseFileFixture
         var larger = Body(1.25f);
         var rest = Rest(larger);
         var other = PoseImports.FromLocal(body, larger.Bones.Select((bone, i) => (bone.Name, rest[i], bone.Reference.Position)));
-        check(other.Moved.Count == 0 && other.OtherProportions, "a frame of a clip on another body moves nothing at rest, and its proportions differ");
+        check(other.Moved.SetEquals(["n_hara"]) && other.OtherProportions, "a frame of a clip on another body moves only the body's place at rest, and its proportions differ");
     }
 
     private static void Keys(Action<bool, string> check)
@@ -240,6 +245,17 @@ internal static class PoseFileFixture
         check(kept.Bones.ContainsKey("n_hara") && kept.Bones.ContainsKey("j_ude_a_l") && editor.History.UndoCount == 3,
             "after another edit the next pick keys over the last one, as an undo step of its own");
 
+        var clicked = new TimelineEditor(doc);
+        clicked.SelectLayer("m1");
+        clicked.Playhead = 20;
+        check(PoseTrial.Place(clicked, null) is { Frame: 20 } && PoseTrial.Place(clicked, ("m1", 12)) is { Frame: 12 },
+            "a pose is keyed at the frame it was clicked at, wherever the playhead went while it was read");
+        clicked.ClearSelection();
+        check(PoseTrial.Place(clicked, null) == null && PoseTrial.Place(clicked, ("m1", 12)) is { Layer.Key: "m1" },
+            "and in the layer it was clicked for, whatever is selected since");
+        clicked.Commit(MotionEdits.Remove(clicked.Document, "m1"));
+        check(PoseTrial.Place(clicked, ("m1", 12)) == null, "a pick whose layer is gone keys nowhere");
+
         var history = new TimelineHistory(doc);
         var keyed = PoseEdits.KeyPose(doc, "m1", 12, bent, ["n_hara"], true, Own);
         history.Amend(keyed);
@@ -277,11 +293,20 @@ internal static class PoseFileFixture
             var pack = PoseLibrary.List(Path.Combine(root, "Pack A"), CancellationToken.None);
             check(pack.Count == 2 && pack[0].Own == null && pack[0].Shared?.EndsWith("Pack A.png") == true && pack[1].Own?.EndsWith("y.jpg") == true,
                 "a pose shows the image named like it, else its folder's");
+            check(pack[1].Files.SequenceEqual([pack[1].Path, pack[1].Own!]) && pack[0].Files.SequenceEqual([pack[0].Path]) &&
+                  top[1].Files.SequenceEqual([top[1].Path]) &&
+                  (pack[1] with { Path = Path.Combine(root, "Pack A", "Pack A.pose"), Name = "Pack A", Own = pack[1].Shared }).Files.Count == 1,
+                "a pose's own picture goes to the Recycle Bin with it, its folder's stays");
             check(PoseLibrary.Search(root, "Y", 10, CancellationToken.None).Select(entry => entry.Name).SequenceEqual(["y"]) &&
                   PoseLibrary.Search(root, "pack", 10, CancellationToken.None) is [{ Folder: true, Name: "Pack A" }] &&
                   PoseLibrary.Search(root, ".pose", 10, CancellationToken.None).Count == 0 &&
                   PoseLibrary.Search(root, "o", 2, CancellationToken.None).Count == 2,
                 "a search finds folders and poses below by name, up to its limit");
+            var packA = Path.Combine(root, "Pack A");
+            check(PoseLibrary.SearchAll([root, packA.ToUpperInvariant(), Path.Combine(root, "gone")], "y", 10, CancellationToken.None)
+                      .Select(entry => entry.Name).SequenceEqual(["y"]) &&
+                  PoseLibrary.SearchAll([Path.Combine(root, "Lone"), root], "p", 3, CancellationToken.None).Select(entry => entry.Path.ToLowerInvariant()).Distinct().Count() == 3,
+                "a search over every library folder lists a pose once when one folder is inside another, and repeats take no places");
             check(PoseLibrary.Roots([root, Path.Combine(root, "gone")], CancellationToken.None) is [{ Folder: true }, { Name: "gone", Own: null }],
                 "a library folder that is gone stays listed");
 
@@ -316,6 +341,48 @@ internal static class PoseFileFixture
               PoseLibrary.EmbeddedImage(Json("""{"Base64Image":"not base64!"}""")) == null &&
               PoseLibrary.EmbeddedImage(Json("not a pose")) == null,
             "a pose file's own picture is read, and none is found in one without");
+    }
+
+    private sealed class Tile : IDisposable
+    {
+        public bool Gone;
+        public void Dispose() => Gone = true;
+    }
+
+    /// <summary>The pose browser's tile pictures: how many load at once, tiles scrolled away meanwhile, what is let go, and huge pictures.</summary>
+    private static void Tiles(Action<bool, string> check)
+    {
+        var loads = new System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<Tile?>>();
+        var cache = new TileCache<Tile>((path, _) => loads.GetOrAdd(path, _ => new()).Task, 2, 2, 10);
+        // A load starts on another thread, and is seen done a moment after its picture is there.
+        static bool Soon(Func<bool> done) => SpinWait.SpinUntil(done, 5000);
+        foreach (var path in new[] { "a", "b", "c" })
+            cache.Get(path, false, 1);
+        check(Soon(() => loads.Count == 2) && !loads.ContainsKey("c"), "tile pictures load two at a time");
+        Tile first = new(), second = new(), third = new();
+        loads["a"].SetResult(first);
+        loads["b"].SetResult(second);
+        check(Soon(() => cache.Get("c", false, 2) == null && loads.ContainsKey("c")), "tiles scrolled away while they load don't stop the others");
+        loads["c"].SetResult(third);
+        check(Soon(() => cache.Get("c", false, 3) == third) && cache.Get("a", false, 3) == first, "a picture shows once loaded, also one loaded out of view");
+        cache.Get("d", true, 20);
+        check(second.Gone && !first.Gone && !third.Gone, "past the kept pictures the one drawn longest ago goes");
+        cache.Clear();
+        var late = new Tile();
+        check(Soon(() => loads.ContainsKey("d")) && first.Gone && third.Gone, "clearing lets go of every picture");
+        loads["d"].SetResult(late);
+        check(Soon(() => late.Gone), "a picture still loading at a clear goes once it is made");
+
+        static byte[] Png(int width, int height)
+        {
+            using var image = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.L8>(width, height);
+            using var file = new MemoryStream();
+            SixLabors.ImageSharp.ImageExtensions.SaveAsPng(image, file);
+            return file.ToArray();
+        }
+        check(!PoseLibrary.TooLarge(Png(PoseLibrary.MaximumImageSide, 2)) && PoseLibrary.TooLarge(Png(PoseLibrary.MaximumImageSide + 1, 1)) &&
+              PoseLibrary.TooLarge(Png(1, PoseLibrary.MaximumImageSide + 1)) && PoseLibrary.TooLarge([1, 2, 3]),
+            "a picture too large, or of a size that can't be read, is refused by its header");
     }
 
     /// <summary>Saving the pose at the playhead: the file Anamnesis writes, read back the same, under any language, written whole.</summary>

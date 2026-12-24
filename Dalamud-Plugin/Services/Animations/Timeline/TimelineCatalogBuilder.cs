@@ -77,10 +77,7 @@ internal sealed record TimelineCatalogSheets(
     ImmutableArray<string> FacialKeys,
     ImmutableArray<string> VfxLocations,
     ImmutableArray<TimelineCatalogItemModel> Items,
-    ImmutableArray<TimelineWeaponTimeline> WeaponTimelines)
-{
-    public static readonly TimelineCatalogSheets Empty = new([], [], [], [], []);
-}
+    ImmutableArray<TimelineWeaponTimeline> WeaponTimelines);
 
 /// <summary>
 /// What a catalog is built for: the player's race code, the face folder their face skeleton uses

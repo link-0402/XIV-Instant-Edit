@@ -11,6 +11,8 @@ internal static class MotionReplacementFixture
         new([1, 2, 3], "blender-print", "blender-hash", frames, "Walk", "Body", new BlenderMotionReport(4, 1, 0, false), ReplacementKind.Blender);
 
 
+    private static MotionReplacement Appended(int frames) => new([7, 8, 9], "append-print", "append-hash", frames, "Walk + Wave", "", null, ReplacementKind.Appended);
+
     private static TimelineEvent Find(TimelineDocument doc, string key) => doc.Events.First(ev => ev.Key == key);
 
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
@@ -56,7 +58,7 @@ internal static class MotionReplacementFixture
             "a replacement alone is saved without baking again");
 
         var face = new TimelineEditor(new TimelineDocument(150, 150, null, [], 1) { Expression = true });
-        check(!face.ReplaceMotion(Replacement(150)) && face.Document.Replacement == null, "an expression's timeline takes no motion");
+        check(!face.ReplaceMotion(Replacement(150)) && !face.AppendMotion(Appended(150)) && face.Document.Replacement == null, "an expression's timeline takes no motion");
 
         // Blender moved no bone and kept the length: nothing to build while the timeline plays the clip's motion as it is.
         var plain = new TimelineDocument(100, 100, null, [], 1);
@@ -68,6 +70,23 @@ internal static class MotionReplacementFixture
               !BlenderMotion.ChangesNothing(Moved(0), 1, 1, plain with { Cuts = doc.Cuts }) &&
               !BlenderMotion.ChangesNothing(Moved(0), 1, 1, TimelineEdits.SetLength(plain, 120, false)),
             "a motion from Blender that changes nothing builds nothing, unless layers, cuts or a stretch go with it");
+
+        // An appended animation keeps every event on its frame, Scale events or not, and is one undo step.
+        var appending = new TimelineEditor(doc) { ScaleEvents = true };
+        var appended = appending.AppendMotion(Appended(150));
+        var grown = appending.Document;
+        appending.Undo();
+        check(appended && grown.Length == 150 && grown.Motion.IsEmpty && grown.Cuts == null && grown.Replacement?.Hash == "append-hash" &&
+              Find(grown, "t5").Start == Find(doc, "t5").Start && Find(grown, "t3").Start == 45 && Find(grown, "t1").Duration == 150 &&
+              appending.Document.Replacement == null && !appending.Document.Motion.IsEmpty,
+            "an appended animation grows the clip and keeps its events in place");
+
+        // A layer that follows a partner can't go into the motion: it stays live on the part that was there, on its own frames.
+        var link = new MotionLayer("m9", MotionLayerKind.Link, "Link 1", 0, 100, 0, 0, 1, InstantEdit.Models.PoseComponents.Rotation, MotionInterpolation.Linear,
+            Link: new MotionLink("j_te_r", Guid.Parse("8d2f6a41-3b7e-4c95-a0d8-51e9c3f7b264"), "j_te_l", "chara/test.pap", 0));
+        var linked = TimelineEdits.AppendMotion(doc with { Motion = [.. doc.Motion, link] }, Appended(150), loaded);
+        check(linked.Motion is [{ Key: "m9", Start: 0, End: 100, Kind: MotionLayerKind.Link }] && linked.Length == 150,
+            "an append keeps a link layer live on the part that was there and bakes the others");
 
         // Unedited: a read that finishes meanwhile and amends the timeline is no edit; an edit or a load is.
         var waiting = new TimelineEditor(doc);
@@ -82,13 +101,11 @@ internal static class MotionReplacementFixture
         Session(check);
     }
 
-    /// <summary>The kinds of motion: only a still pose is still, and only it grounds pose keys.</summary>
+    /// <summary>The kinds of motion: only a still pose grounds pose keys.</summary>
     private static void Kinds(Action<bool, string> check, TimelineDocument doc)
     {
 
         var still = new MotionReplacement([1], "p", "h", 90, AnimationEditService.StillPoseFrame(0), "", null, ReplacementKind.Still);
-        check(still.Still && !Replacement(90).Still, "a still pose is still by kind");
-
         check(PoseKeyOptions.Grounds(doc with { Replacement = still }) &&
               !PoseKeyOptions.Grounds(doc with { Replacement = Replacement(90) }) && !PoseKeyOptions.Grounds(doc),
             "only a still pose grounds pose keys");

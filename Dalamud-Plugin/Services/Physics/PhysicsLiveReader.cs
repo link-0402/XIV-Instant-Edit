@@ -50,12 +50,6 @@ internal static unsafe class PhysicsLiveReader
     /// <summary> The most model slots read past the gear slots, against a draw object with a wild count. </summary>
     private const int MaximumSlots = 32;
 
-    /// <summary> GPose copies the player into this slot, and other posed characters follow it. </summary>
-    public const int FirstPosed = 201;
-
-    /// <summary> How many GPose slots Penumbra looks through for a posed copy. </summary>
-    private const int PosedSlots = 42;
-
     /// <summary>
     /// The model slots that can draw the body: body, hands, legs and feet, and the accessories (ears, neck, wrists and rings),
     /// where a body mod may put a part such as a member.
@@ -64,9 +58,10 @@ internal static unsafe class PhysicsLiveReader
 
     /// <summary>
     /// The local player's drawn body and live pose, or why they can't be read. In GPose <paramref name="actor"/>, a GPose
-    /// character such as a partner, is read in its place: its skeleton and drawn models (the character facts stay yours).
+    /// character such as a partner, is read in its place: its skeleton and drawn models. The character facts stay yours, but with
+    /// <paramref name="facts"/> they are that character's too.
     /// </summary>
-    public static (PhysicsBodyCapture? Capture, string? Problem) ReadBody(IObjectTable objects, bool posing, ushort? actor = null)
+    public static (PhysicsBodyCapture? Capture, string? Problem) ReadBody(IObjectTable objects, bool posing, ushort? actor = null, bool facts = false)
     {
         var (character, problem) = ReadLocalPlayer(objects, posing);
         if (character is null || objects.LocalPlayer is not ICharacter local)
@@ -74,6 +69,12 @@ internal static unsafe class PhysicsLiveReader
         var player = posing && actor is >= 200 and var index && objects[index] is ICharacter { Address: not 0 } posed
             ? posed
             : Shown(objects, local, posing);
+        if (facts && player.ObjectIndex == actor)
+        {
+            (character, problem) = Read(player, player, "The partner");
+            if (character is null)
+                return (null, problem);
+        }
         var drawObject = ((Character*)player.Address)->GetCharacterBase();
         if (drawObject == null)
             return (null, "Your character isn't visible.");
@@ -137,49 +138,31 @@ internal static unsafe class PhysicsLiveReader
     }
 
     /// <summary>
-    /// The character drawn for you: in GPose the posed copy of your character, the first GPose actor
-    /// with your name as Penumbra finds it to redraw in your place, else your character.
+    /// The character drawn for you: in GPose the posed copy of your character (<see cref="Actors.YourCopy"/>), else your character.
     /// </summary>
-    public static ICharacter Shown(IObjectTable objects, ICharacter player, bool posing)
-    {
-        if (!posing)
-            return player;
-        var index = PosedSlot(slot => objects[FirstPosed + slot] is { } actor ? actor.Name.TextValue : null, player.Name.TextValue);
-        return index is { } found && objects[found] is ICharacter { Address: not 0 } posed ? posed : player;
-    }
-
-    /// <summary>
-    /// The object index of the first GPose actor called <paramref name="name"/>, or null. The list ends
-    /// at the first empty slot, as Penumbra reads it.
-    /// </summary>
-    internal static int? PosedSlot(Func<int, string?> nameAt, string name)
-    {
-        for (var slot = 0; slot < PosedSlots; slot++)
-        {
-            var actor = nameAt(slot);
-            if (actor is null)
-                return null;
-            if (string.Equals(actor, name, StringComparison.Ordinal))
-                return FirstPosed + slot;
-        }
-        return null;
-    }
+    public static ICharacter Shown(IObjectTable objects, ICharacter player, bool posing) =>
+        posing && objects[Actors.YourCopy.Index] is ICharacter { Address: not 0 } posed ? posed : player;
 
     /// <summary> The local player, read from the character drawn for it, or why it can't be read. </summary>
     public static (PhysicsCharacter? Character, string? Problem) ReadLocalPlayer(IObjectTable objects, bool posing)
     {
         if (objects.LocalPlayer is not ICharacter local || local.Address == 0)
             return (null, "Your character isn't loaded.");
-        var player = Shown(objects, local, posing);
+        return Read(local, Shown(objects, local, posing), "Your character");
+    }
+
+    /// <summary>The character <paramref name="local"/>, read from the one drawn for it (<paramref name="player"/>); problems name it <paramref name="who"/>.</summary>
+    private static (PhysicsCharacter? Character, string? Problem) Read(ICharacter local, ICharacter player, string who)
+    {
         var drawObject = ((Character*)player.Address)->GetCharacterBase();
         if (drawObject == null || drawObject->GetModelType() != CharacterBase.ModelType.Human)
-            return (null, "Your character isn't using a human body right now.");
+            return (null, $"{who} isn't using a human body right now.");
         var race = ((Human*)drawObject)->RaceSexId;
         if (GameFiles.GameRaces.Find(race) is null)
             return (null, $"Race c{race:D4} isn't supported.");
         var skeleton = drawObject->Skeleton;
         if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount is 0 or > MaximumPartials)
-            return (null, "Your character's skeleton isn't loaded.");
+            return (null, $"{who}'s skeleton isn't loaded.");
 
         SkeletonDescriptionResult body = default;
         // The other skeletons' bones, so the builder can draw their swing cones and measure chains on them; the first skeleton naming a bone wins.
@@ -197,7 +180,7 @@ internal static unsafe class PhysicsLiveReader
             if (havok == null)
             {
                 if (p == 0)
-                    return (null, "Your character's body skeleton isn't loaded.");
+                    return (null, $"{who}'s body skeleton isn't loaded.");
                 continue;
             }
             try
@@ -215,7 +198,7 @@ internal static unsafe class PhysicsLiveReader
             catch (InvalidDataException e)
             {
                 if (p == 0)
-                    return (null, $"Couldn't read your character's body skeleton: {e.Message}");
+                    return (null, $"{who}'s body skeleton can't be read: {e.Message}");
             }
         }
 

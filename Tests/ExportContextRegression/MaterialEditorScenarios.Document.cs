@@ -14,7 +14,14 @@ internal static partial class MaterialEditorScenarios
         CheckSlotAddRemove();
         CheckStringPadding();
         CheckSnapshotsStayApart();
+        CheckIntegerConstants();
     }
+
+    /// <summary> The kind decides how the editor writes a value: Int as raw integer bits, the tile and lighting indices as floats. </summary>
+    private static void CheckIntegerConstants()
+        => Require(ShaderLabels.Constant(0x285F72D2).Kind == ValueKind.Int && ShaderLabels.Constant(0x00A680BC).Kind == ValueKind.Int &&
+                   ShaderLabels.Constant(0x4255F2F4).Kind == ValueKind.TileIndex && ShaderLabels.Constant(0x59BDA0B1).Kind == ValueKind.ShaderId,
+            "the constants the shaders read as integers are written as integers, and the indices they read as floats are not");
 
     internal static MaterialDocument PresetDocument(string relative) => MaterialDocument.From(Preset(relative));
 

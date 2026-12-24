@@ -68,6 +68,20 @@ internal static class MotionHold
         };
     }
 
+    /// <summary>The rest pose of <paramref name="skeleton"/> as a clip of the shortest length.</summary>
+    public static MotionClip Resting(SkeletonDescription skeleton)
+    {
+        var clip = new MotionClip(skeleton, TimelineDocument.MinLength / (float)TimelineDocument.Fps, TimelineDocument.MinLength + 1)
+        {
+            SourceTracks = [.. Enumerable.Range(0, skeleton.Bones.Length).Select(bone => (short)bone)],
+        };
+        var pose = Rest(clip);
+        for (var k = 0; k < clip.Samples; k++)
+            for (var b = 0; b < pose.Length; b++)
+                clip.Set(k, b, pose[b]);
+        return clip;
+    }
+
     /// <summary>
     /// The rest pose of <paramref name="playing"/>'s skeleton, each bone at its reference: a face's neutral face, which
     /// an additive face stores as no change at all.

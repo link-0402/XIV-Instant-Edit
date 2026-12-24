@@ -13,9 +13,9 @@ from .imp.accessors  import *
 from .imp.streams    import get_submesh_streams, create_stream_arrays
 from .imp.weights    import create_weight_matrix, set_weights
 from ...xivpy.model  import XIVModel, Submesh, VertexDeclaration, VertexUsage
-from .com.exceptions import XIVMeshError
+from .com.exceptions import XIVMeshError, XIVModelError
 from ...instant_edit.material_preview import create_preview_material
-from ...instant_edit.context import try_mesh_ids_from_name
+from ...instant_edit.context import free_mesh_object_name, try_mesh_ids_from_name
 
 
 def mesh_group_conflict_offset(incoming_groups, visible_groups) -> int:
@@ -145,7 +145,9 @@ class ModelImport:
         created_objects: list | None = None,
         material_preview=None,
         material_context_key: str = "",
+        left_out_parts: list | None = None,
     ) -> tuple:
+        """``left_out_parts`` gets what couldn't be read, see _leave_out."""
         importer = cls()
         importer.collection = collection
         importer.context_metadata = context_metadata or {}
@@ -154,6 +156,7 @@ class ModelImport:
         importer.created_objects = created_objects if created_objects is not None else []
         importer.material_preview = material_preview
         importer.material_context_key = material_context_key
+        importer.left_out_parts = left_out_parts if left_out_parts is not None else []
         return importer._import_mdl(XIVModel.from_file(file_path), import_name)
 
     @classmethod
@@ -169,6 +172,7 @@ class ModelImport:
         created_objects: list | None = None,
         material_preview=None,
         material_context_key: str = "",
+        left_out_parts: list | None = None,
     ) -> tuple:
         importer = cls()
         importer.collection = collection
@@ -178,6 +182,7 @@ class ModelImport:
         importer.created_objects = created_objects if created_objects is not None else []
         importer.material_preview = material_preview
         importer.material_context_key = material_context_key
+        importer.left_out_parts = left_out_parts if left_out_parts is not None else []
         return importer._import_mdl(XIVModel.from_bytes(data), import_name)
 
     def _import_mdl(self, model: XIVModel, import_name: str) -> tuple:
@@ -206,17 +211,34 @@ class ModelImport:
             else 0
         )
 
-        indices = np.frombuffer(
-                            mdl_buffer,
-                            np.dtype(byte),
-                            self.model.header.idx_buffer_size[lod_level],
-                            self.model.header.idx_offset[lod_level]
-                        ).view(ushort)
+        idx_size   = self.model.header.idx_buffer_size[lod_level]
+        idx_offset = self.model.header.idx_offset[lod_level]
+        if idx_size % 2 or idx_offset + idx_size > len(mdl_buffer):
+            raise XIVModelError(
+                "the model file is broken: its triangles are cut off. Re-export it from its source.")
+        indices    = np.frombuffer(mdl_buffer, np.dtype(byte), idx_size, idx_offset).view(ushort)
         lod_buffer = mdl_buffer[self.model.header.vert_offset[lod_level]:]
 
         if indices.shape[0] == 0:
             print(f"Model has no vertex indices.")
             return tuple(self.created_mesh_objects)
+
+        # A stray index shifts every later triangle: the game draws holes and Blender
+        # rejects the face arrays with an opaque "internal error setting the array".
+        # It does the same for an index past the mesh's vertices.
+        for mesh_idx, mesh in enumerate(self.model.meshes[:mesh_count]):
+            if mesh.vertex_count == 0:
+                continue
+            for submesh in self.model.submeshes[mesh.submesh_index: mesh.submesh_index + mesh.submesh_count]:
+                used = indices[submesh.idx_offset: submesh.idx_offset + submesh.idx_count]
+                if submesh.idx_count % 3 or len(used) < submesh.idx_count:
+                    problem = "has an incomplete triangle"
+                elif len(used) and np.max(used) >= mesh.vertex_count:
+                    problem = "uses a vertex it doesn't have"
+                else:
+                    continue
+                raise XIVModelError(
+                    f"the model file is broken: mesh {mesh_idx} {problem}. Re-export it from its source.")
 
         if self.select_objects:
             # selected_objects is a fresh list each time; clearing it deselects nothing.
@@ -229,17 +251,28 @@ class ModelImport:
             self._read_xiv_mesh(lod_buffer, indices)
 
         return tuple(self.created_mesh_objects)
+
+    def _leave_out(self, submesh_idx: int | None, reason: str) -> None:
+        """Record a part that couldn't be read, or the whole mesh (None), numbered as its object would be."""
+        self.left_out_parts.append(
+            {"mesh": self.mesh_idx + self.mesh_group_offset, "part": submesh_idx, "reason": reason})
             
     def _read_xiv_mesh(self, lod_buffer: bytes, indices: NDArray) -> None:
         if self.mesh.vertex_count == 0:
             print(f"Mesh #{self.mesh_idx}: Mesh has no vertices.")
             return
         
+        submeshes = self.model.submeshes[self.mesh.submesh_index: self.mesh.submesh_index + self.mesh.submesh_count]
+        has_faces = any(submesh.idx_count for submesh in submeshes) if submeshes else self.mesh.idx_count > 0
         vert_decl = self.model.vertex_declarations[self.mesh_idx]
         streams   = create_stream_arrays(lod_buffer, self.mesh, vert_decl, self.mesh_idx)
         if not streams:
+            if has_faces:
+                self._leave_out(None, "its vertices don't match their declared size")
             return
         self._verify_attributes(streams, vert_decl)
+        if has_faces and not submeshes:
+            self._leave_out(None, "it has no parts")
 
         material_path = self.model.materials[self.mesh.material_idx]
         material = self.material_cache.get(material_path)
@@ -255,7 +288,6 @@ class ModelImport:
             if material is None:
                 material = create_material(material_path, self.mesh.material_idx)
             self.material_cache[material_path] = material
-        submeshes   = self.model.submeshes[self.mesh.submesh_index: self.mesh.submesh_index + self.mesh.submesh_count]
         mesh_shapes = self.shapes[self.mesh.start_idx] if self.mesh.start_idx in self.shapes else []
         for submesh_idx, submesh in enumerate(submeshes):
             if submesh.idx_count == 0:
@@ -266,6 +298,7 @@ class ModelImport:
                 self._create_blend_obj(submesh, streams, indices, mesh_shapes, material)
             except XIVMeshError as e:
                 print(f"Mesh #{self.mesh_idx}.{submesh_idx}: {e}")
+                self._leave_out(submesh_idx, str(e))
                 continue
 
     def _create_blend_obj(self, submesh: Submesh, streams: dict[int, NDArray], indices: NDArray[ushort], shapes: list[tuple[str, NDArray]], material: Material):
@@ -314,7 +347,7 @@ class ModelImport:
         material_path = self.model.materials[self.mesh.material_idx]
         object_label = material_object_label(material_path) or self.obj_name
         effective_mesh_idx = self.mesh_idx + self.mesh_group_offset
-        obj_name   = f"{effective_mesh_idx}.{self.submesh_idx} {object_label}"
+        obj_name   = free_mesh_object_name(effective_mesh_idx, self.submesh_idx, object_label)
         blend_mesh = self._create_blend_mesh(submesh_streams, submesh_indices - vert_start, vert_count)
         new_obj    = bpy.data.objects.new(
                             name=obj_name, 

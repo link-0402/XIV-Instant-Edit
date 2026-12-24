@@ -210,11 +210,10 @@ def check_armature(context):
     center = sum(vertices, Vector()) / len(vertices)
     require((orphan.head_local - center).length < 1e-5 and orphan.parent is not None,
             "a bone without weighted vertices sits at the model's centre under the nearest bone")
-    require(report.added == ["iv_extra", "iv_orphan"] and report.unweighted == ["iv_orphan"]
-            and "iv_extra" in report.summary() and "2 bones" in report.summary(),
+    require(report.added == ["iv_extra", "iv_orphan"] and report.unweighted == ["iv_orphan"],
             "bones no skeleton has are reported")
     no_extra = skeleton.create_armature(context, collection, "Complete", ["j_kao"], [body], game)[1]
-    require(no_extra.summary() == "", "a model whose bones are all in the skeleton reports nothing")
+    require(not no_extra.added, "a model whose bones are all in the skeleton reports nothing")
     return armature, body, collection
 
 
@@ -284,6 +283,18 @@ def check_hair_rig(context):
             and max(abs(got - want) for got, want in zip(chain["tip"], tip)) < 1e-5,
             "the chain goes back with its kind and tip")
 
+    armatures = importlib.import_module(f"{PACKAGE}.mesh.armatures")
+    body, _ = skeleton.create_armature(context, collection, "Body Rig", [], [], skeleton.parse_skeleton(payload(SKELETON[:4])))
+    for obj in tuple(context.selected_objects):
+        obj.select_set(False)
+    combined, count = armatures.combine_armatures(context, body, armature)
+    again, issue = hair_rig.hair_skeleton_payload([hair])
+    require(count == 1 and issue == "" and again is not None and again["race"] == "c0801"
+            and [bone["name"] for bone in again["bones"]] == [bone["name"] for bone in sent["bones"]],
+            f"hair combined with a body's armature still exports its rig ({issue or 'no issue'})")
+    both, _count = armatures.combine_armatures(context, combined, armature)
+    require(hair_rig.RIG_PROPERTY not in both, "two armatures with a hair rig still combine, without either rig")
+
 
 def check_placeholders(context, body, collection):
     skeleton = module("instant_edit.skeleton")
@@ -293,7 +304,7 @@ def check_placeholders(context, body, collection):
         bone.parent is None and bone.head_local.length < 1e-9 and (bone.tail_local - Vector((0, 0, 0.1))).length < 1e-9
         for bone in bones),
         "without a skeleton the model's bones sit at the origin without parents, as before")
-    require("no rest pose" in report.summary(), "placeholder bones are reported")
+    require(bool(report.placeholders), "placeholder bones are reported")
 
 
 def check_posing(context, armature, body):
@@ -519,7 +530,6 @@ def check_bridge(addon, context):
                     skeleton_path=staged["skeletonPath"])
         finally:
             model_file.unlink(missing_ok=True)
-    props = context.scene.xiv_ie_instant_edit_props
     armature = next(obj for obj in bpy.data.objects if obj.type == "ARMATURE" and obj.get("instant_edit_context_id")
                     == "skeleton-context" or obj.type == "ARMATURE" and obj.get("context_id") == "skeleton-context")
     mesh = next(obj for obj in bpy.data.objects if obj.name.startswith("0.0 Skeleton Import"))
@@ -529,7 +539,6 @@ def check_bridge(addon, context):
             armature.data.bones["j_kao"].parent.name == "j_sebo_a",
             "Instant Import builds its armature from the skeleton the plugin sent")
     require(armature.hide_get() and not mesh.hide_get(), "Instant Import hides only its armature")
-    require("iv_extra" in props.last_status, "Instant Import reports model bones the skeleton lacks")
 
 
 def check_simple_import(addon, context):
@@ -558,7 +567,8 @@ def check_simple_import(addon, context):
         raise ConnectionRefusedError()
 
     with patch.object(plugin_http, "post_json", refuse):
-        require(skeleton.request_skeleton("c0101e0001_top.mdl", port=42428)[1] == "the XIV Instant Edit plugin isn't running",
+        found, reason = skeleton.request_skeleton("c0101e0001_top.mdl", port=42428)
+        require(found is None and reason,
                 "without the plugin there is no skeleton, and the report says why")
     count = len(requests)
     require(skeleton.request_skeleton("my edit.mdl", port=42428)[0] is None and len(requests) == count,

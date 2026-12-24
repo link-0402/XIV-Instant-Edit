@@ -81,6 +81,47 @@ internal static class PackPlaceUi
         }
     }
 
+    /// <summary>
+    /// The "Goes into" entry of an item's menu: a submenu of every place, the one it is in ticked, one <paramref name="whyNot"/> refuses
+    /// greyed with the reason. Returns the place picked, or null. <paramref name="newGroup"/> opens the box that makes a group.
+    /// </summary>
+    public static string? Menu(PortSession session, string? place, Func<string, string?> whyNot, Action newGroup)
+    {
+        if (!ImGui.BeginMenu("Goes into"))
+            return null;
+        var picked = Places(session, place, whyNot);
+        ImGui.Separator();
+        if (ImGui.MenuItem("New group"))
+            newGroup();
+        ImGui.EndMenu();
+        return picked;
+    }
+
+    /// <summary>The entries of an open menu or popup for every place, as <see cref="Menu"/> lists them.</summary>
+    public static string? Places(PortSession session, string? place, Func<string, string?> whyNot)
+    {
+        string? picked = null;
+        Entry("Default files", PackPlace.Default);
+        foreach (var group in session.Groups.Where(g => g.Options.Count > 0))
+        {
+            if (!ImGui.BeginMenu($"{group.Name}##{group.Id}"))
+                continue;
+            foreach (var option in group.Options)
+                Entry($"{option.Name}##{option.Id}", PackPlace.Of(group.Id, option.Id));
+            ImGui.EndMenu();
+        }
+        return picked;
+
+        void Entry(string label, string value)
+        {
+            var why = place == value ? null : whyNot(value);
+            if (ImGui.MenuItem(label, string.Empty, place == value, why == null) && place != value)
+                picked = value;
+            if (why != null)
+                Lu.Tooltip(why);
+        }
+    }
+
     /// <summary>A labelled place picker on one line of an inspector. <paramref name="whyNot"/>: see <see cref="Combo"/>.</summary>
     public static void Row(PortSession session, string id, string? place, string? inherited, Action<string?> set, string help,
         Func<string?, string?>? whyNot = null)
@@ -103,7 +144,7 @@ internal static class PackPlaceUi
         {
             if (ImGui.Selectable("Its own group (created automatically)", false))
                 (picked, pick) = (true, null);
-            foreach (var group in session.Groups)
+            foreach (var group in session.Groups.Where(g => !g.HasChoices))   // its combinations aren't named after files
                 if (ImGui.Selectable($"{group.Name}  ({group.Options.Count} options)##{group.Id}", group == current))
                     (picked, pick) = (true, group.Id);
             ImGui.EndCombo();
@@ -111,7 +152,7 @@ internal static class PackPlaceUi
         else if (LinkUi.ComboWheel.Steps() is var steps and not 0)
         {
             // "A group of its own" (null), then the pack's groups.
-            Guid?[] groups = [null, .. session.Groups.Select(group => (Guid?)group.Id)];
+            Guid?[] groups = [null, .. session.Groups.Where(g => !g.HasChoices).Select(group => (Guid?)group.Id)];
             pick = LinkUi.ComboWheel.Pick(groups, current?.Id, steps);
             picked = pick != current?.Id;
         }

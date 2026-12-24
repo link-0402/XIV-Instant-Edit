@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using InstantEdit.Services.Animations;
 
 namespace InstantEdit.Services.History;
 
@@ -9,7 +8,8 @@ namespace InstantEdit.Services.History;
 /// The save history: one entry per write to mod files, kept in History.json in the recovery folder (the cache once it is
 /// confirmed, else the config folder). A failed write never throws: it is warned about and the entry stays in memory.
 /// An unreadable log is set aside under a stamped name and the log starts empty. Without a folder the log keeps entries
-/// in memory only. Dalamud-free.
+/// in memory only. Another game client may write the log too: each change and each undo's plan first takes in what is
+/// there now (<see cref="SharedFile"/>). Dalamud-free.
 /// </summary>
 internal sealed class HistoryLog
 {
@@ -20,15 +20,21 @@ internal sealed class HistoryLog
     private readonly Lock _lock = new();
     private readonly Action<string>? _warn;
     private readonly Func<TimeSpan>? _retention;
-    private readonly HistoryJournal _journal = new();
+    private readonly SharedFile? _file;
+    private HistoryJournal _journal = new();
+    // Entries changed here that the file doesn't hold yet, as it couldn't be written: they go onto what is read next.
+    private readonly HashSet<Guid> _unsaved = [];
+    private bool _closed;
 
     public HistoryLog(string? directory, Action<string>? warn = null, Func<TimeSpan>? retention = null)
     {
         Directory = directory;
         _warn = warn;
         _retention = retention;
-        if (directory is not null)
-            _journal = Load(Path.Combine(directory, FileName));
+        if (directory is null)
+            return;
+        _file = new SharedFile(Path.Combine(directory, FileName));
+        Reread();
     }
 
     public bool Available => Directory is not null;
@@ -45,7 +51,44 @@ internal sealed class HistoryLog
         }
     }
 
+    /// <summary>How many entries the log holds, and how many of them are undone; without copying them.</summary>
+    public (int Entries, int Undone) Counts
+    {
+        get
+        {
+            lock (_lock)
+                return (_journal.Entries.Count, _journal.Entries.Count(entry => entry.State == HistoryState.Undone));
+        }
+    }
+
     public event Action? Changed;
+
+    /// <summary>
+    /// The plugin unloads: what couldn't be written gets a last try, and from then on nothing here is written or deleted, as the next instance
+    /// has the log. Work still running changes it in memory only.
+    /// </summary>
+    public void Close()
+    {
+        lock (_lock)
+        {
+            if (_unsaved.Count > 0 && Reread())
+                Save();
+            _closed = true;
+        }
+    }
+
+    /// <summary>Takes in what another game client saved since, for an undo about to be planned from <see cref="Entries"/>.</summary>
+    public void Refresh()
+    {
+        lock (_lock)
+        {
+            var before = _journal;
+            Reread();
+            if (ReferenceEquals(before, _journal))
+                return;
+        }
+        RaiseChanged();
+    }
 
     public bool ImportedOldStores
     {
@@ -75,8 +118,9 @@ internal sealed class HistoryLog
     {
         lock (_lock)
         {
+            Reread();
             _journal.Entries.Add(entry.Copy());
-            Save();
+            Save(entry.Id);
         }
         RaiseChanged();
         return entry;
@@ -91,13 +135,14 @@ internal sealed class HistoryLog
         HistoryEntry result;
         lock (_lock)
         {
+            Reread();
             var index = _journal.Entries.FindIndex(entry => entry.State == HistoryState.Done && entry.Source == source && entry.Record == record);
             result = update(index < 0 ? null : _journal.Entries[index].Copy());
             if (index < 0)
                 _journal.Entries.Add(result.Copy());
             else
                 _journal.Entries[index] = result.Copy();
-            Save();
+            Save(result.Id);
         }
         RaiseChanged();
         return result;
@@ -112,12 +157,13 @@ internal sealed class HistoryLog
         HistoryEntry result;
         lock (_lock)
         {
+            Reread();
             var index = _journal.Entries.FindIndex(entry => entry.Id == id);
             if (index < 0)
                 return null;
             result = update(_journal.Entries[index].Copy());
             _journal.Entries[index] = result.Copy();
-            Save();
+            Save(result.Id);
         }
         RaiseChanged();
         return result;
@@ -127,11 +173,12 @@ internal sealed class HistoryLog
     {
         lock (_lock)
         {
+            Reread();
             if (_journal.Entries.FirstOrDefault(entry => entry.Id == id) is not { } found)
                 return;
             found.State = HistoryState.Undone;
             found.UndoneAt = at;
-            Save();
+            Save(id);
         }
         RaiseChanged();
     }
@@ -140,6 +187,7 @@ internal sealed class HistoryLog
     {
         lock (_lock)
         {
+            Reread();
             _journal.ImportedOldStores = true;
             Save();
         }
@@ -148,15 +196,17 @@ internal sealed class HistoryLog
     /// <summary>
     /// Adds the entries the old stores held and marks them imported, in one save; false, adding nothing, when they already were. An entry
     /// whose source and record a Done entry the log already had shares goes through <paramref name="merge"/> (imported, current): what it
-    /// returns takes the current one's place, and for null the entry is left out.
+    /// returns takes the current one's place, and for null the entry is left out. False too while the log can't be opened: it may be
+    /// marked by another game client.
     /// </summary>
     public bool AddImported(IReadOnlyList<HistoryEntry> entries, Func<HistoryEntry, HistoryEntry, HistoryEntry?>? merge = null)
     {
         lock (_lock)
         {
-            if (_journal.ImportedOldStores)
+            if (!Reread() || _journal.ImportedOldStores)
                 return false;
             var before = _journal.Entries.Count;
+            var added = new List<Guid>();
             foreach (var entry in entries)
             {
                 var index = entry.Record.Length == 0
@@ -166,9 +216,12 @@ internal sealed class HistoryLog
                     _journal.Entries.Add(entry.Copy());
                 else if (merge?.Invoke(entry.Copy(), _journal.Entries[index].Copy()) is { } merged)
                     _journal.Entries[index] = merged.Copy();
+                else
+                    continue;
+                added.Add(index < 0 ? entry.Id : _journal.Entries[index].Id);
             }
             _journal.ImportedOldStores = true;
-            Save();
+            Save(added);
         }
         RaiseChanged();
         return true;
@@ -185,12 +238,15 @@ internal sealed class HistoryLog
         List<HistoryEntry> old;
         lock (_lock)
         {
+            // Another game client may have undone one since.
+            if (!Reread())
+                return 0;
             old = _journal.Entries.Where(entry => now - Latest(entry) > keep).ToList();
             if (old.Count == 0)
                 return 0;
             _journal.Entries.RemoveAll(old.Contains);
             Save();
-            if (Directory is { } directory)
+            if (!_closed && Directory is { } directory)
                 foreach (var entry in old)
                 {
                     var kept = KeptPath(directory, entry.Id);
@@ -224,13 +280,41 @@ internal sealed class HistoryLog
         }
     }
 
-    private HistoryJournal Load(string path)
+    /// <summary>
+    /// Reads the file when it isn't as last seen here, keeping the entries it doesn't hold yet (<see cref="_unsaved"/>); false when it can't be
+    /// opened now. Under the lock, or from the constructor.
+    /// </summary>
+    private bool Reread()
     {
-        if (!File.Exists(path))
-            return new HistoryJournal();
+        if (_closed || _file is null || Directory is not { } directory)
+            return true;
+        var bytes = _file.Reread(out var problem);
+        if (problem is not null)
+        {
+            _warn?.Invoke($"The save history couldn't be opened: {problem}");
+            return false;
+        }
+        if (bytes is null || Parse(bytes, Path.Combine(directory, FileName)) is not { } read)
+            return true;
+        read.ImportedOldStores |= _journal.ImportedOldStores;
+        foreach (var mine in _journal.Entries.Where(entry => _unsaved.Contains(entry.Id)))
+        {
+            var index = read.Entries.FindIndex(entry => entry.Id == mine.Id);
+            if (index < 0)
+                read.Entries.Add(mine);
+            else
+                read.Entries[index] = mine;
+        }
+        _journal = read;
+        return true;
+    }
+
+    /// <summary>The log in <paramref name="bytes"/>; null, setting the file aside, when it doesn't read.</summary>
+    private HistoryJournal? Parse(byte[] bytes, string path)
+    {
         try
         {
-            var journal = JsonSerializer.Deserialize<HistoryJournal>(File.ReadAllBytes(path), JsonOptions) ?? new HistoryJournal();
+            var journal = JsonSerializer.Deserialize<HistoryJournal>(bytes, JsonOptions) ?? new HistoryJournal();
             journal.Entries ??= [];
             journal.Entries.RemoveAll(entry => entry is null);
             foreach (var entry in journal.Entries)
@@ -248,7 +332,7 @@ internal sealed class HistoryLog
             }
             return journal;
         }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception e) when (e is JsonException or NotSupportedException)
         {
             var aside = $"{path}.unreadable-{DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture)}";
             try { File.Move(path, aside); }
@@ -258,22 +342,24 @@ internal sealed class HistoryLog
                 Directory = null;
                 _warn?.Invoke($"The save history couldn't be read ({e.Message}) or moved aside ({moveError.Message}), so "
                               + "this session's history won't be saved.");
-                return new HistoryJournal();
+                return null;
             }
             _warn?.Invoke($"The save history couldn't be read ({e.Message}) and was kept as {Path.GetFileName(aside)}.");
-            return new HistoryJournal();
+            return null;
         }
     }
 
-    // Under the lock.
-    private void Save()
+    // Under the lock, after Reread; the entries changed since the last save.
+    private void Save(params IEnumerable<Guid> changed)
     {
-        if (Directory is not { } directory)
+        _unsaved.UnionWith(changed);
+        if (_closed || _file is null || Directory is not { } directory)
             return;
         try
         {
             System.IO.Directory.CreateDirectory(directory);
-            AnimationJournalStore.WriteAtomic(Path.Combine(directory, FileName), JsonSerializer.SerializeToUtf8Bytes(_journal, JsonOptions));
+            if (_file.Write(JsonSerializer.SerializeToUtf8Bytes(_journal, JsonOptions)))
+                _unsaved.Clear();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {

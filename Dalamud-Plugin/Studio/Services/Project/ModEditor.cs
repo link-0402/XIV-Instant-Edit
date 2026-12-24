@@ -29,9 +29,6 @@ internal sealed class ModEditor : IDisposable
     private readonly ModFolderWatcher _watcher = new();
     private DateTime _nextPoll;
 
-    private Task? _copying;
-    private string _copyFolder = string.Empty;
-
     private Task<(IReadOnlyList<string> Written, BackupOperation? Backup)>? _pasting;
     private PastePlan? _pastePlan;
 
@@ -50,6 +47,9 @@ internal sealed class ModEditor : IDisposable
 
     /// <summary>Why nothing else may change the mod's files while a move runs (see <see cref="Move"/>).</summary>
     public const string MovingReason = "A move is in progress.";
+
+    /// <summary>Why something waits for a paste into the mod.</summary>
+    public const string PastingReason = "A paste is in progress.";
 
     public StudioHost Host { get; }
     public ModSession Session { get; }
@@ -73,6 +73,7 @@ internal sealed class ModEditor : IDisposable
         Sync     = new ModSync(this, Session);
         Graphs   = new ResourceGraphService(host);
         Settings = new ActiveSettings(host.PenumbraIpc);
+        project.IsOn = Settings.IsOn;
 
         _watcher.Watch(project.FolderPath);
         Session.Attach(project);
@@ -115,7 +116,7 @@ internal sealed class ModEditor : IDisposable
     public bool IsOpen => Session.Project != null;
 
     /// <summary>Closed, with nothing left to write into the mod (a repair or clean-up included): the host can let go of it.</summary>
-    public bool Finished => !IsOpen && !Sync.Busy && _copying == null && _pasting == null && _moving == null && _replacing == null && !Check.Busy;
+    public bool Finished => !IsOpen && !Sync.Busy && _pasting == null && _moving == null && _replacing == null && !Check.Busy;
 
     /// <summary>The mod's name, or its folder's when it has none.</summary>
     public string Name => string.IsNullOrWhiteSpace(Project.Meta.Name) ? Project.FolderName : Project.Meta.Name;
@@ -131,7 +132,6 @@ internal sealed class ModEditor : IDisposable
         Settings.Update(open);
         Session.SettleMoveStatus();
         FollowFolder();
-        FinishCopy();
         FinishPaste();
         FinishMove();
         FinishReplace();
@@ -139,13 +139,16 @@ internal sealed class ModEditor : IDisposable
         // meta.json written from here (the mod's name or description edited): let Penumbra read it again.
         if (open != null && open.TakeMetaWritten() && Host.PenumbraIpc.IsAvailable)
             Host.PenumbraIpc.ReloadMod(open.FolderName);
+        if (open != null && open.TakeRedraw() && Host.PenumbraIpc.IsAvailable)
+            Host.RedrawPlayer();
 
         Sync.Update();
         Check.Update();
         Check.Watch(open);
         Graphs.Update(Session);
         Session.Graph = Graphs.Current;
-        Session.FlushIfDue();
+        if (!IsCopied)
+            Session.FlushIfDue();
     }
 
     /// <summary>
@@ -201,7 +204,8 @@ internal sealed class ModEditor : IDisposable
     public void OnMoved(string to)
     {
         var parent = Path.GetDirectoryName(Project.FolderPath.TrimEnd(Path.DirectorySeparatorChar)) ?? string.Empty;
-        Project.Relocate(Path.Combine(parent, to));
+        using (Session.NoStep())
+            Project.Relocate(Path.Combine(parent, to));
         _watcher.Watch(Project.FolderPath);
         Host.Configuration.TouchRecent(Project.FolderPath);
         Host.Configuration.Save();
@@ -268,14 +272,22 @@ internal sealed class ModEditor : IDisposable
     // Copying the mod
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Whether a copy of the mod is being made.</summary>
-    public bool IsCopying => _copying != null;
-
     /// <summary>Whether a local file is being copied into the mod (see <see cref="ReplaceFile"/>).</summary>
     public bool IsReplacing => _replacing != null;
 
-    /// <summary>Whether a move runs (see <see cref="Move"/>): no update of the mod starts meanwhile.</summary>
-    public bool IsMoving => _moving != null;
+    /// <summary>Whether the mod is being copied or exported (see <see cref="ModJobs"/>): nothing changes its files meanwhile, or the copy would mix old and new ones.</summary>
+    public bool IsCopied => Host?.Jobs?.Copies(Project.FolderPath) == true;
+
+    /// <summary>
+    /// Why the mod's entries stay as they are just now: a move, a file or a paste is on its way into the mod, worked out from them, or
+    /// the mod is being copied. Null when nothing is. No update of the mod starts meanwhile either.
+    /// </summary>
+    public string? EntriesBlock
+        => _moving != null    ? MovingReason
+         : _replacing != null ? ReplacingReason
+         : _pasting != null   ? PastingReason
+         : IsCopied           ? ModJobs.BusyReason
+         : null;
 
     /// <summary>
     /// Why a restore from the save history must wait: a repair or clean-up, update, copy, paste, move or replace still runs on the mod. Null when
@@ -286,98 +298,36 @@ internal sealed class ModEditor : IDisposable
          : Sync.Busy                    ? Services.Check.RepairApplier.BusyReason
          : _replacing != null           ? ReplacingReason
          : _moving != null              ? MovingReason
-         : _copying != null             ? "A copy is being made."
-         : _pasting != null             ? "A paste is in progress."
+         : Host.Jobs?.RunsOn(Project.FolderPath) == true ? ModJobs.BusyReason
+         : _pasting != null             ? PastingReason
          : null;
 
-    /// <summary>Whether the mod can be copied now, and if not, why.</summary>
-    public bool CanDuplicate(out string reason)
-    {
-        reason = !IsOpen                         ? "The mod is closed."
-               : _copying != null                ? "A copy is being made."
-               : _moving != null                 ? MovingReason
-               : _replacing != null              ? ReplacingReason
-               : Sync.Busy                       ? "Wait until your changes finish saving to the mod."
-               : !Host.PenumbraIpc.IsAvailable   ? "Penumbra is not available."
-               : string.Empty;
-        return reason.Length == 0;
-    }
-
-    /// <summary>
-    /// Copies the mod (as it is on disk, every change written) into a new folder beside it
-    /// ("Name (copy)"), then has Penumbra add it and opens the copy in a window of its own. The
-    /// original stays as it is.
-    /// </summary>
-    public void Duplicate()
-    {
-        if (!CanDuplicate(out var reason))
-        {
-            Session.Notify(reason, Severity.Warning);
-            return;
-        }
-
-        Session.Flush();
-        var root = Path.GetDirectoryName(Project.FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        if (string.IsNullOrEmpty(root))
-        {
-            Session.Notify("The mod folder has no parent folder for the copy.", Severity.Error);
-            return;
-        }
-
-        var source = Project.FolderPath;
-        var target = Path.Combine(root, CopyFolderName(root, Project.FolderName));
-        _copyFolder = target;
-        _copying = Task.Run(() => CopyMod(source, target));
-        Session.Notify($"Copying the mod to {Path.GetFileName(target)}.", Severity.Info);
-    }
-
-    private void FinishCopy()
-    {
-        if (_copying is not { IsCompleted: true } copy)
-            return;
-
-        _copying = null;
-        var name = Path.GetFileName(_copyFolder);
-        if (!copy.IsCompletedSuccessfully)
-        {
-            Session.Notify($"The mod could not be copied: {copy.Exception?.GetBaseException().Message}", Severity.Error);
-            return;
-        }
-
-        var added = Host.PenumbraIpc.AddMod(name);
-        Host.Library.MarkStale();
-        if (!Host.OpenMod(_copyFolder, out var error))
-            Session.Notify($"Copied the mod to {name}, but the copy could not be opened: {error}", Severity.Warning);
-        else if (added is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged)
-            Session.Notify($"Copied the mod to {name} and opened the copy. The original is unchanged.", Severity.Info);
-        else
-            Session.Notify($"Copied the mod to {name} and opened the copy. Penumbra did not detect it ({added}); rediscover mods.", Severity.Warning);
-    }
+    /// <summary>Why the mod can't be copied or exported now: something is on its way into it. Null when nothing is (see <see cref="ModJobs"/>).</summary>
+    public string? CopyBlock()
+        => !IsOpen    ? "The mod is closed."
+         : Sync.Busy  ? "Wait until your changes finish saving to the mod."
+         : Check.OperationLabel != null ? "Wait for the repair or clean-up to finish."
+         : EntriesBlock;
 
     /// <summary>
     /// Copies a mod folder (leaving out half-written files and the meta.json backup), and makes the
-    /// copy a mod of its own: a new id and a name that tells it apart.
+    /// copy a mod of its own: a new id and a name that tells it apart. One that fails or is cancelled is deleted again.
     /// </summary>
-    internal static void CopyMod(string source, string target)
+    internal static void CopyMod(string source, string target, CancellationToken token = default)
     {
         if (Directory.Exists(target))
             throw new IOException($"{Path.GetFileName(target)} already exists.");
 
         try
         {
-            // A .tmp file meta.json points at is one of the mod's own files, not a half-written one.
-            var used = CleanUp.PendingCleanup.ReferencedBy(source) ?? [];
-            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+            foreach (var rel in PackExport.Files(source, backups: true))
             {
-                var rel = Path.GetRelativePath(source, file);
-                if (rel.EndsWith(".instant-edit-tmp", StringComparison.OrdinalIgnoreCase)
-                    || rel.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) && !used.Contains(rel.Replace('\\', '/'))
-                    || rel.EndsWith(PenumbraModMeta.BackupSuffix, StringComparison.OrdinalIgnoreCase))
-                    continue;
+                token.ThrowIfCancellationRequested();
                 var dest = Path.Combine(target, rel);
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.Copy(file, dest);
+                File.Copy(Path.Combine(source, rel), dest);
             }
+            token.ThrowIfCancellationRequested();
 
             var meta = PenumbraModMeta.Load(target);
             meta.Identifier = Guid.NewGuid();
@@ -438,20 +388,17 @@ internal sealed class ModEditor : IDisposable
     /// <summary>Whether a copy can be pasted into the mod now, and if not, why.</summary>
     public bool CanPaste(out string reason)
     {
-        reason = !IsOpen            ? "The mod is closed."
-               : _pasting != null   ? "A paste is in progress."
-               : _moving != null    ? MovingReason
-               : _replacing != null ? ReplacingReason
-               : Sync.Busy          ? "Wait until your changes finish saving to the mod."
-               : Check.Busy         ? "Wait for the repair or clean-up to finish."
+        reason = !IsOpen                       ? "The mod is closed."
+               : EntriesBlock is { } entries   ? entries
+               : Sync.Busy                     ? "Wait until your changes finish saving to the mod."
+               : Check.Busy                    ? "Wait for the repair or clean-up to finish."
                : string.Empty;
         return reason.Length == 0;
     }
 
     /// <summary>
     /// Pastes <paramref name="plan"/> (see <see cref="ModPaste.Plan"/>): its files are copied into the
-    /// mod folder on a worker, then meta.json is pointed at them in one write. When it replaces something
-    /// the option has (<see cref="PastePlan.Replaced"/>), meta.json goes into a backup before that write.
+    /// mod folder on a worker, then meta.json is pointed at them in one write, kept in a backup before it.
     /// </summary>
     public void Paste(PastePlan plan)
     {
@@ -466,11 +413,20 @@ internal sealed class ModEditor : IDisposable
         _pasting = Task.Run(() =>
         {
             BackupOperation? backup = null;
-            if (plan.Replaced.Count > 0)
+            var cacheRoot = BackupFolder.TryResolve(() => host.CacheRoot, out var problem);
+            // A paste that replaces nothing goes in without a backup when there can be none: only its undo is lost.
+            if (cacheRoot == null && plan.Replaced.Count > 0)
+                throw new IOException(problem);
+            if (cacheRoot != null)
             {
-                var cacheRoot = BackupFolder.TryResolve(() => host.CacheRoot, out var problem) ?? throw new IOException(problem);
                 // meta.json is kept right before it is written (ModSession.ApplyPaste), so an edit made while the files copy is in it.
-                backup = host.Backups.Begin(folder, ModBackupStore.IdOf(folder), $"Pasted {plan.Clip.Name}", cacheRoot);
+                backup = host.Backups.Begin(folder, ModBackupStore.IdOf(folder), $"{plan.Verb} {plan.Clip.Name}", cacheRoot);
+                return backup.OrEnd(() =>
+                {
+                    foreach (var file in plan.Files)
+                        backup.Keep(file.RelPath);   // not there yet: undoing the paste deletes it
+                    return (ModPaste.Write(folder, plan), backup);
+                });
             }
             return (ModPaste.Write(folder, plan), backup);
         });
@@ -499,10 +455,16 @@ internal sealed class ModEditor : IDisposable
     /// </summary>
     public bool CanMove(out string reason) => CanPaste(out reason);
 
-    /// <summary>Moves an option one place up or down in its group (see <see cref="ModSession.MoveOption"/>); the picks in Penumbra stay on the same options.</summary>
+    /// <summary>Puts options at a place of a group (see <see cref="ModSession.PlaceOptions"/>); see <see cref="MoveOption"/>.</summary>
+    public void PlaceOptions(IReadOnlyList<OptionRef> options, string groupId, int at) => Reorder(() => Session.PlaceOptions(options, groupId, at));
+
+    /// <summary>Moves an option up or down in its group (see <see cref="ModSession.MoveOption"/>); the picks in Penumbra stay on the same options.</summary>
     public void MoveOption(OptionRef option, int delta) => Reorder(() => Session.MoveOption(option, delta));
 
-    /// <summary>Moves a group one place up or down among the mod's groups; see <see cref="MoveOption"/>.</summary>
+    /// <summary>Moves an option of a combining or IMC group (see <see cref="ModSession.MoveChoice"/>); see <see cref="MoveOption"/>.</summary>
+    public void MoveChoice(string groupId, int index, int delta) => Reorder(() => Session.MoveChoice(groupId, index, delta));
+
+    /// <summary>Moves a group up or down among the mod's groups; see <see cref="MoveOption"/>.</summary>
     public void MoveGroup(string groupId, int delta) => Reorder(() => Session.MoveGroup(groupId, delta));
 
     /// <summary>Lets an option's files apply over another's (see <see cref="ModSession.LetWin"/>); see <see cref="MoveOption"/>.</summary>
@@ -549,10 +511,13 @@ internal sealed class ModEditor : IDisposable
         {
             var cacheRoot = BackupFolder.TryResolve(() => host.CacheRoot, out var problem) ?? throw new IOException(problem);
             var backup = host.Backups.Begin(folder, ModBackupStore.IdOf(folder), $"Moved {plan.Name}", cacheRoot);
-            backup.KeepMeta();
-            foreach (var rel in keep)
-                backup.Keep(rel);
-            return (OptionMove.Write(folder, plan), backup);
+            return backup.OrEnd(() =>
+            {
+                backup.KeepMeta();
+                foreach (var rel in keep)
+                    backup.Keep(rel);
+                return (OptionMove.Write(folder, plan), backup);
+            });
         });
         Session.Notify($"Moving {plan.Name}.", Severity.Info);
     }
@@ -579,10 +544,13 @@ internal sealed class ModEditor : IDisposable
         {
             var cacheRoot = BackupFolder.TryResolve(() => host.CacheRoot, out var problem) ?? throw new IOException(problem);
             var backup = host.Backups.Begin(folder, ModBackupStore.IdOf(folder), $"Merged {plan.FromName} into {plan.IntoName}", cacheRoot);
-            backup.KeepMeta();
-            foreach (var rel in keep)
-                backup.Keep(rel);
-            return (GroupMerge.Write(folder, plan), backup);
+            return backup.OrEnd(() =>
+            {
+                backup.KeepMeta();
+                foreach (var rel in keep)
+                    backup.Keep(rel);
+                return (GroupMerge.Write(folder, plan), backup);
+            });
         });
         Session.Notify($"Merging {plan.FromName} into {plan.IntoName}.", Severity.Info);
     }
@@ -688,8 +656,7 @@ internal sealed class ModEditor : IDisposable
             token.ThrowIfCancellationRequested();
             var cacheRoot = BackupFolder.TryResolve(() => host.CacheRoot, out var problem) ?? throw new IOException(problem);
             var backup = host.Backups.Begin(folder, ModBackupStore.IdOf(folder), ModFileReplace.BackupLabel(gamePath), cacheRoot);
-            var full = ModFileReplace.Write(folder, target, content, backup, token);
-            return new ReplaceDone(gamePath, option, source, target, full, backup, Options: options);
+            return backup.OrEnd(() => new ReplaceDone(gamePath, option, source, target, ModFileReplace.Write(folder, target, content, backup, token), backup, Options: options));
         }, token);
         Session.Notify($"Copying {Path.GetFileName(source)} into the mod.", Severity.Info);
     }
@@ -697,6 +664,7 @@ internal sealed class ModEditor : IDisposable
     /// <summary>Why no file can be copied into the mod just now, or empty: another change of the mod still runs.</summary>
     public string ReplaceBusy
         => _pasting != null || _moving != null || _replacing != null ? ReplacingReason
+         : IsCopied   ? ModJobs.BusyReason
          : Sync.Busy  ? "Wait until your changes finish saving to the mod."
          : Check.Busy ? "Wait for the repair or clean-up to finish."
          : string.Empty;
@@ -775,7 +743,7 @@ internal sealed class ModEditor : IDisposable
             Host.PenumbraIpc.ReloadMod(Project.FolderName);
             // Also for a copy of the mod's own file: one made from a copy that was not in use changes what loads.
             if (Models.Resources.ResourceKinds.NeedsRedraw(done.GamePath))
-                Host.RedrawPlayer();
+                Project.OweRedraw();   // with this frame's Update, once
         }
     }
 
@@ -808,6 +776,7 @@ internal sealed class ModEditor : IDisposable
                 Project.TakeMetaWritten();   // reloaded here, once
                 Host.PenumbraIpc.ReloadMod(Project.FolderName);
             }
+            Project.TakeRedraw();   // who saves an effect redraws after it
             return written;
         }
     }

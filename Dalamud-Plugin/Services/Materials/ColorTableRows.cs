@@ -257,9 +257,6 @@ public readonly record struct LegacyDyeRow(ushort Raw)
 
     public ushort Flags => (ushort)(Raw & 0x1F);
     public int Template => Raw >> 5;
-
-    public LegacyDyeRow WithFlags(ushort flags) => new((ushort)((Raw & ~0x1F) | (flags & 0x1F)));
-    public LegacyDyeRow WithTemplate(int template) => new((ushort)((Raw & 0x1F) | (template << 5)));
 }
 
 /// <summary>

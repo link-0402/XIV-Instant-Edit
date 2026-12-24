@@ -1,11 +1,14 @@
+import os
 from pathlib import Path
 import uuid
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import Context, Operator, OperatorFileListElement
 
-from .instant_edit.context import ContextValidationError, try_mesh_ids_from_name
+from .instant_edit.context import (ContextValidationError, _value, context_collections, free_mesh_object_name,
+                                   left_out_parts, left_out_warning, mesh_ids_at_end, mesh_name_info,
+                                   try_mesh_ids_from_name)
 from .materials import (
     ATTRIBUTE_PRESET_CATEGORIES,
     assign_material_path,
@@ -29,15 +32,15 @@ from .materials import (
     shared_base_contexts,
     split_mesh_label,
     split_mesh_plan,
-    convert_suffix_mesh_names,
+    convert_mesh_names,
 )
 from .mesh_list import (DragSession, ListMetrics, list_parts, moved_part, placement_plan, scene_parts,
                         untangled_placement)
-from .mesh.export import (auto_triangulate, check_triangulation,check_uv_layers, check_weights, check_armatures, dropped_shape_keys_warning, export_result,
-                          get_export_stats, prepare_for_export, ShapeExports)
-from .mesh.hidden import hidden_vertices, remove_vertices
-from .mesh.racial_scaling import apply_deformer
-from .mesh.objects import baked_copy, visible_meshobj
+from .mesh.export import (auto_triangulate, check_uv_layers, check_weights, check_armatures, dropped_shape_keys_warning, export_armature,
+                          export_result, get_export_stats, prepare_for_export, ShapeExports, triangulation_refusals)
+from .mesh.hidden import MARGIN, covered_excess, remove_covered
+from .mesh.racial_scaling import apply_deformer, check_invertible, follows_a_bone
+from .mesh.objects import baked_copy, customize_plus_refusal, visible_meshobj
 from .mesh.armatures import available_armatures, combine_armatures
 from .pose import delete_action, pose_armature, show_action, shown_action, toggle_rest_pose
 from .properties import get_settings
@@ -288,10 +291,34 @@ class XIVIE_OT_simple_export(Operator):
         ref = export_destination_context(context, persist=persist) if scope == "CURRENT_COLLECTION" else None
         return export_objects_for_scope(ref, scope)
 
+    @staticmethod
+    def _left_out_warning() -> str:
+        """One sentence naming the parts an import couldn't read (see store_left_out_parts) when the
+        export writes over the model file it read, which loses them; "" otherwise."""
+        from .instant_edit import sizes
+
+        settings = get_settings()
+        folder = bpy.path.abspath((settings.export_directory or "").strip())
+        name = (settings.export_name or "").strip()
+        if settings.export_destination == "STASH" or settings.model_format != "MDL" or not folder or not name:
+            return ""
+        if name.lower().endswith(".mdl"):
+            name = name[:-len(".mdl")]
+        size_names = sizes.export_names()
+        names = [name] if size_names is None else [f"{name} {sizes.file_part(size)}" for size in size_names]
+        written = {os.path.normcase((Path(folder) / f"{item}.mdl").resolve()) for item in names}
+        parts = []
+        for collection in context_collections():
+            target = _value(collection, "target_file_path", "")
+            if target and os.path.normcase(Path(target).resolve()) in written:
+                parts.extend(left_out_parts(collection))
+        return f"{left_out_warning(parts)}." if parts else ""
+
     def invoke(self, context: Context, event):
         # Racially scaled meshes are for preview; confirm before writing their scaled shape.
-        # Confirm too before leaving out shape keys while Keep Shape Keys is off, and before a
-        # batch of Magic Fit sizes, which takes a while.
+        # Confirm too before overwriting a model with parts the import couldn't read, before leaving
+        # out shape keys while Keep Shape Keys is off, and before a batch of Magic Fit sizes, which
+        # takes a while.
         from .instant_edit import sizes
         from .instant_edit.racial_scaling import simple_export_warning
 
@@ -301,18 +328,20 @@ class XIVIE_OT_simple_export(Operator):
             objects = []
         scaled = simple_export_warning(objects)
         dropped = dropped_shape_keys_warning(objects)
+        left_out = self._left_out_warning()
         size_count = sizes.batch_count()
         batch = " ".join(sizes.batch_warning(size_count)) if size_count else ""
-        if not scaled and not dropped and not batch:
+        if not left_out and not scaled and not dropped and not batch:
             return self.execute(context)
         return context.window_manager.invoke_confirm(
             self,
             event,
-            title="Export Racially Scaled Meshes?" if scaled
+            title="Export Without These Parts?" if left_out
+            else "Export Racially Scaled Meshes?" if scaled
             else "Export Without Shape Keys?" if dropped else f"Export {size_count} Sizes?",
-            message=" ".join(warning for warning in (batch, scaled, dropped) if warning),
+            message=" ".join(warning for warning in (batch, left_out, scaled, dropped) if warning),
             confirm_text="Export",
-            icon="WARNING" if scaled or dropped else "QUESTION",
+            icon="WARNING" if left_out or scaled or dropped else "QUESTION",
         )
 
     def execute(self, context: Context):
@@ -360,24 +389,28 @@ class XIVIE_OT_simple_export(Operator):
         if not objects:
             self.report({"ERROR"}, "No visible mesh objects match Export Parts.")
             return {"CANCELLED"}
-        # Meshes without an armature get the selected Context's, and every mesh its transforms applied.
+        refusal = customize_plus_refusal(objects)
+        if refusal:
+            self.report({"ERROR"}, refusal)
+            return {"CANCELLED"}
         from .instant_edit.ops import export_destination_context
         try:
             collection = export_destination_context(context, persist=False).collection
         except ContextValidationError:
             collection = None
-        prepare_for_export(objects, collection)
+        # A refused export leaves no undo step, so everything is checked before prepare_for_export
+        # changes the meshes. Those without an armature get this one there.
+        fallback_armature = export_armature(objects, collection)
         # The game only takes weighted triangles, whichever format carries them there.
-        auto_triangulate(objects)
-        not_triangulated = check_triangulation(objects)
+        not_triangulated = triangulation_refusals(objects)
         if not_triangulated:
             self.report({"ERROR"}, "Not triangulated: " + ", ".join(not_triangulated))
             return {"CANCELLED"}
-        no_armature = check_armatures(objects)
+        no_armature = check_armatures(objects, fallback_armature)
         if no_armature:
             self.report({"ERROR"}, "No armature: " + ", ".join(no_armature))
             return {"CANCELLED"}
-        unweighted = check_weights(objects, no_armature)
+        unweighted = check_weights(objects, no_armature, fallback_armature)
         if unweighted:
             self.report({"ERROR"}, "No bone weights: " + ", ".join(unweighted))
             return {"CANCELLED"}
@@ -385,10 +418,15 @@ class XIVIE_OT_simple_export(Operator):
         if uv_problems:
             self.report({"ERROR"}, " ".join(uv_problems))
             return {"CANCELLED"}
+        size_issue = sizes.picked_issue(context.scene) if sizes.wanted() else ""
+        if size_issue:
+            self.report({"ERROR"}, size_issue)
+            return {"CANCELLED"}
         from .instant_edit.racial_scaling import simple_export_warning
 
         scaled = simple_export_warning(objects)
         dropped = dropped_shape_keys_warning(objects)
+        left_out = self._left_out_warning()
 
         def done(report, written):
             from .instant_edit.ops import refresh_variant_targets_after_operation
@@ -399,11 +437,12 @@ class XIVIE_OT_simple_export(Operator):
             message = f"Exported {', '.join(written)}" if written else f"Exported {name}{suffix}"
             if folder is not None:
                 message += f" to the stash folder {folder.name}"
-            if scaled or dropped:
-                message += ". " + " ".join(warning for warning in (scaled, dropped) if warning)
+            warnings = [warning for warning in (left_out, scaled, dropped) if warning]
+            if warnings:
+                message += ". " + " ".join(warnings)
             if refresh_error is not None:
                 message += f"; could not refresh Penumbra targets: {refresh_error}"
-            report({"WARNING"} if refresh_error is not None or scaled or dropped else {"INFO"}, message)
+            report({"WARNING"} if refresh_error is not None or warnings else {"INFO"}, message)
 
         def failed(report, error):
             report({"ERROR"}, str(error) if isinstance(error, _StashListError) else f"Export failed: {error}")
@@ -417,7 +456,7 @@ class XIVIE_OT_simple_export(Operator):
             from .instant_edit.hair_rig import hair_skeleton_payload
 
             hair_skeleton, hair_skeleton_issue = hair_skeleton_payload(
-                objects, reset_scaling=settings.reset_scaling_on_export)
+                objects, reset_scaling=settings.reset_scaling_on_export, fallback=fallback_armature, reach=True)
             if hair_skeleton_issue:
                 self.report({"ERROR"}, hair_skeleton_issue)
                 return {"CANCELLED"}
@@ -435,6 +474,9 @@ class XIVIE_OT_simple_export(Operator):
             except OSError as error:
                 failed(self.report, error)
                 return {"CANCELLED"}
+        # Meshes without an armature get the selected Context's, and every mesh its transforms applied.
+        prepare_for_export(objects, collection)
+        auto_triangulate(objects)
 
         def listed(file_name):
             """List ``file_name``, just written, in the stash folder's blender-exports.json, which
@@ -582,8 +624,8 @@ class XIVIE_OT_simple_import(Operator):
 
     @staticmethod
     def _import_file(context: Context, file_path: Path, import_format: str, skeleton) -> tuple[list, str]:
-        """Import one file. Returns (its objects, skeleton note); on failure removes what it
-        created and raises."""
+        """Import one file. Returns (its objects, a note on its skeleton and parts it couldn't read);
+        on failure removes what it created and raises."""
         imported_objects = []
         tracker = None
         skeleton_note = ""
@@ -594,11 +636,13 @@ class XIVIE_OT_simple_import(Operator):
                 # The importer appends each object to this list as it makes it, so the list is what a failure part-way
                 # has to remove; imported_objects is only reassigned once the importer has returned.
                 created_objects = imported_objects = []
+                unread_parts = []
                 imported = ModelImport.from_file(
                     str(file_path),
                     file_path.stem,
                     select_objects=False,
                     created_objects=created_objects,
+                    left_out_parts=unread_parts,
                 )
                 imported_objects = list(created_objects or imported)
                 mesh_objects = [obj for obj in imported_objects if obj.type == "MESH"]
@@ -611,6 +655,7 @@ class XIVIE_OT_simple_import(Operator):
                         mesh_objects,
                         imported_objects,
                     )
+                skeleton_note = "; ".join(note for note in (left_out_warning(unread_parts), skeleton_note) if note)
             else:
                 with _new_objects_since() as tracker:
                     if import_format == "FBX":
@@ -851,6 +896,7 @@ class XIVIE_OT_import_backup(Operator):
         context.scene.collection.children.link(collection)
         is_mdl = entry.original_name.lower().endswith(".mdl")
         tracker = _new_objects_since()
+        unread_parts = []
         try:
             with tracker:
                 if is_mdl:
@@ -858,7 +904,7 @@ class XIVIE_OT_import_backup(Operator):
 
                     imported = ModelImport.from_file(
                         str(entry.path), Path(entry.original_name).stem,
-                        collection=collection, require_collection=True,
+                        collection=collection, require_collection=True, left_out_parts=unread_parts,
                     )
                     count = len(imported)
                 else:
@@ -888,9 +934,11 @@ class XIVIE_OT_import_backup(Operator):
             f"Imported {entry.original_name} into {collection.name} "
             f"({count} object{'s' if count != 1 else ''})"
         )
+        if unread_parts:
+            message += f"; {left_out_warning(unread_parts)}"
         if refresh_error is not None:
             message += f"; could not refresh Penumbra targets: {refresh_error}"
-        self.report({"WARNING"} if refresh_error is not None else {"INFO"}, message)
+        self.report({"WARNING"} if refresh_error is not None or unread_parts else {"INFO"}, message)
         return {"FINISHED"}
 
 
@@ -1269,6 +1317,11 @@ class XIVIE_OT_bake_mesh_copy(Operator):
                 _remove_objects(copies)
                 self.report({"ERROR"}, f"Could not duplicate {obj.name}: {error}")
                 return {"CANCELLED"}
+            info = mesh_name_info(obj)
+            if not info.prefix:
+                # Blender made the copy's name unique by changing the part number at its end.
+                copies[-1].name = free_mesh_object_name(
+                    info.mesh_group, info.mesh_part, info.label, info.lod, at_end=True)
         _share_local_views(context, list(zip(originals, copies)))
         for obj in originals:
             obj.hide_set(True)
@@ -1310,6 +1363,14 @@ def _merge_material_slots(obj) -> None:
     merged = [remap[min(index, len(remap) - 1)] for index in indices]
     if merged != indices:
         obj.data.polygons.foreach_set("material_index", merged)
+
+
+def _can_separate(obj) -> bool:
+    """Whether Edit Mode takes `obj`: not one linked from another file, nor a library override. Linked
+    mesh data another object uses too is fine, since the split works on a copy of it."""
+    mesh = obj.data
+    return (obj.library is None and obj.override_library is None and mesh.override_library is None
+            and (mesh.library is None or mesh.users > 1))
 
 
 def _separate_by_material(context: Context, obj) -> list:
@@ -1389,6 +1450,12 @@ class XIVIE_OT_split_by_material(Operator):
         if all(len(materials) < 2 for materials in used.values()):
             self.report({"INFO"}, "Each selected mesh uses only one material.")
             return {"CANCELLED"}
+        # Checked before the first split, so a refusal leaves every mesh as it was.
+        linked = next((obj for obj in selected
+                       if len(used[obj.as_pointer()]) > 1 and not _can_separate(obj)), None)
+        if linked is not None:
+            self.report({"ERROR"}, f"{linked.name} is linked from another file, so nothing was split.")
+            return {"CANCELLED"}
         # New meshes never join a visible mesh outside the selection, nor a part the game
         # doesn't show that exports with a visible model.
         others = [obj for obj in visible if obj.as_pointer() not in used]
@@ -1465,16 +1532,16 @@ class XIVIE_OT_remove_hidden_vertices(Operator):
         ),
         default="VISIBLE",
     )  # type: ignore
-    margin: IntProperty(
+    margin: FloatProperty(
         name="Margin",
-        description=(
-            "Keep this many rings of covered vertices around visible ones to prevent gaps "
-            "during animation"
-        ),
-        default=1,
-        min=0,
-        soft_max=5,
-        max=20,
+        description="How far the skin reaches under the edge of what covers it, so animations don't open gaps",
+        default=MARGIN,
+        min=0.0,
+        soft_max=0.05,
+        max=1.0,
+        step=0.1,
+        precision=3,
+        subtype="DISTANCE",
     )  # type: ignore
 
     @classmethod
@@ -1512,13 +1579,13 @@ class XIVIE_OT_remove_hidden_vertices(Operator):
         window_manager = context.window_manager
         window_manager.progress_begin(0, 1000)
         try:
-            found = hidden_vertices(
+            found = covered_excess(
                 targets,
                 visible if self.hidden_by == "VISIBLE" else None,
                 margin=self.margin,
                 progress=lambda fraction: window_manager.progress_update(int(fraction * 1000)),
             )
-            removed = {obj: remove_vertices(obj, indices) for obj, indices in found.items()}
+            removed = {obj: remove_covered(obj, excess) for obj, excess in found.items()}
         finally:
             window_manager.progress_end()
         total = sum(removed.values())
@@ -1660,6 +1727,8 @@ class XIVIE_OT_apply_racial_scaling(Operator):
             steps = [(obj, model_race, current, *scaling_for(obj, model_race),
                       scaling_now(obj, model_race, current))
                      for obj, model_race, current in plans]
+            for obj, *_plan in plans:
+                check_invertible(obj)
         except ValueError as error:
             self.report({"ERROR"}, f"Racial scaling failed: {error}")
             return {"CANCELLED"}
@@ -1668,7 +1737,8 @@ class XIVIE_OT_apply_racial_scaling(Operator):
             reached.add(race)
             if race == (current or model_race):
                 unchanged.append(obj.name)
-            elif apply_deformer(obj, matrices, previous):
+            # A mesh on bones the race leaves alone is the right shape for it as it is.
+            elif apply_deformer(obj, matrices, previous) or follows_a_bone(obj):
                 set_applied(obj, model_race, race, matrices)
                 obj.update_tag()
                 changed.append(obj)
@@ -1676,7 +1746,7 @@ class XIVIE_OT_apply_racial_scaling(Operator):
                 unmoved.append(obj.name)
         if not changed:
             if unmoved:
-                self.report({"WARNING"}, "Nothing changed: the selected meshes have no weights on bones affected by this race.")
+                self.report({"WARNING"}, "Nothing changed: the selected meshes have no weights on an armature's bones.")
             else:
                 self.report({"INFO"}, f"The meshes are already shaped for {' and '.join(race_label(race) for race in sorted(reached))}.")
             return {"CANCELLED"}
@@ -1695,7 +1765,7 @@ class XIVIE_OT_apply_racial_scaling(Operator):
         if unchanged:
             problems.append(f"already shaped for this race: {listed(unchanged)}")
         if unmoved:
-            problems.append(f"no affected bone weights: {listed(unmoved)}")
+            problems.append(f"no weights on an armature's bones: {listed(unmoved)}")
         if problems:
             message += f" ({'; '.join(problems)})"
         self.report({"WARNING"} if problems else {"INFO"}, message)
@@ -1792,8 +1862,13 @@ class XIVIE_OT_combine_armatures(Operator):
 class XIVIE_OT_convert_mesh_names(Operator):
     bl_idname = "xiv_ie.convert_mesh_names"
     bl_label = "Move Mesh IDs to Front"
-    bl_description = "Move mesh IDs from the end of mesh names to the front across the scene"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def description(cls, _context: Context, _properties) -> str:
+        if mesh_ids_at_end():
+            return "Move mesh IDs from the front of mesh names to the end across the scene"
+        return "Move mesh IDs from the end of mesh names to the front across the scene"
 
     @classmethod
     def poll(cls, context: Context):
@@ -1801,14 +1876,15 @@ class XIVIE_OT_convert_mesh_names(Operator):
 
     def execute(self, context: Context):
         try:
-            converted = convert_suffix_mesh_names(bpy.context.scene.objects)
+            converted = convert_mesh_names(bpy.context.scene.objects)
         except ValueError as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        side, other = ("end", "leading") if mesh_ids_at_end() else ("front", "trailing")
         if converted:
-            self.report({"INFO"}, f"Moved mesh IDs to the front on {converted} object{'s' if converted != 1 else ''}.")
+            self.report({"INFO"}, f"Moved mesh IDs to the {side} on {converted} object{'s' if converted != 1 else ''}.")
         else:
-            self.report({"INFO"}, "No trailing mesh IDs found.")
+            self.report({"INFO"}, f"No {other} mesh IDs found.")
         _redraw(context)
         return {"FINISHED"}
 

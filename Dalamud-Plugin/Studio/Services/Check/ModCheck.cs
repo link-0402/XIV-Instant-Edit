@@ -66,6 +66,7 @@ internal sealed partial class ModCheck
         BuildRaceTables();
         progress?.Report(new CheckProgress("Checking your Penumbra collection", 4, 5));
         ResolveExternal();
+        FindCopies(progress);
         ClassifyRemaining();
         FindOrphans();
     }

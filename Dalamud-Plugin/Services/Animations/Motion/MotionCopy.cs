@@ -42,10 +42,12 @@ internal static class MotionCopies
 
     /// <summary>
     /// The motion of <paramref name="donor"/> to copy, called <paramref name="name"/>: every stored bone's local transforms,
-    /// rotations aligned sample to sample so they never turn the long way. Throws when the clip has none of those bones.
+    /// rotations aligned sample to sample so they never turn the long way. Throws when the clip has no length or none of those bones.
     /// </summary>
     public static MotionCopy Read(MotionClip donor, string name, string key, string? race)
     {
+        if (!(donor.Duration > 0))
+            throw new InvalidDataException("This animation has no length to copy.");
         var samples = Math.Min(donor.Samples, MaxSamples);
         var rotations = ImmutableDictionary.CreateBuilder<string, ImmutableArray<float>>(StringComparer.Ordinal);
         var positions = ImmutableDictionary.CreateBuilder<string, ImmutableArray<float>>(StringComparer.Ordinal);

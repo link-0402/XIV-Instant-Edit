@@ -206,6 +206,10 @@ class Plugin:
         project.execute_when_not_busy(lambda: self._baseline(state))
 
     def _baseline(self, state) -> None:
+        if state is not self.job:
+            # Another project may be open by now: exporting would send its textures.
+            self._report_setup(state, False, "The first export failed: the project was closed.")
+            return
         try:
             files = painter_job.run_export(state, os.path.join(state.job_dir, "baseline"))
         except Exception as error:
@@ -317,6 +321,8 @@ class Plugin:
             self._log(error, error=True)
 
     def _export_and_send(self, state) -> None:
+        if not self.sending or state is not self.job:
+            return  # The project closed while Painter was busy; closing reset the panel.
         send_id = uuid.uuid4().hex
         try:
             files = painter_job.run_export(state, os.path.join(state.job_dir, "export", send_id))
@@ -331,6 +337,8 @@ class Plugin:
         ports = self._ports(state)
 
         def done(result, error) -> None:
+            if state is not self.job:
+                return  # The project closed meanwhile; the panel is the next project's.
             if error is not None:
                 self._stop_sending(f"Send failed: {error}")
                 return

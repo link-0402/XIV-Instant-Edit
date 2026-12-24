@@ -314,7 +314,7 @@ internal sealed class BonePosing(TimelineSession session, MotionDecode decode)
             foreach (var pin in layer.Pins)
                 try
                 {
-                    var chain = PinChains.Chain(skeleton, pin);
+                    var chain = PinLayers.Chain(skeleton, pin);
                     pinned.Add(pin.Bone);
                     changed.UnionWith(chain.Bones.Select(bone => skeleton.Bones[bone].Name));
                 }

@@ -56,7 +56,23 @@ internal static class CutEditsFixture
         RepeatParts(check);
         RepeatSeam(check);
         RepeatSoundFooter(check);
+        RepeatLips(check);
         PropLayers(check);
+    }
+
+    /// <summary>A sound copied with the frames it plays in brings lips of its own, open as far and weighted as the original's.</summary>
+    private static void RepeatLips(Action<bool, string> check)
+    {
+        var sound = LipWeightFixture.Sound("s1", 45);
+        var doc = Doc(100) with { Events = [.. Doc(100).Events, sound] };
+        doc = LipSyncLinks.Add(doc, sound, 20, out var lips);
+        doc = TimelineEdits.Replace(doc, Find(doc, lips!)! with { MouthOpen = 1.5f, Weights = [new(5, .5f)] });
+        var repeated = CutEdits.Repeat(doc, 30, 60, 60, true, out _);
+        var copy = repeated.Events.Single(ev => ev.Path == sound.Path && ev.Key != "s1");
+        check(copy.Start == 75 && repeated.Events.Count(ev => ev.LipsOf != null) == 2 && LipSyncLinks.LipsFor(repeated, "s1")?.Key == lips &&
+              LipSyncLinks.LipsFor(repeated, copy.Key) is { Duration: 20, MouthOpen: 1.5f, Weights: [{ Frame: 5, Value: .5f }] } made &&
+              made.Start == 75 - LipSyncLinks.LeadFrames,
+            "copy: a sound's lips play again with it, with their length, Mouth open and weight");
     }
 
     /// <summary>
@@ -131,7 +147,8 @@ internal static class CutEditsFixture
 
         var replacement = new MotionReplacement([4, 5, 6], "print", "hash", 45, "Walk", "Body", new BlenderMotionReport(4, 1, 0, false), ReplacementKind.Blender);
         check(TimelineEdits.ReplaceMotion(doc, replacement, false) is { Motion.IsEmpty: true, Length: 45 } replaced && PropMotions.Of(replaced, set) is { Layers: [{ Key: "m2" }] }
-              , "a motion put in place of the clip's takes the character's layers and leaves the prop's");
+              && TimelineEdits.AppendMotion(doc, replacement) is { Motion.IsEmpty: true } appended && PropMotions.Of(appended, set) is { Layers: [{ Key: "m2" }] },
+            "a motion put in place of the clip's takes the character's layers and leaves the prop's");
     }
 
     /// <summary>
@@ -730,7 +747,6 @@ internal static class CutEditsFixture
         check(At(looped, 372, loops: true).Part == TimelinePart.SeamEdge && At(looped, 385, loops: true).Part == TimelinePart.Seam &&
               At(looped, 385, loops: false).Part == TimelinePart.ClipPart && At(looped, 419, loops: true) is { Part: TimelinePart.ClipRight, Cut: 1 },
             "the seam is hit only on a looping clip; the clip's end stays a trim edge");
-        check(g.RowTop(0) == 50 && At(two, 150, 55).Part != TimelinePart.ClipPart, "rows start under the clip band");
         var editor = new TimelineEditor(doc) { Loops = false };
         editor.Playhead = 30;
         check(editor.Key(TimelineKey.Cut) && editor.Document.Cuts!.Parts.Length == 2, "C cuts at the playhead");

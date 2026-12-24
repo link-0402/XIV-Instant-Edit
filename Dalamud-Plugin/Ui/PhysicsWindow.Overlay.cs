@@ -84,6 +84,7 @@ internal sealed partial class PhysicsWindow
         var m = LinkUi.Theme.Current.Metrics;
         var size = new Vector2(OverlayButtonWidth, ImGui.GetFrameHeight());
         var clicked = ImGui.InvisibleButton("##physics-overlay", size);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsOverlayButton);
         var hovered = ImGui.IsItemHovered();
         var held = ImGui.IsItemActive();
         var min = ImGui.GetItemRectMin();
@@ -111,7 +112,7 @@ internal sealed partial class PhysicsWindow
         using var popup = ImRaii.Popup(OverlayPopup);
         if (!popup.Success)
             return;
-        if (ImGui.Checkbox("Show on your character##overlay-on", ref on))
+        if (Lu.Checkbox("Show on your character##overlay-on", ref on))
         {
             config.PhysicsShowOverlay = on;
             saveConfig();
@@ -125,7 +126,7 @@ internal sealed partial class PhysicsWindow
             OverlayTick(PhysicsOverlayShown.Spring, "Spring", "Where the spring pulls the tip.", Theme.Warning);
             PartDot(Theme.Link);
             var links = config.PhysicsShowLinks;
-            if (ImGui.Checkbox("Ties and links##overlay-links", ref links))
+            if (Lu.Checkbox("Ties and links##overlay-links", ref links))
             {
                 config.PhysicsShowLinks = links;
                 saveConfig();
@@ -144,7 +145,7 @@ internal sealed partial class PhysicsWindow
         PartDot(colour);
         var shown = (PhysicsOverlayShown)config.PhysicsOverlayShown;
         var on = shown.HasFlag(part);
-        if (ImGui.Checkbox($"{label}##overlay-{part}", ref on))
+        if (Lu.Checkbox($"{label}##overlay-{part}", ref on))
         {
             config.PhysicsOverlayShown = (int)(on ? shown | part : shown & ~part);
             saveConfig();
@@ -472,7 +473,7 @@ internal sealed partial class PhysicsWindow
         var file = current.File;
         if (s < 0 || s >= file.Simulators.Count || PhysicsKnobs.MainSpring(file.Simulators[s], c) is not { } spring || Frame(spring.Bone.Text) is not { } frame)
             return;
-        spring.Offset = frame.ToLocal(anchor);
+        spring.Offset = frame.OffsetTo(anchor);
         var active = PhysicsNavigation.Targets(file, focus, bothSides);
         if (active.Contains((s, c)) && PhysicsKnobs.SpringPlace(file.Simulators[s], spring, skeleton) is { } place)
             foreach (var (os, oc) in active)

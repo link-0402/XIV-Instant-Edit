@@ -31,8 +31,17 @@ internal sealed partial class PhysicsWindow
     private int fitRevision;
 
     private const string FitLabel = "Fit to my body";
+    private const string FitResultsLabel = "Show results";
 
-    private static float FitButtonWidth => ImGui.CalcTextSize(FitLabel).X + ImGui.GetStyle().FramePadding.X * 2;
+    private float FitButtonWidth(PhysicsDocument current)
+    {
+        var padding = ImGui.GetStyle().FramePadding.X * 2;
+        var width = ImGui.CalcTextSize(FitLabel).X + padding;
+        return FitHeld(current) ? width + ImGui.GetStyle().ItemSpacing.X + ImGui.CalcTextSize(FitResultsLabel).X + padding : width;
+    }
+
+    /// <summary> A measured fit waits for its review and the physics is still as it was measured. </summary>
+    private bool FitHeld(PhysicsDocument current) => fit != null && ReferenceEquals(current, fitDocument) && current.Revision == fitRevision;
 
     /// <summary> "Fit to my body": measures the body and fits a copy of the file as it is now. Body and hair physics. </summary>
     private void DrawFitButton(PhysicsDocument current)
@@ -43,9 +52,19 @@ internal sealed partial class PhysicsWindow
             if (ImGui.Button($"{FitLabel}##fit"))
                 StartFit(current);
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsFit);
         Tip(!fits ? "Only available for body and hair physics."
             : current.Slot == PhysicsSlot.Hair ? "Fits your hair's chest and butt collision shapes to your body. Take your gear off first."
             : "Measures your body (including body mods, Customize+ and bust size) and fits collisions to it. Take your gear off first.\n\n" + BustScalingNote);
+        // A click outside the results closes them, as when turning the camera to compare.
+        if (!FitHeld(current))
+            return;
+        ImGui.SameLine();
+        using (ImRaii.Disabled(Busy))
+        {
+            if (ImGui.Button($"{FitResultsLabel}##fit-results"))
+                ImGui.OpenPopup(FitPopup);
+        }
     }
 
     /// <summary> A fitted value in its own units, whatever the system's language. Point sizes show the tip's; their tooltip lists every point. </summary>
@@ -62,6 +81,7 @@ internal sealed partial class PhysicsWindow
             return;
         var file = current.File.Clone();
         var hair = current.Slot == PhysicsSlot.Hair;
+        fit = null;
         fitDocument = current;
         fitRevision = current.Revision;
         Say(FeedbackSeverity.Info, "Measuring your body.");
@@ -69,9 +89,12 @@ internal sealed partial class PhysicsWindow
         {
             var measured = await service.MeasureBodyAsync(life.Token).ConfigureAwait(false);
             if (!hair)
-                return new FitMeasured(PhysicsFit.Measure(file, measured.Body, measured.Skeleton, measured.Unshaped), measured.Warnings, measured.Note, measured, file);
+            {
+                var sizes = PhysicsFit.Measure(file, measured.Body, measured.Skeleton, measured.Unshaped, measured.Race);
+                return new FitMeasured(PhysicsFitClearance.Settle(file, sizes, measured.Skeleton), measured.Warnings, measured.Note, measured, file);
+            }
             var notes = new List<string>();
-            var body = HairBodyFit.Measured(measured.Body, measured.Skeleton, notes);
+            var body = HairBodyFit.Measured(measured.Race, measured.Body, measured.Skeleton, measured.Shape, notes);
             notes.AddRange(HairFit.Apply(file, body, measured.Skeleton));
             return new FitMeasured(null, [.. notes, .. measured.Warnings], measured.Note, measured, file);
         });
@@ -87,6 +110,7 @@ internal sealed partial class PhysicsWindow
             Say(FeedbackSeverity.Error, Unwrap(done.Exception));
             return;
         }
+        fitsDone++;
         if (done.Result is not { Fit: { } measuredFit } result)
         {
             ApplyHairFit(done.Result.File, done.Result.Note, done.Result.Warnings);
@@ -107,6 +131,7 @@ internal sealed partial class PhysicsWindow
         }
         Say(FeedbackSeverity.Info, "Measured your body.");
         ImGui.OpenPopup(FitPopup);
+        fitShownFrame = ImGui.GetFrameCount();
     }
 
     private void DrawFitPopup(PhysicsDocument current)
@@ -115,6 +140,7 @@ internal sealed partial class PhysicsWindow
         using var popup = ImRaii.Popup(FitPopup);
         if (!popup.Success)
             return;
+        fitShownFrame = ImGui.GetFrameCount();
         if (fit is not { } result)
         {
             ImGui.CloseCurrentPopup();
@@ -149,7 +175,7 @@ internal sealed partial class PhysicsWindow
                     ImGui.TableNextRow();
                     ImGui.TableNextColumn();
                     var on = fitChosen.Contains(i);
-                    if (ImGui.Checkbox(item.Label, ref on))
+                    if (Lu.Checkbox(item.Label, ref on))
                     {
                         if (on)
                             fitChosen.Add(i);
@@ -191,6 +217,7 @@ internal sealed partial class PhysicsWindow
                 ImGui.CloseCurrentPopup();
             }
         }
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.PhysicsFitApply, ImGui.GetWindowPos(), ImGui.GetWindowPos() + ImGui.GetWindowSize());
         ImGui.SameLine();
         if (ImGui.Button("Cancel##physics-fit-cancel"))
         {

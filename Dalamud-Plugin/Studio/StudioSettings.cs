@@ -69,6 +69,9 @@ public sealed class StudioSettings
     /// <summary>The groups of options the modpack's mod has; what goes into each option is set on its items and files.</summary>
     public List<PackGroup> PackGroups { get; set; } = new();
 
+    /// <summary>The loose files, file swaps and metadata entries of the modpack's default files; an option's are its own (<see cref="PackOption.Extras"/>).</summary>
+    public PackExtras PackExtras { get; set; } = new();
+
     /// <summary>Whether the build window's left pane lists the modpack by option (default files, then each group's options) rather than item by item.</summary>
     public bool PackByOption { get; set; } = true;
 
@@ -77,6 +80,9 @@ public sealed class StudioSettings
 
     /// <summary>Description of the whole pack; empty is written as empty.</summary>
     public string ModDescription { get; set; } = string.Empty;
+
+    /// <summary>Penumbra's tags of the whole pack.</summary>
+    public List<string> ModTags { get; set; } = new();
 
     /// <summary>
     /// Penumbra mod identifier for the pack's build (and the source of its group/option ids).
@@ -111,8 +117,17 @@ public sealed class StudioSettings
     /// <summary>Whether a mod window's contents pane lists the mod by option (default files, then each group's options) rather than by kind of file.</summary>
     public bool ContentsByOption { get; set; } = true;
 
+    /// <summary>Whether a mod window's Check looks in the player's Penumbra collection too ("Use my collection").</summary>
+    public bool CheckUsesCollection { get; set; } = true;
+
     /// <summary>Size multiplier for tiles in the tree and the mod library.</summary>
     public float TileScale { get; set; } = 1f;
+
+    /// <summary>What the mod library is sorted by.</summary>
+    public Services.Library.LibraryOrder LibraryOrder { get; set; }
+
+    /// <summary>Whether the mod library lists its order backwards (Z to A, newest or biggest first).</summary>
+    public bool LibraryDescending { get; set; }
 
     /// <summary>Zoom of the node views in both windows (Ctrl and the mouse wheel over the nodes).</summary>
     public float NodeZoom { get; set; } = 1f;
@@ -134,13 +149,13 @@ public sealed class StudioSettings
 
     /// <summary>
     /// The mask hair materials in the build window start from: a made hair mask takes its red, green and blue, and
-    /// its alpha from the hair's diffuse (see <see cref="Services.HairMask"/>). Empty makes the mask with bands of its own.
+    /// its alpha from the hair's diffuse (see <see cref="Services.HairMask"/>). Empty makes them from the diffuse too.
     /// </summary>
     public string HairBaseMask { get; set; } = string.Empty;
 
     /// <summary>
-    /// The normal hair materials in the build window start from: a hair normal made from its diffuse takes its red, green
-    /// and blue, and the hair's opacity as its alpha (see <see cref="Services.DiffuseNormal"/>). Empty makes the normal's bumps from the diffuse.
+    /// The normal hair materials with no diffuse start from in the build window. A hair with one gets its normal made from
+    /// it (see <see cref="Services.DiffuseNormal"/>), and takes a base normal only when one is picked in its slot.
     /// </summary>
     public string HairBaseNormal { get; set; } = string.Empty;
 
@@ -164,10 +179,7 @@ public sealed class StudioSettings
     /// </summary>
     internal StudioSettings? WithPathsMoved(Func<string, string> rebase)
     {
-        var serializer = JsonSerializer.Create(new JsonSerializerSettings
-        {
-            TypeNameHandling = TypeNameHandling.Objects, TypeNameAssemblyFormatHandling = TypeNameAssemblyFormatHandling.Simple,
-        });
+        var serializer = JsonSerializer.Create();   // no type names, as for undo snapshots (see DraftStore)
         var saved = Newtonsoft.Json.Linq.JObject.FromObject(this, serializer);
         bool changed = false;
         foreach (var value in saved.Descendants().OfType<Newtonsoft.Json.Linq.JValue>().Where(v => v.Type == Newtonsoft.Json.Linq.JTokenType.String).ToList())
@@ -207,12 +219,12 @@ public sealed class StudioSettings
     /// <summary>Replaced whole, never changed in place (see <see cref="Services.CleanUp.PendingCleanup"/>), so a save reading it while a worker adds a file sees one list or the other.</summary>
     public List<PendingFile> PendingCleanup { get; set; } = new();
 
-    /// <summary>Whether an item has any saved models, materials or effect, regardless of modpack membership.</summary>
+    /// <summary>Whether an item has any saved models, materials, effect or metadata, regardless of modpack membership (see <see cref="PortItem.HasWork"/>).</summary>
     public bool HasWork(uint key)
         => (MaterialsByItem.TryGetValue(key, out var m) && m.Count > 0)
         || (ModelsByItem.TryGetValue(key, out var r) && r.Any(x => !string.IsNullOrWhiteSpace(x.SourcePath) || x.UseVariants || x.UseDummy))
         || (AnimationsByItem.TryGetValue(key, out var a) && a.HasWork)
-        || (MetaByItem.TryGetValue(key, out var meta) && meta.Effect != null);
+        || (MetaByItem.TryGetValue(key, out var meta) && (meta.Effect != null || meta.WritesRows(r ?? [])));
 
     /// <summary>Puts a folder at the top of the recent list.</summary>
     public void TouchRecent(string folder)

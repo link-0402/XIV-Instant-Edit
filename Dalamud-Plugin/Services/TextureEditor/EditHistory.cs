@@ -11,8 +11,8 @@ internal sealed record HistoryResult(bool Stack, PixelRect PreviewRect);
 /// <summary>
 /// The Texture Editor's undo and redo: paint steps keep the tiles a stroke or fill touched before and after it,
 /// on the painted texture or on an overlay's layer, and stack steps keep copies of the adjustment stack before and
-/// after an edit. Past the byte cap the oldest steps drop; the newest step always stays. Save and Revert clear it:
-/// their original is no longer the one the tiles were taken from.
+/// after an edit. Past the byte cap the oldest steps drop; the newest step always stays. It stays over a save; Revert clears
+/// it. Every paint step, undo and redo tells the document's saved state which tiles it changed.
 /// </summary>
 internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
 {
@@ -53,17 +53,19 @@ internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
     public long Bytes { get; private set; }
 
     /// <summary>
-    /// A stroke or fill that changed <paramref name="dirty"/>: its tiles before, and after as <paramref name="painted"/> holds them now.
-    /// <paramref name="layer"/> is the overlay layer it painted (<paramref name="painted"/> is its <see cref="OverlayLayer.Full"/>).
+    /// A stroke or fill that changed <paramref name="dirty"/> of the document's painted copy, or of <paramref name="layer"/>: its
+    /// tiles before, and after as they are now.
     /// </summary>
-    public void RecordPaint(RgbaImage painted, IReadOnlyDictionary<int, byte[]> before, PixelRect dirty, OverlayLayer? layer = null)
-        => RecordPaint(before, AfterTiles(painted, before), dirty, layer);
+    public void RecordPaint(TextureEditorDocument document, IReadOnlyDictionary<int, byte[]> before, PixelRect dirty, OverlayLayer? layer = null)
+        => RecordPaint(document, before, AfterTiles(layer?.Full ?? document.Base, before), dirty, layer);
 
     /// <summary> A paint step whose after-tiles were copied already (by <see cref="AfterTiles"/>, on the worker that painted). </summary>
-    public void RecordPaint(IReadOnlyDictionary<int, byte[]> before, IReadOnlyDictionary<int, byte[]> after, PixelRect dirty, OverlayLayer? layer = null)
+    public void RecordPaint(TextureEditorDocument document, IReadOnlyDictionary<int, byte[]> before, IReadOnlyDictionary<int, byte[]> after, PixelRect dirty,
+        OverlayLayer? layer = null)
     {
         if (before.Count == 0)
             return;
+        document.Saved.Follow(layer, before, after);
         long bytes = 0;
         foreach (var tile in before.Values)
             bytes += tile.Length * 2L;
@@ -127,15 +129,12 @@ internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
         {
             case PaintStep { Layer: { } layer } paint:
                 // A layer's texels change what the whole stack shows, mirrored copies included: the canvas composes again.
-                foreach (var (key, tile) in forward ? paint.After : paint.Before)
-                    WriteTile(layer.Full, key & 0xFFFF, key >> 16, tile);
+                Write(document, paint, layer.Full, forward);
                 layer.RefreshPreview(paint.Dirty);
                 document.Touch();
                 return new HistoryResult(true, PixelRect.Empty);
             case PaintStep paint:
-                var painted = document.BeginPaint();
-                foreach (var (key, tile) in forward ? paint.After : paint.Before)
-                    WriteTile(painted, key & 0xFFFF, key >> 16, tile);
+                Write(document, paint, document.BeginPaint(), forward);
                 return new HistoryResult(false, document.MarkPainted(paint.Dirty));
             case StackStep stack:
                 document.Stack.Clear();
@@ -147,14 +146,12 @@ internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
         }
     }
 
-    private static void WriteTile(RgbaImage image, int tileX, int tileY, byte[] tile)
+    private static void Write(TextureEditorDocument document, PaintStep paint, RgbaImage image, bool forward)
     {
-        var x0 = tileX * PaintStroke.TileSize;
-        var y0 = tileY * PaintStroke.TileSize;
-        var tileWidth = Math.Min(PaintStroke.TileSize, image.Width - x0);
-        var tileHeight = tile.Length / 4 / tileWidth;
-        for (var row = 0; row < tileHeight; row++)
-            Buffer.BlockCopy(tile, row * tileWidth * 4, image.Pixels, ((y0 + row) * image.Width + x0) * 4, tileWidth * 4);
+        var (from, to) = forward ? (paint.Before, paint.After) : (paint.After, paint.Before);
+        foreach (var (key, tile) in to)
+            PaintStroke.WriteTile(image, key, tile);
+        document.Saved.Follow(paint.Layer, from, to);
     }
 
     private static TextureAdjustment[] Copy(IReadOnlyList<TextureAdjustment> stack) => stack.Select(adjustment => adjustment.Clone()).ToArray();

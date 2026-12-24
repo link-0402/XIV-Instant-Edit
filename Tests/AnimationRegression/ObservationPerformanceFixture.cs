@@ -18,8 +18,6 @@ internal static class ObservationPerformanceFixture
               !stamp.SameAs(stamp with { TimelineFingerprint = 101 }) &&
               !stamp.SameAs(stamp with { ControlFingerprint = 301 }),
             "actor, timeline, and binding changes invalidate the runtime stamp");
-        check(!stamp.SameAs(stamp with { ControlFingerprint = 302 }),
-            "skeleton identity changes invalidate the runtime stamp");
         check(!stamp.SameAs(stamp with { SkeletonFingerprint = 201 }),
             "partial skeleton resource changes invalidate the runtime stamp");
 

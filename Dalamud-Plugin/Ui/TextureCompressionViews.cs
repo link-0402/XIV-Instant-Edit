@@ -124,6 +124,15 @@ internal static class TextureCompressionViews
             var count => string.Create(CultureInfo.InvariantCulture, $"{count:N0} restored files are skipped. Hover to see which."),
         };
 
+    /// <summary> How many of the textures the character wears are skipped because a texture session has them. </summary>
+    public static string InSession(CompressionRun run)
+        => run.InSession.Count switch
+        {
+            0 => string.Empty,
+            1 => "1 texture in a texture session is skipped. Hover to see which.",
+            var count => $"{Textures(count)} in texture sessions are skipped. Hover to see which.",
+        };
+
     public static string Restored(CompressionRestore result)
     {
         var restored = new List<string>();

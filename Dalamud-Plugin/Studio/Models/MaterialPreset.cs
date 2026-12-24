@@ -51,6 +51,9 @@ public static class MaterialPresets
     /// <summary>The Metal preset's bundled material, in the character.shpk preset folder.</summary>
     public const string MetalTemplate = "Metal.mtrl";
 
+    /// <summary>The same with white rows, so the metal takes the diffuse's colour (the shader tints metal by it).</summary>
+    public const string WhiteMetalTemplate = "Metal - White.mtrl";
+
     /// <summary>Preset names in list order, for ImGui combo boxes.</summary>
     public static readonly string[] Names = All.Select(p => p.Name).ToArray();
 

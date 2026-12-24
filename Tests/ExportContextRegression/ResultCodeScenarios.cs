@@ -21,6 +21,7 @@ internal static class ResultCodeScenarios
         [ResultCode.RequestBodyTooLarge] = "request_body_too_large",
         [ResultCode.RequestTooLarge] = "request_too_large",
         [ResultCode.RequestBodyIncomplete] = "request_body_incomplete",
+        [ResultCode.RequestTimedOut] = "request_timed_out",
         [ResultCode.RequestForbidden] = "request_forbidden",
         [ResultCode.MalformedHttpRequest] = "malformed_http_request",
         [ResultCode.EndpointNotFound] = "endpoint_not_found",
@@ -51,6 +52,7 @@ internal static class ResultCodeScenarios
         [ResultCode.InvalidCause] = "invalid_cause",
         [ResultCode.InvalidRemedy] = "invalid_remedy",
         [ResultCode.InvalidDiagnosticId] = "invalid_diagnostic_id",
+        [ResultCode.InvalidImportReport] = "invalid_import_report",
         [ResultCode.InvalidExportFile] = "invalid_export_file",
         [ResultCode.InvalidContributors] = "invalid_contributors",
         [ResultCode.InvalidAttributeGroups] = "invalid_attribute_groups",
@@ -83,6 +85,7 @@ internal static class ResultCodeScenarios
         [ResultCode.ExportPending] = "export_pending",
         [ResultCode.ExportComplete] = "export_complete",
         [ResultCode.ImportFailureRecorded] = "import_failure_recorded",
+        [ResultCode.ImportReportRecorded] = "import_report_recorded",
 
         [ResultCode.UnsafeFilePath] = "unsafe_file_path",
         [ResultCode.FileNotFound] = "file_not_found",
@@ -158,6 +161,7 @@ internal static class ResultCodeScenarios
         [ResultCode.MashupTargetMaterialDirectoryInvalid] = "mashup_target_material_directory_invalid",
         [ResultCode.MashupTargetMaterialFamilyAmbiguous] = "mashup_target_material_family_ambiguous",
         [ResultCode.MashupMaterialSlotsExhausted] = "mashup_material_slots_exhausted",
+        [ResultCode.MashupExternalMaterialUnresolved] = "mashup_external_material_unresolved",
         [ResultCode.MashupPlanReady] = "mashup_plan_ready",
         [ResultCode.MashupPlanMismatch] = "mashup_plan_mismatch",
         [ResultCode.MashupModelMismatch] = "mashup_model_mismatch",
@@ -290,7 +294,7 @@ internal static class ResultCodeScenarios
         return list.Count == 0 ? "" : ": " + string.Join("; ", list);
     }
 
-    private static string RepositoryRoot()
+    internal static string RepositoryRoot()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Dalamud-Plugin", "InstantEdit.csproj")))

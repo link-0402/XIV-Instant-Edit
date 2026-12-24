@@ -40,6 +40,8 @@ internal sealed class NeckSeamService
     /// <summary> The name of the mod applying puts game files in. </summary>
     private const string FixModFallback = "Skin Seam Fix";
     private const string Recheck = "Measure the seams again";
+    /// <summary> The preview mod's name; in-game tests give theirs a test mod's name. </summary>
+    internal string PreviewName { get; init; } = "Skin Seam Preview";
     private readonly ITextureEditBackend _textureBackend;
     private readonly PreviewModService _previews;
     private readonly IDataManager _data;
@@ -284,7 +286,7 @@ internal sealed class NeckSeamService
         // Named without the character: the check runs on your character only.
         var description = "Skin seam preview made by XIV Instant Edit for your character:\n" + string.Join("\n", fix.Changes) +
                           "\n\nApply or discard it from the skin seam check in Quick Actions.";
-        var mod = await _previews.CreateAsync("Skin Seam Preview", description,
+        var mod = await _previews.CreateAsync(PreviewName, description,
             files.Select(file => PreviewModEntry.At(file.GamePath, file.Bytes)).ToList(), analysis.ObjectIndex, FixModFallback, token).ConfigureAwait(false);
         var preview = new NeckSeamPreview
         {
@@ -312,7 +314,8 @@ internal sealed class NeckSeamService
         try
         {
             var header = TextureFiles.ReadOriginal(original).Header;
-            mips = header.Mips > 1;
+            // A small texture enlarged for the blend needs the mips it had no use for.
+            mips = header.Mips > 1 || image.Width > header.Width;
             type = TextureFiles.OutputType(header.Format);
         }
         catch (Exception e) when (e is InvalidDataException or NotSupportedException)
@@ -355,23 +358,11 @@ internal sealed class NeckSeamService
         var result = await _previews.ApplyAsync(Shared(preview), FixModFallback,
             "Skin seam fix made by XIV Instant Edit for game files your character uses.", FixModFallback, Recheck,
             new HistoryNote(HistorySource.SkinSeam, "Skin seam fix")).ConfigureAwait(false);
-        Store.Remove(preview.Id);
+        if (result.PreviewRemoved)
+            Store.Remove(preview.Id);
+        else
+            Store.Add(preview with { Files = [] });
         return new NeckSeamOutcome(result.Describe("Skin seam fix applied"), result.Warnings);
-    }
-
-    /// <summary>
-    /// The kept backups of the mod files the analysis read (models, skin materials and textures),
-    /// grouped by when they were made, newest first: each apply of a fix makes one group.
-    /// </summary>
-    public IReadOnlyList<PreviewBackupGroup> Backups(NeckSeamAnalysis analysis) => _previews.Backups(analysis.Captured.Sources.Values);
-
-    /// <summary> Puts a group's files back as they were before its backups were made. The current files are backed up first, so this can be undone the same way. </summary>
-    public async Task<NeckSeamOutcome> RestoreAsync(PreviewBackupGroup group, ushort objectIndex)
-    {
-        var warnings = await _previews.RestoreAsync(group, objectIndex, Recheck).ConfigureAwait(false);
-        var mods = group.Files.Select(f => f.Source.ModName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        return new NeckSeamOutcome($"Restored {group.Files.Count} file{(group.Files.Count == 1 ? "" : "s")} in {string.Join(", ", mods)} " +
-                                   $"to their state before {group.Created.ToLocalTime():d MMM, HH:mm}. The replaced files were also backed up.", warnings);
     }
 
     public async Task<NeckSeamOutcome> DiscardAsync(NeckSeamPreview preview)

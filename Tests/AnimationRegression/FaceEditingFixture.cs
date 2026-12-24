@@ -80,6 +80,7 @@ internal static class FaceEditingFixture
         try { MotionEvaluator.Validate(shifted); }
         catch (InvalidDataException e) { problem = e.Message; }
         check(problem == null, "layers from before the face bake: " + problem);
+        EarlyKeys(check);
 
         var moving = MotionClip.FromPoses(FaceRig(), 2 / 30f, [FacePose(0), FacePose(.2f), FacePose(.4f)]);
         var shown = TimelineFace.Delayed(moving, 30);
@@ -88,6 +89,44 @@ internal static class FaceEditingFixture
             "on the timeline a face's motion is held until its event, then plays in its own frames");
         check(BonePosing.MotionEnd(Source(standalone: true), TimelineFace.Open(Empty(150), 30, 90, 150)) == 120,
             "a face's motion ends where the face does on the timeline");
+    }
+
+    /// <summary>Keys before a face's first frame: from there on the layer on the face does what it does on the timeline.</summary>
+    private static void EarlyKeys(Action<bool, string> check)
+    {
+        const string jaw = "j_f_ago", brow = "j_f_mabup_01_l";
+        static MotionKey Key(int frame, params (string Bone, float Turn, Vector3 At)[] bones) => new(frame, bones.ToImmutableDictionary(bone => bone.Bone,
+            bone => new BoneTransform(bone.At, Quaternion.CreateFromAxisAngle(Vector3.UnitX, bone.Turn), Vector3.One)));
+        static MotionLayer Keyed(MotionLayerKind kind, params MotionKey[] keys) =>
+            new("m1", kind, "Early keys", 0, 60, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear, [], [.. keys]);
+        static MotionClip Played(int frames, MotionLayer layer)
+        {
+            var clip = MotionClip.FromPoses(FaceRig(), frames / 30f, [.. Enumerable.Range(0, frames + 1).Select(_ => FacePose(.05f))]);
+            MotionEvaluator.Validate([layer]);
+            MotionEvaluator.Apply(clip, [layer]);
+            return clip;
+        }
+        static bool Follows(MotionLayer layer)
+        {
+            var (timeline, face) = (Played(60, layer), Played(50, TimelineFace.ToFace([layer], 10).Single()));
+            return Enumerable.Range(0, 51).All(frame => Near(face.Pose(frame), timeline.Pose(frame + 10)));
+        }
+
+        check(Follows(Keyed(MotionLayerKind.Offset, Key(0, (brow, .3f, Vector3.Zero)), Key(5, (jaw, .2f, Vector3.Zero)))),
+            "bones keyed only in different keys before the face all keep their change");
+        check(Follows(Keyed(MotionLayerKind.Offset, Key(0, (jaw, 0, Vector3.Zero)), Key(40, (jaw, .8f, new Vector3(0, .02f, 0))))),
+            "a value easing across the face's start goes on from where it had come to");
+        var onStart = Keyed(MotionLayerKind.Offset, Key(0, (brow, .3f, Vector3.Zero), (jaw, .6f, Vector3.Zero)), Key(10, (jaw, .2f, Vector3.Zero)));
+        check(Follows(onStart) && TimelineFace.ToFace([onStart], 10).Single().Keys is [{ Frame: 0, Bones.Count: 2 }],
+            "a key on the face's start keeps its values beside the bones only earlier keys have");
+        var pose = Keyed(MotionLayerKind.Pose, Key(0, (jaw, 0, new Vector3(0, .1f, 0)), (brow, .1f, Vector3.One)) with { Moved = [jaw] },
+            Key(5, (jaw, .2f, Vector3.One)), Key(40, (jaw, .8f, new Vector3(0, .5f, 0))) with { Moved = [jaw] });
+        check(Follows(pose) && TimelineFace.ToFace([pose], 10).Single().Keys[0].Moved.SequenceEqual([jaw]),
+            "a pose's position comes only from the keys that move the bone");
+        check(Follows(Keyed(MotionLayerKind.Offset, Key(0, (jaw, .6f, Vector3.Zero))) with { Reach = 5 }), "an offset near its keys doesn't come back on a face past its reach");
+        var after = Keyed(MotionLayerKind.Offset, Key(10, (jaw, .2f, Vector3.Zero)), Key(30, (brow, .3f, Vector3.Zero)));
+        check(TimelineFace.ToFace([after], 10).Single().Keys.Zip(after.Keys).All(pair => pair.First == pair.Second with { Frame = pair.Second.Frame - 10 }),
+            "keys from the face's start on only move with it");
     }
 
     private static bool Near(MotionTransform[] a, MotionTransform[] b) =>
@@ -189,12 +228,6 @@ internal static class FaceEditingFixture
         var ears = PoseMap.FaceSection("c1801", floppy).Spots.Where(spot => spot.Bone.StartsWith("j_zer", StringComparison.Ordinal)).Select(spot => spot.Bone).ToArray();
         check(ears.Order(StringComparer.Ordinal).SequenceEqual(["j_zerb_a_l", "j_zerb_b_l"]) && !PoseMap.FaceSection("c1801", rig).Spots.Any(spot => spot.Bone.StartsWith("j_zer")),
             "a Viera face shows the ears its skeleton has");
-        var brow = PoseMap.Place(PoseMap.MiqoteHead, false).Single(spot => spot.Bone == "j_f_mayu_r");
-        check(brow.Position.X == PoseMap.MiqoteHead.Size.X - 311 && brow.Position.Y == 427, "the right brow mirrors the left across the face");
-        check(PoseMap.FaceGroups.Single(group => group.Name == "Jaw and teeth") is var jaw && jaw.Contains("j_f_ago") && jaw.Contains("j_f_hagukiup") &&
-              !jaw.Contains("j_f_bero_01"), "Select picks the jaw and teeth together");
-        check(PoseMap.FacePlaced.Contains("j_f_ago") && PoseMap.FacePlaced.Contains("j_f_mayu_r") && PoseMap.FacePlaced.Contains("j_zerb_b_r") &&
-              !PoseMap.FacePlaced.Contains("j_ude_a_l") && !PoseMap.Placed.Contains("j_f_ago"), "a face session's dots are the face's, a clip's the body's");
         var images = typeof(PoseMap).Assembly.GetManifestResourceNames();
         check(PoseMap.FaceSections.All(section => images.Contains(PoseMap.Resource(section))), "every face picture is in the plugin");
     }
@@ -296,6 +329,35 @@ internal static class FaceEditingFixture
         check(Enumerable.Range(0, 3).Any(sample => Math.Abs(Jaw(drifting, sample) - .2f) > .01f) &&
               Enumerable.Range(0, 3).All(sample => Math.Abs(Jaw(steady, sample) - .2f) < .001f),
             "as made, the layers leave a still face's samples unequal or without the offset; as one shape every sample holds the offset alone");
+        // Keys and weight points left from when the face moved: the first shape alone, at full weight.
+        var later = Layer(0, 2, 2);
+        var keyedOver = Layer(0, 2, 0) with
+        {
+            Keys = [Layer(0, 2, 0).Keys[0], later.Keys[0] with { Bones = later.Keys[0].Bones.SetItem("j_f_ago", new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One)) }],
+            Weights = [new MotionWeight(0, 0), new MotionWeight(2, 1)],
+        };
+        var mouthed = new MotionLayer("m5", MotionLayerKind.MouthShapes, "Mouth shapes 1", 0, 2, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear,
+            Mouth: MotionMouths.Default with { Keys = [new MouthKey(1, MouthShape.O, 1), new MouthKey(2, MouthShape.M, 1)] });
+        var first = TimelineFace.OneShape([keyedOver, mouthed]);
+        var oneKey = pose.Clone();
+        MotionEvaluator.Apply(oneKey, [first[0]]);
+        check(Enumerable.Range(0, 3).All(sample => Math.Abs(Jaw(oneKey, sample) - .2f) < .001f) && first[0].Weights.IsEmpty &&
+              first[1].Mouth!.Keys is [{ Frame: 0, Shape: MouthShape.O, Amount: 1 }],
+            "a still face plays each layer's first key alone, bones and mouth shapes, without its weight points");
+        // A key names only the bones set there: one that only a later key names keeps its own first value, and a pose its first position.
+        var bent = Quaternion.CreateFromAxisAngle(Vector3.UnitX, .2f);
+        var side = new BoneTransform(new Vector3(.01f, 0, 0), bent, Vector3.One);
+        var sparse = keyedOver with
+        {
+            Kind = MotionLayerKind.Pose, Bones = [], Keys =
+            [
+                keyedOver.Keys[0],
+                new MotionKey(1, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_f_mabup_01_r", side).Add("j_f_ago", side with { Rotation = Quaternion.Identity }), ["j_f_ago"]),
+            ],
+        };
+        check(TimelineFace.OneShape([sparse])[0].Keys is [{ Frame: 0 } merged] && merged.Bones.Count == 2 && merged.Bones["j_f_mabup_01_r"] == side &&
+              merged.Bones["j_f_ago"] == side && merged.Moved.SequenceEqual(["j_f_ago"]),
+            "a still face keeps a bone that only a later key sets, and a position that only a later key sets");
 
         var face = TimelineFace.Open(Empty(150), 0, 1, 150) with { Motion = [Layer(0, 2, 0)] };
         check(TimelineLayout.Build(face).MotionRows == 2 && TimelineLayout.Build(Empty(150) with { Expression = true, Motion = [Layer(0, 2, 0)] }).MotionRows == 0,
@@ -307,20 +369,6 @@ internal static class FaceEditingFixture
         check(keyed.Motion.Single().Keys.All(k => k.Frame == 0), "a key set anywhere on a still face lands on its first frame");
         MotionEdits.AddMotionKeys(face, out _, out var markers);
         check(markers != null, "a face has no motion keys layer");
-        check(TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Pose) && TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Smooth) &&
-              !TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Pin) && !TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Idle) &&
-              !TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.CopyMotion) && TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.ExpressionMix) &&
-              TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.MouthShapes),
-            "the Add menu offers a face only the layers it takes");
-        var faceMenu = LayerMenu.Items(true);
-        check(faceMenu.IndexOf(LayerMenuItem.ExpressionMix) == faceMenu.IndexOf(LayerMenuItem.NeutralFace) + 1 &&
-              !LayerMenu.Items(false).Contains(LayerMenuItem.ExpressionMix) && !TimelineWindowViews.LayerKinds.Contains(MotionLayerKind.ExpressionMix) &&
-              LayerMenu.KindOf(LayerMenuItem.ExpressionMix) == MotionLayerKind.ExpressionMix,
-            "a face's layer menu offers Expression mix right after Neutral face, and a body's doesn't");
-        check(faceMenu.IndexOf(LayerMenuItem.MouthShapes) == faceMenu.IndexOf(LayerMenuItem.ExpressionMix) + 1 &&
-              !LayerMenu.Items(false).Contains(LayerMenuItem.MouthShapes) && !LayerMenu.Items(false, true).Contains(LayerMenuItem.MouthShapes) &&
-              !TimelineWindowViews.LayerKinds.Contains(MotionLayerKind.MouthShapes) && LayerMenu.KindOf(LayerMenuItem.MouthShapes) == MotionLayerKind.MouthShapes,
-            "a face's layer menu offers Mouth shapes right after Expression mix, and a body's and a prop's don't");
         check(!PoseEdits.Unposed("j_f_ago", face: true) && PoseEdits.Unposed("j_f_ago") && PoseEdits.Unposed("n_root", face: true),
             "a face's own pose keys its face bones");
         check(!TimelineFace.WithFrames(moving, 600, 150).Stretched && TimelineFace.WithFrames(moving, 600, 150).LengthChanged,

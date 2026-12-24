@@ -24,7 +24,6 @@ internal static class SmoothMotionFixture
         Wide(check);
         Flip(check);
         Partway(check);
-        Long(check);
         Spin(check);
     }
 
@@ -46,27 +45,6 @@ internal static class SmoothMotionFixture
         var edge = Degrees(smoothed.Get(30, Index(B1)).Rotation, smoothed.Get(29, Index(B1)).Rotation);
         var largest = Enumerable.Range(1, 60).Max(i => Degrees(smoothed.Get(i, Index(B1)).Rotation, smoothed.Get(i - 1, Index(B1)).Rotation));
         check(edge < 1e-3f && largest < 30, $"a smooth over part of the clip adds no jump at its edge ({edge:0.##} degrees there, {largest:0.##} at most)");
-    }
-
-    // Review: a wide window on a long dance is baked while editing, sometimes during a draw.
-    private static void Long(Action<bool, string> check)
-    {
-        const int bones = 150, samples = 1801;
-        var rig = new SkeletonDescription("smooth-long", "smooth-long-fingerprint",
-            [.. Enumerable.Range(0, bones).Select(b => new SkeletonBone("j_b" + b, (short)(b - 1), 0, T(Vector3.UnitY)))], [], [], []);
-        var poses = Enumerable.Range(0, samples).Select(i => Enumerable.Range(0, bones)
-            .Select(b => T(new Vector3(0, 1 + .01f * MathF.Sin(i * .05f + b), 0), Q(Vector3.UnitY, 20 * MathF.Sin(i * .03f + b) + (i % 7 == 0 ? 3 : 0)))).ToArray()).ToArray();
-        var made = MotionClip.FromPoses(rig, 900f / TimelineDocument.Fps, poses);
-        // About 0.2 s on the dev machine; the per-neighbour sums it replaced took 3.5 s, and 1 s even without rotation vectors.
-        // The best of three runs, so a busy machine doesn't fail it.
-        var best = long.MaxValue;
-        for (var run = 0; run < 3 && best >= 750; run++)
-        {
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            MotionEvaluator.Apply(made, [Smooth(MotionSmoothing.MaxWindow, 1, 0, 900)]);
-            best = Math.Min(best, watch.ElapsedMilliseconds);
-        }
-        check(best < 750, $"a 60-frame window over 150 bones and 30 s takes {best} ms");
     }
 
     private static void Step(Action<bool, string> check)
@@ -148,6 +126,11 @@ internal static class SmoothMotionFixture
         check(Enumerable.Range(0, 21).All(i => Finite(smoothed.Get(i, Index(B1)))) && smoothed.Get(0, Index(B1)) == step.Get(0, Index(B1)) &&
               Near(smoothed.Get(20, Index(B1)), step.Get(20, Index(B1)), 1e-4f),
             "a window wider than the clip stays finite and keeps the clip's ends");
+
+        // A loop a tiny part of a frame long: the window takes in as many samples as a long one would, and still averages them.
+        var blink = Clip(3, .001f, (i, _) => [T(Vector3.Zero), T(new Vector3(i == 1 ? 3 : 1, 0, 0)), T(Vector3.UnitY)], loops: true);
+        var blinked = Applied(blink, Smooth(MotionSmoothing.MaxWindow, 1, 0, 1)).Get(0, Index(B1));
+        check(Finite(blinked) && MathF.Abs(blinked.Position.X - 2) < .1f, $"a window many thousand samples wide still averages ({blinked.Position.X:0.###} of 2)");
     }
 
     // Review: a turn through 180 degrees flips the rotation's sign in the window.

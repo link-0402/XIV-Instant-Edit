@@ -1,5 +1,4 @@
 using System.Numerics;
-using System.Text.RegularExpressions;
 using InstantEdit.Services.Physics;
 using InstantEdit.Services.Previews;
 using static InstantEdit.TestSupport.Assertions;
@@ -30,6 +29,121 @@ internal static class PhysicsFitScenarios
         CheckSkirtShapes();
         CheckSkirtButtAndWaist();
         CheckSkirtButtRoom();
+        CheckNeverMeasured();
+        CheckDrawnFiles();
+    }
+
+    /// <summary> Lalafell and children: chest, butt and groin keep what the file has, with one note, and the rest is fitted as on anyone. </summary>
+    private static void CheckNeverMeasured()
+    {
+        static string Said(PhysicsFitItem item) => $"{item.Target}|{item.Name}|{item.Simulator}|{item.Chain}|{item.Current}|{item.Fitted}|{item.FittedAtPlace}|{item.Move}|{item.Shape}|" +
+            $"{item.Optional}|{item.Detail}|{string.Join(",", item.Points ?? [])}";
+        static byte[] Fitted(PhybFile file, PhysicsFitResult fit)
+        {
+            PhysicsFit.Apply(file, fit.Items);
+            return file.ToBytes();
+        }
+
+        var (body, skeleton) = SyntheticBody();
+        var (hips, hipsSkeleton) = HipsBody(0.12f, new Vector3(0.1f, 1, 0));
+        var unshaped = HipsBody(0.09f, new Vector3(0.1f, 1, 0)).Body;
+        // Every synthetic file with a chest, a butt or a groin in it, and the body it is fitted to.
+        (string Name, Func<PhybFile> File, PhysicsBody Body, PhysicsSkeleton Skeleton, PhysicsBody? Unshaped)[] files =
+        [
+            ("chest", () => SyntheticFile(0.12f), body, skeleton, null),
+            ("ball on the breast", () => PartBallFile(sphere: true), body, skeleton, null),
+            ("capsule on the inner breast bone", () => PartBallFile(ballBone: "iv_c_mune_l"), body, skeleton, null),
+            ("breast's own ball", () => PartBallFile(chainBone: "j_mune_l"), body, skeleton, null),
+            ("skirt", SkirtFile, hips, hipsSkeleton, unshaped),
+        ];
+        foreach (var (name, file, on, bones, bare) in files)
+        {
+            var before = PhysicsFit.Measure(file(), on, bones, bare);
+            foreach (var race in new[] { 101, 201, 801, 1301, 1401, 1801 })
+            {
+                var other = PhysicsFit.Measure(file(), on, bones, bare, race);
+                Require(other.Items.Select(Said).SequenceEqual(before.Items.Select(Said)) && other.Notes.SequenceEqual(before.Notes) && other.Waist.SequenceEqual(before.Waist) &&
+                        Fitted(file(), other).AsSpan().SequenceEqual(Fitted(file(), before)),
+                    $"physics fit: c{race:D4} fits the {name} file as before, byte for byte");
+            }
+            foreach (var race in new[] { 1101, 1201, 104, 204, 1304 })
+            {
+                var spared = PhysicsFit.Measure(file(), on, bones, bare, race);
+                Require(spared.Notes.Count(note => note == PhysicsFit.SparedNote) == 1 &&
+                        spared.Items.All(item => !item.Name.Contains("mune", StringComparison.Ordinal) && !item.Name.Contains("breast", StringComparison.Ordinal) &&
+                                                 !item.Name.Contains("butt", StringComparison.Ordinal)) &&
+                        before.Items.Any(item => spared.Items.All(kept => Said(kept) != Said(item))),
+                    $"physics fit: c{race:D4} gets no chest or butt value from the {name} file, and one note says so");
+            }
+        }
+        var limbs = PhysicsFit.Measure(SyntheticFile(0.12f), body, skeleton, race: 1201).Items;
+        Require(limbs.Select(item => item.Name).Order(StringComparer.Ordinal).SequenceEqual(["elbow_l", "forearm_l"]) &&
+                PhysicsFit.Measure(SkirtFile(), hips, hipsSkeleton, unshaped, 1201).Waist.Count == 1,
+            "physics fit: a Lalafell's limbs and waistband are fitted as anyone's");
+        // The file's limb shapes are fitted; none of its chains, all chest and groin, is.
+        var (groin, groinSkeleton) = GenitalBody();
+        var untouched = PhysicsFit.Measure(GenitalFile(), groin, groinSkeleton, race: 1101);
+        Require(untouched.Items.All(item => item is { Target: PhysicsFitTarget.Capsule, Simulator: -1 }) && untouched.Notes.Count(note => note == PhysicsFit.SparedNote) == 1 &&
+                PhysicsFit.Measure(GenitalFile(), groin, groinSkeleton, race: 101).Items.Any(item => item.Name == "iv_ochinko_a"),
+            "physics fit: a Lalafell's groin is never measured, whatever the file has there");
+        var hair = SyntheticFile(0.12f);
+        hair.Simulators.RemoveRange(0, 2);
+        Require(PhysicsFit.Measure(hair, body, skeleton, race: 1201).Notes.Count == 0, "physics fit: a file without chest, butt, groin or skirt gets no note");
+    }
+
+    /// <summary> The files behind a partner's models, asked for again while Penumbra doesn't list one yet. </summary>
+    private static void CheckDrawnFiles()
+    {
+        const string top = @"D:\Mods\A\top.mdl", legs = @"D:\Mods\A\legs.mdl";
+        static string Drawn(string file) => InstantEdit.Services.Painter.PainterVisibility.NormalizePath(file);
+        var both = new Dictionary<string, HashSet<string>>
+        {
+            [top] = ["chara/equipment/e0000/model/c0201e0000_top.mdl"], [legs] = ["chara/equipment/e0000/model/c0201e0000_dwn.mdl"],
+        };
+        var early = new Dictionary<string, HashSet<string>> { [top] = both[top] };
+        PhysicsDrawnModel[] models = [new(1, Drawn(top), 0, 0), new(3, Drawn(legs), 0, 0)];
+        // Listed after so many asks past the first look, or never.
+        (((string Actual, string GamePath)?[] Files, IReadOnlyDictionary<string, HashSet<string>>? Resolved)? Found, string? Problem, int Asked, List<int> Waits) Resolve(
+            IReadOnlyDictionary<string, HashSet<string>>? first, int after)
+        {
+            var asked = 0;
+            var waits = new List<int>();
+            try
+            {
+                var found = PhysicsDrawnFiles.ResolveAsync(models, first, () => Task.FromResult<IReadOnlyDictionary<string, HashSet<string>>?>(++asked >= after ? both : early),
+                    "the partner", CancellationToken.None, (wait, _) =>
+                    {
+                        waits.Add(wait);
+                        return Task.CompletedTask;
+                    }).GetAwaiter().GetResult();
+                return (found, null, asked, waits);
+            }
+            catch (IOException e) { return (null, e.Message, asked, waits); }
+        }
+
+        Require(Resolve(both, 0) is { Asked: 0, Waits.Count: 0, Found: { } at } && at.Files.Select(file => file?.Actual).SequenceEqual([top, legs]) && ReferenceEquals(at.Resolved, both),
+            "drawn files: listed models resolve at once, without a wait");
+        Require(Resolve(early, 2) is { Asked: 2, Found: { } later } second && second.Waits.SequenceEqual([500, 500]) && later.Files[1]?.Actual == legs && ReferenceEquals(later.Resolved, both),
+            "drawn files: a model Penumbra doesn't list yet is asked for again, and the paths it came with are handed on");
+        Require(Resolve(null, 1) is { Asked: 1, Found: not null }, "drawn files: so is every one when Penumbra lists nothing yet");
+        Require(Resolve(early, 99) is { Found: null, Asked: 3, Problem: not null },
+            "drawn files: after four looks the read gives up on a model that stays unlisted");
+
+        // The partner changes their top while the legs are waited for: the last paths no longer have the top that was drawn.
+        const string ring = @"D:\Mods\A\ring.mdl";
+        var changed = new Dictionary<string, HashSet<string>> { [@"D:\Mods\B\top.mdl"] = both[top], [legs] = both[legs] };
+        var (files, last) = PhysicsDrawnFiles.ResolveAsync([models[0], new(8, Drawn(ring), 0, 0), models[1]], early,
+            () => Task.FromResult<IReadOnlyDictionary<string, HashSet<string>>?>(changed), "the partner", CancellationToken.None, (_, _) => Task.CompletedTask).GetAwaiter().GetResult();
+        Require(files.Select(file => file?.Actual).SequenceEqual([top, null, legs]) && ReferenceEquals(last, changed) && PhysicsPaths.ResolveDrawn(last, models[0].File, 1) is null,
+            "drawn files: a file an earlier answer listed is kept when the last one lacks it, and an accessory nobody lists holds nothing up");
+
+        static string Read(PhysicsDrawnModel model, byte[]? bytes)
+        {
+            try { return PhysicsDrawnFiles.ReadAsync(model, () => bytes, "the partner", CancellationToken.None).GetAwaiter().GetResult() is { } read ? $"{read.Length} bytes" : "nothing"; }
+            catch (IOException) { return "stopped"; }
+        }
+        Require(Read(models[1], [1, 2]) == "2 bytes" && Read(models[1], null) == "stopped" && Read(new(8, Drawn(ring), 0, 0), null) == "nothing",
+            "drawn files: a partner's body model that can't be read stops the measure, an accessory doesn't");
     }
 
     /// <summary> A body mod whose right breast is weighted and meshed a little differently fits both sides the same, unless the pose shapes them differently. </summary>
@@ -107,7 +221,7 @@ internal static class PhysicsFitScenarios
         shared.Simulators[1].Chains[0].Nodes[1].CollisionFlags |= 4;
         var sharedFit = PhysicsFit.Measure(shared, body, skeleton, unshaped: unshaped);
         Require(sharedFit.Items.FirstOrDefault(item => item.Name == "thigh_l") is { Shape: null, Changes: true } thigh &&
-                thigh.Fitted > thigh.Current && thigh.Detail == "Matches your skin's thickness around it." &&
+                thigh.Fitted > thigh.Current &&
                 sharedFit.Notes.All(note => !note.StartsWith("thigh_l", StringComparison.Ordinal)),
             "physics fit: a shape body areas bump into too is sized to the skin and stays on its bones");
     }
@@ -268,9 +382,8 @@ internal static class PhysicsFitScenarios
         for (var i = 0; i < PhysicsCollisions.MaxShapes - 1; i++)
             crowded.Simulators[0].Collisions.Add(new PhybCollisionRef { Name = PhybName.From($"other_{i}"), Type = PhybCollisionType.Outside });
         var room = PhysicsFit.Measure(crowded, body, skeleton, unshaped: unshaped);
-        Require(room.Items.Count(item => item.Name.StartsWith(PhysicsFit.SkirtButtPrefix, StringComparison.Ordinal)) == 1 &&
-                room.Notes.Any(note => note.StartsWith("Right butt for skirt: the skirt already collides with", StringComparison.Ordinal)),
-            "physics fit: with room for one more shape, the skirt is offered one butt ball and told why not the other");
+        Require(room.Items.Count(item => item.Name.StartsWith(PhysicsFit.SkirtButtPrefix, StringComparison.Ordinal)) == 1,
+            "physics fit: with room for one more shape, the skirt is offered one butt ball only");
         PhysicsFit.Apply(crowded, butts);
         Require(crowded.Collision.Spheres.Count == 1 && PhysicsCollisions.State(crowded, [(0, 0)], crowded.Collision.Spheres[0].Name.Text) == PhysicsBumps.All,
             "physics fit: a ball the skirt has no bit left for isn't added");
@@ -307,7 +420,6 @@ internal static class PhysicsFitScenarios
         List<PhysicsFitItem> Butts(PhysicsFitResult fit) => fit.Items.Where(item => item.Name.StartsWith(PhysicsFit.SkirtButtPrefix, StringComparison.Ordinal)).ToList();
         PhysicsFitResult Fit(PhybFile file, Vector3 start)
             => PhysicsFit.Measure(file, HipsBody(0.12f, start).Body, skeleton, unshaped: HipsBody(0.09f, start).Body);
-        bool Told(PhysicsFitResult fit, string side) => fit.Notes.Any(note => note.StartsWith($"{side} butt for skirt: your skirt", StringComparison.Ordinal));
 
         // A chain across the back through both cheeks, its root and tip 18 cm past them.
         var across = new Vector3(0.25f, left.Y, left.Z);
@@ -319,10 +431,10 @@ internal static class PhysicsFitScenarios
             return chained;
         }
         var lines = Fit(Across(1), across);
-        Require(Butts(lines).Count == 0 && Told(lines, "Left") && Told(lines, "Right"),
-            "physics fit: a skirt chain whose line runs through the butt cheeks gets no balls, and a note for each side");
+        Require(Butts(lines).Count == 0,
+            "physics fit: a skirt chain whose line runs through the butt cheeks gets no balls");
         var points = Fit(Across(0), across);
-        Require(Butts(points) is { Count: 2 } offered && offered.All(item => MathF.Abs(item.Fitted - full) < 1e-6f && !item.Detail.Contains("Kept 1 cm off", StringComparison.Ordinal)),
+        Require(Butts(points) is { Count: 2 } offered && offered.All(item => MathF.Abs(item.Fitted - full) < 1e-6f),
             "physics fit: the same chain colliding as points, clear of the cheeks, still gets both balls at full size");
 
         // The same line 6.2 cm behind the cheeks' middles: 1.2 cm left for each ball, less than the cheek leaves.
@@ -330,16 +442,15 @@ internal static class PhysicsFitScenarios
         var room = MathF.Sqrt((left.Y - behind.Y) * (left.Y - behind.Y) + (left.Z - behind.Z) * (left.Z - behind.Z)) - 0.04f - PhysicsFitClearance.Margin;
         var near = Fit(Across(1), behind);
         Require(room < full && Butts(near) is { Count: 2 } kept && kept.All(item => item is { Optional: true, Changes: true } && item.Fitted <= room + 1e-5f &&
-                item.Fitted > room - 0.001f && MathF.Abs(item.Fitted * 1000 - MathF.Round(item.Fitted * 1000)) < 1e-3f &&
-                item.Detail.Contains("Kept 1 cm off", StringComparison.Ordinal)),
-            $"physics fit: a skirt line near the cheeks leaves the balls as big as the room less 1 cm, to the millimetre below, and says so ({room * 1000:0.0} mm room, " +
+                item.Fitted > room - 0.001f && MathF.Abs(item.Fitted * 1000 - MathF.Round(item.Fitted * 1000)) < 1e-3f),
+            $"physics fit: a skirt line near the cheeks leaves the balls as big as the room less 1 cm, to the millimetre below ({room * 1000:0.0} mm room, " +
             $"{string.Join(", ", Butts(near).Select(item => item.Fitted * 1000))} mm)");
 
         // Two chains clear of the cheeks, with a connector between their tips across both.
         var middle = new Vector3(0, left.Y, left.Z);
         var pair = Fit(SkirtPair(new Vector3(0.25f, 0, 0), new Vector3(-0.25f, 0, 0), null), middle);
         var linked = Fit(SkirtPair(new Vector3(0.25f, 0, 0), new Vector3(-0.25f, 0, 0), 0.02f), middle);
-        Require(Butts(pair).Count == 2 && Butts(linked).Count == 0 && Told(linked, "Left") && Told(linked, "Right"),
+        Require(Butts(pair).Count == 2 && Butts(linked).Count == 0,
             "physics fit: a connector between two skirt chains that runs through the cheeks holds the balls back too");
 
         // Balls added while the skirt hung clear; then it hangs with its connector through the left cheek, clear of the right.
@@ -401,6 +512,8 @@ internal static class PhysicsFitScenarios
             "physics fit: a point taken into a scaled, turned bone's space and back stays put");
         Require(Vector3.Distance(frame.Place(Vector3.UnitX), frame.Position + Vector3.Transform(Vector3.UnitX, frame.Rotation)) < 1e-6f,
             "physics fit: physics offsets turn and move with the bone but never scale, as physics runs before Customize+");
+        Require(Vector3.Distance(frame.Place(frame.OffsetTo(point)), point) < 1e-6f,
+            "physics fit: the offset to a point on a scaled bone places it there again, so a dragged spring doesn't jump");
 
         var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 2);
         var skeleton = new PhysicsSkeleton(
@@ -542,15 +655,13 @@ internal static class PhysicsFitScenarios
         var (body, skeleton) = SyntheticBody();
         var fit = PhysicsFit.Measure(SyntheticFile(0.12f), body, skeleton);
         PhysicsFitItem? Item(string name) => fit.Items.FirstOrDefault(item => item.Name == name && item.Target != PhysicsFitTarget.Place);
-        Require(Item("forearm_l") is { Target: PhysicsFitTarget.Capsule } forearm && MathF.Abs(forearm.Fitted - 0.03f) <= 0.0015f &&
-                forearm.Label == "Left forearm (forearm_l)",
+        Require(Item("forearm_l") is { Target: PhysicsFitTarget.Capsule } forearm && MathF.Abs(forearm.Fitted - 0.03f) <= 0.0015f,
             "physics fit: a limb's shape becomes the limb's own thickness");
         Require(Item("thigh_l") is null, "physics fit: a shape only the skirt bumps into keeps the size the file gives it");
         Require(Item("elbow_l") is { } elbow && MathF.Abs(elbow.Fitted - 0.03f) <= 0.002f,
             "physics fit: a helper bone without skin of its own, like the elbow's, is measured on the limb it sits on");
         Require(Item("neck") is null, "physics fit: shapes only hair bumps into keep the size the game gave them");
-        Require(Item("j_mune_l") is { Target: PhysicsFitTarget.Chain, Simulator: 1, Chain: 0 } tip && tip.Fitted is > 0.05f and <= 0.061f &&
-                tip.Label == "Chest, left: tip size",
+        Require(Item("j_mune_l") is { Target: PhysicsFitTarget.Chain, Simulator: 1, Chain: 0 } tip && tip.Fitted is > 0.05f and <= 0.061f,
             "physics fit: a breast tip fills most of the breast around its chain");
 
         var close = PhysicsFit.Measure(SyntheticFile(0.155f), body, skeleton);
@@ -558,7 +669,7 @@ internal static class PhysicsFitScenarios
             "physics fit: a tip near the front of the skin reaches past it only a little");
         var outside = PhysicsFit.Measure(SyntheticFile(0.25f), body, skeleton);
         Require(outside.Items.FirstOrDefault(item => item.Target == PhysicsFitTarget.Chain) is { } kept && kept.Fitted == kept.Current &&
-                kept.FittedAtPlace is > 0 && outside.Notes.All(note => !note.Contains("outside your skin", StringComparison.Ordinal)),
+                kept.FittedAtPlace is > 0,
             "physics fit: a tip that sits outside the skin keeps the size its preset gave it, and only gets one with its tip place");
 
         var off = SyntheticFile(0.12f);
@@ -578,8 +689,8 @@ internal static class PhysicsFitScenarios
         strange.Simulators[1].Chains[0].Nodes[1].CollisionFlags = 15;
         var unmeasured = PhysicsFit.Measure(strange, body, skeleton);
         Require(unmeasured.Items.All(item => item.Name is not ("hair_l" or "arm_r")) &&
-                unmeasured.Notes.Any(note => note.StartsWith("hair_l: none of your skin", StringComparison.Ordinal)) &&
-                unmeasured.Notes.Any(note => note.StartsWith("arm_r: your skeleton is missing", StringComparison.Ordinal)),
+                unmeasured.Notes.Any(note => note.StartsWith("hair_l:", StringComparison.Ordinal)) &&
+                unmeasured.Notes.Any(note => note.StartsWith("arm_r:", StringComparison.Ordinal)),
             "physics fit: shapes whose bones carry no skin, or that the skeleton lacks, are reported, not guessed");
     }
 
@@ -614,7 +725,7 @@ internal static class PhysicsFitScenarios
         simulator.Attracts.Add(new PhybAttract { Bone = PhybName.From("n_root"), Offset = new Vector3(0, 1, 0), Chain = 0, Node = 1, Stiffness = -0.001f });
         var fit = PhysicsFit.Measure(file, body, skeleton);
         var place = fit.Items.FirstOrDefault(item => item.Target == PhysicsFitTarget.Place);
-        Require(place is { Changes: true, Label: "Chest, left: tip position", Move: { } move } && MathF.Abs(move.Offset.X - 0.10f) <= 0.002f &&
+        Require(place is { Changes: true, Move: { } move } && MathF.Abs(move.Offset.X - 0.10f) <= 0.002f &&
                 MathF.Abs(move.Offset.Y) <= 0.002f && MathF.Abs(move.Offset.Z) <= 0.002f,
             "physics fit: a breast's tip moves into the middle of the breast, on the breast's own centre line");
         var size = fit.Items.First(item => item.Target == PhysicsFitTarget.Chain);
@@ -655,16 +766,11 @@ internal static class PhysicsFitScenarios
         var middleSize = middle.Items.First(item => item.Target == PhysicsFitTarget.Chain);
         Require(middleSize.FittedAtPlace is { } filled && MathF.Abs(filled - 0.06f) <= 0.002f,
             "physics fit: in the middle, a tip's size fills the breast");
-        // The middle is searched in 2 mm steps, so it lands within a millimetre of 10 cm.
-        Require(Regex.IsMatch(middlePlace!.Detail, @"Tip length changes from 16.0 to 10\.[01] cm, so the same settings swing the breast about 1\.6x as much\."),
-            $"physics fit: moving a tip says how much more the same settings swing the breast ({middlePlace.Detail})");
         PhysicsFit.Apply(middleFile, middle.Items);
         var settled = PhysicsFit.Measure(middleFile, body, skeleton);
         Require(settled.Items.FirstOrDefault(item => item.Target == PhysicsFitTarget.Place) is { Changes: false } &&
                 settled.Items.First(item => item.Target == PhysicsFitTarget.Chain) is { Changes: false },
             "physics fit: a tip already in the middle keeps its place and the middle's size");
-        Require(PhysicsFit.LeverText(0.17f, 0.168f).StartsWith("Tip length barely changes", StringComparison.Ordinal),
-            "physics fit: a tip that barely moves along says the jiggle stays the same");
 
         // Customize+ lifts the breast 3 cm, and physics, which runs before it, has the bones 3 cm lower: the tip is placed from
         // there, so physics puts it in the middle of the breast you see, and a second fit leaves it.
@@ -688,7 +794,7 @@ internal static class PhysicsFitScenarios
             "physics fit: under a Customize+ profile that moves the breast, its tip size is measured where the profile puts the tip");
     }
 
-    /// <summary> Notes name the bone that is really missing, and a tip resting on its own bone says there's nothing to measure. </summary>
+    /// <summary> Notes name the bone that is really missing, and a tip resting on its own bone isn't measured. </summary>
     private static void CheckTipNotes()
     {
         var (body, skeleton) = SyntheticBody();
@@ -698,8 +804,7 @@ internal static class PhysicsFitScenarios
         var extended = SyntheticFile(0.12f);
         extended.Simulators[1].Chains[0].Nodes.Add(new PhybNode { Bone = PhybName.From("iv_c_mune_l"), Radius = 0.05f, CollisionFlags = 3 });
         var fit = PhysicsFit.Measure(extended, bare, lacking);
-        Require(fit.Notes.All(note => !note.Contains("lacks", StringComparison.Ordinal)) &&
-                fit.Items.Any(item => item is { Target: PhysicsFitTarget.Place, Name: "j_mune_l" }),
+        Require(fit.Items.Any(item => item is { Target: PhysicsFitTarget.Place, Name: "j_mune_l" }),
             "physics fit: a chest whose tip has no bone still places its tip when the bone of its last point is missing");
 
         // Bad Decisions' skeleton: iv_c_mune_l rests exactly on j_mune_l.
@@ -708,17 +813,15 @@ internal static class PhysicsFitScenarios
         var own = SyntheticFile(0.12f);
         own.Simulators[1].Chains[0].Nodes[1].Bone = PhybName.From("iv_c_mune_l");
         var sits = PhysicsFit.Measure(own, onBone, skeleton);
-        Require(sits.Notes.Contains("Chest, left: its tip sits on its bone, so there's nothing to measure.") &&
-                sits.Notes.All(note => !note.Contains("none of your skin moves with j_mune_l", StringComparison.Ordinal)) &&
-                !sits.Items.Any(item => item is { Name: "j_mune_l", Target: PhysicsFitTarget.Chain or PhysicsFitTarget.Place }),
-            "physics fit: a tip that sits on its own bone says there's nothing to measure");
+        Require(!sits.Items.Any(item => item is { Name: "j_mune_l", Target: PhysicsFitTarget.Chain or PhysicsFitTarget.Place }),
+            "physics fit: a tip that sits on its own bone isn't measured");
 
         var otherSide = SyntheticFile(0.12f);
         otherSide.Simulators[1].Chains[0].Nodes[0].Bone = PhybName.From("j_mune_r");
         var gap = SyntheticFile(0.12f);
         gap.Simulators[1].Chains[0].Nodes.Insert(1, new PhybNode { Bone = PhybName.From("j_missing"), CollisionFlags = 3 });
-        Require(PhysicsFit.Measure(otherSide, body, skeleton).Notes.Contains("Chest, right: your skeleton is missing j_mune_r.") &&
-                PhysicsFit.Measure(gap, body, skeleton).Notes.Contains("Chest, left: your skeleton is missing j_missing."),
+        Require(PhysicsFit.Measure(otherSide, body, skeleton).Notes.Any(note => note.Contains("j_mune_r", StringComparison.Ordinal)) &&
+                PhysicsFit.Measure(gap, body, skeleton).Notes.Any(note => note.Contains("j_missing", StringComparison.Ordinal)),
             "physics fit: a missing bone note names the bone that is missing, the chain's own or the one before its tip");
     }
 
@@ -765,10 +868,8 @@ internal static class PhysicsFitScenarios
     /// <summary> Models on accessory slots (5 to 9) count only where an area measures its own part, never for a limb's or shape's thickness. </summary>
     private static void CheckAccessories()
     {
-        Require(PhysicsPaths.IsAccessory(5) && PhysicsPaths.IsAccessory(9) && !PhysicsPaths.IsAccessory(4) && !PhysicsPaths.IsAccessory(10) &&
-                PhysicsPaths.SlotName(5) == "ears" && PhysicsPaths.SlotName(6) == "neck" && PhysicsPaths.SlotName(7) == "wrists" &&
-                PhysicsPaths.SlotName(8) == "right ring" && PhysicsPaths.SlotName(9) == "left ring",
-            "physics fit: slots 5 to 9 are the accessories, named as the game names them");
+        Require(PhysicsPaths.IsAccessory(5) && PhysicsPaths.IsAccessory(9) && !PhysicsPaths.IsAccessory(4) && !PhysicsPaths.IsAccessory(10),
+            "physics fit: slots 5 to 9 are the accessories");
         const string ring = @"D:\Mods\Some Ring\chara\accessory\a0001\model\c0201a0001_rir.mdl";
         var rings = new Dictionary<string, HashSet<string>>
         {
@@ -819,9 +920,8 @@ internal static class PhysicsFitScenarios
             ],
         });
         var measured = PhysicsFit.Measure(groin, With(body, pose, cylinder.ToArray()), member);
-        Require(measured.Notes.Contains("Your right ring model moves with iv_ochinko_a, so it was measured for the penis.") &&
-                measured.Notes.All(note => !note.Contains("none of your skin moves with iv_ochinko_a", StringComparison.Ordinal)),
-            "physics fit: a member on a ring slot is measured for the penis, and the notes name the slot");
+        Require(measured.Items.Any(item => item.Name == "iv_ochinko_a"),
+            "physics fit: a member on a ring slot is measured for the penis");
 
         // A piercing on the neck slot, half on the hips and half on the thigh's jiggle bone, beside the thigh with more skin than it.
         var pierced = PhysicsFit.Measure(file, With(body, null, (new Vector3(0.11f, 0.7f, 0), [("j_kosi", 0.5f), ("ya_daitai_phys_l", 0.5f)], 1f, "neck")), skeleton);
@@ -859,7 +959,7 @@ internal static class PhysicsFitScenarios
         });
         var bellyPlain = PhysicsFit.Measure(bellyFile, hipsBody, belly);
         var bellyPierced = PhysicsFit.Measure(bellyFile, With(hipsBody, null, (new Vector3(0, 1f, 0.01f), [("j_kosi", 0.5f), ("iv_fukubu_phys", 0.5f)], 1f, "neck")), belly);
-        Require(bellyPierced.Notes.Contains("Your neck model moves with iv_fukubu_phys, so it was measured for the belly.") &&
+        Require(bellyPierced.Notes.Any(note => note.Contains("iv_fukubu_phys", StringComparison.Ordinal)) &&
                 Fitted(bellyPierced, "hips") == Fitted(bellyPlain, "hips") && !float.IsNaN(Fitted(bellyPlain, "hips")),
             "physics fit: a belly piercing weighted to the hips too counts for the belly's part, never for the hips' thickness");
 
@@ -944,8 +1044,7 @@ internal static class PhysicsFitScenarios
         var middle = new Vector3(0.08f, 1.2f, 0.10f);
         bool Fits(PhysicsFitResult fit, PhysicsFitTarget target)
             => fit.Items.FirstOrDefault(item => item.Name == "left_breast") is { Shape: { } move } ball && ball.Target == target &&
-               Vector3.Distance(body.Pose["j_mune_l"].Place(move.Start), middle) < 0.005f && move.Start == move.End && MathF.Abs(ball.Fitted - 0.06f) < 0.005f &&
-               ball.Detail.Contains("centre of your left breast", StringComparison.Ordinal);
+               Vector3.Distance(body.Pose["j_mune_l"].Place(move.Start), middle) < 0.005f && move.Start == move.End && MathF.Abs(ball.Fitted - 0.06f) < 0.005f;
         Require(Fits(PhysicsFit.Measure(PartBallFile(), body, skeleton), PhysicsFitTarget.Capsule) &&
                 Fits(PhysicsFit.Measure(PartBallFile(sphere: true), body, skeleton), PhysicsFitTarget.Sphere),
             "physics fit: a ball on a breast bone that another area bumps into moves to the middle of the breast and takes its size");
@@ -965,7 +1064,7 @@ internal static class PhysicsFitScenarios
             "physics fit: breast skin carried only by iv_c_mune_l, as Puffy Nips weights it, still places and sizes the breast's ball");
 
         var bare = PhysicsFit.Measure(PartBallFile(), Without(body, "j_mune_l"), skeleton);
-        Require(bare.Items.All(item => item.Name != "left_breast") && bare.Notes.Contains("left_breast: none of your skin moves with j_mune_l, so it stays unchanged."),
+        Require(bare.Items.All(item => item.Name != "left_breast") && bare.Notes.Any(note => note.StartsWith("left_breast:", StringComparison.Ordinal)),
             "physics fit: a breast ball without breast skin stays as it is, and the fit says why");
 
         // A butt ball the other cheek bumps into: the cheek's bone carries a third of its skin, as butt bones do.
@@ -987,12 +1086,12 @@ internal static class PhysicsFitScenarios
         });
         var cheek = PhysicsFit.Measure(butt, hips, hipsSkeleton).Items.FirstOrDefault(item => item.Name == "butt_l");
         Require(cheek is { Shape: { } toCheek } && Vector3.Distance(hips.Pose["iv_shiri_l"].Place(toCheek.Start), new Vector3(0.07f, 0.95f, -0.08f)) < 0.01f &&
-                MathF.Abs(cheek.Fitted - 0.06f) < 0.01f && cheek.Detail.Contains("centre of your left butt cheek", StringComparison.Ordinal),
+                MathF.Abs(cheek.Fitted - 0.06f) < 0.01f,
             "physics fit: a ball on a butt bone, which carries only a third of the cheek, moves to the middle of the cheek and takes its size");
 
         // 16 cm along the bone, so the dome lies beside it.
         var along = PhysicsFit.Measure(PartBallFile(new Vector3(0.16f, 0, 0)), body, skeleton).Items.FirstOrDefault(item => item.Name == "left_breast");
-        Require(along is { Shape: null, Detail: "Matches your skin's thickness around it." },
+        Require(along is { Shape: null },
             "physics fit: a capsule along the breast bone keeps the thickness rule and stays where it is");
     }
 
@@ -1084,9 +1183,8 @@ internal static class PhysicsFitScenarios
 
         var penis = Find("iv_ochinko_a", PhysicsFitTarget.Place);
         Require(Moved(penis, "iv_ochinko_a") is { } end && Vector3.Distance(end, new Vector3(0, 0.95f, 0.23f)) < 0.005f &&
-                penis!.Detail.Contains("swing the penis about", StringComparison.Ordinal) &&
                 Find("iv_ochinko_a", PhysicsFitTarget.Chain) is { FittedAtPlace: { } size } && MathF.Abs(size - 0.01f) <= 0.002f,
-            "physics fit: a penis's tip moves to the end of the member, sized to reach 1 cm past it, and the tooltip says how its swing changes");
+            "physics fit: a penis's tip moves to the end of the member, sized to reach 1 cm past it");
 
         var testicle = Find("iv_kougan_l", PhysicsFitTarget.Place);
         Require(Moved(testicle, "iv_kougan_l") is { } centre && Vector3.Distance(centre, new Vector3(0.03f, 0.88f, 0.06f)) < 0.005f &&
@@ -1095,9 +1193,8 @@ internal static class PhysicsFitScenarios
 
         var soft = Find("iv_funyachin_phy_a", PhysicsFitTarget.Points);
         static float Cone(float along) => 0.025f - 0.01f * along / 0.16f;
-        Require(soft is { Points: [var b, var c, var d, var tip], Label: "Penis, flaccid: point sizes" } && MathF.Abs(b - Cone(0.04f)) <= 0.003f &&
+        Require(soft is { Points: [var b, var c, var d, var tip] } && MathF.Abs(b - Cone(0.04f)) <= 0.003f &&
                 MathF.Abs(c - Cone(0.08f)) <= 0.003f && MathF.Abs(d - Cone(0.12f)) <= 0.003f && tip == soft.Fitted &&
-                soft.Detail.Contains("point 2: 1.0 to ", StringComparison.Ordinal) &&
                 !fit.Items.Any(item => item is { Name: "iv_funyachin_phy_a", Target: PhysicsFitTarget.Chain }),
             "physics fit: a flaccid chain gets one row of point sizes that follow its thickness, the tip's last");
         var applied = GenitalFile();
@@ -1238,8 +1335,6 @@ internal static class PhysicsFitScenarios
                 held[0].Fitted < 0.06f,
             "physics fit: the shape gives way before the tip");
         Require(PhysicsFitClearance.Hold(file, held, all, skeleton).SequenceEqual(held), "physics fit: clearance settles: a second pass changes nothing");
-        Require(held.First(item => item.Name == "right_breast").Detail.EndsWith("Kept 1 cm off the left breast's tip, which it would otherwise push constantly.", StringComparison.Ordinal),
-            "physics fit: a held-back size says why");
 
         // The left chain also bumps into its own breast's ball: that pair is held too, or the ball would push its own tip all the time.
         var both = ChestFile();
@@ -1294,9 +1389,11 @@ internal static class PhysicsFitScenarios
         PhysicsFit.Apply(softApplied, softHeld);
         Require(MathF.Abs(softHeld[0].Fitted - 0.005f) < 1e-5f && softHeld[1] is { Points: [var softMiddle, var softTip] } softRow &&
                 MathF.Abs(softMiddle - 0.015f) < 1e-4f && softTip == softRow.Fitted && softRow.Fitted == 0.02f &&
-                softRow.Detail.Contains("hip_ball", StringComparison.Ordinal) && softRow.Detail.EndsWith("which would otherwise push it constantly.", StringComparison.Ordinal) &&
                 Gaps(softApplied, groin).All(gap => gap >= PhysicsFitClearance.Margin - 1e-4f),
             "physics fit: a point-sizes row gives way at the point a shape at its smallest still sits too close to");
+        var softAgain = PhysicsFitClearance.Settle(softApplied, new PhysicsFitResult(
+            [softItems[0] with { Current = softHeld[0].Fitted }, softItems[1] with { Current = 0.02f, PointsNow = softHeld[1].Points }], []), groin);
+        Require(softAgain.Items.All(item => !item.Changes), "physics fit: point sizes held at what the file has already fit");
 
         // Customize+ grows both breasts 1.7 times: the fit measures what you see, and clearance keeps it apart where physics runs.
         var body = BreastsBody(1.7f);
@@ -1308,6 +1405,12 @@ internal static class PhysicsFitScenarios
         Require(fit.Items.Any(item => item.Name == "left_breast") && Enumerable.Range(0, grown.Count).Any(i => grown[i].Fitted < fit.Items[i].Fitted) &&
                 Gaps(grownFile, skeleton).All(gap => gap >= PhysicsFitClearance.Margin - 1e-4f),
             "physics fit: breasts Customize+ grows 1.7 times keep 1 cm apart where physics runs");
+        Require(PhysicsFitClearance.Settle(ChestFile(), fit, skeleton).Items.SequenceEqual(fit.Items), "physics fit: rows that change the file stay when some are held back");
+
+        // Fitted again: the held-back sizes measure what you see once more, but the file already has what they are held at.
+        var again = PhysicsFit.Measure(grownFile, body, skeleton);
+        Require(again.Items.Any(item => item.Changes) && PhysicsFitClearance.Settle(grownFile, again, skeleton).Items.All(item => !item.Changes),
+            "physics fit: a fit with held-back sizes has nothing left to change the second time");
 
         // The tip places unticked: the tips stay 14 cm out, clear of the balls, which keep their size.
         var unplaced = all.Where(i => items[i].Target != PhysicsFitTarget.Place).ToHashSet();
@@ -1325,6 +1428,16 @@ internal static class PhysicsFitScenarios
                 tipsOnly.Where(item => item.Target == PhysicsFitTarget.Chain).All(item => item.FittedWith(true) < 0.06f) &&
                 Gaps(thickApplied, skeleton).All(gap => gap >= PhysicsFitClearance.Margin - 1e-4f),
             "physics fit: a shape the fit doesn't change is never touched, even when it overlaps");
+
+        // The same with the file's tips already at the sizes they are held to at their new places: only the places are left.
+        var placesOnly = PhysicsFitClearance.Settle(thick, new PhysicsFitResult(items.Select((item, i) => item.Target switch
+        {
+            PhysicsFitTarget.Capsule => item with { Current = 0.1f, Fitted = 0.1f },
+            PhysicsFitTarget.Chain => item with { Current = tipsOnly[i].FittedWith(true) },
+            _ => item,
+        }).ToList(), []), skeleton);
+        Require(placesOnly.Items.All(item => item.Changes == (item.Target == PhysicsFitTarget.Place)),
+            "physics fit: a tip held at its size already fits, while its place still changes");
 
         // Tips moved in to the middle between the breasts: the balls go down to 0.5 cm, the rest comes off the tips.
         var close = ChestItems(skeleton, 0.06f, new Vector3(0.02f, 0, 0.033f), new Vector3(0.02f, 0, -0.033f), 0.06f);

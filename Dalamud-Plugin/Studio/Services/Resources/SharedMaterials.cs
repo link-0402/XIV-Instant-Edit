@@ -21,12 +21,16 @@ internal static class SharedMaterials
     /// </summary>
     private static readonly Regex BodyFolder = new(@"^chara/human/c\d{4}/obj/body/b\d{4}/material/", Options);
 
+    private static readonly Regex Pubes = new(@"(?:^|/)[^/]*pube[^/]*\.mtrl$", Options);
+    private static readonly Regex Piercings = new(@"(?:^|/)[^/]*pierc[^/]*\.mtrl$", Options);
+    private static readonly Regex Nails = new(@"(?:^|/)[^/]*ya(?:finger|toe)[^/]*\.mtrl$", Options);
+
     /// <summary>Common body mod materials in that folder, for the note; anything else there is skin.</summary>
     private static readonly Exclusion[] Notes =
     {
-        new(new Regex(@"/[^/]*pube[^/]*\.mtrl$", Options),  "pubes material: provided by the player's body mod"),
-        new(new Regex(@"/[^/]*pierc[^/]*\.mtrl$", Options), "piercings material: provided by the player's body mod"),
-        new(new Regex(@"/[^/]*_ya(?:finger|toe)[^/]*\.mtrl$", Options), "nails material: provided by the player's body mod"),
+        new(Pubes,     "pubes material: provided by the player's body mod"),
+        new(Piercings, "piercings material: provided by the player's body mod"),
+        new(Nails,     "nails material: provided by the player's body mod"),
     };
 
     private const string SkinNote = "skin material: provided by the player's body mod";
@@ -41,4 +45,9 @@ internal static class SharedMaterials
                 return note.Note;
         return SkinNote;
     }
+
+    /// <summary>Whether a body material, by its name or path, is pubes, piercings, or the skin itself.</summary>
+    public static bool IsPubes(string material) => Pubes.IsMatch(material);
+    public static bool IsPiercings(string material) => Piercings.IsMatch(material);
+    public static bool IsSkin(string material) => !IsPubes(material) && !IsPiercings(material) && !Nails.IsMatch(material);
 }

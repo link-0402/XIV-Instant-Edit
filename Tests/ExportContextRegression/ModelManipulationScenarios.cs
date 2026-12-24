@@ -29,6 +29,42 @@ internal static class ModelManipulationScenarios
         RunHairAndFace(root);
         RunOtherKinds(root);
         RunOwnAttributeGroups();
+        RunOrder(root);
+    }
+
+    // Of entries about the same thing the one Penumbra applies is captured: of equal group priority the later group's, of a
+    // Multi's picks the one of highest option priority, then the one listed first, whatever order they were picked in.
+    private static void RunOrder(string root)
+    {
+        JsonObject Entry(string tag)
+        {
+            var entry = Imc("same", "Equipment", 123, "Body");
+            entry["Manipulation"]!["Entry"] = tag;
+            return entry;
+        }
+        JsonObject Option(string name, int priority) => new() { ["Name"] = name, ["Priority"] = priority, ["Manipulations"] = new JsonArray(Entry(name)) };
+        JsonObject Group(string name, string type, params JsonObject[] options) => new()
+        {
+            ["Id"] = Guid.NewGuid(), ["Name"] = name, ["Type"] = type, ["Priority"] = 1, ["Options"] = new JsonArray(options),
+        };
+        string Captured(JsonObject[] groups, params (string Group, string[] Picks)[] picks)
+        {
+            var mod = WriteMod(root, "Order", []);
+            var path = Path.Combine(mod, "meta.json");
+            var meta = JsonNode.Parse(File.ReadAllText(path))!;
+            meta["Groups"] = new JsonArray(groups);
+            File.WriteAllText(path, meta.ToJsonString());
+            var captured = ModOptionGroups.CaptureEffectiveManipulations(mod,
+                picks.ToDictionary(pick => pick.Group, pick => (IReadOnlyList<string>)pick.Picks, StringComparer.Ordinal), TopPath);
+            return string.Join(", ", captured.Select(item => item!["Manipulation"]!["Entry"]!.GetValue<string>()));
+        }
+
+        var later = Captured([Group("First", "Single", Option("one", 0)), Group("Second", "Single", Option("two", 0))], ("First", ["one"]), ("Second", ["two"]));
+        Require(later == "two", $"model capture: of two groups of equal priority the later one's entry is captured ({later})");
+        var highest = Captured([Group("Parts", "Multi", Option("low", 0), Option("high", 5))], ("Parts", ["low", "high"]));
+        Require(highest == "high", $"model capture: of a Multi group's picks the highest priority's entry is captured ({highest})");
+        var first = Captured([Group("Parts", "Multi", Option("one", 2), Option("two", 2))], ("Parts", ["two", "one"]));
+        Require(first == "one", $"model capture: of equal option priority the option listed first is captured ({first})");
     }
 
     // A mod with far more than 4096 entries for other items and a few for the imported ear.

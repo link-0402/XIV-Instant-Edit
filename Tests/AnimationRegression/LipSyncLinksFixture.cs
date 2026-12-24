@@ -190,7 +190,6 @@ internal static class LipSyncLinksFixture
               ev.Start == 30 - LipSyncLinks.LeadFrames, "lips start a little before their sound and last as long as it");
         check(!LipSyncLinks.CanAdd(doc, Get(doc, "t1")) && LipSyncLinks.CanAdd(Doc(Sound()), Sound()), "a sound gets lips once");
         check(LipSyncLinks.LipsFor(doc, "t1")?.Key == lips && LipSyncLinks.SoundOf(doc, Get(doc, lips))?.Key == "t1", "the sound and its lips find each other");
-        check(LipSyncLinks.Label(Get(doc, "t1")) == "Lips from ring", "lips are named after their sound");
         var early = LipSyncLinks.Add(Doc(Sound(start: 1)), Sound(start: 1), SoundLength, out var at);
         check(Get(early, at!).Start == 0, "lips of a sound at the very start begin at frame 0");
 

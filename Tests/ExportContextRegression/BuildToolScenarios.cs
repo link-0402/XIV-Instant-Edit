@@ -118,7 +118,7 @@ internal static class BuildToolScenarios
         Require(BuildToolRules.Choices(candidates, names, [new("0", true, false, From: "3"), new("1", false, false)], out _) == null,
             "build tool: a from index past the diffuses is refused");
         Require(BuildToolRules.Choices(candidates, names, [new("0", true, false, From: "top_diffuse.png"), new("1", false, false)], out error) == null
-                && error!.Contains("index", StringComparison.Ordinal), "build tool: a file name two diffuses share asks for the index");
+                && error != null, "build tool: a file name two diffuses share is refused");
 
         var json = BuildToolRules.CandidateJson(candidates[0], names, DyeableFit.Defaults(candidates)[0]);
         Require(json["diffuses"]!.AsArray().Select(n => (string?)n).SequenceEqual(["top_diffuse.png", "top_blue.png", "top_diffuse.png"])

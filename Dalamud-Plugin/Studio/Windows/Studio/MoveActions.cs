@@ -33,10 +33,58 @@ internal sealed class MoveActions
     private (ModEntry Entry, MoveDrop Drop, MovePlan? Plan, MergePlan? Merge)? _asked;
     private bool _open;
 
+    // The option cut to be pasted elsewhere, and what the clipboard held then: a copy made since takes its place.
+    private (ModEntry Entry, ModClip? Clip)? _cut;
+
     public MoveActions(ModEditor editor, ModSession session)
     {
         _editor  = editor;
         _session = session;
+        // On a mod without ids an option's address changes as others move.
+        session.Readdressed += (gone, moved, _) =>
+        {
+            if (_cut is not { } cut)
+                return;
+            if (gone.Contains(cut.Entry.Option))
+                _cut = null;
+            else if (moved.TryGetValue(cut.Entry.Option, out var now))
+                _cut = (cut.Entry with { Option = now }, cut.Clip);
+        };
+    }
+
+    /// <summary>Writes the items' pending edits, which name options by where they are: run before the options change places.</summary>
+    public Action? BeforeReorder { get; set; }
+
+    /// <summary>Marks an option to be moved by the next paste.</summary>
+    public void CutOption(OptionRef option)
+    {
+        if (_session.Project is not { } project || option.IsDefault)
+            return;
+        if (!OptionMove.TakesMoves(project.Meta, option.Group))
+        {
+            Notify(OptionMove.CantTake);
+            return;
+        }
+        var name = project.Meta.OptionName(option);
+        _cut = (new ModEntry(option, null, name, project.FolderPath), _editor.Host.Clipboard);
+        _session.Notify($"Cut {name}. Right-click a group or an option to paste it.", Severity.Info);
+    }
+
+    /// <summary>The option cut here, while it is still in the mod under its name and nothing was copied since.</summary>
+    public ModEntry? Cut
+        => _cut is { } cut && ReferenceEquals(cut.Clip, _editor.Host.Clipboard) && _session.Project is { } project
+           && MoveInputs.SameMod(cut.Entry.Mod, project.FolderPath) && project.Meta.OptionExists(cut.Entry.Option)
+           && project.Meta.OptionName(cut.Entry.Option) == cut.Entry.Label
+            ? cut.Entry : null;
+
+    /// <summary>Moves the cut option where it is pasted.</summary>
+    public void PasteCut(MoveDrop drop)
+    {
+        if (Cut is not { } entry)
+            return;
+        if (Reject(entry, drop) == null)
+            _cut = null;
+        Drop(entry, drop);
     }
 
     private static MoveSource Source(ModEntry entry) => new(entry.Option, entry.GamePath);
@@ -60,18 +108,42 @@ internal sealed class MoveActions
             if (_session.Project is not { } open)
                 return "The mod is closed.";
             return GroupMerge.WhyNot(open.Meta, group, drop)
-                ?? (drop.GroupId is { } into ? HeldClash?.Invoke(GroupMerge.Joins(open.Meta, group, into)) : null);
+                ?? (drop is { At: DropAt.Into, GroupId: { } into } ? HeldClash?.Invoke(GroupMerge.Joins(open.Meta, group, into)) : null);
         }
-        // A file move is worked out from the tree: never from one built before the mod's last change.
-        if (!_editor.Graphs.IsCurrent(_session))
-            return "Wait until the mod's files are read.";
         if (_session.Project is not { } project)
             return "The mod is closed.";
         var source = Source(entry);
-        return OptionMove.WhyNot(project.Meta, source, drop)
-            ?? (entry.GamePath == null && OptionMove.Resolve(project.Meta, source, drop) is { } target
-                ? HeldClash?.Invoke(new Dictionary<OptionRef, OptionRef> { [source.Option] = target })
-                : null);
+        if (OptionMove.WhyNot(project.Meta, source, drop) is { } refused)
+            return refused;
+        if (OptionMove.Place(project.Meta, source, drop) != null)
+            return null;
+        // A move into another option is worked out from the tree: never from one built before the mod's last change.
+        if (!_editor.Graphs.IsCurrent(_session))
+            return "Wait until the mod's files are read.";
+        return entry.GamePath == null && OptionMove.Resolve(project.Meta, source, drop) is { } target
+            ? HeldClash?.Invoke(new Dictionary<OptionRef, OptionRef> { [source.Option] = target })
+            : null;
+    }
+
+    /// <summary><see cref="Reject(ModEntry, MoveDrop)"/> for several options dragged together: they take places of their own, they don't all go into one option.</summary>
+    public string? Reject(IReadOnlyList<ModEntry> entries, MoveDrop drop)
+    {
+        if (entries.Count == 1)
+            return Reject(entries[0], drop);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in entries)
+        {
+            if (_session.Project is not { } project)
+                return "The mod is closed.";
+            if (OptionMove.Place(project.Meta, Source(entry), drop) == null)
+                return "Drop several options between two rows.";
+            // Beside one of them is a place for the others.
+            if (drop.Option != entry.Option && Reject(entry, drop) is { } why)
+                return why;
+            if (!names.Add(entry.Label))
+                return $"Two of them are named {entry.Label}.";
+        }
+        return null;
     }
 
     /// <summary>
@@ -84,7 +156,7 @@ internal sealed class MoveActions
     {
         if (!ImGui.IsItemActive() || _session.Project is not { } project)
             return;
-        bool leaves = entry.Group is { } group      ? OptionMove.TakesMoves(project.Meta, group)
+        bool leaves = entry.Group != null           ? true   // any group changes places; what can merge is asked where it is dropped
                     : entry.Option.IsDefault        ? entry.GamePath != null
                     : OptionMove.TakesMoves(project.Meta, entry.Option.Group);
         if (leaves)
@@ -95,37 +167,88 @@ internal sealed class MoveActions
     public string Hint(ModEntry entry, MoveDrop drop)
     {
         if (entry.Group is { } from)
-            return _session.Project is { } open && drop.GroupId is { } into && GroupMerge.WhyNot(open.Meta, from, drop) == null
+            return drop.At != DropAt.Into ? "Move here"
+                : _session.Project is { } open && drop.GroupId is { } into && GroupMerge.WhyNot(open.Meta, from, drop) == null
                 ? $"Merge into {open.Meta.FindGroupView(into)?.Name}"
                 : string.Empty;
-        if (_session.Project is not { } project || OptionMove.Resolve(project.Meta, Source(entry), drop) is not { } target)
+        if (_session.Project is not { } project)
             return string.Empty;
         var meta = project.Meta;
+        if (OptionMove.Place(meta, Source(entry), drop) is { } place)
+        {
+            var group = meta.FindGroupView(place.Group);
+            return group == null || group.Options.Any(o => o.Ref == entry.Option) ? "Move here"
+                 : drop.At == DropAt.Into ? $"Move into {group.Name}" : $"Move here, into {group.Name}";
+        }
+        if (OptionMove.Resolve(meta, Source(entry), drop) is not { } target)
+            return string.Empty;
+        var verb = entry.GamePath == null && !target.IsDefault ? "Merge" : "Move";
         return target.IsDefault     ? "Move into the default files"
-             : drop.GroupId != null ? $"Move into {meta.OptionName(target)}"
-             : $"Move into {meta.OptionLabel(target)}";
+             : drop.GroupId != null ? $"{verb} into {meta.OptionName(target)}"
+             : $"{verb} into {meta.OptionLabel(target)}";
     }
 
-    /// <summary>A drop that landed: worked out against the mod now; with something in the way it asks first, else it moves.</summary>
+    /// <summary><see cref="Drop(ModEntry, MoveDrop)"/> for several options dragged together.</summary>
+    public void Drop(IReadOnlyList<ModEntry> entries, MoveDrop drop)
+    {
+        if (entries.Count == 1)
+            Drop(entries[0], drop);
+        else if (Reject(entries, drop) is { } why)
+            Notify(why);
+        else
+            PlaceOptions(entries, drop);
+    }
+
+    /// <summary>Puts options at the place of their own a drop gives them; false when it gives none.</summary>
+    private bool PlaceOptions(IReadOnlyList<ModEntry> entries, MoveDrop drop)
+    {
+        if (_session.Project is not { } project || OptionMove.Place(project.Meta, Source(entries[0]), drop) == null)
+            return false;
+        BeforeReorder?.Invoke();
+        if (OptionMove.Place(project.Meta, Source(entries[0]), drop) is { } place)
+            _editor.PlaceOptions(entries.Select(e => e.Option).ToList(), place.Group, place.Index);
+        return true;
+    }
+
+    /// <summary>Puts a group before or after another one.</summary>
+    private void PlaceGroup(string group, MoveDrop drop)
+    {
+        BeforeReorder?.Invoke();
+        if (_session.Project?.Meta is not { } meta || meta.FindGroupView(group) is not { } from || drop.GroupId is not { } id || meta.FindGroupView(id) is not { } beside)
+            return;
+        int delta = DropPlaces.Delta(from.Index, drop.At == DropAt.After ? beside.Index + 1 : beside.Index);
+        if (delta != 0)
+            _editor.MoveGroup(group, delta);
+    }
+
+    /// <summary>
+    /// A drop that landed: worked out against the mod now. One that empties an option or a group into another, or has something in the way,
+    /// asks first; else it moves.
+    /// </summary>
     public void Drop(ModEntry entry, MoveDrop drop)
     {
-        if (entry.Group != null)
+        if (entry.Group is { } group)
         {
-            if (MergeFor(entry, drop) is not { } merge)
-                return;
-            if (merge.Clashes.Count > 0)
+            if (drop.At != DropAt.Into)
             {
-                _asked = (entry, drop, null, merge);
-                _open = true;
+                if (Reject(entry, drop) is { } why)
+                    Notify(why);
+                else
+                    PlaceGroup(group, drop);
                 return;
             }
-            _editor.Merge(merge, replaceClashes: false);
+            if (MergeFor(entry, drop) is not { } merge)
+                return;
+            _asked = (entry, drop, null, merge);
+            _open = true;
             return;
         }
+        if (entry.GamePath == null && Reject(entry, drop) == null && PlaceOptions([entry], drop))
+            return;
 
         if (PlanFor(entry, drop) is not { } plan)
             return;
-        if (plan.Clashes.Count > 0)
+        if (plan.Clashes.Count > 0 || entry.GamePath == null)
         {
             _asked = (entry, drop, plan, null);
             _open = true;
@@ -251,7 +374,9 @@ internal sealed class MoveActions
             there   = meta != null && meta.OptionExists(target);
             clashes = MoveInputs.Listed(asked.Plan.Clashes);
         }
-        var title = $"Replace a file in {into}?{PromptId}";
+        // Nothing in the way: it asks because what is dropped goes.
+        bool replaces = clashes.Count > 0;
+        var title = $"{(replaces ? "Replace a file in" : "Merge into")} {into}?{PromptId}";
         if (_open)
         {
             ImGui.OpenPopup(title);
@@ -273,32 +398,43 @@ internal sealed class MoveActions
         }
 
         ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + Theme.S(440));
-        ImGui.TextUnformatted(MoveInputs.ClashText(label, clashes));
+        ImGui.TextUnformatted(replaces ? MoveInputs.ClashText(label, clashes)
+            : $"Move everything in {asked.Entry.Label} into {label}? {asked.Entry.Label} is removed.");
         ImGui.PopTextWrapPos();
-        Lu.Tooltip(string.Join("\n", clashes.Take(30)) + (clashes.Count > 30 ? $"\nand {clashes.Count - 30} more" : string.Empty));
+        if (replaces)
+            Lu.Tooltip(string.Join("\n", clashes.Take(30)) + (clashes.Count > 30 ? $"\nand {clashes.Count - 30} more" : string.Empty));
         ImGui.Spacing();
 
+        var key = Confirm.Keys();
         bool close = false;
         bool canMove = _editor.CanMove(out var busy);
         using (Lu.Disabled(!canMove))
         {
-            if (Lu.PrimaryButton("Replace", FontAwesomeIcon.ExchangeAlt, width: Theme.S(120)) && canMove)
+            if ((Lu.PrimaryButton(replaces ? "Replace" : "Merge", replaces ? FontAwesomeIcon.ExchangeAlt : FontAwesomeIcon.Check, width: Theme.S(120)) || key == DialogKey.Confirm) && canMove)
             {
-                // Worked out once more right before it goes: the mod may have changed since the drop.
+                // Worked out once more right before it goes: the mod may have changed since the drop, and what is in the way now was never asked about.
                 if (asked.Merge != null)
                 {
-                    if (MergeFor(asked.Entry, asked.Drop) is { } freshMerge)
-                        _editor.Merge(freshMerge, replaceClashes: true);
+                    if (MergeFor(asked.Entry, asked.Drop) is { } freshMerge && Agreed(freshMerge.Clashes.Count))
+                        _editor.Merge(freshMerge, replaceClashes: replaces);
                 }
-                else if (PlanFor(asked.Entry, asked.Drop) is { } fresh)
-                    _editor.Move(fresh, replaceClashes: true);
+                else if (PlanFor(asked.Entry, asked.Drop) is { } fresh && Agreed(fresh.Clashes.Count))
+                    _editor.Move(fresh, replaceClashes: replaces);
                 close = true;
+            }
+
+            bool Agreed(int inTheWay)
+            {
+                if (replaces || inTheWay == 0)
+                    return true;
+                Notify("The mod changed. Drop it again.");
+                return false;
             }
         }
         if (!canMove)
             Lu.Tooltip(busy);
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)) || key == DialogKey.Cancel)
             close = true;
         if (close)
         {

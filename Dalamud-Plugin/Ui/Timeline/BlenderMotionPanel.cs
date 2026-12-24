@@ -14,13 +14,14 @@ namespace InstantEdit.Ui.Timeline;
 /// The clip's motion to Blender and back, from the dock's Blender tab: Send motion to Blender sends it as the timeline plays
 /// it now (cuts and bone layers applied), and Motion from Blender lists the armature's animations in Blender, reads the one
 /// picked back and puts it in place of the clip's, as one undo step. A still pose (from the clip band's right-click menu) takes
-/// the clip's place the same way, to start it from scratch, and so do a face's holds (still or moving) and its neutral face.
+/// the clip's place the same way, to start it from scratch, and so do a face's holds (still or moving), its neutral face and the
+/// timeline with an animation from the loader's list after it.
 /// The header's box says which motion plays in place of a clip's; the status line says it for a face.
 /// </summary>
 internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode decode)
 {
-    /// <summary>What a running read makes: a motion from Blender, a still pose, a face's hold or its neutral face.</summary>
-    private enum Hold : byte { Blender, Still, Face, Neutral }
+    /// <summary>What a running read makes: a motion from Blender, a still pose, a face's hold or its neutral face, the clip mirrored, or an animation appended.</summary>
+    private enum Hold : byte { Blender, Still, Face, Neutral, Mirror, Append }
 
     private AnimationDelivery? delivery;
     private Task<string>? sending;
@@ -33,6 +34,10 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
     private bool stopping;
     // What the running read makes.
     private Hold hold;
+    // The blend the running append puts before its animation.
+    private volatile AppendedBlend? blend;
+    // What the running mirror mirrors with.
+    private MotionFlip? flip;
     private volatile string progress = string.Empty;
     private string? note;
     private bool noteWarns;
@@ -49,6 +54,9 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
 
     /// <summary>Sends and reads through the main window's connection to Blender.</summary>
     public void Attach(AnimationDelivery animationDelivery) => delivery = animationDelivery;
+
+    /// <summary>Told after an animation was appended.</summary>
+    public Action? Appended { get; init; }
 
     /// <summary>A read runs: the document must not change until its motion is in.</summary>
     public bool Working => reading != null;
@@ -207,15 +215,20 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
             return "Face animations have no body motion.";
         if (loaded.Standalone)
             return "Expressions have no motion.";
-        return decode.DecodedPose(loaded) == null ? "The motion is still loading." : null;
+        if (decode.DecodedPose(loaded) is not { } decoded || Blending(current, decoded))
+            return "The motion is still loading.";
+        return session.BakeWaits(current.Document.Motion) ? "Wait for the timeline to finish." : null;
     }
 
-    /// <summary>The motion as the timeline plays it now, made on a task: the decode, cut or stretched, with the layers.</summary>
-    private static MotionClip Playing(MotionClip output, IReadOnlyList<MotionLayer> layers, CancellationToken token)
+    /// <summary>
+    /// The motion as the timeline plays it now, made on a task: the decode, cut or stretched, with the layers. A Fix clipping layer keeps
+    /// out of its partner's body as <paramref name="links"/> has it.
+    /// </summary>
+    internal static MotionClip Playing(MotionClip output, IReadOnlyList<MotionLayer> layers, MotionLinkSet links, CancellationToken token)
     {
         var playing = output.Clone();
         // The motion as this clip plays it on its own: the partner link isn't part of it.
-        MotionEvaluator.Apply(playing, layers, token);
+        MotionEvaluator.Apply(playing, layers, token, ClipPartners.Tracks(layers, links));
         return playing;
     }
 
@@ -226,6 +239,7 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
             return;
         var output = decode.OutputMotion(current, decoded);
         var layers = current.Document.Motion;
+        var links = session.Links;
         var clip = loaded.Clip;
         var name = AnimationPresentation.ExportName(loaded.Capture, loaded.Startup);
         var facts = new Dictionary<string, string>
@@ -241,7 +255,7 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
         progress = "Sending motion to Blender";
         sending = Task.Run(async () =>
         {
-            var take = AnimationTakes.FromMotion(Playing(output, layers, CancellationToken.None), name, facts);
+            var take = AnimationTakes.FromMotion(Playing(output, layers, links, CancellationToken.None), name, facts);
             return await target.DeliverAnimationAsync(take, CancellationToken.None);
         });
     }
@@ -257,6 +271,8 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
             return "Wait for the motion to finish loading.";
         if (session.Rebuild != null)
             return "Choose Keep its own under Skeleton first. A still pose can't be applied to a rebuilt or repaired clip yet.";
+        if (session.BakeWaits(current.Document.Motion))
+            return "Wait for the timeline to finish.";
         return decode.DecodedPose(loaded) == null ? "The motion is still loading." : null;
     }
 
@@ -271,6 +287,7 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
             return;
         var output = decode.OutputMotion(current, decoded);
         var layers = current.Document.Motion;
+        var links = session.Links;
         var frames = current.Document.Length;
         frame = Math.Clamp(frame, 0, frames);
         cancel = new CancellationTokenSource();
@@ -282,10 +299,108 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
         progress = "Holding the pose";
         reading = Task.Run(async () =>
         {
-            var playing = Playing(output, layers, token);
+            var playing = Playing(output, layers, links, token);
             return ((MotionReplacement?)await service.HoldStillAsync(loaded, playing, frame, frames, message => progress = message, token), false);
         }, token);
     }
+
+    /// <summary>Why the clip can't be mirrored while its motion is still read.</summary>
+    public const string MotionLoading = "The motion is still loading.";
+
+    /// <summary>The clip is being mirrored.</summary>
+    public bool Mirroring => reading != null && hold == Hold.Mirror;
+
+    /// <summary>Why the clip can't be mirrored now; null when it can. Asking starts reading its motion.</summary>
+    public string? MirrorUnavailable(TimelineEditor current)
+    {
+        if (session.Animations == null || session.Source is not { } loaded || session.Busy)
+            return "Wait for the timeline to finish.";
+        if (loaded.Standalone || current.FixedLength || current.Document.Face != null)
+            return "This timeline has no body motion.";
+        if (session.Rebuild != null)
+            return "Choose Keep its own under Skeleton first. A rebuilt or repaired clip can't be mirrored yet.";
+        if (decode.DecodedPose(loaded) is not { } decoded)
+            return decode.FailedFor(loaded) ? "Could not read the motion." : MotionLoading;
+        return decoded.BlendHint != 0 ? "An additive animation can't be mirrored." : null;
+    }
+
+    /// <summary>Mirror animation: the motion under the bone layers, mirrored, becomes the clip's, the layers changed to match (see <see cref="TimelineEditor.Mirror"/>).</summary>
+    public void Mirror(TimelineEditor current)
+    {
+        var loaded = session.Fresh(session.Source!);
+        if (MirrorUnavailable(current) != null || decode.DecodedPose(loaded) is not { } decoded || session.Animations is not { } service)
+            return;
+        cancel = new CancellationTokenSource();
+        var token = cancel.Token;
+        stopping = false;
+        hold = Hold.Mirror;
+        var mirror = flip = new MotionFlip(decoded.Skeleton);
+        readingClip = TimelineSession.ClipKey(loaded);
+        note = null;
+        progress = "Mirroring the animation";
+        reading = Task.Run(async () =>
+            ((MotionReplacement?)await service.MirrorMotionAsync(loaded, decoded, mirror, message => progress = message, token), false), token);
+    }
+
+    /// <summary>Why no animation can go after the open timeline (<paramref name="current"/>) now; null when one can. Asking starts reading its motion.</summary>
+    public string? AppendUnavailable(TimelineEditor? current)
+    {
+        if (current == null || session.Source is not { Document: not null } loaded)
+            return "Open an animation first.";
+        if (session.Animations == null || session.Busy)
+            return "Wait for the timeline to finish.";
+        if (loaded.Standalone || current.FixedLength || current.Document.Face != null)
+            return "This timeline has no body motion.";
+        if (session.Rebuild != null)
+            return "Choose Keep its own under Skeleton first. Nothing can be appended to a rebuilt or repaired clip yet.";
+        if (decode.DecodedPose(loaded) is not { } decoded)
+            return decode.FailedFor(loaded) ? "Could not read the motion." : MotionLoading;
+        // What plays goes into the appended motion, so its own natural blends must be there.
+        if (Blending(current, decoded))
+            return MotionLoading;
+        // So does what a Fix clipping layer makes of its partner, whose track may still be building.
+        if (session.BakeWaits(current.Document.Motion))
+            return "Wait for the timeline to finish.";
+        return decoded.BlendHint != 0 ? "Nothing can be appended to an additive animation." : MotionAppend.Refusal(current.Document.Motion);
+    }
+
+    /// <summary>Whether a natural blend of the timeline still waits for the game's transitions.</summary>
+    private bool Blending(TimelineEditor current, MotionClip decoded)
+    {
+        decode.OutputMotion(current, decoded);
+        return decode.ReadingGuides;
+    }
+
+    /// <summary>
+    /// Append in the loader's list: <paramref name="item"/> after the timeline as it plays now, with <paramref name="transition"/> after a
+    /// natural blend (see <see cref="TimelineEditor.AppendMotion"/>).
+    /// </summary>
+    public void Append(TimelineEditor current, AnimationLibraryItem item, bool transition)
+    {
+        var loaded = session.Fresh(session.Source!);
+        if (AppendUnavailable(current) != null || decode.DecodedPose(loaded) is not { } decoded || session.Animations is not { } service)
+            return;
+        var output = decode.OutputMotion(current, decoded);
+        var document = current.Document;
+        var links = session.Links;
+        var action = MotionAppend.Named(document.Replacement, item.Name);
+        cancel = new CancellationTokenSource();
+        var token = cancel.Token;
+        stopping = false;
+        hold = Hold.Append;
+        readingClip = TimelineSession.ClipKey(loaded);
+        note = null;
+        progress = $"Appending {item.Name}";
+        blend = null;
+        reading = Task.Run(async () =>
+        {
+            (var appended, blend) = await service.AppendLibraryClipAsync(loaded, decoded, output, document.Motion, links, item, action, transition, _ => { }, token);
+            return ((MotionReplacement?)appended, false);
+        }, token);
+    }
+
+    /// <summary>Shows <paramref name="warning"/> on the status line.</summary>
+    public void Say(string warning) => Message(warning, true);
 
     /// <summary>Why the face's length or its neutral face can't be set now; null when it can.</summary>
     public string? FaceUnavailable(TimelineEditor current)
@@ -337,6 +452,7 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
         var output = decode.OutputMotion(current, decoded);
         var document = current.Document;
         var layers = document.Motion;
+        var links = session.Links;
         var target = delivery!;
         cancel = new CancellationTokenSource();
         var token = cancel.Token;
@@ -346,7 +462,7 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
         progress = action != null ? $"Loading \"{action}\" from Blender" : "Loading motion from Blender";
         reading = Task.Run(async () =>
         {
-            var playing = Playing(output, layers, token);
+            var playing = Playing(output, layers, links, token);
             if (playing.Duration <= 0)
                 throw new InvalidOperationException("This animation has no length to replace.");
             var rate = (playing.Samples - 1) / (double)playing.Duration;
@@ -407,7 +523,8 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
         if (stopped || read.IsCanceled)
             Message("Cancelled.", false);
         else if (!read.IsCompletedSuccessfully)
-            Message((hold switch { Hold.Blender => "Could not load motion: ", Hold.Neutral => "Could not set the neutral face: ", _ => "Could not hold the pose: " }) +
+            Message((hold switch { Hold.Blender => "Could not load motion: ", Hold.Neutral => "Could not set the neutral face: ", Hold.Mirror => "Could not mirror the animation: ",
+                        Hold.Append => "Could not append the animation: ", _ => "Could not hold the pose: " }) +
                     TimelineSession.ErrorText(read.Exception), true);
         else if (session.Source is not { } now || TimelineSession.ClipKey(now) != readingClip)
             Message("The clip changed while loading. Try again.", true);
@@ -418,6 +535,8 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
                      Hold.Still => current.HoldStill(replacement),
                      Hold.Face => current.HoldFace(replacement),
                      Hold.Neutral => current.NeutralFace(replacement),
+                     Hold.Mirror => current.Mirror(replacement, flip!),
+                     Hold.Append => current.AppendMotion(replacement, blend),
                      _ => current.ReplaceMotion(replacement),
                  }))
             Message(hold == Hold.Blender ? "The timeline is busy. Try again." : "The timeline is busy. Try again.", true);
@@ -425,6 +544,8 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
             Message("Pose held. Add keys or adjust bones in the new pose layer.", false);
         else if (hold == Hold.Neutral)
             Message("Neutral face set. Key the new face in the pose layer.", false);
+        else if (hold == Hold.Append)
+            Appended?.Invoke();
     }
 
     private void Message(string text, bool warns)
@@ -447,7 +568,7 @@ internal sealed class BlenderMotionPanel(TimelineSession session, MotionDecode d
         else if (note is { } text)
             notes.Add(new StatusNote("blender", noteWarns ? StatusKind.Warning : StatusKind.Notice, text));
         // Which motion plays in place of a face's; Ctrl+Z goes back.
-        if (current.Document.Replacement is { } replacement && !TimelineWindowViews.ReplacementShown(current.Document, current.FixedLength))
+        if (current.Document.Replacement?.Origin is { } replacement && !TimelineWindowViews.ReplacementShown(current.Document, current.FixedLength))
             notes.Add(new StatusNote("blender-motion", StatusKind.Notice, TimelineWindowViews.BlenderMotionLine(replacement)));
         return notes;
     }

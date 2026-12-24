@@ -85,22 +85,17 @@ def get_xiv_uv_layers(obj: Object, expected_count: int | None = None) -> list:
 
 
 def get_loop_vertex_indices(obj: Object, loop_count: int) -> NDArray:
-    indices = np.zeros(loop_count, np.uint32)
+    # Read as Blender stores them: another type is converted one corner at a time.
+    indices = np.zeros(loop_count, np.int32)
     obj.data.loops.foreach_get("vertex_index", indices)
-    return indices
+    return indices.astype(np.uint32)
 
 
-def get_space_data(obj: Object, source_vertices: NDArray, source_loops: NDArray, loop_count: int) -> tuple[NDArray, NDArray]:
+def get_vertex_positions(obj: Object, source_vertices: NDArray) -> NDArray:
     vert_count = len(obj.data.vertices)
     pos = np.zeros(vert_count * 3, single)
     obj.data.vertices.foreach_get("co", pos)
-    pos = blend_to_xiv_space(pos.reshape(-1, 3))[source_vertices]
-
-    nor = np.zeros(loop_count * 3, single)
-    obj.data.loops.foreach_get("normal", nor)
-    loop_nor = blend_to_xiv_space(nor.reshape(-1, 3))
-
-    return pos, loop_nor[source_loops]
+    return blend_to_xiv_space(pos.reshape(-1, 3))[source_vertices]
 
 
 def get_loop_normals(obj: Object, loop_count: int) -> NDArray:

@@ -18,6 +18,13 @@ from .properties import get_settings
 
 _BONE_PATH = re.compile(r'^pose\.bones\["((?:[^"\\]|\\.)*)"\]')
 _ESCAPE = re.compile(r"\\(.)")
+_REST = {
+    "location": (0.0, 0.0, 0.0),
+    "rotation_quaternion": (1.0, 0.0, 0.0, 0.0),
+    "rotation_euler": (0.0, 0.0, 0.0),
+    "rotation_axis_angle": (0.0, 0.0, 1.0, 0.0),
+    "scale": (1.0, 1.0, 1.0),
+}
 
 
 def pose_armature(context):
@@ -121,8 +128,27 @@ def _keep(action) -> None:
         action.use_fake_user = True
 
 
+def played_channels(armature) -> set:
+    """The (data path, index) of each curve the action of ``armature`` plays."""
+    from .instant_edit.animation_read import _curves
+
+    return set(_curves(armature)) if armature.animation_data is not None else set()
+
+
+def rest_left_over(armature, before: set) -> None:
+    """Put the bone channels in ``before``, what the last action of ``armature`` played, that its
+    action now doesn't key back to rest: Blender leaves them where the last one posed them."""
+    for path, index in before - played_channels(armature):
+        match = _BONE_PATH.match(path)
+        bone = armature.pose.bones.get(_ESCAPE.sub(r"\1", match.group(1))) if match else None
+        channel = path[match.end() + 1:] if match else ""
+        if bone is not None and channel in _REST:
+            getattr(bone, channel)[index] = _REST[channel][index]
+
+
 def show_action(context, armature, action) -> None:
-    """Pose ``armature`` with ``action``, or take its action off when ``action`` is None."""
+    """Pose ``armature`` with ``action``, or take its action off when ``action`` is None, which
+    keeps the pose it shows."""
     animation_data = armature.animation_data
     previous = animation_data.action if animation_data is not None else None
     if previous is not None and previous != action:
@@ -131,12 +157,14 @@ def show_action(context, armature, action) -> None:
         if animation_data is not None:
             animation_data.action = None
         return
+    before = played_channels(armature)
     animation_data = animation_data or armature.animation_data_create()
     animation_data.action = action
     if animation_data.action_slot is None:
         slots = list(animation_data.action_suitable_slots)
         if slots:
             animation_data.action_slot = slots[0]
+    rest_left_over(armature, before)
     armature.data.pose_position = "POSE"
     start, end = (int(round(value)) for value in action.frame_range)
     scene = context.scene

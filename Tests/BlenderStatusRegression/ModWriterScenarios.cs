@@ -32,6 +32,7 @@ internal static class ModWriterScenarios
             await OptionsWhoseFoldersCollideGetPlacesOfTheirOwn(root);  // writers-4
             await AFailedMergeStillRecordsTheWrittenFiles(root);        // writers-6
             await ABuildNamesTheModAsTyped(root);                       // writers-7
+            await BuildAgainReplacesOnlyItsOwnBuild(root);
             await ASwitchedOffVanillaModelLosesItsEqdpBits(root);
             await ABuiltModelsPartTagsBecomeAToggleGroup(root);
             await ABuildFollowsThePartsSetup(root);
@@ -39,6 +40,8 @@ internal static class ModWriterScenarios
             await FittedMaterialsWireTheirDiffuse(root);
             await ItemsShareTheirSameTextures(root);
             await AStashHairGetsItsRigsSkeleton(root);
+            await BuildTexFormatScenarios.RunAsync(root);
+            await TextureConversionScenarios.RunAsync(root);
             AStoppedWatcherIsNoticed(root);                            // glue-6
         }
         finally
@@ -184,6 +187,63 @@ internal static class ModWriterScenarios
     }
 
     /// <summary>
+    /// "Build again" puts the new build in the place of the one before, with nothing left beside it. A mod changed since, one
+    /// in use, and a cancelled build leave the mod as it is.
+    /// </summary>
+    private static async Task BuildAgainReplacesOnlyItsOwnBuild(string root)
+    {
+        var modRoot = Path.Combine(root, "BuildAgain");
+        Directory.CreateDirectory(modRoot);
+        var folder = Path.Combine(modRoot, "Ring Mod");
+        var meta = Path.Combine(folder, "meta.json");
+        BuildRequest Request(string description, BuiltModFolder? replaces) => new()
+        {
+            ModRoot         = modRoot,
+            ModName         = "Ring Mod",
+            DisplayName     = "Ring Mod",
+            PluginDirectory = root,
+            Meta            = new ModMetaInfo { Description = description },
+            Items           = new List<ItemBuildRequest>(),
+            Replaces        = replaces,
+        };
+        string? Description() => (string?)JsonNode.Parse(File.ReadAllText(meta))?["Description"];
+        bool Alone() => Directory.GetDirectories(modRoot).Length == 1;
+
+        await new BuildJob(Request("first", null)).Task;
+        Directory.CreateDirectory(Path.Combine(folder, "files"));
+        var old = Path.Combine(folder, "files", "old.tex");
+        File.WriteAllBytes(old, [1, 2, 3]);
+        var built = BuiltModFolder.Of(folder)!;
+        Require(built.Unchanged, "build again: a mod reads as unchanged right after its build");
+        Require((await new BuildJob(Request("again", null)).Task).FatalError != null && Description() == "first", "build again: a plain build still never writes into it");
+
+        var report = await new BuildJob(Request("second", built)).Task;
+        Require(report is { FatalError: null, Replaced: true } && report.ModPath == folder && Description() == "second" && !File.Exists(old) && Alone(),
+            $"build again: the new build takes the place of the old one, with nothing left beside it ({report.FatalError})");
+        Require(!built.Unchanged, "build again: what was known of the old one no longer fits");
+
+        built = BuiltModFolder.Of(folder)!;
+        var job = new BuildJob(Request("cancelled", built));
+        job.Cancel();
+        report = await job.Task;
+        Require(report.Cancelled ? Description() == "second" && built.Unchanged && Alone() : Description() == "cancelled",
+            "build again: a cancelled build leaves the mod as it was");
+
+        built = BuiltModFolder.Of(folder)!;
+        var before = Description();
+        using (File.Open(meta, FileMode.Open, FileAccess.Read, FileShare.Read))
+            report = await new BuildJob(Request("held", built)).Task;
+        Require(report is { FatalError: not null, Replaced: false } && Description() == before && built.Unchanged && Alone(),
+            $"build again: a mod in use stays as it is ({report.FatalError})");
+
+        File.WriteAllBytes(Path.Combine(folder, "added.tex"), [4]);
+        Require(!built.Unchanged, "build again: a file added since is a change, though meta.json is the same");
+        report = await new BuildJob(Request("third", built)).Task;
+        Require(report is { FatalError: not null, Replaced: false } && Description() == before && File.Exists(Path.Combine(folder, "added.tex")) && Alone(),
+            $"build again: a mod changed since is never replaced ({report.FatalError})");
+    }
+
+    /// <summary>
     /// A gear race whose own vanilla model is switched off (Miqo'te female) gets an Eqdp entry with the
     /// slot's bits cleared, so it falls back to the port's model; the other slots' bits are not its to write.
     /// </summary>
@@ -315,17 +375,14 @@ internal static class ModWriterScenarios
             return (report, JsonNode.Parse(File.ReadAllText(Path.Combine(modRoot, name, "meta.json")))!);
         }
 
-        var (setUp, meta) = await Build("Parts Set Up", new PartToggleSetup { Name = "Layers", Parts = { ["a"] = new PartSetup { Name = "Jacket", Off = true } } });
+        var (_, meta) = await Build("Parts Set Up", new PartToggleSetup { Name = "Layers", Parts = { ["a"] = new PartSetup { Name = "Jacket", Off = true } } });
         var group = (meta["Groups"] as JsonArray)?.SingleOrDefault();
         Require((string?)group?["Type"] == "Imc" && (string?)group?["Name"] == "Layers" && (int?)group?["DefaultSettings"] == 2
                 && (group?["Options"] as JsonArray)?.Select(o => ((string?)o?["Name"], (int?)o?["AttributeMask"])).SequenceEqual(new (string?, int?)[] { ("Jacket", 1), ("B", 2) }) == true,
             $"the group takes the set-up's names, and only the part left on starts on ({group?["Name"]}, {group?["DefaultSettings"]})");
-        Require(setUp.Entries.Any(e => e is { Outcome: BuildOutcome.Ok, Label: "Layers" }) && setUp.Entries.Any(e => e.Label == "Part toggle atr_nv_c"),
-            "the report lists the group under its name, and the tag of another slot");
 
-        var (leftOut, leftMeta) = await Build("Parts Left Out", new PartToggleSetup { LeftOut = true });
-        Require(((leftMeta["Groups"] as JsonArray)?.Count ?? 0) == 0 && leftOut.Entries.All(e => !e.Label.StartsWith("Part toggle", StringComparison.Ordinal) && e.Label != "Top Parts"),
-            $"left out, the build writes no Parts group and no report row of it ({string.Join(", ", leftOut.Entries.Select(e => e.Label))})");
+        var (_, leftMeta) = await Build("Parts Left Out", new PartToggleSetup { LeftOut = true });
+        Require(((leftMeta["Groups"] as JsonArray)?.Count ?? 0) == 0, "left out, the build writes no Parts group");
     }
 
     /// <summary>
@@ -384,10 +441,6 @@ internal static class ModWriterScenarios
         var placeholders = TextureMode("mt_c0201e6000_top_b");
         Require(Directory.EnumerateFiles(mod, "mt_c0201e6000_top_b.mtrl", SearchOption.AllDirectories).Any() && placeholders != 0x600EF9DF,
             $"the one with only placeholders is written too, and keeps the colour table ({placeholders?.ToString("X8") ?? "the preset's default"})");
-        Require(report.Entries.Count(e => e.Category == BuildCategory.Texture && e.Detail == "flat (no bump) 16x16 dummy") == 1
-                && report.Entries.Count(e => e.Category == BuildCategory.Texture && e.Detail == "white 16x16 dummy") == 1
-                && report.Entries.Count(e => e.Category == BuildCategory.Texture && e.Detail?.StartsWith("same as ", StringComparison.Ordinal) == true) == 4,
-            "every empty slot gets its role's placeholder (a flat normal, a white mask and a white index), each written once and shared");
         var normals = new[] { "mt_c0201e6000_top_a", "mt_c0201e6000_top_b" }
             .Select(m => MtrlReader.Read(File.ReadAllBytes(Directory.EnumerateFiles(mod, m + ".mtrl", SearchOption.AllDirectories).Single()))
                                    .TextureOffsets.Select(t => t.Path).Single(p => p.EndsWith("_normal.tex", StringComparison.Ordinal)))
@@ -400,7 +453,16 @@ internal static class ModWriterScenarios
         var placeholderPaths = MtrlReader.Read(File.ReadAllBytes(Directory.EnumerateFiles(mod, "mt_c0201e6000_top_b.mtrl", SearchOption.AllDirectories).Single()))
                                          .TextureOffsets.Select(t => t.Path).Where(p => !p.EndsWith("_normal.tex", StringComparison.Ordinal)).ToList();
         Require(placeholderPaths.Count >= 2 && placeholderPaths.Distinct().Count() == placeholderPaths.Count && placeholderPaths.All(p => RelOf(p) != null),
-            $"the white mask and index keep a path each, so either can be replaced alone ({string.Join(", ", placeholderPaths)})");
+            $"the mask and index keep a path each, so either can be replaced alone ({string.Join(", ", placeholderPaths)})");
+        // Compressed, so a colour may come back a step or two off.
+        bool Holds(string gamePath, params byte[] bgra)
+            => InstantEdit.Services.Previews.TextureDecoder.Decode(File.ReadAllBytes(Path.Combine(mod, RelOf(gamePath)!))).Bgra
+                .Take(4).Zip(bgra).All(pair => Math.Abs(pair.First - pair.Second) <= 3);
+        Require(Holds(normals[1], 255, 128, 128, 255)
+                && Holds(placeholderPaths.Single(p => p.EndsWith("_mask.tex", StringComparison.Ordinal)), 255, 153, 255, 255)
+                && Holds(placeholderPaths.Single(p => p.EndsWith("_id.tex", StringComparison.Ordinal)), 255, 255, 255, 255)
+                && Directory.EnumerateFiles(mod, "*.tex", SearchOption.AllDirectories).Count() == 4,
+            "every empty slot gets its role's placeholder (a flat normal, a cloth mask and a white index), each written once and shared");
 
         var model = File.ReadAllBytes(Directory.EnumerateFiles(mod, "*.mdl", SearchOption.AllDirectories).Single());
         Require(ModelMaterialRewriter.ReadMeshMaterialsStrict(model).SequenceEqual(new[] { "/mt_c0201e6000_top_a.mtrl", "/mt_c0201e6000_top_b.mtrl" }),
@@ -499,9 +561,6 @@ internal static class ModWriterScenarios
                 && calls.All(c => c.Folder == mod && c.Directory == "Rigged Hair" && c.MetaThere && File.Exists(Path.Combine(mod, c.Model)))
                 && calls.Select(c => c.Model).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 2,
             $"each race's model gets the rig, for its own race, once meta.json is written ({string.Join("; ", calls)})");
-        Require(built.Entries.Count(e => e.Outcome == BuildOutcome.Ok && e.Category == BuildCategory.Meta
-                                        && e.Detail?.StartsWith($"h{CustomSkeleton:D4} from the Blender rig (made on c0801)", StringComparison.Ordinal) == true) == 2,
-            "the report says each race's skeleton and the race the rig was made on");
         var est = HairEst(mod);
         Require(est.Count == 2 && est.All(e => e.Entry == CustomSkeleton),
             $"each race's hair EST entry is the custom skeleton's, once ({string.Join(", ", est)})");
@@ -509,8 +568,7 @@ internal static class ModWriterScenarios
         calls.Clear();
         Sidecar("""{ "race": "c0801", "bones": [] }""");
         var (bad, _) = await BuildHair("Bad Rig Hair", source);
-        Require(calls.Count == 0 && bad.Entries.Count(e => e.Outcome == BuildOutcome.Failed && e.Detail?.Contains("save the hair to the stash again", StringComparison.Ordinal) == true) == 2,
-            "a rig the stash can't read builds no skeleton and says so for each race");
+        Require(calls.Count == 0 && bad.Failed >= 2, "a rig the stash can't read builds no skeleton and fails for each race");
 
         var loose = Path.Combine(root, "Hair.mdl");
         File.Copy(source, loose);

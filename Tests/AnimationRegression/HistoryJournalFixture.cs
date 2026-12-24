@@ -64,7 +64,7 @@ internal static class HistoryJournalFixture
         journal.State = "Completed";
         store.Save(journal);
         var written = journal.Files.Single(f => f.GamePath == Clip);
-        check(history.Entries is [{ Source: HistorySource.Animation, Label: "Timeline save", State: HistoryState.Done } entry] &&
+        check(history.Entries is [{ Source: HistorySource.Animation, State: HistoryState.Done } entry] &&
               entry.Record == journal.Id.ToString("N") && entry.ModName == ModName &&
               entry.Files.Single(f => f.GamePath == Clip) is { BeforeHash: "" } listed && listed.AfterHash == written.AfterHash &&
               string.Equals(Path.GetFullPath(listed.FullPath), Path.GetFullPath(written.Target), StringComparison.OrdinalIgnoreCase),
@@ -104,7 +104,7 @@ internal static class HistoryJournalFixture
         journal.State = "Completed";
         store.Save(journal);
         var change = journal.Files[0];
-        check(history.Entries is [{ Source: HistorySource.Animation, Label: "Timeline save" } entry] && entry.Files is [var file] &&
+        check(history.Entries is [{ Source: HistorySource.Animation } entry] && entry.Files is [var file] &&
               file.BeforeHash == AnimationPap.Hash([1]) && file.AfterHash == AnimationPap.Hash([2]) &&
               file is { RelativePath: "pose/ring_b.pap", PreviousRelativePath: "pose/ring.pap", GamePath: Clip, ModDirectory: ModName } &&
               file.BackupTargetId == Path.GetFileName(Path.GetDirectoryName(change.Backup)) && file.BackupName == "20261121T120000-pose.pap" &&
@@ -155,16 +155,16 @@ internal static class HistoryJournalFixture
             save.State = "Completed";
             store.Save(save);
             if (save == you)
-                check(history.Entries is [{ Source: HistorySource.AnimationBatch, Label: "Saved 1 animation" }],
-                    "history: a Save every actor batch of one reads Saved 1 animation");
+                check(history.Entries is [{ Source: HistorySource.AnimationBatch, Files.Count: 1 }],
+                    "history: the first save of a Save every actor batch adds one AnimationBatch row");
         }
-        check(history.Entries is [{ Source: HistorySource.AnimationBatch, Label: "Saved 2 animations", ModName: "Ring Poses and 1 more" } row] &&
+        check(history.Entries is [{ Source: HistorySource.AnimationBatch } row] &&
               row.Record == batch.ToString("N") && row.Files.Count == 2 &&
               row.Files.Select(f => Path.GetFullPath(f.FullPath)).SequenceEqual([Path.GetFullPath(you.Files[0].Target), Path.GetFullPath(partner.Files[0].Target)],
                   StringComparer.OrdinalIgnoreCase),
-            "history: a Save every actor batch of two adds one AnimationBatch row, Saved 2 animations, with both saves' files");
+            "history: a Save every actor batch of two adds one AnimationBatch row with both saves' files");
         store.Save(partner);
-        check(history.Entries is [{ Label: "Saved 2 animations", Files.Count: 2 }], "history: a batch save saved again isn't counted twice");
+        check(history.Entries is [{ Files.Count: 2 }], "history: a batch save saved again isn't counted twice");
 
         failed.State = "FilesUndone";
         store.Save(failed);
@@ -190,7 +190,7 @@ internal static class HistoryJournalFixture
             save.State = "Completed";
             store.Save(save);
         }
-        check(history.Entries.Single(e => e.Record == again.ToString("N")) is { Label: "Saved 2 animations", Files: [var same] } &&
+        check(history.Entries.Single(e => e.Record == again.ToString("N")) is { Files: [var same] } &&
               same.BeforeHash == AnimationPap.Hash([7]) && same.AfterHash == AnimationPap.Hash([9]) && same.BackupName == "20261121T120000-pose.pap",
             "history: two batch saves of one file keep one file in the row, the first save's before and backup and the last save's after");
     }
@@ -198,20 +198,12 @@ internal static class HistoryJournalFixture
     private static void Labels(string home, Action<bool, string> check)
     {
         var mods = Path.Combine(home, "Mods");
-        string? Label(AnimationEditJournal journal, bool instant = false)
-        {
-            journal.State = "Completed";
-            return HistoryEntries.Animation(null, journal, ModName, instant)?.Label;
-        }
-        check(Label(InPlace(mods, ModName, "a.pap", [1], [2], operation: AnimationOperation.RepairSkeleton)) == "Repair skeleton" &&
-              Label(InPlace(mods, ModName, "b.pap", [1], [2], operation: AnimationOperation.ExcludeBones)) == "Exclude bones" &&
-              Label(InPlace(mods, ModName, "c.pap", [1], [2]), instant: true) == "Instant startup",
-            "history: repairs, bone exclusions and instant startups are named for what they did");
         var prepared = InPlace(mods, ModName, "d.pap", [1], [2]);
         check(HistoryEntries.Animation(null, prepared, ModName) == null, "history: a save that didn't complete makes no entry");
         var empty = InPlace(mods, ModName, "e.pap", [1], [2]);
         empty.Files.Clear();
-        check(Label(empty) == null, "history: a save that wrote no file makes no entry");
+        empty.State = "Completed";
+        check(HistoryEntries.Animation(null, empty, ModName) == null, "history: a save that wrote no file makes no entry");
 
         // A face saved into an expression library: its one file is the library's, not one of the journal's files.
         var libraryRoot = Path.Combine(mods, "Face Set");
@@ -229,7 +221,7 @@ internal static class HistoryJournalFixture
                     "faces/face_0011aabb.pap", "", AnimationPap.Hash([5]), "", ""),
             },
         };
-        check(HistoryEntries.Animation(null, face, "Face Set") is { Label: "Face library save", Files: [var faceFile] } &&
+        check(HistoryEntries.Animation(null, face, "Face Set") is { Files: [var faceFile] } &&
               faceFile is { BackupTargetId: "", BackupName: "", BeforeHash: "" } &&
               string.Equals(Path.GetFullPath(faceFile.FullPath), Path.GetFullPath(libraryFile), StringComparison.OrdinalIgnoreCase),
             "history: a face library save lists the library's file at the path it wrote");

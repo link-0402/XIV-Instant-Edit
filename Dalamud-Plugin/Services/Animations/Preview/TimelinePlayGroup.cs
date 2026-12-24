@@ -98,6 +98,9 @@ internal sealed class TimelinePlayGroup
         set => field = Math.Clamp(value, 10, 200);
     } = 100;
 
+    /// <summary>The part that plays again and again (Loop section), the same for every clip that plays through the Timeline.</summary>
+    public SectionLoop Section { get; } = new();
+
     public void Add(IPlayGroupMember member)
     {
         if (!keys.ContainsKey(member))
@@ -201,7 +204,13 @@ internal sealed class TimelinePlayGroup
                 }
                 else
                     Playing = !member.Paused;
+                var was = SharedSeconds;
                 SharedSeconds = fact.Time ?? SharedSeconds;
+                if (Playing && !scrubbing && fact.Time is { } now && Section.Jump(was, now, elapsed, fact.Length) is { } from)
+                {
+                    member.Seek(from);
+                    SharedSeconds = from;
+                }
             }
             held.Clear();
             rejoining.Clear();
@@ -209,15 +218,39 @@ internal sealed class TimelinePlayGroup
             ShorterEnds = [];
             return;
         }
+        EndSeconds = facts.Max(pair => pair.Fact.Length);
+        ShorterEnds = facts.Where(pair => PlayGroupRules.Shorter(pair.Fact.Length, EndSeconds))
+            .Select(pair => (pair.Member.ActorName, pair.Fact.Length)).ToList();
+        // A looped section goes before the rules: at the leader's end they would play every clip again from frame 0, its sounds with it.
+        var leader = PlayGroupRules.Leader(facts.Select(pair => pair.Fact).ToList());
+        if (Playing && facts.First(pair => pair.Fact.Key == leader).Fact.Time is { } leads && Section.Jump(SharedSeconds, leads, elapsed, EndSeconds) is { } back)
+        {
+            SetFrame(back, keepPlaying: true);
+            return;
+        }
+        var before = SharedSeconds;
         var (shared, orders) = PlayGroupRules.Step(Playing, SharedSeconds, facts.Select(pair => pair.Fact).ToList(), elapsed);
         SharedSeconds = shared;
         var byKey = facts.ToDictionary(pair => pair.Fact.Key, pair => pair.Member);
         foreach (var order in orders)
             Apply(byKey[order.Key], order);
         Rejoined(facts, orders);
-        EndSeconds = facts.Max(pair => pair.Fact.Length);
-        ShorterEnds = facts.Where(pair => PlayGroupRules.Shorter(pair.Fact.Length, EndSeconds))
-            .Select(pair => (pair.Member.ActorName, pair.Fact.Length)).ToList();
+        // The leader's body away, the shared time runs on without it.
+        if (Playing && Section.Jump(before, SharedSeconds, elapsed, EndSeconds) is { } start)
+            SetFrame(start, keepPlaying: true);
+    }
+
+    /// <summary>Every clip at the section's start, playing on or paused as it is: Back to the start while a section loops.</summary>
+    public void ToSection(float seconds)
+    {
+        if (Grouped)
+        {
+            SetFrame(seconds, keepPlaying: true);
+            return;
+        }
+        SharedSeconds = seconds;
+        foreach (var member in Active())
+            member.Seek(seconds);
     }
 
     // A member on its way back is back once it read a time and was told nothing on two updates in a row; an order starts the count again.

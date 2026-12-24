@@ -29,7 +29,8 @@ internal sealed class FaceAsymmetryPreviewStore(string configDirectory)
 /// </summary>
 internal sealed class FaceAsymmetryService : IDisposable
 {
-    private const string PreviewName = "IE - Face Asymmetry Preview";
+    /// <summary> The preview mod's name; in-game tests give theirs a test mod's name. </summary>
+    internal string PreviewName { get; set; } = "IE - Face Asymmetry Preview";
     internal const string FixModName = "IE - Face Asymmetry";
     // Without the character's name: the tool runs on your character only.
     private const string FixModDescription = "Face asymmetry made by XIV Instant Edit for game files your character uses.";
@@ -156,7 +157,10 @@ internal sealed class FaceAsymmetryService : IDisposable
             _busyText = "Applying the preview";
             var result = await _previews.ApplyAsync(preview, FixModName, FixModDescription,
                 FixModName, Recheck, new HistoryNote(HistorySource.FaceAsymmetry, "Face asymmetry fix")).ConfigureAwait(false);
-            Store.Remove(preview.Id);
+            if (result.PreviewRemoved)
+                Store.Remove(preview.Id);
+            else
+                Store.Add(preview with { Files = [] });
             lock (_lock)
                 _lastError = null;
             return Status(result.Describe("Face asymmetry applied"), [.. result.Warnings, .. Warnings(preview), .. preview.Warnings]);
@@ -247,7 +251,8 @@ internal sealed class FaceAsymmetryService : IDisposable
                 return;
             var token = _lifetime.Token;
             _busyText = "Reading the face";
-            var actor = given ?? _onScreen.CaptureLocalPlayer(token);
+            // Read now: the On Screen list, which the button's character comes from, can be older than the last change.
+            var actor = _onScreen.CaptureLocalPlayer(token) ?? given;
             if (actor is null)
             {
                 if (!automatic)
@@ -531,8 +536,9 @@ internal sealed class FaceAsymmetryService : IDisposable
 
     /// <summary>
     /// Has the texture tools encode the widened texture in the original's format and mip setting. When
-    /// the texture doubled in width, the right half copies the original unchanged, so the original's
-    /// own blocks go back in there; a half-extent face's texture keeps its width and is encoded fresh.
+    /// the texture doubled in width, the right half copies the original unchanged but for its column 0 (see
+    /// <see cref="FaceTextureMirror.Build"/>), so the original's own blocks go back in there, except the first column;
+    /// a half-extent face's texture keeps its width and is encoded fresh.
     /// </summary>
     /// <param name="label">A name for the work files, unique within the run.</param>
     private async Task<byte[]> EncodeAsync(FaceTextureJob job, string label, string work, CancellationToken token)

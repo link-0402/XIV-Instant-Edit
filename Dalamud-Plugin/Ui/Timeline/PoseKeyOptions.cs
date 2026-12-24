@@ -40,7 +40,7 @@ internal sealed class PoseKeyOptions(BonePosing posing)
     }
 
     // On by default when the clip starts from a still pose, where nothing else stands it up.
-    internal static bool Grounds(TimelineDocument doc) => doc.Replacement is { Kind: ReplacementKind.Still };
+    internal static bool Grounds(TimelineDocument doc) => doc.Replacement is { Still: true };
 
     private static List<string> Available(SkeletonDescription skeleton, PoseImport? import) =>
         [.. skeleton.Bones.Select(bone => bone.Name).Where(bone => import?.Local.ContainsKey(bone) ?? true)];
@@ -84,7 +84,7 @@ internal sealed class PoseKeyOptions(BonePosing posing)
                 {
                     ImGui.SameLine(0, Theme.Gap);
                     var kept = groupsKept.Contains(group.Name);
-                    if (ImGui.Checkbox($"{group.Name}##pose-also", ref kept))
+                    if (Lu.Checkbox($"{group.Name}##pose-also", ref kept))
                     {
                         changed = true;
                         if (kept)
@@ -105,7 +105,7 @@ internal sealed class PoseKeyOptions(BonePosing posing)
             ImGui.SameLine(0, Theme.Scaled(16));
         using (ImRaii.Disabled(moving == 0))
         {
-            if (ImGui.Checkbox((moving < 0 ? "Move bones" : moving == 1 ? "Move 1 bone" : $"Move {moving} bones") + "###pose-positions", ref keyed))
+            if (Lu.Checkbox((moving < 0 ? "Move bones" : moving == 1 ? "Move 1 bone" : $"Move {moving} bones") + "###pose-positions", ref keyed))
             {
                 positions = keyed;
                 changed = true;
@@ -119,7 +119,7 @@ internal sealed class PoseKeyOptions(BonePosing posing)
         var stands = ground ?? Grounds(doc);
         if (wide)
             ImGui.SameLine(0, Theme.Scaled(16));
-        if (ImGui.Checkbox("Feet on the ground###pose-ground", ref stands))
+        if (Lu.Checkbox("Feet on the ground###pose-ground", ref stands))
         {
             ground = stands;
             changed = true;

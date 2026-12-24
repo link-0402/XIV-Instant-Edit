@@ -6,6 +6,7 @@ the Blender mesh is never written."""
 import re
 
 from dataclasses import dataclass
+from functools   import cache
 
 import numpy as np
 
@@ -23,12 +24,15 @@ ZERO_BYTES   = (0, 0, 0, 0)
 NO_WIND      = (0, 0, 0, 255)
 IRIS_RIGHT   = (255, 0, 0, 255)
 IRIS_LEFT    = (0, 255, 0, 255)
+# Red is muscle tone: vanilla faces hold 0 at the neck, and white shows a seam there once the muscle slider isn't at 100.
+FACE_SKIN    = (0, 255, 255, 255)
 # A UV map Blender fills in (0, 0) is (0, 1) in the file; vanilla writes an unused UV2 as (-1, 2).
 FILL_UV      = (0.0, 1.0)
 EMPTY_UV2    = (-1.0, 2.0)
 # Flow colour along +V (the binormal), vanilla hair's direction (round trip on c0101h0191, 2026-11-09).
 HAIR_FLOW_COLOUR = (0.5, 1.0)
 _FACE_NAME   = re.compile(r"mt_c\d{4}f\d{4}_", re.IGNORECASE)
+_BODY_NAME   = re.compile(r"mt_c\d{4}b\d{4}_", re.IGNORECASE)
 # Hair bones: vanilla j_kami_ and j_ex_hNNNN_, and a custom rig's j_ex_hair_NN_ (as instant_edit/hair_rig.py's
 # _VANILLA_HAIR_BONE and _BONE_NAME; repeated here because the exporter doesn't import the instant_edit package).
 _HAIR_BONE   = re.compile(r"j_kami_|j_ex_h[0-9]{4}_|j_ex_hair_[0-9]{2}_")
@@ -39,6 +43,11 @@ class ShaderInfo:
     package: str = ""
     confirmed: bool = False
     is_face: bool = False
+    is_body: bool = False
+
+    @property
+    def is_face_skin(self) -> bool:
+        return self.is_face and self.package == "skin.shpk"
 
 
 @dataclass(frozen=True)
@@ -54,13 +63,16 @@ def object_shader(obj: Object) -> ShaderInfo:
     package = str(material.get("xiv_shader_package", "") if material else "").lower()
     game_path = str(material.get("xiv_mtrl_game_path", "") if material else "").lower()
     is_face = "/obj/face/" in game_path or bool(_FACE_NAME.search(name))
+    is_body = bool(_BODY_NAME.search(name)) and package in ("", "skin.shpk")
     if package:
-        return ShaderInfo(package, True, is_face)
+        return ShaderInfo(package, True, is_face, is_body)
     if "_hir_" in name:
         return ShaderInfo("hair.shpk", False, is_face)
     if "_iri_" in name:
         return ShaderInfo("iris.shpk", False, is_face)
-    return ShaderInfo("", False, is_face)
+    if is_face and "_fac_" in name:
+        return ShaderInfo("skin.shpk", False, True)
+    return ShaderInfo("", False, is_face, is_body)
 
 
 def _copies_uv2(info: ShaderInfo) -> bool:
@@ -136,13 +148,17 @@ def loose_parts(obj: Object, loop_vertices: NDArray) -> NDArray:
     return labels[loop_vertices].astype(np.int32)
 
 
-def _fill_mask(parts: NDArray, values: NDArray, fills) -> NDArray:
-    """Corners of parts that hold one fill value on every corner."""
-    _ids, inverse = np.unique(parts, return_inverse=True)
-    totals = np.bincount(inverse)
+def _fill_mask(parts, values: NDArray, fills) -> NDArray:
+    """Corners of parts that hold one fill value on every corner; ``parts()`` gives loose_parts' ids,
+    asked for only when some corner holds a fill value."""
     mask = np.zeros(len(values), bool)
-    for fill in fills:
-        matches = np.all(values == np.asarray(fill, values.dtype), axis=1)
+    filled = [matches for matches in (np.all(values == np.asarray(fill, values.dtype), axis=1) for fill in fills)
+              if matches.any()]
+    if not filled:
+        return mask
+    _ids, inverse = np.unique(parts(), return_inverse=True)
+    totals = np.bincount(inverse)
+    for matches in filled:
         whole = np.bincount(inverse, weights=matches, minlength=len(totals)) == totals
         mask |= whole[inverse]
     return mask
@@ -168,7 +184,7 @@ class _Nearest:
         values[fill] = values[source[first[found]]][inverse]
 
 
-def _repair(values: NDArray, parts: NDArray, fills, default, loop_vertices: NDArray, nearest) -> int:
+def _repair(values: NDArray, parts, fills, default, loop_vertices: NDArray, nearest) -> int:
     """Give fill parts their nearest authored value, or ``default`` when nothing is authored; return parts changed."""
     fill = _fill_mask(parts, values, fills)
     if not fill.any():
@@ -177,16 +193,16 @@ def _repair(values: NDArray, parts: NDArray, fills, default, loop_vertices: NDAr
         default = np.asarray(default, values.dtype)
         changed = ~np.all(values == default, axis=1)
         values[changed] = default
-        return len(np.unique(parts[changed]))
+        return len(np.unique(parts()[changed]))
     nearest().copy(values, loop_vertices, fill)
-    return len(np.unique(parts[fill]))
+    return len(np.unique(parts()[fill]))
 
 
 def apply(obj: Object, loop_vertices: NDArray, uvs: list[NDArray], colours: list[NDArray], flow: NDArray | None,
           uv_count: int, needs: Needs) -> tuple[list[NDArray], list[NDArray], NDArray | None, list[str]]:
     lines: list[str] = []
     info = object_shader(obj)
-    parts = loose_parts(obj, loop_vertices)
+    parts = cache(lambda: loose_parts(obj, loop_vertices))
 
     uvs = list(uvs)
     copy_line = "Hair UV2 copied from UV1." if info.package == "hair.shpk" else "UV2 copied from UV1."
@@ -201,12 +217,12 @@ def apply(obj: Object, loop_vertices: NDArray, uvs: list[NDArray], colours: list
             lines.append(copy_line)
     elif len(uvs) < 2 <= uv_count:
         uvs.append(np.tile(np.asarray(EMPTY_UV2, uvs[0].dtype), (len(uvs[0]), 1)))
-    cache = []
+    nearest_corner = []
 
     def nearest():
-        if not cache:
-            cache.append(_Nearest(obj))
-        return cache[0]
+        if not nearest_corner:
+            nearest_corner.append(_Nearest(obj))
+        return nearest_corner[0]
 
     colours = [array.copy() for array in colours]
     if info.package == "iris.shpk":
@@ -223,11 +239,17 @@ def apply(obj: Object, loop_vertices: NDArray, uvs: list[NDArray], colours: list
             if fill.any():
                 colours[0][fill] = sides[fill]
                 lines.append("Set iris side colours.")
+    elif not colours and info.is_face_skin:
+        colours = [np.tile(np.asarray(FACE_SKIN, np.uint8), (len(loop_vertices), 1))]
+        lines.append("No vertex colours: set the face's.")
+    elif not colours and info.is_body:
+        lines.append("No vertex colours: the skin may show seams with the muscle slider.")
     # Only the fill that does harm counts: black vc0 (Blender 5.2) and full-wind vc1 (4.5). Imported models hold
     # whole white vc0 and no-wind vc1 parts of their own (vanilla sample, 2026-11-10).
     repaired = 0
     for index, values in enumerate(colours[:2]):
-        fills, default = ((ZERO_BYTES,), WHITE_BYTES) if index == 0 else ((WHITE_BYTES,), NO_WIND)
+        fills, default = (((ZERO_BYTES,), FACE_SKIN if info.is_face_skin else WHITE_BYTES) if index == 0
+                          else ((WHITE_BYTES,), NO_WIND))
         repaired += _repair(values, parts, fills, default, loop_vertices, nearest)
     if repaired:
         lines.append(f"Repaired joined vertex colours on {repaired} part{'s' if repaired > 1 else ''}.")

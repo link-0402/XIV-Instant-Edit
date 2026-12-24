@@ -157,7 +157,7 @@ internal static class LivePoseLayer
 
     private static PoseStack ReadStack(JsonElement stack, string bone)
     {
-        if (!stack.TryGetProperty("Transform", out var transform))
+        if (stack.ValueKind != JsonValueKind.Object || !stack.TryGetProperty("Transform", out var transform) || transform.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException($"{bone} has an adjustment without a transform.");
         var position = Vector(transform, "Position", Vector3.Zero, bone);
         var scale = Vector(transform, "Scale", Vector3.Zero, bone);
@@ -181,7 +181,7 @@ internal static class LivePoseLayer
 
     private static float Number(JsonElement parent, string name, string bone)
     {
-        if (!parent.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Number || !value.TryGetSingle(out var number) || !float.IsFinite(number))
+        if (parent.ValueKind != JsonValueKind.Object || !parent.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Number || !value.TryGetSingle(out var number) || !float.IsFinite(number))
             throw new InvalidDataException($"{bone} has an adjustment that can't be read.");
         return number;
     }

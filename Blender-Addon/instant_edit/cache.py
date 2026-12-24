@@ -43,6 +43,7 @@ BACKUP_FILE_RE = re.compile(
 OWNED_ROOT_DIRECTORIES = frozenset(name.casefold() for name in (
     "imports", "exports", "backups", "texture-edits", "AnimationEdits", "skeleton-library", "Contexts", "painter", "game-exports",
     "texture-backups", "animation-preview", "physics-preview", "mod-backups", "package-imports", "face-libraries", "history-kept", "item-effect-preview",
+    "material-preview", "head-tracking-preview", "texture-projects",
 ))
 OWNED_ROOT_FILES = frozenset(name.casefold() for name in (
     "TextureSessions.json", "TextureSessions.json.tmp", "pending-context-revocations.json",
@@ -211,17 +212,22 @@ def ensure_cache_root() -> Path:
     root = cache_root()
     root.mkdir(parents=True, exist_ok=True)
     marker = _marker_path(root)
+    payload = None
     if marker.exists():
         try:
             payload = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        except OSError as error:
             raise ValueError("cache folder's marker file is unreadable") from error
-        if payload != {"schema": CACHE_SCHEMA, "version": CACHE_VERSION}:
-            raise ValueError("cache folder's marker file is invalid")
-    else:
+        except (UnicodeError, json.JSONDecodeError):
+            # Empty or cut off, as a power loss leaves it: written again like a missing one.
+            pass
+        else:
+            if payload != {"schema": CACHE_SCHEMA, "version": CACHE_VERSION}:
+                raise ValueError("cache folder's marker file is invalid")
+    if payload is None:
         # Temp cleaners delete the marker once it is old, while newer cache files
         # survive. A folder holding only entries this cache creates is still ours.
-        if not all(_is_owned_root_entry(entry) for entry in root.iterdir()):
+        if not all(entry == marker or _is_owned_root_entry(entry) for entry in root.iterdir()):
             raise ValueError("cache folder is not empty and has no XIV Instant Edit marker file")
         marker.write_text(
             json.dumps({"schema": CACHE_SCHEMA, "version": CACHE_VERSION}),

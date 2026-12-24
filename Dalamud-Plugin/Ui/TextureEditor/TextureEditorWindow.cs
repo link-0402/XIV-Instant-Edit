@@ -10,13 +10,15 @@ using InstantEdit.Services.Painter;
 using InstantEdit.Services.Previews;
 using InstantEdit.Services.TextureEditor;
 using InstantEdit.Ui.Timeline;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui.TextureEditing;
 
 /// <summary>
 /// The in-game Texture Editor: one texture at a time, opened from a texture row. An adjustment stack tunes
 /// its channels on the canvas at once and on the character about a second after the last change, through a
-/// GPU texture swap. Save bakes the stack into the texture's session. The window draws on the framework
+/// GPU texture swap. Save bakes the stack into the texture's session and leaves it on the canvas; it opens
+/// again with the texture while the file is as saved. The window draws on the framework
 /// thread; full-size composes, reads and saves run on workers and are polled here, so nothing lands after
 /// a close (each open and close bumps <see cref="generation"/>).
 /// </summary>
@@ -24,6 +26,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
 {
     private const string WindowId = "###InstantEditTextureEditor";
     private const string UnsavedPopup = "Unsaved changes##texture-editor-unsaved";
+    private const string RevertPopup = "##texture-editor-revert";
 
     private readonly TextureEditService textures;
     private readonly ITextureProvider textureProvider;
@@ -34,10 +37,12 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
     private readonly LiveTextureSwap swap;
     private readonly LiveUpdateSchedule schedule = new();
 
-    private sealed record Opened(int Generation, RgbaImage Image, string? Variant, string Subtitle, IReadOnlyCollection<string> Paths);
+    private sealed record Opened(int Generation, EditorOpening Texture, TextureEditorDocument Document, string Subtitle, IReadOnlyCollection<string> Paths);
     // Bgra holds BGRA pixels, ready for the swap.
     private sealed record Composed(int Generation, int Revision, RgbaImage Bgra);
-    private sealed record Saved(int Generation, RgbaImage Original, string Note, string Subtitle, IReadOnlyCollection<string> Paths);
+    // OriginalHash: what the original is kept under; null when the layers couldn't be kept for another opening.
+    private sealed record Saved(int Generation, IReadOnlyList<TextureAdjustment> Stack, string? OriginalHash, string Note, string Subtitle,
+        IReadOnlyCollection<string> Paths);
 
     private int generation;
     private Guid? session;
@@ -47,6 +52,8 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
     private IReadOnlyCollection<string> swapPaths = [];
     private string? variant;
     private TextureEditorDocument? document;
+    // The file the document's original came from (EditorOpening.OriginalHash).
+    private string originalHash = string.Empty;
     private Task<Opened>? opening;
     private Task<Composed>? composing;
     // The full-size buffer live composes write into, one at a time.
@@ -98,10 +105,11 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
                 if (document is { } current)
                 {
                     swap.Target(objectIndex, swapPaths);
-                    if (current.Stack.Count > 0 || current.Painted != null)
+                    if (current.Dirty)
                         schedule.Changed(Environment.TickCount64);
                 }
             }
+            Opens++;
             return;
         }
         if (saving != null)
@@ -109,7 +117,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
             Say(Theme.Warning, "Wait for the save to finish.");
             return;
         }
-        if (TextureEditorStatus.OnClose(document?.Dirty == true) == CloseAction.AskUnsaved)
+        if (TextureEditorStatus.OnClose(Dirty) == CloseAction.AskUnsaved)
         {
             pendingOpen = (id, openRequest, actor, row);
             openUnsaved = true;
@@ -117,6 +125,34 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         }
         CloseDocument();
         Begin(id, openRequest, actor, row);
+    }
+
+    // ---- What the tours read ----
+
+    /// <summary> Textures begun opening, saves finished, and strokes and fills made, so far. </summary>
+    internal int Opens { get; private set; }
+    internal int Saves { get; private set; }
+    internal int PaintSteps { get; private set; }
+
+    internal bool HasDocument => document != null;
+    // A stroke or fill under way isn't in the document's history yet.
+    internal bool Dirty => document is { } doc && (doc.Dirty || stroke != null || filling != null);
+    internal int StackCount => document?.Stack.Count ?? 0;
+    internal bool Saving => saving != null;
+
+    /// <summary> The session of the texture shown, once it's open. </summary>
+    internal Guid? ShownSession => document != null ? session : null;
+
+    /// <summary> That session has no mod yet: its first save writes a new mod. </summary>
+    internal bool ShownSessionNeedsMod => ShownSession is { } id && textures.Sessions.FirstOrDefault(s => s.Id == id) is { NeedsMod: true };
+
+    /// <summary> Opens the window again when it was closed; it shows no texture until one is opened. </summary>
+    internal void Reopen()
+    {
+        if (IsOpen)
+            return;
+        IsOpen = true;
+        BringToFront();
     }
 
     private void Begin(Guid id, TextureEditRequest openRequest, ActorView actor, ResourceView? row)
@@ -127,6 +163,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
             Say(Theme.Error, "This texture edit is no longer available");
             return;
         }
+        Opens++;
         session = id;
         request = openRequest;
         fileName = Path.GetFileName(openRequest.GamePath);
@@ -135,12 +172,12 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         textureIsNormal = OverlayLayer.IsNormalPath(openRequest.GamePath);
         LoadMaskSources(MaskInputsFor(row, actor));
         var opened = generation;
-        opening = Task.Run(() =>
+        opening = Task.Run(async () =>
         {
-            var (file, target) = textures.EditorTarget(id, openRequest);
-            var image = TgaImage.Read(File.ReadAllBytes(file));
+            var texture = await textures.OpenInEditorAsync(id, openRequest).ConfigureAwait(false);
             var s = Session(id);
-            return new Opened(opened, image, target, SubtitleFor(image, s), SwapPaths(openRequest, s, target));
+            return new Opened(opened, texture, new TextureEditorDocument(texture.Original, texture.Stack, texture.Painted), SubtitleFor(texture.Original, s),
+                SwapPaths(openRequest, s, texture.Variant));
         });
     }
 
@@ -156,6 +193,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         request = null;
         variant = null;
         document = null;
+        originalHash = string.Empty;
         opening = null;
         composing = null;
         fullBuffer = null;
@@ -183,7 +221,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
             IsOpen = true;
             return;
         }
-        if (TextureEditorStatus.OnClose(document.Dirty) == CloseAction.AskUnsaved)
+        if (TextureEditorStatus.OnClose(Dirty) == CloseAction.AskUnsaved)
         {
             IsOpen = true;
             pendingOpen = null;
@@ -277,13 +315,22 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         var result = done.Result;
         if (result.Generation != generation)
             return;
-        document = new TextureEditorDocument(result.Image);
-        variant = result.Variant;
+        document = result.Document;
+        originalHash = result.Texture.OriginalHash;
+        variant = result.Texture.Variant;
+        // Reopened overlays keep what was known of the texture until its material and model are read, which they may not be.
+        if (document.Stack.OfType<OverlayAdjustment>().FirstOrDefault() is { } overlay)
+        {
+            textureIsNormal = overlay.NormalMap;
+            mirrorLayout = overlay.MirrorShared ? MirrorLayoutKind.Shared : MirrorLayoutKind.Unknown;
+        }
         Subtitle = result.Subtitle;
         swapPaths = result.Paths;
         swap.Target(objectIndex, swapPaths);
         ResetView();
         RecomposePreview();
+        if (result.Texture.LayersLost)
+            Say(Theme.Warning, "This texture's layers can't be reopened.");
     }
 
     // ---- Footer ----
@@ -307,11 +354,14 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         using (ImRaii.Disabled(!idle || !doc.Dirty))
         {
             if (ImGui.Button("Revert"))
-                Revert(doc);
+                ImGui.OpenPopup(RevertPopup);
+            TourTargets.Mark(TourTargetIds.TexRevert);
             ImGui.SameLine();
             if (ImGui.Button("Save"))
                 Save();
+            TourTargets.Mark(TourTargetIds.TexSave);
         }
+        DrawRevertPopup(doc, idle);
         if (message.Length > 0)
         {
             using var wrap = ImRaii.TextWrapPos(0f);
@@ -319,11 +369,30 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         }
     }
 
+    private void DrawRevertPopup(TextureEditorDocument doc, bool idle)
+    {
+        using var popup = ImRaii.Popup(RevertPopup);
+        if (!popup.Success)
+            return;
+        ImGui.TextColored(Theme.Text, "Discard your unsaved changes?");
+        using (ImRaii.Disabled(!idle || !doc.Dirty))
+            if (ImGui.Button("Discard##texture-editor-revert-yes"))
+            {
+                Revert(doc);
+                ImGui.CloseCurrentPopup();
+            }
+        ImGui.SameLine();
+        if (ImGui.Button("Keep editing##texture-editor-revert-no"))
+            ImGui.CloseCurrentPopup();
+    }
+
     private void Revert(TextureEditorDocument doc)
     {
         // Revert can't be undone: the history goes with it.
         DropEdits();
         doc.Revert();
+        // The save's copies of the cards may be from before the texture's verdicts arrived.
+        SyncOverlays(doc);
         schedule.Cancel();
         swap.Restore();
         liveFailed = false;
@@ -334,15 +403,17 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
     // ---- Save ----
 
     /// <summary>
-    /// Bakes the stack from a snapshot on a worker and saves it through the session. Our texture comes off the
-    /// character first: a redraw keeps it, so only Restore undoes it. The committed file becomes the new original.
+    /// Bakes the stack from a snapshot on a worker, saves it through the session and keeps the layers for another opening. Our
+    /// texture comes off the character first: a redraw keeps it, so only Restore undoes it. The document stays as it is.
     /// </summary>
     private void Save()
     {
         if (document is not { } doc || session is not { } id || request is not { } saveRequest || saving != null || filling != null || stroke != null
             || overlayReading != null)
             return;
+        FlushStackStep(doc);
         var snapshot = doc.Snapshot();
+        var hash = originalHash;
         var width = doc.Original.Width;
         var height = doc.Original.Height;
         var name = variant;
@@ -358,23 +429,14 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         {
             var image = new RgbaImage(width, height);
             doc.ComposeFullInto(snapshot, image);
-            await textures.SaveFromEditorAsync(id, image, name).ConfigureAwait(false);
+            var save = await textures.SaveFromEditorAsync(id, image, name).ConfigureAwait(false);
+            var kept = textures.KeepLayers(id, save, snapshot, doc.Original, doc.Painted, hash);
             var s = Session(id);
-            RgbaImage committed;
-            try
-            {
-                committed = Decode(File.ReadAllBytes(CommittedFile(s, name)));
-            }
-            catch (Exception error) when (error is not OperationCanceledException)
-            {
-                log.Warning(error, "The Texture Editor could not read the saved texture back; it keeps the image it saved.");
-                committed = image;
-            }
-            // ReplaceOriginal must not run while a live compose still reads the original.
+            // Painting goes on once the save is done: a live compose from before it must not read the texture then.
             if (live != null)
                 try { await live.ConfigureAwait(false); }
                 catch (Exception) { /* Logged where it is polled; its pixels are dropped. */ }
-            return new Saved(saved, committed, CompressionNote(s, name), SubtitleFor(committed, s), SwapPaths(saveRequest, s, name));
+            return new Saved(saved, snapshot, kept, SaveNote(s, name), SubtitleFor(doc.Original, s), SwapPaths(saveRequest, s, name));
         });
     }
 
@@ -398,18 +460,30 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         var result = done.Result;
         if (result.Generation != generation || document is not { } doc)
             return;
+        Saves++;
         composing = null;
-        // A live compose that failed during the save is dropped with the stack; nothing pushes to clear its warning.
+        // The character shows the saved file: a live compose that failed during the save has nothing left to show.
         liveFailed = false;
-        // The saved file is the new original: the history's tiles belong to the old one.
-        DropEdits();
-        doc.ReplaceOriginal(result.Original);
+        // The layers and the history stay, over the same original.
+        doc.MarkSaved(result.Stack);
         fullBuffer = null;
         schedule.Cancel();
         swapPaths = result.Paths;
         swap.Target(objectIndex, swapPaths);
         Subtitle = result.Subtitle;
-        RecomposePreview();
+        // The overlays learned something about the texture while it saved.
+        if (doc.Dirty)
+            schedule.Changed(Environment.TickCount64);
+        if (result.OriginalHash is { } kept)
+            originalHash = kept;
+        else
+        {
+            // The layers are only here now: the texture stays open.
+            closeAfterSave = false;
+            pendingOpen = null;
+            Say(Theme.Warning, "Saved, but its layers can't be reopened later.");
+            return;
+        }
         if (result.Note.Length > 0)
             Say(Theme.Warning, result.Note);
         else
@@ -535,20 +609,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         return paths;
     }
 
-    /// <summary> The session's note on a save the compression check kept uncompressed; empty otherwise. </summary>
-    private static string CompressionNote(TextureEditSession s, string? variantName)
-    {
-        var status = variantName is null ? s.Status : s.Variants.FirstOrDefault(v => v.Name == variantName)?.Status ?? s.Status;
-        return status.Contains("saved uncompressed", StringComparison.Ordinal) ? status : string.Empty;
-    }
-
-    /// <summary> A committed texture's mip 0 at full size, as RGBA. </summary>
-    private static RgbaImage Decode(byte[] tex)
-    {
-        var decoded = TextureDecoder.Decode(tex, int.MaxValue);
-        var pixels = decoded.Bgra;
-        for (var i = 0; i < pixels.Length; i += 4)
-            (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
-        return new RgbaImage(decoded.Width, decoded.Height, pixels);
-    }
+    /// <summary> <see cref="TextureEditorStatus.SaveNote"/> of the texture that was saved. </summary>
+    private static string SaveNote(TextureEditSession s, string? variantName)
+        => TextureEditorStatus.SaveNote(variantName is null ? s.Status : s.Variants.FirstOrDefault(v => v.Name == variantName)?.Status ?? s.Status);
 }

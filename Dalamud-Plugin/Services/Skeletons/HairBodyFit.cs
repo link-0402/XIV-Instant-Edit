@@ -14,7 +14,9 @@ internal sealed record HairBody(IReadOnlyDictionary<string, PhysicsFrame> Rest, 
 /// <summary>
 /// Chest and butt ellipsoids for hair physics, fitted to a measured body's skin: a least-squares sphere in
 /// the shape bone's measuring-pose frame without its scale, then stretched by that scale, since physics
-/// places shapes before the bust slider and Customize+ scale the bone (tested in game, 2026-11-07).
+/// places shapes before the bust slider and Customize+ scale the bone (tested in game, 2026-11-07). A part that fits none,
+/// such as a breast under a shirt of few points or the butt of a body without butt bones, gets the ball
+/// <see cref="PhysicsBodyShape"/> finds there.
 /// </summary>
 internal static class HairBodyFit
 {
@@ -31,26 +33,39 @@ internal static class HairBodyFit
     public const int MinimumPoints = 50;
 
     /// <summary>
+    /// Whether a race is Lalafell or a child's (the <c>xx04</c> bodies): their chest and butt are never measured.
+    /// </summary>
+    public static bool NeverMeasured(int race) => race / 100 is 11 or 12 || race % 100 == 4;
+
+    /// <summary>
     /// <paramref name="body"/>'s chest shapes <c>hair_mune_l/r</c> on <c>j_mune_l/r</c> (breast skin on <c>j_mune_X</c>
     /// and <c>iv_c_mune_X</c>, grown by <see cref="ChestMargin"/>) and butt shapes <c>hair_shiri_l/r</c> on <c>j_kosi</c> (skin on its bones named
-    /// <c>shiri</c> ending in <c>_X</c>), with <paramref name="skeleton"/>'s rest frames. A part without skin is noted.
+    /// <c>shiri</c> ending in <c>_X</c>), with <paramref name="skeleton"/>'s rest frames. A part that skin gives no shape takes
+    /// <paramref name="shape"/>'s ball. A part without either is noted. None at all for a <paramref name="race"/> that is
+    /// <see cref="NeverMeasured"/>.
     /// </summary>
-    public static HairBody Measured(PhysicsBody body, PhysicsSkeleton skeleton, ICollection<string> notes)
+    public static HairBody Measured(int race, PhysicsBody body, PhysicsSkeleton skeleton, PhysicsBodyShape? shape, ICollection<string> notes)
     {
+        if (NeverMeasured(race))
+        {
+            notes.Add("Chest and butt are never measured on Lalafell or children, so hair won't collide with them.");
+            return new HairBody(PhysicsBody.RestPose(skeleton), [], []);
+        }
         var chest = new List<PhybEllipsoid>();
         var butt = new List<PhybEllipsoid>();
         foreach (var side in new[] { "l", "r" })
         {
-            if (Fit(body, $"hair_mune_{side}", $"j_mune_{side}", [$"j_mune_{side}", $"iv_c_mune_{side}"], ChestMargin) is { } breast)
+            if ((Fit(body, $"hair_mune_{side}", $"j_mune_{side}", [$"j_mune_{side}", $"iv_c_mune_{side}"], ChestMargin) ??
+                 Ball(body, $"hair_mune_{side}", $"j_mune_{side}", shape?.Breast(side == "l"), ChestMargin)) is { } breast)
                 chest.Add(breast);
             var shiri = body.Bones.Where(bone => bone.Contains("shiri", StringComparison.Ordinal) && bone.EndsWith($"_{side}", StringComparison.Ordinal));
-            if (Fit(body, $"hair_shiri_{side}", "j_kosi", shiri) is { } cheek)
+            if ((Fit(body, $"hair_shiri_{side}", "j_kosi", shiri) ?? Ball(body, $"hair_shiri_{side}", "j_kosi", shape?.Cheek(side == "l"))) is { } cheek)
                 butt.Add(cheek);
         }
         if (chest.Count == 0)
             notes.Add("No chest found on your character, so side hair won't collide with it.");
         if (butt.Count == 0)
-            notes.Add("No butt bones found on your character, so back hair won't collide with the butt.");
+            notes.Add("No butt found on your character, so back hair won't collide with it.");
         return new HairBody(PhysicsBody.RestPose(skeleton), chest, butt);
     }
 
@@ -131,6 +146,26 @@ internal static class HairBodyFit
             Offset2 = new(0, half.Y / largest, 0),
             Offset3 = new(0, 0, half.Z / largest),
             Offset4 = centre * frame.Scale,
+        };
+    }
+
+    /// <summary>
+    /// A ball measured in model space as an ellipsoid on <paramref name="bone"/>, reaching <paramref name="margin"/> further. Null
+    /// without the ball or the bone.
+    /// </summary>
+    private static PhybEllipsoid? Ball(PhysicsBody body, string name, string bone, (Vector3 Centre, float Radius)? ball, float margin = 0)
+    {
+        if (ball is not var (centre, radius) || !body.Pose.TryGetValue(bone, out var frame))
+            return null;
+        return new PhybEllipsoid
+        {
+            Name = PhybName.From(name),
+            Bone = PhybName.From(bone),
+            Radius = radius + margin,
+            Offset1 = Vector3.UnitX,
+            Offset2 = Vector3.UnitY,
+            Offset3 = Vector3.UnitZ,
+            Offset4 = frame.OffsetTo(centre),
         };
     }
 

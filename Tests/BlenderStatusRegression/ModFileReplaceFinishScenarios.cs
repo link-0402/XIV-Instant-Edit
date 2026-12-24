@@ -88,6 +88,7 @@ internal static class ModFileReplaceFinishScenarios
             "a file added after the window closed is deleted again, and meta.json is left alone");
         Require(!session.ApplyReplace(inPlace) && File.ReadAllBytes(inPlace.FullPath).SequenceEqual(new byte[] { 2, 2, 2, 2 }) && store.For(mod).Count == 1,
             "a file written in place stays, with its one backup");
+        Require(OpenOperation.Files(cache).Count == 0, "neither leaves an operation running");
         Require(!ModFileReplace.ReloadsMod(applied: false, session.Project != null, added.Target.Adds)
                 && ModFileReplace.ReloadsMod(applied: false, session.Project != null, inPlace.Target.Adds),
             "and only the file written in place has Penumbra read the mod again");
@@ -131,6 +132,7 @@ internal static class ModFileReplaceFinishScenarios
         {
             Require(!session.ApplyReplace(done) && !File.Exists(done.FullPath) && store.For(mod).Count == 0,
                 "an added file meta.json can't take is deleted again, with no backup recorded");
+            Require(OpenOperation.Files(cache).Count == 0, "and its operation has ended");
         }
         finally
         {

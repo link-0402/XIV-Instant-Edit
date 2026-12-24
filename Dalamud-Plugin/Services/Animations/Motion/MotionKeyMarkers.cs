@@ -84,6 +84,10 @@ internal static class MotionKeyMarkers
 
     // The last sets FindCached gave, the newest last. Guarded by itself: Live bakes on a task while the draw thread reads.
     private static readonly List<CachedSet> Cache = [];
+    private static int version;
+
+    /// <summary>Goes up each time a set is added to the cache, so a bake that went without its motion keys can tell when they may have come.</summary>
+    public static int Version => Volatile.Read(ref version);
 
     // The last clip this thread hashed, so a clip asked about every frame is hashed once while it stays as it is.
     [ThreadStatic]
@@ -109,6 +113,7 @@ internal static class MotionKeyMarkers
             Cache.Add(new CachedSet(motion, hash, set));
             if (Cache.Count > Kept)
                 Cache.RemoveAt(0);
+            Interlocked.Increment(ref version);
             return set;
         }
     }
@@ -162,6 +167,7 @@ internal static class MotionKeyMarkers
             Cache.Add(new CachedSet(motion, hash, set));
             if (Cache.Count > Kept)
                 Cache.RemoveAt(0);
+            Interlocked.Increment(ref version);
         }
     }
 

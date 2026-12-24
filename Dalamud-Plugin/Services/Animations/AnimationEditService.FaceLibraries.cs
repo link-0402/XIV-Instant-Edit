@@ -149,12 +149,6 @@ internal sealed partial class AnimationEditService
         GameFaceFolders.Any(face => resources.GameFileExists(FacePackPath($"c{code:D4}", face, pack))));
 
     /// <summary>
-    /// Copies faces into an Instant Edit library unchanged, as a save of its own with its own undo (<see cref="Undo"/>).
-    /// Fails at once while another edit runs.
-    /// </summary>
-    public Task<FaceCopyOutcome> CopyFacesAsync(FaceCopyRequest request) => LaunchLibraryJob(token => CopyFacesCoreAsync(request, token));
-
-    /// <summary>
     /// Saves a face session's face into an Instant Edit library: an edited face is baked as a save in place bakes it and goes
     /// in under its new name; an unedited one is copied as it is. The library's file is the only one written, as a save of
     /// its own with its own undo. Fails at once while another edit runs.
@@ -251,7 +245,7 @@ internal sealed partial class AnimationEditService
     }
 
     /// <summary>
-    /// <see cref="CopyFacesAsync"/>'s work. <paramref name="races"/> (an All races library save) makes the other face folders' library files once
+    /// Copies faces into an Instant Edit library unchanged, as a save of its own with its own undo (<see cref="Undo"/>). <paramref name="races"/> (an All races library save) makes the other face folders' library files once
     /// the own folder's plan needs no yes: they are staged with the library's own file, in one journal, or their names are asked about first.
     /// </summary>
     private async Task<FaceCopyOutcome> CopyFacesCoreAsync(FaceCopyRequest request, CancellationToken token, Guid? journalId = null,
@@ -330,7 +324,7 @@ internal sealed partial class AnimationEditService
         var journal = await commits.PrepareAsync(bake, manifest, ImmutableDictionary<string, byte[]>.Empty, token,
             library: new AnimationCommitService.LibraryFile(gamePath, built, modDirectory, root, marker, created, current),
             raceLibraries: others?.Files, shareSameRaceFiles: true);
-        recovery = recovery.Insert(0, journal);
+        AddRecovery(journal);
         await commits.CommitAsync(journal, manifest, () => CheckActorAsync(capture, false), message =>
         {
             Status = message;

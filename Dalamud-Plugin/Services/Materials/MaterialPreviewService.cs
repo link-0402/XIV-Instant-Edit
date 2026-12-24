@@ -204,7 +204,7 @@ internal sealed class MaterialPreviewService : IMaterialPreview, IDisposable
                 TryDelete(Path.Combine(sessionFolder, older));
             if (oldSession != null && !sameSession)
                 TryDelete(oldSession);
-            log.Information($"Material preview {next} registered in {collection.Name} for {string.Join(", ", redirects.Keys)}.");
+            log.Information($"Material preview {next} registered for {string.Join(", ", redirects.Keys)}.");
             return await penumbra.RedrawObjectAsync(objectIndex).ConfigureAwait(false);
         }
         finally

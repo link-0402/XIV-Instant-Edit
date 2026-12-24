@@ -8,8 +8,8 @@ using Newtonsoft.Json.Linq;
 
 namespace InstantEdit.Studio.Services.Nodes;
 
-/// <summary>One option as <see cref="PlacePrecedence"/> reads it: its place (see <see cref="PackPlace"/>), name and priority.</summary>
-internal sealed record PrecedenceOption(string Place, string Name, int Priority);
+/// <summary>One option as <see cref="PlacePrecedence"/> reads it: its place (see <see cref="PackPlace"/>), name, priority, and in the build window whether it starts on.</summary>
+internal sealed record PrecedenceOption(string Place, string Name, int Priority, bool StartsOn = false);
 
 /// <summary>One group as <see cref="PlacePrecedence"/> reads it: its name, priority, whether any number of its options can be on, and its options in order.</summary>
 internal sealed record PrecedenceGroup(string Name, int Priority, bool Multi, IReadOnlyList<PrecedenceOption> Options);
@@ -18,7 +18,7 @@ internal sealed record PrecedenceGroup(string Name, int Priority, bool Multi, IR
 /// Which places of a mod can be on together and which one's part applies when two are, in Penumbra's order inside one
 /// mod: any option beats the default files; of two groups the higher priority, then the later group; inside a pick-any
 /// group the higher option priority, then the earlier option. Exactly one option of a pick-one group is on, so its
-/// options are never on together. Built from the build window's groups (every priority 0) or a mod's meta.json.
+/// options are never on together. Built from the build window's groups or a mod's meta.json.
 /// Places are <see cref="PackPlace"/> strings; the default files are "". Dalamud-free.
 /// </summary>
 internal sealed class PlacePrecedence
@@ -34,10 +34,11 @@ internal sealed class PlacePrecedence
                 _at.TryAdd(_groups[g].Options[o].Place, (g, o));
     }
 
-    /// <summary>The build window's groups: every group and option at priority 0.</summary>
+    /// <summary>The build window's groups, with their priorities and default picks.</summary>
     public static PlacePrecedence ForDraft(IEnumerable<PackGroup> groups)
-        => new(groups.Select(group => new PrecedenceGroup(group.Name, 0, group.Multi,
-            group.Options.Select(option => new PrecedenceOption(PackPlace.Of(group.Id, option.Id), option.Name, 0)).ToList())));
+        => new(groups.Select(group => new PrecedenceGroup(group.Name, group.Priority, group.Multi,
+            group.Options.Select(option => new PrecedenceOption(PackPlace.Of(group.Id, option.Id), option.Name,
+                group.Multi ? option.Priority : 0, group.StartsOn(option))).ToList())));
 
     /// <summary>An open mod's groups with the priorities its meta.json gives them.</summary>
     /// <param name="folder">The mod's folder (only used to tell which files meta.json names).</param>
@@ -105,14 +106,10 @@ internal sealed class PlacePrecedence
         return list;
     }
 
-    /// <summary>The build window's picks: the default files and each pick-one group's first option; pick-any options off.</summary>
+    /// <summary>The build window's picks: the default files and the options that start on.</summary>
     public HashSet<string> DraftPicks()
-    {
-        var on = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { PackPlace.Default };
-        foreach (var group in _groups.Where(group => !group.Multi && group.Options.Count > 0))
-            on.Add(group.Options[0].Place);
-        return on;
-    }
+        => new(_groups.SelectMany(group => group.Options).Where(option => option.StartsOn).Select(option => option.Place).Prepend(PackPlace.Default),
+            StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// An open mod's picks as places: the default files, and each option of its Single and Multi groups the collection has picked

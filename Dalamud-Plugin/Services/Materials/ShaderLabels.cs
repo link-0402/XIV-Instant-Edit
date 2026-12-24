@@ -58,8 +58,6 @@ public static class ShaderLabels
     /// <summary>The order the editor draws the groups in.</summary>
     public static readonly string[] Groups = [Surface, Alpha, Shadows, Tile, Scroll, Glass, Skin, Hair, Iris, Toon, Other];
 
-    public static readonly string[] WrapModes = ["Repeat", "Mirror", "Clamp", "Border"];
-
     private const string UnknownHelp = "The game reads this; its effect is unknown.";
     private const string UnusedHelp = "No character shader reads this.";
 
@@ -232,10 +230,6 @@ public static class ShaderLabels
             _ => ($"Flag 0x{1u << bit:X}", "What this flag does is not known."),
         })
         .ToArray();
-
-    public static IEnumerable<ConstantLabel> KnownConstants => ConstantTable;
-    public static IEnumerable<KeyLabel> KnownKeys => KeyTable;
-    public static IEnumerable<string> KnownSamplers => SamplerTable.Values;
 
     public static ConstantLabel Constant(uint id)
         => Constants.TryGetValue(id, out var label) ? label : C(id, "", $"Unknown value 0x{id:X8}", UnknownHelp, ValueKind.Float, Other);

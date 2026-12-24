@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui.Main;
 
@@ -36,6 +37,9 @@ internal sealed class QuickActionsTab
     /// <summary> Whether the user keeps the card with this key on the tab. </summary>
     public static bool Shown(Configuration config, string key) => !config.HiddenQuickActions.Contains(key);
 
+    /// <summary> Whether the tab shows a card of the automatic group, or of the one-time group. </summary>
+    public bool GroupShown(bool automatic) => _quickActions.Any(action => action.Automatic == automatic && QuickActionShown(action.Key));
+
     /// <summary> One card per task that works on your whole character rather than on a single file, minus the ones the user removed. </summary>
     public void Draw()
     {
@@ -46,26 +50,31 @@ internal sealed class QuickActionsTab
             return;
         var automatic = ShownQuickActions(true);
         var oneTime = ShownQuickActions(false);
-        DrawQuickActionGroup(automatic);
+        DrawQuickActionGroup(automatic, TourTargetIds.QuickGroupAuto);
         if (automatic.Count > 0 && oneTime.Count > 0)
         {
             ImGui.Spacing();
             ImGui.Separator();
             ImGui.Spacing();
         }
-        DrawQuickActionGroup(oneTime);
+        DrawQuickActionGroup(oneTime, TourTargetIds.QuickGroupOnce);
         if (automatic.Count + oneTime.Count == 0)
             Lu.HintWrapped("You removed every card. Add them back with the + button above.");
     }
 
-    private void DrawQuickActionGroup(List<QuickAction> group)
+    private void DrawQuickActionGroup(List<QuickAction> group, string tourTarget)
     {
+        var top = ImGui.GetCursorScreenPos();
+        var width = ImGui.GetContentRegionAvail().X;
         for (var i = 0; i < group.Count; i++)
         {
             if (i > 0)
                 ImGui.Spacing();
             QuickActionCard(group, i);
         }
+        // The tours point at the group's cards together.
+        if (group.Count > 0)
+            TourTargets.MarkVisibleRect(tourTarget, top, new Vector2(top.X + width, ImGui.GetCursorScreenPos().Y - ImGui.GetStyle().ItemSpacing.Y));
     }
 
     /// <summary> Automatic cards first, then one-time ones, each group in the order the user moved its cards into. </summary>
@@ -105,6 +114,7 @@ internal sealed class QuickActionsTab
                 hidden == 0 ? "All Quick Actions cards are already shown. Remove one with its bin button." : "Add a removed card back",
                 hidden > 0))
             ImGui.OpenPopup(AddQuickActionPopup);
+        TourTargets.Mark(TourTargetIds.QuickAdd);
 
         using var popup = ImRaii.Popup(AddQuickActionPopup);
         if (!popup.Success)
@@ -182,6 +192,8 @@ internal sealed class QuickActionsTab
                 "Removes this card and turns off what it does. Add it back with the + button.",
                 size: new Vector2(button)))
             SetQuickActionShown(action, false);
+        // The first card's bin, for the tours.
+        TourTargets.Mark(TourTargetIds.QuickCardTrash);
         Lu.HintWrapped(action.Description);
         ImGui.Spacing();
         action.Body();

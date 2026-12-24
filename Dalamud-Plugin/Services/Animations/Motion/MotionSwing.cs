@@ -14,12 +14,13 @@ namespace InstantEdit.Services.Animations.Motion;
 /// trail the top one: at 1 the end of a chain runs half a swing behind it. <paramref name="Twist"/> turns the bones about their own
 /// length, shared out the same way; <paramref name="Shape"/> from 0 (a sine) to 1 lingers longer at each end. With
 /// <paramref name="TwinsOpposite"/>, the right bone of a swung left and right pair swings half a swing behind. <paramref name="Holds"/>
-/// are the feet and hands that stay where they are while the bones above them swing. Saved by <see cref="MotionSwingJson"/>, which
+/// are the feet and hands that stay where they are while the bones above them swing. <paramref name="Mirrored"/> (<see cref="MotionFlip"/>)
+/// twists the other way and swings the left bone of a pair behind instead. Saved by <see cref="MotionSwingJson"/>, which
 /// reads the swings saved before Follow.
 /// </summary>
 [JsonConverter(typeof(MotionSwingJson))]
 internal sealed record MotionSwing(int Count = 2, float Direction = 0, float Tilt = 10, float Twist = 0, float Follow = .4f, float Shape = 0,
-    bool TwinsOpposite = true, SwingHolds Holds = SwingHolds.None);
+    bool TwinsOpposite = true, SwingHolds Holds = SwingHolds.None, bool Mirrored = false);
 
 /// <summary>The ends a swing layer holds where they are. Saved as numbers.</summary>
 [Flags]
@@ -138,7 +139,7 @@ internal static class MotionSwings
             {
                 var name = bones[b].Name;
                 var twin = MotionMirror.Twin(name);
-                var opposite = swing.TwinsOpposite && MotionMirror.Side(name) == 'r' && twin != null && index.TryGetValue(twin, out var other) && picked.Contains(other);
+                var opposite = swing.TwinsOpposite && MotionMirror.Side(name) == (swing.Mirrored ? 'l' : 'r') && twin != null && index.TryGetValue(twin, out var other) && picked.Contains(other);
                 var deepest = down[top[b]];
                 var most = Math.Min(MaxLag * swing.Follow, MaxLagPerBone * deepest);
                 var hang = bones[top[b]].Parent;
@@ -260,7 +261,7 @@ internal static class MotionSwings
         var swing = layer.Swing!;
         var radians = swing.Direction * MathF.PI / 180;
         var level = new Vector3(MathF.Cos(radians), 0, MathF.Sin(radians));
-        var (tilt, twist) = (swing.Tilt * MathF.PI / 180, swing.Twist * MathF.PI / 180);
+        var (tilt, twist) = (swing.Tilt * MathF.PI / 180, (swing.Mirrored ? -swing.Twist : swing.Twist) * MathF.PI / 180);
         for (var i = 0; i < plan.Length; i++)
         {
             var bone = plan[i];
@@ -342,7 +343,7 @@ internal sealed class MotionSwingJson : JsonConverter<MotionSwing>
             : Math.Clamp(Number("Delay", 3) / DelayFrames, 0, 1);
         return new MotionSwing(count, Number(nameof(MotionSwing.Direction), made.Direction), Number(nameof(MotionSwing.Tilt), made.Tilt),
             followThrough ? 0 : Number(nameof(MotionSwing.Twist), made.Twist), follow, Number(nameof(MotionSwing.Shape), made.Shape),
-            Flag(nameof(MotionSwing.TwinsOpposite), made.TwinsOpposite), holds);
+            Flag(nameof(MotionSwing.TwinsOpposite), made.TwinsOpposite), holds, Flag(nameof(MotionSwing.Mirrored), false));
     }
 
     public override void Write(Utf8JsonWriter writer, MotionSwing value, JsonSerializerOptions options)
@@ -356,6 +357,8 @@ internal sealed class MotionSwingJson : JsonConverter<MotionSwing>
         writer.WriteNumber(nameof(MotionSwing.Shape), value.Shape);
         writer.WriteBoolean(nameof(MotionSwing.TwinsOpposite), value.TwinsOpposite);
         writer.WriteNumber(nameof(MotionSwing.Holds), (int)value.Holds);
+        if (value.Mirrored)
+            writer.WriteBoolean(nameof(MotionSwing.Mirrored), true);
         writer.WriteEndObject();
     }
 }

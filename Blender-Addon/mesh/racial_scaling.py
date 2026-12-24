@@ -11,6 +11,8 @@ import numpy as np
 
 from bpy.types import Object
 
+from .objects import armature_for_object
+
 # Blender (x, y, z) is game (x, z, -y); see io/model/com/space.py.
 BLENDER_TO_GAME = np.array([
     [1.0, 0.0, 0.0, 0.0],
@@ -21,8 +23,24 @@ BLENDER_TO_GAME = np.array([
 _IDENTITY = np.eye(4)
 
 
+def followed_bones(obj: Object) -> list[str]:
+    """The mesh's vertex groups, or the bone it is parented to without any: the export weights it fully to that bone."""
+    if not obj.vertex_groups and obj.parent_type == "BONE" and obj.parent_bone:
+        return [obj.parent_bone]
+    return [group.name for group in obj.vertex_groups]
+
+
+def followed_armature(obj: Object) -> Object | None:
+    """The armature whose bones the mesh follows. find_armature doesn't count a parent it follows by one bone."""
+    return obj.find_armature() or (armature_for_object(obj) if obj.parent_type == "BONE" else None)
+
+
 def _skin(obj: Object) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(vertex, group, weight) of every positive weight; every vertex group counts as a bone, as on export."""
+    """(vertex, group, weight) of every positive weight, the group an index into followed_bones;
+    every vertex group counts as a bone, as on export."""
+    if not obj.vertex_groups and followed_bones(obj):
+        count = len(obj.data.vertices)
+        return np.arange(count), np.zeros(count, dtype=np.int64), np.ones(count)
     vertices, groups, weights = [], [], []
     for vertex in obj.data.vertices:
         for element in vertex.groups:
@@ -39,13 +57,14 @@ def _blend(obj: Object, skin, matrices: dict[str, np.ndarray]) -> tuple[np.ndarr
     A bone the deformer doesn't list stays put; vertices without weight keep the identity."""
     vertices, groups, weights = skin
     count = len(obj.data.vertices)
-    table = np.repeat(_IDENTITY[np.newaxis, :3], max(len(obj.vertex_groups), 1), axis=0)
+    bones = followed_bones(obj)
+    table = np.repeat(_IDENTITY[np.newaxis, :3], max(len(bones), 1), axis=0)
     listed = np.zeros(len(table), dtype=bool)
-    for group in obj.vertex_groups:
-        matrix = matrices.get(group.name)
+    for index, name in enumerate(bones):
+        matrix = matrices.get(name)
         if matrix is not None:
-            table[group.index] = matrix
-            listed[group.index] = True
+            table[index] = matrix
+            listed[index] = True
     known = groups < len(table)
     vertices, groups, weights = vertices[known], groups[known], weights[known]
     blended = np.zeros((count, 3, 4))
@@ -62,6 +81,37 @@ def _blend(obj: Object, skin, matrices: dict[str, np.ndarray]) -> tuple[np.ndarr
     return full, moved & weighted
 
 
+def follows_a_bone(obj: Object) -> bool:
+    """Whether any vertex has weight on a bone of the mesh's armature."""
+    armature = followed_armature(obj)
+    if armature is None:
+        return False
+    bones = followed_bones(obj)
+    return any(bones[group] in armature.data.bones for group in np.unique(_skin(obj)[1]) if group < len(bones))
+
+
+def check_invertible(obj: Object) -> None:
+    """Raise a ValueError for a mesh apply_deformer can't take to game space and back, before any is changed."""
+    try:
+        np.linalg.inv(_rest_world(obj))
+    except np.linalg.LinAlgError:
+        raise ValueError(f"{obj.name} or the bone it is parented to is scaled to zero.") from None
+
+
+def _rest_world(obj: Object) -> np.ndarray:
+    """The mesh's world matrix with its armature at rest, as the exporter writes it: a mesh parented
+    to a bone goes where the bone is posed."""
+    world = np.array(obj.matrix_world, dtype=np.float64)
+    if obj.parent_type != "BONE" or obj.parent is None or obj.parent.type != "ARMATURE":
+        return world
+    bone = obj.parent.pose.bones.get(obj.parent_bone)
+    if bone is None:
+        return world
+    armature = np.array(obj.parent.matrix_world, dtype=np.float64)
+    unpose = np.array(bone.bone.matrix_local, dtype=np.float64) @ np.linalg.inv(np.array(bone.matrix, dtype=np.float64))
+    return armature @ unpose @ np.linalg.inv(armature) @ world
+
+
 def apply_deformer(obj: Object, matrices: dict[str, np.ndarray], previous: dict[str, np.ndarray] | None = None) -> int:
     """Move a mesh's vertices, shape keys and custom normals through a racial deformer, after
     taking off the ``previous`` one (the scaling the mesh has now) when given.
@@ -76,7 +126,7 @@ def apply_deformer(obj: Object, matrices: dict[str, np.ndarray], previous: dict[
         moved |= undone
     if not moved.any():
         return 0
-    to_game = BLENDER_TO_GAME @ np.array(obj.matrix_world, dtype=np.float64)
+    to_game = BLENDER_TO_GAME @ _rest_world(obj)
     from_game = np.linalg.inv(to_game)
     linear = blended[:, :3, :3]
 

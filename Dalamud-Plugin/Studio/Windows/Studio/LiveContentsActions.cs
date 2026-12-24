@@ -8,6 +8,7 @@ using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Library;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Build;
 using InstantEdit.Studio.Windows.Panels;
@@ -25,6 +26,7 @@ internal sealed class LiveContentsActions : IContentsActions
     private const string ModMenuId    = "##contentsmodmenu";
     private const string GroupMenuId  = "##contentsgroupmenu";
     private const string OptionMenuId = "##contentsoptionmenu";
+    private const string ItemMenuId   = "##contentsitemmenu";
 
     private readonly StudioHost _host;
     private readonly ModEditor _editor;
@@ -41,11 +43,15 @@ internal sealed class LiveContentsActions : IContentsActions
     private string? _openMenu;
     private ModGroupView? _menuGroup;
     private OptionRef _menuOption;
+    private IReadOnlyList<PortItem> _menuItems = [];
 
-    // The item asked about in the Remove dialog.
+    // The items asked about in the Remove dialog.
     private const string RemoveItemPopupId = "###StudioRemoveItem";
-    private PortItem? _removeItem;
+    private IReadOnlyList<PortItem> _removeItems = [];
     private bool _removeOpen;
+
+    public ContentsMarks Marks { get; } = new();
+    public global::InstantEdit.Ui.Timeline.ShortcutKeys? Keys => _host.Keys;
 
     /// <param name="pack">The mod's items, as the builder edits them.</param>
     /// <param name="pickItem">Shows an item's set-up in the centre: a tile of one was clicked.</param>
@@ -62,6 +68,7 @@ internal sealed class LiveContentsActions : IContentsActions
         _move     = move;
         _thumbs   = thumbs;
         _pickItem = pickItem;
+        move.BeforeReorder = () => pack.Flush();
     }
 
     public bool Ready => _session.Project != null;
@@ -281,28 +288,145 @@ internal sealed class LiveContentsActions : IContentsActions
             return;
         switch (row)
         {
-            case { Kind: ContentsRowKind.Item, Item: { } item }:    DrawItem(item, size, indent, picked); break;
+            case { Kind: ContentsRowKind.Item, Item: { } item }:    DrawItem(row, item, size, indent, picked); break;
             case { Kind: ContentsRowKind.Root, Root: { } root }:    DrawRoot(root, size, picked); break;
             case { Kind: ContentsRowKind.Group, Group: { Parts: { } view } group }: DrawPartsGroup(group, view, size, picked, folding); break;
             case { Kind: ContentsRowKind.Part, Group: { Parts: { } view } group, Part: { } part }:
                 PartsGroupTiles.DrawPart(view, part, size, indent, picked, () => _session.Focus(PartTarget(group, part)));
                 break;
             case { Kind: ContentsRowKind.Group, Group: { } group }: DrawGroup(group, size, picked, folding); break;
-            case { Kind: ContentsRowKind.Place, Place: { } place }: DrawOption(place, project.Meta, size, indent, picked); break;
+            case { Kind: ContentsRowKind.Place, Place: { } place }: DrawOption(row, place, project.Meta, size, indent, picked); break;
         }
     }
 
+    /// <summary>A click on a row: true when Ctrl or Shift was held and it only marked it.</summary>
+    private bool Marking(ContentsRow row) => Marks.Click(row, ImGui.GetIO().KeyCtrl, ImGui.GetIO().KeyShift);
+
+    /// <summary>The items an action on one covers: every marked one when it is marked.</summary>
+    private IReadOnlyList<PortItem> Together(ContentsRow row) => Marks.With(row).Select(r => r.Item).OfType<PortItem>().ToList();
+
+    /// <summary>The options a drag of one carries: every marked one when it is marked.</summary>
+    private IReadOnlyList<ModEntry> Together(ModEntry entry)
+    {
+        if (entry.Group != null || entry.GamePath != null || _session.Project?.Meta is not { } meta)
+            return [entry];
+        var marked = Marks.Marked.Select(r => r.Place?.Option).OfType<OptionRef>().ToList();
+        return marked.Contains(entry.Option) ? marked.Select(o => new ModEntry(o, null, meta.OptionName(o), entry.Mod)).ToList() : [entry];
+    }
+
+    public void Run(ContentsRow row, ContentsCommand command)
+    {
+        if (_session.Project?.Meta is not { } meta)
+            return;
+        switch (row)
+        {
+            case { Kind: ContentsRowKind.Item } when command == ContentsCommand.Remove:
+                _removeItems = Together(row);
+                break;
+            case { Kind: ContentsRowKind.Group, Group.Mod: { } group }:
+                switch (command)
+                {
+                    case ContentsCommand.Rename:    RenameGroup(group.Id); break;
+                    case ContentsCommand.Remove:    _actions.AskRemoveGroup(group.Id); break;
+                    case ContentsCommand.Duplicate: _paste.Duplicate(group, null); break;
+                    case ContentsCommand.Copy:      _paste.Copy(group); break;
+                    case ContentsCommand.Paste:     Paste(PasteOn(group)); break;
+                }
+                break;
+            case { Kind: ContentsRowKind.Place, Place.Option: { } option }:
+                switch (command)
+                {
+                    case ContentsCommand.Rename when CanName(meta, option): _actions.BeginRenameOption(option); break;
+                    case ContentsCommand.Remove:
+                        _actions.AskRemoveOptions(Marks.With(row).Select(r => r.Place?.Option).OfType<OptionRef>().Where(o => CanName(meta, o)).ToList());
+                        break;
+                    case ContentsCommand.Duplicate when !option.IsDefault && meta.FindGroupView(option.Group) is { } own: _paste.Duplicate(own, option); break;
+                    case ContentsCommand.Copy: _paste.Copy(option); break;
+                    case ContentsCommand.Cut:  _move.CutOption(option); break;
+                    // As a list pastes: a cut option goes after the row, a copied one into its group. A group goes beside the groups.
+                    case ContentsCommand.Paste when !option.IsDefault && _move.Cut != null: _move.PasteCut(new MoveDrop(option, null, DropAt.After)); break;
+                    case ContentsCommand.Paste:
+                        Paste(_move.Cut != null || _paste.Clip is not { } clip ? PasteTarget.Into(option)
+                            : clip.Kind == ModClipKind.Group ? PasteTarget.NewGroup
+                            : clip.Kind == ModClipKind.Option && !option.IsDefault ? PasteTarget.NewOptionIn(option.Group)
+                            : PasteTarget.Into(option));
+                        break;
+                }
+                break;
+        }
+    }
+
+    /// <summary>Whether an option has a name of its own here: one of a Single or Multi group.</summary>
+    private static bool CanName(PenumbraModMeta meta, OptionRef option)
+        => !option.IsDefault && meta.FindGroupView(option.Group) is { Type: ModGroupType.Single or ModGroupType.Multi };
+
+    /// <summary>A Parts group made here is named in its panel, through its items: a rename here would read as changed elsewhere.</summary>
+    private void RenameGroup(string groupId)
+    {
+        if (_store.IsMadeHereParts(groupId))
+        {
+            _session.FocusGroup(groupId);
+            PartsGroupPanel.FocusName(groupId);
+        }
+        else
+            _actions.BeginRenameGroup(groupId);
+    }
+
+    /// <summary>A paste on a group: a copied group goes into the mod beside it, anything else into it.</summary>
+    private PasteTarget PasteOn(ModGroupView group)
+        => _move.Cut == null && _paste.Clip?.Kind == ModClipKind.Group ? PasteTarget.NewGroup : PasteTarget.NewOptionIn(group.Id);
+
+    private static MoveDrop? DropFor(PasteTarget target) => target.Kind switch
+    {
+        PasteKind.NewOption  => new MoveDrop(null, target.GroupId),
+        PasteKind.IntoOption => new MoveDrop(target.Option, null),
+        _                    => null,
+    };
+
+    /// <summary>Pastes what was cut or copied: a cut option moves, a copy asks in the paste dialog.</summary>
+    private void Paste(PasteTarget target)
+    {
+        if (_move.Cut == null && _paste.Clip == null)
+            _session.Notify("Copy files, an option or a group first.", Severity.Warning);
+        else if (_move.Cut == null)
+            _paste.BeginPaste(target);
+        else if (DropFor(target) is { } drop)
+            _move.PasteCut(drop);
+        else
+            _session.Notify("An option goes into a group.", Severity.Warning);
+    }
+
+    /// <summary>The Paste entry of a menu, for what was cut or else copied.</summary>
+    private void PasteItem(PasteTarget target)
+    {
+        if (_move.Cut is not { } cut)
+        {
+            _paste.PasteItem(target);
+            return;
+        }
+        var why = DropFor(target) is { } drop ? _move.Reject(cut, drop) : "An option goes into a group.";
+        if (ImGui.MenuItem($"Paste {cut.Label} here", string.Empty, false, why == null))
+            Paste(target);
+        if (why != null)
+            Lu.Tooltip(why);
+    }
+
     /// <summary>An item of the mod: clicking it shows its set-up in the centre.</summary>
-    private void DrawItem(PortItem item, Vector2 size, float indent, bool picked)
+    private void DrawItem(ContentsRow row, PortItem item, Vector2 size, float indent, bool picked)
     {
         var badges = _store.NotSaved.TryGetValue(item.Key, out var why) ? new List<Badge> { new("Not saved", Theme.Warn, why) } : null;
-        var actions = new List<TileAction> { new(FontAwesomeIcon.Trash, "Remove from mod", () => _removeItem = item, Theme.Bad) };
+        var actions = new List<TileAction> { new(FontAwesomeIcon.Trash, "Remove from mod", () => _removeItems = [item], Theme.Bad) };
         // Listed by option, it can be dragged onto another option, and takes what is dropped on it into its own.
         var place = ByOption ? _pack.PlaceOf(item) : null;
         var result = ItemTile.Draw(_pack, item, size, indent, picked, placeBadge: !ByOption, actions,
             place != null ? () => SubjectDrop.Source(item.Subject, true, hint: "Drop onto an option to move it there.") : null, badges);
-        if (result.Clicked)
+        if (result.Clicked && !Marking(row))
             _pickItem(item);
+        if (result.RightClicked)
+        {
+            _menuItems = Together(row);
+            _openMenu = ItemMenuId;
+        }
         if (SubjectDrop.Target() is { } dropped)
             DropSubject(dropped, place);
     }
@@ -325,17 +449,32 @@ internal sealed class LiveContentsActions : IContentsActions
             _pickItem(item);
             return;
         }
-        if (_pack.PlaceOf(item) == place)
-            return;
-        if (_pack.WhyNotPlace(item, place) is { } why)
+        // Dragged with the ones marked beside it.
+        var marked = Marks.Marked.Select(r => r.Item).OfType<PortItem>().ToList();
+        PutInto(marked.Contains(item) ? marked : [item], place);
+    }
+
+    /// <summary>Puts items of the mod into a place.</summary>
+    private void PutInto(IReadOnlyList<PortItem> items, string place)
+    {
+        var moved = new List<PortItem>();
+        string? refused = null;
+        foreach (var item in items.Where(i => _pack.PlaceOf(i) != place))
         {
-            _session.Notify(why, Severity.Warning);
-            return;
+            if (_pack.WhyNotPlace(item, place) is { } why)
+            {
+                refused = why;
+                continue;
+            }
+            _pack.SetPlace(item, place);
+            if (_store.Read.Ids.OptionOf(place) is { } into)
+                _session.PlaceAddedItem(item.Key, into);
+            moved.Add(item);
         }
-        _pack.SetPlace(item, place);
-        if (option is { } into)
-            _session.PlaceAddedItem(subject.Key, into);
-        _session.Notify($"{subject.DisplayName} goes into {_pack.Label(place)}.", Severity.Info);
+        if (refused != null)
+            _session.Notify(refused, Severity.Warning);
+        else if (moved.Count > 0)
+            _session.Notify($"{(moved.Count == 1 ? $"{moved[0].Subject.DisplayName} goes" : $"{moved.Count} items go")} into {_pack.Label(place)}.", Severity.Info);
     }
 
     private void DrawRoot(ResourceRoot root, Vector2 size, bool picked)
@@ -372,7 +511,7 @@ internal sealed class LiveContentsActions : IContentsActions
         if (result.Clicked)
             _session.Focus(root.Target);
         if (result.Dropped is { } dropped)
-            _actions.BeginAdd(dropped.Files, root);
+            _actions.BeginAdd(dropped.All, root);
     }
 
     private Action<float>? Thumb(ResourceRoot? root)
@@ -392,7 +531,6 @@ internal sealed class LiveContentsActions : IContentsActions
         bool takes = row.WhyNoOption == null;
         var badges = new List<Badge> { new(ResourceStyle.GroupTypeLabel(group.Type), Theme.Muted, ResourceStyle.GroupTypeHelp(group.Type)) };
         var worst = WorstIn(group.FileSets.Select(o => o.Ref));
-        var moveTo = new MoveDrop(null, group.Id);
 
         var result = Tile.Draw(new TileSpec
         {
@@ -405,13 +543,14 @@ internal sealed class LiveContentsActions : IContentsActions
             Icon      = ResourceStyle.GroupIcon(group.Type),
             IconColor = Theme.Accent,
             Badges    = badges,
-            Actions   = new[] { new TileAction(FontAwesomeIcon.Plus, row.WhyNoOption ?? $"Add an option to {group.Name}",
-                () => _actions.BeginNewOption(group.Id), Enabled: takes) },
+            Actions   = new[] { new TileAction(FontAwesomeIcon.Plus, PenumbraModMeta.WhyNoNewChoice(group) ?? $"Add an option to {group.Name}",
+                () => _actions.BeginNewOption(group.Id), Enabled: PenumbraModMeta.WhyNoNewChoice(group) == null) },
             Selected  = picked,
             Issue     = worst,
             Drop      = new FileDropRule(p => takes ? FileDrop.RejectForAdding(p) : row.WhyNoOption, _ => { }),
-            MoveReject = e => _move.Reject(e, moveTo),
-            MoveHint   = e => _move.Hint(e, moveTo),
+            MoveReject = (e, at) => _move.Reject(Together(e), new MoveDrop(null, group.Id, at)),
+            MoveHint   = (e, at) => _move.Hint(e, new MoveDrop(null, group.Id, at)),
+            MoveEdges  = e => e.Group != null,
             AfterButton = () => _move.Source(ModEntry.OfGroup(group.Id, group.Name), group.Options.Count),
             Tooltip   = $"{group.Name}\n{ResourceStyle.GroupTypeHelp(group.Type)}\nDrop files here to create a new option for each.",
         }, size);
@@ -419,16 +558,19 @@ internal sealed class LiveContentsActions : IContentsActions
         if (result.Toggled)
             folding.Toggle(ContentsFolding.GroupKey(row));
         else if (result.Clicked)
+        {
+            Marks.Clear();
             _session.FocusGroup(group.Id);
+        }
         if (result.RightClicked)
         {
             _menuGroup = group;
             _openMenu = GroupMenuId;
         }
         if (result.Dropped is { } dropped)
-            _actions.BeginAddToGroup(dropped.Files, group.Id);
+            _actions.BeginAddToGroup(dropped.All, group.Id);
         if (result.Moved is { } moved)
-            _move.Drop(moved, moveTo);
+            _move.Drop(Together(moved.Entry), new MoveDrop(null, group.Id, moved.At));
     }
 
     /// <summary>A Parts group made from a model's part tags, in the mod or not yet: one the mod has keeps its group menu.</summary>
@@ -442,7 +584,7 @@ internal sealed class LiveContentsActions : IContentsActions
         }
     }
 
-    private void DrawOption(ContentsPlace place, PenumbraModMeta meta, Vector2 size, float indent, bool picked)
+    private void DrawOption(ContentsRow row, ContentsPlace place, PenumbraModMeta meta, Vector2 size, float indent, bool picked)
     {
         var option = place.Option!.Value;
         var group  = place.Group?.Mod;
@@ -470,7 +612,6 @@ internal sealed class LiveContentsActions : IContentsActions
         if (root is { ManipulationCount: > 0 }) parts.Add($"{root.ManipulationCount} manipulation(s)");
 
         var worst = WorstIn(new[] { option });
-        var moveTo = new MoveDrop(option, null);
         var title = option.IsDefault ? ContentsRows.DefaultName : meta.OptionName(option);
         var result = Tile.Draw(new TileSpec
         {
@@ -486,15 +627,16 @@ internal sealed class LiveContentsActions : IContentsActions
             Issue     = worst,
             IssueText = worst != null ? PortValidator.Describe(IssuesIn(new[] { option })) : null,
             Drop      = new FileDropRule(FileDrop.RejectForAdding, _ => { }),
-            MoveReject = e => _move.Reject(e, moveTo),
-            MoveHint   = e => _move.Hint(e, moveTo),
+            MoveReject = (e, at) => _move.Reject(Together(e), new MoveDrop(option, null, at)),
+            MoveHint   = (e, at) => _move.Hint(e, new MoveDrop(option, null, at)),
+            MoveEdges  = e => e is { Group: null, GamePath: null } && !option.IsDefault,
             AfterButton = () => _move.Source(new ModEntry(option, null, title), files),
             Tooltip   = option.IsDefault
                 ? "The mod's default files: always in use while the mod is enabled."
                 : $"{meta.OptionLabel(option)}{(meta.OptionDescription(option) is { Length: > 0 } d ? $"\n\n{d}" : string.Empty)}",
         }, size);
 
-        if (result.Clicked)
+        if (result.Clicked && !Marking(row))
             _session.FocusOption(option);
         if (result.RightClicked)
         {
@@ -503,9 +645,9 @@ internal sealed class LiveContentsActions : IContentsActions
             _openMenu = OptionMenuId;
         }
         if (result.Dropped is { } dropped)
-            _actions.BeginAdd(dropped.Files, root, option);
+            _actions.BeginAdd(dropped.All, root, option);
         if (result.Moved is { } moved)
-            _move.Drop(moved, moveTo);
+            _move.Drop(Together(moved.Entry), new MoveDrop(option, null, moved.At));
         // Gear and items go into the default files and the options of single- and multi-select groups.
         if (_pack.Exists(place.Place) && SubjectDrop.Target() is { } subject)
             DropSubject(subject, place.Place);
@@ -534,7 +676,7 @@ internal sealed class LiveContentsActions : IContentsActions
     {
         // Files from Explorer, and gear from the item browser.
         if (FileDrop.Target(FileDrop.RejectForAdding, out var dropped))
-            _actions.BeginAdd(dropped.Files, null);
+            _actions.BeginAdd(dropped.All, null);
         if (SubjectDrop.Target() is { } subject)
             DropSubject(subject, null);
     }
@@ -555,7 +697,27 @@ internal sealed class LiveContentsActions : IContentsActions
         {
             ImGui.TextColored(Theme.Muted, _editor.Name);
             ImGui.Separator();
-            _paste.PasteItem(PasteTarget.NewGroup);
+            PasteItem(PasteTarget.NewGroup);
+            ImGui.EndPopup();
+        }
+
+        if (ImGui.BeginPopup(ItemMenuId))
+        {
+            var items = _menuItems.Where(_pack.Items.Contains).ToList();
+            if (items.Count > 0)
+            {
+                ImGui.TextColored(Theme.Muted, items is [var one] ? one.Subject.DisplayName : $"{items.Count} items");
+                ImGui.Separator();
+                var place = _pack.PlaceOf(items[0]);
+                if (PackPlaceUi.Menu(_pack, items.All(i => _pack.PlaceOf(i) == place) ? place : null,
+                        to => items.Select(i => _pack.WhyNotPlace(i, to)).OfType<string>().FirstOrDefault(), _actions.BeginNewGroup) is { } picked)
+                    PutInto(items, picked);
+                ImGui.Separator();
+                ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
+                if (ImGui.MenuItem("Remove from mod", "Del"))
+                    _removeItems = items;
+                ImGui.PopStyleColor();
+            }
             ImGui.EndPopup();
         }
 
@@ -565,36 +727,28 @@ internal sealed class LiveContentsActions : IContentsActions
             {
                 ImGui.TextColored(Theme.Muted, group.Name);
                 ImGui.Separator();
-                bool takes = PenumbraModMeta.TakesOptions(group);
-                if (ImGui.MenuItem("Add option", string.Empty, false, takes))
+                var whyNoChoice = PenumbraModMeta.WhyNoNewChoice(group);
+                if (ImGui.MenuItem("Add option", string.Empty, false, whyNoChoice == null))
                     _actions.BeginNewOption(group.Id);
-                if (!takes)
-                {
-                    if (PenumbraModMeta.WhyNoNewOption(group) is { } whyNoNewOption)
-                        Lu.Tooltip(whyNoNewOption);
-                }
-                if (ImGui.MenuItem("Add files as separate options", string.Empty, false, takes))
+                if (whyNoChoice != null)
+                    Lu.Tooltip(whyNoChoice);
+                var whyNoFiles = PenumbraModMeta.WhyNoNewOption(group);
+                if (ImGui.MenuItem("Add files as separate options", string.Empty, false, whyNoFiles == null))
                     _actions.BrowseAddToGroup(group.Id);
-                // A Parts group made here is named in its panel, through its items: a rename here would read as changed elsewhere.
-                if (_store.IsMadeHereParts(group.Id))
-                {
-                    if (ImGui.MenuItem("Rename"))
-                    {
-                        _session.FocusGroup(group.Id);
-                        PartsGroupPanel.FocusName(group.Id);
-                    }
-                }
-                else if (ImGui.MenuItem("Rename"))
-                    _actions.BeginRenameGroup(group.Id);
+                if (whyNoFiles != null)
+                    Lu.Tooltip(whyNoFiles);
+                if (ImGui.MenuItem("Rename", "F2"))
+                    RenameGroup(group.Id);
+                _paste.DuplicateItem(group, null);
+                ImGui.Separator();
                 int groupAt = meta.FindGroupView(group.Id)?.Index ?? -1;
                 MoveItems(groupAt, meta.Groups.Count, delta => _editor.MoveGroup(group.Id, delta));
                 ImGui.Separator();
                 _paste.CopyGroupItem(group);
-                // A copied group goes into the mod beside this one; anything else into this group.
-                _paste.PasteItem(_paste.Clip?.Kind == ModClipKind.Group ? PasteTarget.NewGroup : PasteTarget.NewOptionIn(group.Id));
+                PasteItem(PasteOn(group));
                 ImGui.Separator();
                 ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-                if (ImGui.MenuItem("Remove group"))
+                if (ImGui.MenuItem("Remove group", "Del"))
                     _actions.AskRemoveGroup(group.Id);
                 ImGui.PopStyleColor();
             }
@@ -604,23 +758,29 @@ internal sealed class LiveContentsActions : IContentsActions
         if (ImGui.BeginPopup(OptionMenuId))
         {
             var option = _menuOption;
-            bool canName = !option.IsDefault && meta.FindGroupView(option.Group) is { Type: ModGroupType.Single or ModGroupType.Multi };
+            bool canName = CanName(meta, option);
             ImGui.TextColored(Theme.Muted, meta.OptionLabel(option));
             ImGui.Separator();
             if (ImGui.MenuItem("Add files"))
                 _actions.BrowseAdd(_session.Graph.OptionRoot(option), option);
-            if (canName && ImGui.MenuItem("Rename"))
+            if (canName && ImGui.MenuItem("Rename", "F2"))
                 _actions.BeginRenameOption(option);
             if (canName && meta.FindGroupView(option.Group) is { } siblings)
+            {
+                _paste.DuplicateItem(siblings, option);
+                ImGui.Separator();
                 MoveItems(siblings.Options.FirstOrDefault(o => o.Ref == option)?.Index ?? -1, siblings.Options.Count, delta => _editor.MoveOption(option, delta));
+            }
             ImGui.Separator();
             _paste.CopyOptionItem(option);
-            _paste.PasteItem(PasteTarget.Into(option));
+            if (canName && ImGui.MenuItem("Cut", "Ctrl+X"))
+                _move.CutOption(option);
+            PasteItem(PasteTarget.Into(option));
             if (canName)
             {
                 ImGui.Separator();
                 ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-                if (ImGui.MenuItem("Remove option"))
+                if (ImGui.MenuItem("Remove option", "Del"))
                     _actions.AskRemoveOption(option);
                 ImGui.PopStyleColor();
             }
@@ -629,70 +789,75 @@ internal sealed class LiveContentsActions : IContentsActions
     }
 
     /// <summary>
-    /// "Move up" and "Move down" of a group or option at <paramref name="index"/> of <paramref name="count"/>, as the
+    /// The entries that move a group or option at <paramref name="index"/> of <paramref name="count"/>, as the
     /// build window's menus have them. The items' latest edits are written first: they name options by where they are.
     /// </summary>
     private void MoveItems(int index, int count, Action<int> move)
     {
         bool can = _editor.CanMove(out var busy);
-        if (ImGui.MenuItem("Move up", string.Empty, false, can && index > 0))
+        bool up = index > 0, down = index >= 0 && index < count - 1;
+        Entry("Move up", up, -1);
+        Entry("Move down", down, 1);
+        Entry("Move to the top", up, -index);
+        Entry("Move to the bottom", down, count - 1 - index);
+
+        void Entry(string label, bool there, int delta)
         {
-            _pack.Flush();
-            move(-1);
+            if (ImGui.MenuItem(label, string.Empty, false, can && there))
+            {
+                _pack.Flush();
+                move(delta);
+            }
+            if (!can)
+                Lu.Tooltip(busy);
         }
-        if (!can)
-            Lu.Tooltip(busy);
-        if (ImGui.MenuItem("Move down", string.Empty, false, can && index >= 0 && index < count - 1))
-        {
-            _pack.Flush();
-            move(1);
-        }
-        if (!can)
-            Lu.Tooltip(busy);
     }
 
     /// <summary>Asks before taking an item out of the mod.</summary>
     private void DrawRemoveItemPopup()
     {
-        if (_removeItem is { } asked && !_removeOpen)
+        if (_removeItems.Count == 0)
+            return;
+        var what = _removeItems.Count == 1 ? _removeItems[0].Subject.DisplayName : $"{_removeItems.Count} items";
+        if (!_removeOpen)
         {
-            ImGui.OpenPopup($"Remove {asked.Subject.DisplayName}?{RemoveItemPopupId}");
+            ImGui.OpenPopup($"Remove {what}?{RemoveItemPopupId}");
             _removeOpen = true;
         }
-        if (_removeItem is not { } item)
-            return;
-        if (!ImGui.BeginPopupModal($"Remove {item.Subject.DisplayName}?{RemoveItemPopupId}", ImGuiWindowFlags.AlwaysAutoResize))
+        Lu.CenterNextPopup();
+        if (!ImGui.BeginPopupModal($"Remove {what}?{RemoveItemPopupId}", ImGuiWindowFlags.AlwaysAutoResize))
         {
-            _removeItem = null;   // closed with its X
+            _removeItems = [];   // closed with its X
             _removeOpen = false;
             return;
         }
 
-        ImGui.TextUnformatted("Removes this item's files from the mod and backs them up.");
+        ImGui.TextUnformatted($"Removes {(_removeItems.Count == 1 ? "this item's" : "their")} files from the mod and backs them up.");
         ImGui.Spacing();
-        bool close = false;
+        bool close = Confirm.Keys() == DialogKey.Cancel;
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        // waits for the sync, a file being copied in and a move, as the mod's other structural changes do
-        bool busy = _editor.Sync.Busy || _editor.IsReplacing || _editor.IsMoving;
-        using (Lu.Disabled(busy))
+        // waits for the sync, a file being copied in, a paste and a move, as the mod's other structural changes do
+        var busy = _editor.Sync.Busy ? Services.Check.RepairApplier.BusyReason : _editor.EntriesBlock;
+        using (Lu.Disabled(busy != null))
         {
             if (ImGui.Button("Remove", new Vector2(Theme.S(110), 0)))
             {
                 _pack.Flush();   // its latest edits first, so they go too
-                if (_store.RemoveItem(item))
-                    _pack.RemoveItem(item.Key, tell: false);
+                if (_store.RemoveItems(_removeItems))
+                    foreach (var item in _removeItems)
+                        _pack.RemoveItem(item.Key, tell: false);
                 close = true;
             }
         }
         ImGui.PopStyleColor();
-        if (busy)
-            Lu.Tooltip(_editor.Sync.Busy ? Services.Check.RepairApplier.BusyReason : _editor.IsMoving ? ModEditor.MovingReason : ModEditor.ReplacingReason);
+        if (busy != null)
+            Lu.Tooltip(busy);
         ImGui.SameLine();
         if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
             close = true;
         if (close)
         {
-            _removeItem = null;
+            _removeItems = [];
             _removeOpen = false;
             ImGui.CloseCurrentPopup();
         }
@@ -733,7 +898,7 @@ internal sealed class LiveContentsActions : IContentsActions
         if (header.Clicked)
             _session.Selection = new Target(TargetKind.Project);
         if (header.Dropped is { } dropped)
-            _actions.BeginAdd(dropped.Files, null);
+            _actions.BeginAdd(dropped.All, null);
     }
 
     public string OverviewItemsLabel => "In this mod";
@@ -760,16 +925,16 @@ internal sealed class LiveContentsActions : IContentsActions
             IconColor = Theme.Accent,
             Issue     = WorstIn(group.FileSets.Select(o => o.Ref)),
             Drop      = new FileDropRule(p => takes ? FileDrop.RejectForAdding(p) : row.WhyNoOption, _ => { }),
-            MoveReject = e => _move.Reject(e, moveTo),
-            MoveHint   = e => _move.Hint(e, moveTo),
+            MoveReject = (e, _) => _move.Reject(e, moveTo),
+            MoveHint   = (e, _) => _move.Hint(e, moveTo),
             Tooltip   = $"{ResourceStyle.GroupTypeHelp(group.Type)}\nClick to see its options. Drop files here to create an option for each.",
         }, size);
         if (result.Clicked)
             _session.FocusGroup(group.Id);
         if (result.Dropped is { } dropped)
-            _actions.BeginAddToGroup(dropped.Files, group.Id);
+            _actions.BeginAddToGroup(dropped.All, group.Id);
         if (result.Moved is { } moved)
-            _move.Drop(moved, moveTo);
+            _move.Drop(moved.Entry, moveTo);
     }
 
     // The entries no item takes, worked out again only when the graph or the items read change.
@@ -803,13 +968,54 @@ internal sealed class LiveContentsActions : IContentsActions
     private int _carriers;
     private List<string> _manipulations = new();
 
+    // The mod folder's size, measured on a worker when the summary first shows and again after the mod's files changed.
+    private System.Threading.Tasks.Task<long>? _measuring;
+    private ResourceGraph? _measuredFor;
+    private string _folderSize = "Measuring";
+
+    // The mod's dates in the library's listing, looked up again when the library is listed again.
+    private IReadOnlyList<InstalledMod>? _datesFrom;
+    private string? _added, _configured;
+
+    private void DrawFolder(string folder)
+    {
+        if (_measuring is { IsCompleted: true } done)
+        {
+            if (done.IsCompletedSuccessfully)
+                _folderSize = ResourceTreeView.FormatSize(done.Result);
+            _measuring = null;
+        }
+        if (_measuring == null && _measuredFor != _session.Graph)
+        {
+            _measuredFor = _session.Graph;
+            _measuring = System.Threading.Tasks.Task.Run(() => LibraryScans.Stamp(folder).Size);
+        }
+        Lu.LabeledValue("Folder size", _folderSize);
+
+        _host.Library.RefreshConfigured();
+        if (_datesFrom != _host.Library.Installed)
+        {
+            _datesFrom = _host.Library.Installed;
+            var listed = _datesFrom?.FirstOrDefault(m => string.Equals(m.FullPath, folder, StringComparison.OrdinalIgnoreCase));
+            _added      = listed is { Added: var added } && added != default ? LibraryListing.DateAndTime(added) : null;
+            _configured = listed is not { Configured: var configured } || configured == default ? null
+                : LibraryListing.ConfiguredSinceImport(listed) ? LibraryListing.DateAndTime(configured) : "Not since import";
+        }
+        if (_added != null)
+            Lu.LabeledValue("Added", _added);
+        if (_configured != null)
+            Lu.LabeledValue("Configured", _configured, "When its settings last changed in any collection.");
+    }
+
     public void DrawSummary()
     {
         if (_session.Project is not { } project)
             return;
         var meta = project.Meta;
+        ModJobItems.EnabledBox(_host, project.FolderPath, _editor.Settings.Enabled == true);
         if (!string.IsNullOrWhiteSpace(meta.Image))
             Lu.LabeledValue("Image", meta.Image, "The image Penumbra shows for the mod.");
+        DrawFolder(project.FolderPath);
 
         ImGui.Spacing();
         Lu.SectionHeader("In this mod");

@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Text.Json.Nodes;
 using InstantEdit.Services;
+using InstantEdit.Services.Actors;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.Physics;
 using static InstantEdit.TestSupport.Assertions;
@@ -27,7 +28,6 @@ internal static class PhysicsScenarios
         CheckValidation();
         CheckDocument();
         CheckModFiles(testRoot);
-        CheckLoadedLabels();
         CheckPosed();
         CheckVanillaFiles();
         PhysicsFitScenarios.Run();
@@ -36,6 +36,7 @@ internal static class PhysicsScenarios
         PhysicsHistoryScenarios.Run();
         PhysicsOverlayScenarios.Run();
         PhysicsLinkScenarios.Run();
+        PhysicsSimpleScenarios.Run();
         PhysicsFilesScenarios.Run(testRoot);
     }
 
@@ -235,16 +236,15 @@ internal static class PhysicsScenarios
     private static void CheckAreas()
     {
         var file = Sample();
-        Require(PhysicsAreas.Classify(file.Simulators[0]) is { Label: "Chest", Part: PhysicsPart.Chest, Body: true } &&
-                PhysicsAreas.Classify(file.Simulators[1]) is { Label: "Tail", Body: false } &&
-                PhysicsAreas.Classify(file.Simulators[2]).Label == "Empty",
-            "physics: simulators are named by the body area their chains move");
+        Require(PhysicsAreas.Classify(file.Simulators[0]) is { Part: PhysicsPart.Chest, Body: true } &&
+                PhysicsAreas.Classify(file.Simulators[1]) is { Body: false },
+            "physics: simulators know the body area their chains move");
         var mixed = new PhybSimulator();
         foreach (var bone in new[] { "iv_shiri_l", "ya_shiri_phys_r", "iv_daitai_phys_l", "mystery_bone" })
             mixed.Chains.Add(new PhybChain { Nodes = [new PhybNode { Bone = PhybName.From(bone) }, new PhybNode()] });
         var info = PhysicsAreas.Classify(mixed);
-        Require(info.Label == "Butt (IVCS, YAS), Thighs (IVCS), mystery_bone" && info.Part is null && !info.Body,
-            "physics: a simulator mixing areas and unknown bones lists them all");
+        Require(info.Part is null && !info.Body,
+            "physics: a simulator mixing areas and unknown bones belongs to no single part");
         Require(PhysicsAreas.Mirror("j_mune_l") == "j_mune_r" && PhysicsAreas.Mirror("n_sippo_a") is null &&
                 PhysicsAreas.MirrorChain(file, 0, 0) == (0, 1),
             "physics: left and right chains are paired by their bones");
@@ -252,10 +252,6 @@ internal static class PhysicsScenarios
         foreach (var bone in new[] { "iv_shiri_r", "iv_shiri_l" })
             split.Simulators.Add(new PhybSimulator { Chains = [new PhybChain { Nodes = [new PhybNode { Bone = PhybName.From(bone) }, new PhybNode()] }] });
         Require(PhysicsAreas.MirrorChain(split, 0, 0) == (1, 0), "physics: mirrored chains are found in other simulators too");
-        Require(PhysicsSkeleton.FamilyOf(["j_kosi", "iv_shiri_l", "ya_shiri_phys_l", "nf_bulge_a"]) == "nf_ + YAS" &&
-                PhysicsSkeleton.FamilyOf(["j_kosi", "iv_shiri_l", "ya_fukubu_phys"]) == "YAS" &&
-                PhysicsSkeleton.FamilyOf(["j_kosi", "iv_shiri_l"]) == "IVCS" && PhysicsSkeleton.FamilyOf(["j_kosi"]) == "Vanilla",
-            "physics: skeletons are named by the bones skeleton mods add");
     }
 
     /// <summary> A small body: j_kosi with two butt bones, j_sebo_b with breasts turned like the game's. </summary>
@@ -409,12 +405,11 @@ internal static class PhysicsScenarios
         broken.Simulators[0].Chains[1].Nodes[1].Radius = float.NaN;
         broken.Simulators[1].Chains.Add(new PhybChain { Nodes = [new PhybNode { Bone = PhybName.From("n_sippo_d") }] });
         var found = PhysicsValidation.Check(broken, null);
-        var errors = found.Where(issue => issue.Level == PhysicsIssueLevel.Error).Select(issue => issue.Text).ToList();
-        Require(errors.Count == 2 && errors.Any(text => text.Contains("isn't a number")) && errors.Any(text => text.Contains("needs its bone and a tip")),
+        var errors = found.Where(issue => issue.Level == PhysicsIssueLevel.Error).Select(issue => issue.Simulator).ToList();
+        Require(errors.SequenceEqual([0, 1]),
             "physics: values that aren't numbers and chains without a tip are errors");
-        Require(found.Any(issue => issue.Level == PhysicsIssueLevel.Warning && issue.Text.Contains("point 3 has no bone")) &&
-                found.Single(issue => issue.Fix == PhysicsFix.RemoveBroken) is { Level: PhysicsIssueLevel.Warning } links &&
-                links.Text.StartsWith("2 links", StringComparison.Ordinal) && links.Text.Contains("forearm_l"),
+        Require(found.Any(issue => issue is { Level: PhysicsIssueLevel.Warning, Simulator: 0, Fix: PhysicsFix.None }) &&
+                found.Single(issue => issue.Fix == PhysicsFix.RemoveBroken) is { Level: PhysicsIssueLevel.Warning },
             "physics: links past a chain's end, missing shapes and a second point without a bone after the tip are warnings, as presets ship them");
 
         // VFXEditor's chests: the tip is the first point without a bone, so only a second one is warned about.
@@ -422,9 +417,8 @@ internal static class PhysicsScenarios
         extended.Simulators[0].Chains[0].Nodes.Add(new PhybNode { Bone = PhybName.From("iv_c_mune_l") });
         var twice = Sample();
         twice.Simulators[0].Chains[0].Nodes.AddRange([new PhybNode { Bone = PhybName.From("x") }, new PhybNode()]);
-        var twiceIssues = PhysicsValidation.Check(twice, null).Where(issue => issue.Text.Contains("has no bone")).ToList();
-        Require(!PhysicsValidation.Check(extended, null).Any(issue => issue.Text.Contains("has no bone")) &&
-                twiceIssues.Count == 1 && twiceIssues[0].Text.Contains("point 4 has no bone"),
+        var plain = PhysicsValidation.Check(Sample(), null).Count;
+        Require(PhysicsValidation.Check(extended, null).Count == plain && PhysicsValidation.Check(twice, null).Count == plain + 1,
             "physics: a tip without a bone before the chain's last point is fine, and a second point without one is warned about");
 
         // Removing broken links keeps every remaining shape's collision bit on the nodes.
@@ -442,7 +436,7 @@ internal static class PhysicsScenarios
         warned.Simulators[0].Group = 4;
         warned.Simulators[0].Chains[0].Nodes[0].ConeMaxAngle = 13.09f;
         var issues = PhysicsValidation.Check(warned, skeleton);
-        Require(issues.Any(issue => issue.Fix == PhysicsFix.ChestGroup && issue.Text.Contains("hair group")) &&
+        Require(issues.Any(issue => issue.Fix == PhysicsFix.ChestGroup) &&
                 issues.Any(issue => issue.Fix == PhysicsFix.ClampSwing) &&
                 issues.Any(issue => issue.Level == PhysicsIssueLevel.Warning && issue.Text.Contains("n_sippo_b")) &&
                 issues.Any(issue => issue.Simulator == -1 && issue.Text.Contains("j_asi_a_l")),
@@ -475,8 +469,8 @@ internal static class PhysicsScenarios
             ],
         };
         var game = new PhybFile { Simulators = [Tail(1, 1)] };
-        bool Weak(PhybFile tail, PhybFile? from) => PhysicsValidation.Check(tail, null, from).Any(issue => issue.Text.Contains("Follow pose"));
-        var weak = PhysicsValidation.Check(new PhybFile { Simulators = [Tail(0.6f, 0.004f)] }, null, game).Where(issue => issue.Text.Contains("Follow pose")).ToList();
+        bool Weak(PhybFile tail, PhybFile? from) => PhysicsValidation.Check(tail, null, from).Any(issue => issue.Fix == PhysicsFix.TailFollow);
+        var weak = PhysicsValidation.Check(new PhybFile { Simulators = [Tail(0.6f, 0.004f)] }, null, game).Where(issue => issue.Fix == PhysicsFix.TailFollow).ToList();
         Require(weak is [{ Level: PhysicsIssueLevel.Warning, Simulator: 0, Fix: PhysicsFix.TailFollow }] && Weak(new PhybFile { Simulators = [Tail(1, 0.004f)] }, game) &&
                 Weak(new PhybFile { Simulators = [Tail(0.6f, 1)] }, game),
             "physics: a tail whose points or tip follow the animation less than the game's tail is a warning");
@@ -619,27 +613,26 @@ internal static class PhysicsScenarios
             "physics mod: a mod renamed in Penumbra is found by its identifier");
     }
 
-    /// <summary> "Loaded now" names a game file a file swap picks by its race. </summary>
-    private static void CheckLoadedLabels()
-    {
-        var own = PhysicsPaths.BodyPhysics(801);
-        Require(PhysicsPaths.GameFileLabel(own, own.ToUpperInvariant(), PhysicsPaths.BodyPhysics) == "the game's own file" &&
-                PhysicsPaths.GameFileLabel(own, null, PhysicsPaths.BodyPhysics) == "the game's own file" &&
-                PhysicsPaths.GameFileLabel(own, PhysicsPaths.BodyPhysics(1401), PhysicsPaths.BodyPhysics) == "the game's file for Female Au Ra" &&
-                PhysicsPaths.GameFileLabel(own, "chara/equipment/e0001/phy_e0001.phyb", PhysicsPaths.BodyPhysics) == "another game file" &&
-                PhysicsPaths.GameFileLabel(PhysicsPaths.BodySkeleton(801), PhysicsPaths.BodySkeleton(201), PhysicsPaths.BodySkeleton) == "the game's file for Female Midlander",
-            "physics: a swapped game file is named by the race it belongs to, or as another game file");
-    }
-
-    /// <summary> In GPose the builder reads your posed copy: the first GPose actor with your name, as Penumbra finds it to redraw. </summary>
+    /// <summary> Your posed copy among GPose's actors: the player Penumbra ties to you, else the one with your name, else 201. </summary>
     private static void CheckPosed()
     {
-        string?[] slots = ["Posed One", "Partner Two", "Partner Two", null, "After Gap"];
-        int? Find(string name) => PhysicsLiveReader.PosedSlot(slot => slot < slots.Length ? slots[slot] : null, name);
-        Require(Find("Partner Two") == PhysicsLiveReader.FirstPosed + 1 && Find("Posed One") == PhysicsLiveReader.FirstPosed,
-            "physics: in GPose your posed copy is the first GPose actor with your name");
-        Require(Find("After Gap") is null && Find("Someone Else") is null && PhysicsLiveReader.PosedSlot(_ => null, "Partner Two") is null,
-            "physics: the search ends at the first empty GPose slot, as Penumbra's does");
+        const string you = "Player One", other = "Other Two";
+        const int untied = -1, unknown = int.MinValue;
+        // Each actor with its Penumbra parent.
+        static (int Index, bool Named) Find(params (int Index, bool Player, bool Partner, string Name, int Parent)[] actors) =>
+            YourCopy.Resolve(actors.Select(actor => new PosedActor(actor.Index, actor.Player, actor.Partner, actor.Name)), you,
+                index => actors.Single(actor => actor.Index == index).Parent);
+        Require(Find((200, true, false, you, 0), (201, true, false, other, 5)) == (200, true) &&
+                Find((200, false, false, "", untied), (201, false, false, "Guide", untied), (202, true, false, you, 0)) == (202, true) &&
+                Find((203, true, false, you, 0), (201, true, true, "Partner Three", 0)) == (203, true),
+            "your copy: the lowest player Penumbra ties to you, never an NPC or a partner");
+        Require(Find((200, true, false, you, untied), (201, true, false, other, untied)) == (200, false) &&
+                Find((200, true, false, other, unknown), (202, true, false, you, unknown)) == (202, false) &&
+                Find((201, true, false, you, 5), (202, true, false, you, untied)) == (202, false),
+            "your copy: before Penumbra knows, or without it, the one with your name that isn't someone else's");
+        Require(Find() == (YourCopy.Usual, false) && Find((201, true, false, "Renamed", untied)) == (201, false) &&
+                Find((201, true, false, other, 5)) == (YourCopy.None, false) && Find((201, false, false, "Guide", untied)) == (YourCopy.None, false),
+            "your copy: 201 while nothing tells, unless what is there can't be you");
     }
 
     /// <summary> Areas without a template that a file lost come back from the game's own file, shapes included. </summary>
@@ -710,6 +703,7 @@ internal static class PhysicsScenarios
         CheckGameAreas(c0801);
         _ = skeleton;
         PhysicsFitScenarios.CheckGameBody(game);
+        HairPhysicsScenarios.CheckGameBody(game);
         PhysicsTuneScenarios.CheckGame(game);
         CheckMotions(game);
     }

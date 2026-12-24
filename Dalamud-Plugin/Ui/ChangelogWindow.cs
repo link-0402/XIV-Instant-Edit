@@ -28,7 +28,8 @@ public sealed class ChangelogWindow : LinkUi.ToolWindow
         AllowPinning = true;
         AllowBackgroundBlur = true;
 
-        if (ChangelogCatalog.ShouldAutoOpen(_config.LastSeenChangelogVersion, _currentVersion))
+        // Not over first-time setup: its Finish marks this version as seen.
+        if (Tours.TourOffer.ChangelogOpensAtLoad(_config.FirstTimeSetupCompleted, _config.LastSeenChangelogVersion, _currentVersion))
         {
             IsOpen = true;
             MarkAsSeen();
@@ -40,8 +41,6 @@ public sealed class ChangelogWindow : LinkUi.ToolWindow
         IsOpen = true;
         MarkAsSeen();
     }
-
-    public void Close() => IsOpen = false;
 
     protected override void DrawContent()
     {

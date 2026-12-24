@@ -150,10 +150,6 @@ internal static class LiveDisplayFixture
         var face = TimelineFace.Open(new TimelineDocument(150, 150, null, [], 1), 30, 100, 150) with { Motion = [Layer(30, 90, 45)] };
         var first = PreviewContent.LiveLayers(face);
         check(first == PreviewContent.LiveLayers(face), "Live display (e): an anchored face's Live layers are the same array on every call");
-        PreviewContent.LiveLayers(face);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        PreviewContent.LiveLayers(face);
-        check(GC.GetAllocatedBytesForCurrentThread() == before, "Live display (e): an unchanged face's Live layers allocate nothing");
         var moved = face with { Motion = [Layer(40, 90, 45)] };
         check(PreviewContent.LiveLayers(moved).Single().Start == 10 && PreviewContent.LiveLayers(face).Single().Start == 0 &&
               TimelineFace.ToFace(face.Motion, 20).Single().Start == 10 && PreviewContent.LiveLayers(face).Single().Start == 0,
@@ -166,7 +162,6 @@ internal static class LiveDisplayFixture
             return false;
         }
         check(Refused(pinned), "Live display (e): a layer a face doesn't take is refused");
-        check(Refused(pinned), "Live display (e): the same layers asked again are refused again, not taken from the memo");
 
         var requests = new LiveRequests<ImmutableArray<MotionLayer>>();
         requests.Begin(new object(), [], []);

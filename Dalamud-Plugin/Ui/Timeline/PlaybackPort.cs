@@ -22,13 +22,14 @@ internal sealed class PlaybackPort(TimelineSession session, Func<TraceState>? st
 
     /// <summary>
     /// The playback's play; <paramref name="ownedReplay"/> for the rules' own target only, never a game animation's (design 5.6);
-    /// <paramref name="pausedAt"/>, a paused clip played again after a redraw, paused at that clip time in the same call (cells 6, 8).
+    /// <paramref name="pausedAt"/>, a paused clip played again after a redraw, paused at that clip time in the same call (cells 6, 8);
+    /// <paramref name="fromZero"/>, a play that starts its clip at 0 also right after a redraw.
     /// </summary>
     public bool Play(ushort timeline, string? fingerprint = null, ushort? expectedIndex = null, bool face = false, ushort? actorIndex = null,
-        bool ownedReplay = false, float? pausedAt = null, [CallerMemberName] string site = "")
+        bool ownedReplay = false, float? pausedAt = null, bool fromZero = false, [CallerMemberName] string site = "")
     {
         Log("Play", site, PlaybackCallText.Play(timeline, Trace.Stand(fingerprint), actorIndex ?? expectedIndex, face, pausedAt));
-        var played = session.Playback.Play(timeline, fingerprint, expectedIndex, face, actorIndex, ownedReplay, pausedAt);
+        var played = session.Playback.Play(timeline, fingerprint, expectedIndex, face, actorIndex, ownedReplay, pausedAt, fromZero);
         // Under Live the new play's control takes the shown copy now, not a frame later (never logged, as ShowDisplay).
         if (played)
             session.MotionDisplay?.TakePlayed();
@@ -111,19 +112,19 @@ internal sealed class PlaybackPort(TimelineSession session, Func<TraceState>? st
     public bool StartDisplay(ushort actorIndex, string fingerprint, IEnumerable<string> alsoAccepted, MotionClip decoded, ImmutableArray<MotionLayer> layers,
         ImmutableArray<string> excluded = default, MotionCuts? cuts = null, int length = 0, float? savedDuration = null, bool baseDiffers = false,
         SkeletonDescription? playedOn = null, ImmutableArray<short> playedTracks = default, bool sameRace = false, MotionLinkSet? links = null,
-        ImmutableArray<short> ownTracks = default, [CallerMemberName] string site = "")
+        ImmutableArray<short> ownTracks = default, TransitionGuides? guides = null, [CallerMemberName] string site = "")
     {
         if (session.MotionDisplay is not { } display)
             return false;
         Log("StartDisplay", site, PlaybackCallText.StartDisplay(actorIndex, Trace.Stand(fingerprint)));
         return display.Start(actorIndex, fingerprint, alsoAccepted, decoded, layers, excluded, cuts, length, savedDuration, baseDiffers, playedOn,
-            playedTracks, sameRace, links, ownTracks);
+            playedTracks, sameRace, links, ownTracks, guides);
     }
 
     /// <summary><see cref="MotionLiveDisplay.Show"/>, every frame under Live: forwarded, never logged.</summary>
     public void ShowDisplay(ImmutableArray<MotionLayer> layers, ImmutableArray<string> excluded = default, MotionCuts? cuts = null, int length = 0,
-        MotionLinkSet? links = null) =>
-        session.MotionDisplay?.Show(layers, excluded, cuts, length, links);
+        MotionLinkSet? links = null, TransitionGuides? guides = null) =>
+        session.MotionDisplay?.Show(layers, excluded, cuts, length, links, guides);
 
     /// <summary><see cref="MotionLiveDisplay.Stop"/>; nothing, with nothing logged, without a display.</summary>
     public void StopDisplay([CallerMemberName] string site = "")

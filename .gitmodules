@@ -1,3 +1,6 @@
 [submodule "LinkUi"]
 	path = LinkUi
 	url = https://github.com/link-0402/LinkUi
+[submodule "Ape"]
+	path = Ape
+	url = https://github.com/link-0402/AnatomyPhysicsPosingEngine

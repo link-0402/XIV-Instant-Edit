@@ -26,6 +26,8 @@ internal static class TimelineKeyMap
             new("Left / Right", "Step a frame", KeyMapPlace.Everywhere),
             new("Shift+Left / Right", "Step 10 frames", KeyMapPlace.Everywhere),
             new("Home / End", "First or last frame", KeyMapPlace.Timeline),
+            new("I / O", "Loop from or to here", KeyMapPlace.Timeline),
+            new("Shift+Drag the ruler", "Loop a section", KeyMapPlace.Timeline),
         ]),
         new("Editing",
         [

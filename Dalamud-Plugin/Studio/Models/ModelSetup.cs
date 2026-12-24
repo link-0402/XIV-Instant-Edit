@@ -49,6 +49,11 @@ public class RaceModelEntry
     /// </summary>
     public List<string> VariantPaths { get; set; } = new();
 
+    /// <summary>The option names of variants that share a file name, kept once given (see <see cref="PortSession.VariantKeys"/>).</summary>
+    public List<VariantName> VariantNames { get; set; } = new();
+
+    public bool ShouldSerializeVariantNames() => VariantNames.Count > 0;
+
     /// <summary>
     /// Which of the item's materials each mesh of <see cref="SourcePath"/> is switched to, one entry
     /// per mesh of that file's first LOD — see <see cref="ModelMaterialLinks"/>. Meshes past the end of
@@ -153,6 +158,7 @@ public class RaceModelEntry
         UseVariants          = UseVariants,
         UseDummy             = UseDummy,
         VariantPaths         = VariantPaths.ToList(),
+        VariantNames         = VariantNames.Select(n => n.Clone()).ToList(),
         MaterialLinks        = MaterialLinks.ToList(),
         VariantMaterialLinks = VariantMaterialLinks.Select(l => l.ToList()).ToList(),
         SharedLinks          = SharedLinks.Select(l => l.Clone()).ToList(),

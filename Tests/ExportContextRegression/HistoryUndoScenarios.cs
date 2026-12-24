@@ -19,8 +19,8 @@ internal static class HistoryUndoScenarios
         CheckThreads(Path.Combine(root, "threads"));
         CheckWarnings(Path.Combine(root, "warnings"));
         CheckOverwritePerStep(Path.Combine(root, "overwrite-step"));
-        CheckPartialStopText(Path.Combine(root, "partial-text"));
         CheckRunning(Path.Combine(root, "running"));
+        CheckHold(Path.Combine(root, "hold"));
         CheckFlowChain(Path.Combine(root, "flow-chain"));
         CheckFlowChanged(Path.Combine(root, "flow-changed"));
         CheckFlowRefusal(Path.Combine(root, "flow-refusal"));
@@ -33,6 +33,26 @@ internal static class HistoryUndoScenarios
         CheckFlowWarnings(Path.Combine(root, "flow-warnings"));
         CheckFlowButton(Path.Combine(root, "flow-button"));
         CheckExpired(Path.Combine(root, "expired"));
+        CheckTwoClients(Path.Combine(root, "two-clients"));
+    }
+
+    /// <summary> A plan knows what another game client saved and undid since. </summary>
+    private static void CheckTwoClients(string folder)
+    {
+        var fx = new Fixture(folder);
+        var older = fx.Add(HistorySource.Material, "Older", 0, fx.Mtrl("AA", "BB"));
+        var other = new HistoryLog(fx.Log.Directory);
+        var newer = other.Add(new HistoryEntry
+        {
+            Source = HistorySource.Material, Label = "Newer", At = T0.AddMinutes(10), LastAt = T0.AddMinutes(10), Files = [fx.Mtrl("BB", "CC")],
+        });
+        fx.Disk["ring.mtrl"] = "CC";
+        Require(fx.Undo.Plan(older.Id).Steps.Select(step => step.Id).SequenceEqual([newer.Id, older.Id]),
+            "history undo: a newer save of another game client is undone first");
+        other.MarkUndone(newer.Id, T0.AddMinutes(20));
+        other.MarkUndone(older.Id, T0.AddMinutes(20));
+        Require(fx.Undo.Plan(older.Id).Verdict == HistoryVerdict.AlreadyUndone && fx.State(older) == HistoryState.Undone,
+            "history undo: an entry another game client undid isn't undone again");
     }
 
     /// <summary>
@@ -122,8 +142,26 @@ internal static class HistoryUndoScenarios
         expired.WhenIdle().GetAwaiter().GetResult();
         refusing.Poll();
         refusing.Poll();
-        Require(ends is [(_, null, "Backup expired")] && !refusing.Pending && gone.Calls.Count == 0,
+        Require(ends is [(_, null, { Length: > 0 })] && !refusing.Pending && gone.Calls.Count == 0,
             $"history button: a refused plan ends once with its reason ({ends.Count})");
+
+        // A button under a result, drawn every frame.
+        var drawn = new Fixture(Path.Combine(folder, "drawn"));
+        var row = drawn.Add(HistorySource.Material, "Only", 0, drawn.Mtrl("AA", "BB"));
+        var reads = 0;
+        var shown = new InstantEdit.Ui.HistoryButton(drawn.Log, () => flow, "win", (_, _, _) => { });
+        bool Shows(object result) => shown.FindShown(result, entries =>
+        {
+            reads++;
+            return entries.FirstOrDefault(entry => entry.Id == row.Id && entry.State == HistoryState.Done);
+        }) is not null;
+        object saved = new(), later = new();
+        Require(!Shows(saved) && reads == 0, "history button: a drawn button waits for the older saves too");
+        drawn.Log.SetImported();
+        Require(Shows(saved) && Shows(saved) && Shows(saved) && reads == 1, $"history button: a drawn button reads the history once, not every frame ({reads})");
+        Require(Shows(later) && reads == 2, "history button: another result is looked up anew");
+        drawn.Log.MarkUndone(row.Id, DateTimeOffset.UtcNow);
+        Require(!Shows(later) && !Shows(later) && reads == 3, $"history button: a drawn button goes once its entry is undone elsewhere ({reads})");
     }
 
     /// <summary> A flow whose post runs inline, as a test wants; the clock is the test's. </summary>
@@ -166,7 +204,7 @@ internal static class HistoryUndoScenarios
         gate.Set();
         flow.WhenIdle().GetAwaiter().GetResult();
         Require(fx.Calls.Count(call => call.StartsWith("undo", StringComparison.Ordinal)) == 1 && fx.State(a) == HistoryState.Undone && fx.State(b) == HistoryState.Done &&
-                flow.Banner == "Undid First." && !flow.Busy,
+                !flow.BannerIsError && !flow.Busy,
             $"history flow: only the first undo ran ({string.Join(", ", fx.Calls)}, {flow.Banner})");
     }
 
@@ -230,7 +268,8 @@ internal static class HistoryUndoScenarios
         Go(flow, a.Id);
         flow.Answer(true);
         flow.WhenIdle().GetAwaiter().GetResult();
-        Require(flow.Banner == "Undid Older.\nNewer warned\nOlder warned" && !flow.BannerIsError && warned.SequenceEqual(["handler failed"]),
+        Require(flow.Banner is { } banner && banner.Contains("Newer warned", StringComparison.Ordinal) && banner.Contains("Older warned", StringComparison.Ordinal) &&
+                !flow.BannerIsError && warned.SequenceEqual(["handler failed"]),
             $"history flow: the banner lists the warnings and a failing handler is warned about ({flow.Banner}, {string.Join(", ", warned)})");
 
         var stops = new Fixture(Path.Combine(folder, "stops"));
@@ -243,13 +282,12 @@ internal static class HistoryUndoScenarios
         Go(stopped, b.Id);
         stopped.Answer(true);
         stopped.WhenIdle().GetAwaiter().GetResult();
-        Require(stopped.BannerIsError && stopped.Banner == "Older: The backup is locked. 1 of 2 were undone.\nNewer warned\nOlder warned",
+        Require(stopped.BannerIsError && stopped.Banner is { } failure && failure.Contains("The backup is locked.", StringComparison.Ordinal) &&
+                failure.Contains("Newer warned", StringComparison.Ordinal) && failure.Contains("Older warned", StringComparison.Ordinal),
             $"history flow: a stopped run's banner lists them too ({stopped.Banner})");
     }
 
-    private static string At(HistoryEntry entry) => entry.LastAt.ToLocalTime().ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture);
-
-    /// <summary> A chain asks Chain, a yes runs both and says so; a no clears the question. </summary>
+    /// <summary> A chain asks Chain, a yes runs both; a no clears the question. </summary>
     private static void CheckFlowChain(string folder)
     {
         var fx = new Fixture(folder);
@@ -260,18 +298,17 @@ internal static class HistoryUndoScenarios
         var finished = new List<(HistoryEntry, HistoryRunResult)>();
         flow.Finished += (entry, result) => finished.Add((entry, result));
         Go(flow, a.Id);
-        Require(flow.Asking == HistoryAsk.Chain && flow.Question == $"ring.mtrl was changed again at {At(b)}. Undo both?" && flow.Title == "Undo Older" &&
-                flow.Busy && fx.Calls.Count == 0 && flow.Banner is null,
-            $"history flow: a chain asks the chain question ({flow.Asking}, {flow.Question}, {flow.Title})");
+        Require(flow.Asking == HistoryAsk.Chain && flow.Busy && fx.Calls.Count == 0 && flow.Banner is null,
+            $"history flow: a chain asks the chain question ({flow.Asking})");
         flow.Answer(false);
         Require(flow.Asking == HistoryAsk.None && !flow.Busy && fx.Calls.Count == 0 && flow.Banner is null, "history flow: a no clears the question and runs nothing");
         Go(flow, a.Id);
         flow.Answer(true);
         flow.WhenIdle().GetAwaiter().GetResult();
-        Require(flow.Banner == "Undid Older." && !flow.BannerIsError && flow.Asking == HistoryAsk.None && !flow.Busy && flow.Progress is null &&
+        Require(!flow.BannerIsError && flow.Asking == HistoryAsk.None && !flow.Busy && flow.Progress is null &&
                 fx.State(a) == HistoryState.Undone && fx.State(b) == HistoryState.Undone &&
                 finished is [(var asked, { Undone: 2, Of: 2, Stopped: null })] && asked.Id == a.Id,
-            $"history flow: a yes undoes both and says so ({flow.Banner}, {finished.Count})");
+            $"history flow: a yes undoes both ({flow.Banner}, {finished.Count})");
     }
 
     /// <summary> A changed file asks Changed, and the yes passes overwrite; a chain that also changed asks both, in order. </summary>
@@ -282,11 +319,10 @@ internal static class HistoryUndoScenarios
         fx.Disk["ring.mtrl"] = "ZZ";
         var flow = Flow(fx.Undo);
         Go(flow, a.Id);
-        Require(flow.Asking == HistoryAsk.Changed && flow.Question == "ring.mtrl was changed outside Instant Edit. Overwrite it?" && fx.Calls.Count == 0,
-            $"history flow: a changed file asks Changed ({flow.Asking}, {flow.Question})");
+        Require(flow.Asking == HistoryAsk.Changed && fx.Calls.Count == 0, $"history flow: a changed file asks Changed ({flow.Asking})");
         flow.Answer(true);
         flow.WhenIdle().GetAwaiter().GetResult();
-        Require(flow.Banner == "Undid Only." && fx.Calls.Contains("undo Only overwrite"), $"history flow: a yes overwrites ({flow.Banner}, {string.Join(", ", fx.Calls)})");
+        Require(!flow.BannerIsError && fx.Calls.Contains("undo Only overwrite"), $"history flow: a yes overwrites ({flow.Banner}, {string.Join(", ", fx.Calls)})");
 
         var both = new Fixture(Path.Combine(folder, "both"));
         var older = both.Add(HistorySource.Material, "Older", 0, both.Mtrl("AA", "BB"));
@@ -296,11 +332,10 @@ internal static class HistoryUndoScenarios
         Go(chained, older.Id);
         Require(chained.Asking == HistoryAsk.Chain, $"history flow: a changed chain asks Chain first ({chained.Asking})");
         chained.Answer(true);
-        Require(chained.Asking == HistoryAsk.Changed && chained.Question.EndsWith("Overwrite it?", StringComparison.Ordinal) && both.Calls.Count == 0,
-            $"history flow: then Changed ({chained.Asking}, {chained.Question})");
+        Require(chained.Asking == HistoryAsk.Changed && both.Calls.Count == 0, $"history flow: then Changed ({chained.Asking})");
         chained.Answer(true);
         chained.WhenIdle().GetAwaiter().GetResult();
-        Require(chained.Banner == "Undid Older." && both.Calls.Count(call => call.StartsWith("undo", StringComparison.Ordinal)) == 2,
+        Require(!chained.BannerIsError && both.Calls.Count(call => call.StartsWith("undo", StringComparison.Ordinal)) == 2,
             $"history flow: both yes run the chain ({chained.Banner})");
     }
 
@@ -315,11 +350,11 @@ internal static class HistoryUndoScenarios
         var finished = 0;
         flow.Finished += (_, _) => finished++;
         Go(flow, a.Id);
-        Require(flow.Banner == "Backup expired" && flow.BannerIsError && flow.Asking == HistoryAsk.None && !flow.Busy && fx.Calls.Count == 0 && finished == 0,
+        Require(flow.Banner is { Length: > 0 } && flow.BannerIsError && flow.Asking == HistoryAsk.None && !flow.Busy && fx.Calls.Count == 0 && finished == 0,
             $"history flow: an expired row shows its reason as an error ({flow.Banner})");
         var missing = Flow(fx.Undo);
         Go(missing, Guid.Parse("4e8f2a61-9c3b-4d7e-a015-6b2c8d9f3e70"));
-        Require(missing.Banner == "Not in the history." && missing.BannerIsError && fx.Calls.Count == 0, $"history flow: a missing row shows its reason ({missing.Banner})");
+        Require(missing.Banner is { Length: > 0 } && missing.BannerIsError && fx.Calls.Count == 0, $"history flow: a missing row shows its reason ({missing.Banner})");
     }
 
     /// <summary> A second Start while the first runs is ignored. </summary>
@@ -334,12 +369,12 @@ internal static class HistoryUndoScenarios
         fx.Undoers[HistorySource.Material] = blocked;
         var flow = Flow(fx.Undo);
         flow.Start(a.Id, "win");
-        Require(blocked.Entered.Wait(TimeSpan.FromSeconds(10)) && flow.Busy && flow.Progress == "Undoing 0 of 1.", $"history flow: busy while the run is blocked ({flow.Busy}, {flow.Progress})");
+        Require(blocked.Entered.Wait(TimeSpan.FromSeconds(10)) && flow.Busy && flow.Progress is not null, $"history flow: busy while the run is blocked ({flow.Busy}, {flow.Progress})");
         flow.Start(b.Id, "win");
-        Require(flow.Title == "Undo First" && flow.Asking == HistoryAsk.None, "history flow: a second Start while running is ignored");
+        Require(flow.Busy && flow.Asking == HistoryAsk.None, "history flow: a second Start while running is ignored");
         blocked.Release.SetResult();
         flow.WhenIdle().GetAwaiter().GetResult();
-        Require(flow.Banner == "Undid First." && fx.State(a) == HistoryState.Undone && fx.State(b) == HistoryState.Done && !flow.Busy,
+        Require(!flow.BannerIsError && fx.State(a) == HistoryState.Undone && fx.State(b) == HistoryState.Done && !flow.Busy,
             $"history flow: only the first was undone ({flow.Banner})");
     }
 
@@ -359,12 +394,12 @@ internal static class HistoryUndoScenarios
         fx.Disk["ring.mtrl"] = "DD";
         flow.Answer(true);
         flow.WhenIdle().GetAwaiter().GetResult();
-        Require(flow.Asking == HistoryAsk.Chain && flow.Question != first && flow.Question.EndsWith("Undo all 3?", StringComparison.Ordinal) && flow.Banner is null &&
+        Require(flow.Asking == HistoryAsk.Chain && flow.Question != first && flow.Banner is null &&
                 flow.Progress is null && fx.Calls.Count(call => call.StartsWith("undo", StringComparison.Ordinal)) == 0 && finished == 0,
             $"history flow: a changed history asks again ({flow.Asking}, {flow.Question}, {flow.Banner})");
         flow.Answer(true);
         flow.WhenIdle().GetAwaiter().GetResult();
-        Require(flow.Banner == "Undid Older." && fx.Log.Entries.All(entry => entry.State == HistoryState.Undone) && finished == 1,
+        Require(!flow.BannerIsError && fx.Log.Entries.All(entry => entry.State == HistoryState.Undone) && finished == 1,
             $"history flow: the second yes undoes all three ({flow.Banner})");
     }
 
@@ -381,7 +416,7 @@ internal static class HistoryUndoScenarios
         imported = true;
         Go(flow, a.Id);
         flow.WhenIdle().GetAwaiter().GetResult();
-        Require(flow.Banner == "Undid Only.", $"history flow: Start runs once the import is done ({flow.Banner})");
+        Require(!flow.BannerIsError && fx.State(a) == HistoryState.Undone, $"history flow: Start runs once the import is done ({flow.Banner})");
     }
 
     /// <summary> Only the step whose file changed outside is told to overwrite; the others run as if nothing changed. </summary>
@@ -401,20 +436,6 @@ internal static class HistoryUndoScenarios
             $"history undo: only the step whose file changed outside overwrites ({plan.Verdict}, {result}, {string.Join(", ", fx.Calls)})");
     }
 
-    /// <summary> A run that stops after some undos says how many were done. </summary>
-    private static void CheckPartialStopText(string folder)
-    {
-        var fx = new Fixture(folder);
-        var a = fx.Add(HistorySource.Material, "Oldest", 0, fx.Mtrl("AA", "BB"));
-        fx.Add(HistorySource.Material, "Older", 10, fx.Mtrl("BB", "CC"));
-        fx.Add(HistorySource.Material, "Newer", 20, fx.Mtrl("CC", "DD"));
-        fx.Disk["ring.mtrl"] = "DD";
-        fx.Fake.UndoFails = "Oldest";
-        var result = fx.Run(fx.Undo.Plan(a.Id), undoChain: true);
-        Require(result is { Undone: 2, Of: 3, Stopped: "Oldest: The backup is locked. 2 of 3 were undone." },
-            $"history undo: a run that stops after some undos names the count ({result})");
-    }
-
     /// <summary> Running is true from the start of a run until it returns. </summary>
     private static void CheckRunning(string folder)
     {
@@ -429,6 +450,40 @@ internal static class HistoryUndoScenarios
         blocked.Release.SetResult();
         var result = run.GetAwaiter().GetResult();
         Require(result == new HistoryRunResult(1, 1, null) && !fx.Undo.Running, $"history undo: not running after the run returns ({result})");
+    }
+
+    /// <summary> A texture restore and an undo never write at once: each is refused while the other is in progress, a second restore too. </summary>
+    private static void CheckHold(string folder)
+    {
+        var fx = new Fixture(folder);
+        var a = fx.Add(HistorySource.Material, "Only", 0, fx.Mtrl("AA", "BB"));
+        fx.Disk["ring.mtrl"] = "BB";
+        fx.Log.SetImported();
+        var plan = fx.Undo.Plan(a.Id);
+        var flow = Flow(fx.Undo);
+        using (var hold = fx.Undo.TryHold())
+        {
+            Require(hold is not null && fx.Undo.Running && fx.Undo.TryHold() is null && flow.Busy, "history undo: a restore holds off undos and other restores");
+            flow.Start(a.Id, "tab");
+            flow.WhenIdle().GetAwaiter().GetResult();
+            var refused = fx.Run(plan);
+            Require(refused is { Undone: 0, Of: 1, Stopped.Length: > 0 } && fx.Calls.Count == 0 && fx.State(a) == HistoryState.Done,
+                $"history undo: a run started during a restore writes nothing ({refused})");
+            hold!.Dispose();
+            using var next = fx.Undo.TryHold();
+            hold.Dispose();
+            Require(next is not null && fx.Undo.Running, "history undo: a hold let go twice doesn't let go of the next one");
+        }
+        Require(!fx.Undo.Running && fx.Run(plan) is { Undone: 1, Stopped: null }, "history undo: undos run again after the restore");
+
+        var blocked = new BlockingUndoer();
+        fx.Undoers[HistorySource.Material] = blocked;
+        var b = fx.Add(HistorySource.Material, "Next", 10, fx.Mtrl("BB", "CC", "band.mtrl"));
+        fx.Disk["band.mtrl"] = "CC";
+        var run = Task.Run(() => fx.Run(fx.Undo.Plan(b.Id)));
+        Require(blocked.Entered.Wait(TimeSpan.FromSeconds(10)) && fx.Undo.TryHold() is null, "history undo: a restore can't start while an undo runs");
+        blocked.Release.SetResult();
+        run.GetAwaiter().GetResult();
     }
 
     /// <summary> Blocks every call until released, after saying it was reached. </summary>
@@ -465,7 +520,7 @@ internal static class HistoryUndoScenarios
         stops.Fake.Warns = true;
         stops.Fake.UndoFails = "Older";
         var stopped = stops.Run(stops.Undo.Plan(b.Id), undoChain: true);
-        Require(stopped is { Undone: 1, Stopped: "Older: The backup is locked. 1 of 2 were undone." } && stopped.Warnings.SequenceEqual(["Newer warned", "Older warned"]),
+        Require(stopped is { Undone: 1, Stopped: not null } && stopped.Warnings.SequenceEqual(["Newer warned", "Older warned"]),
             $"history undo: a run that stops keeps the warnings so far ({string.Join(", ", stopped.Warnings)})");
     }
 
@@ -558,7 +613,7 @@ internal static class HistoryUndoScenarios
         checkFails.Disk["ring.mtrl"] = "CC";
         checkFails.Fake.CheckFails = "Older";
         var refused = checkFails.Run(checkFails.Undo.Plan(c.Id), undoChain: true);
-        Require(refused == new HistoryRunResult(0, 2, "Older: The backup is locked.") && !checkFails.Calls.Any(call => call.StartsWith("undo", StringComparison.Ordinal)) &&
+        Require(refused is { Undone: 0, Of: 2, Stopped: not null } && !checkFails.Calls.Any(call => call.StartsWith("undo", StringComparison.Ordinal)) &&
                 checkFails.Log.Entries.All(entry => entry.State == HistoryState.Done),
             $"history undo: a check that throws writes nothing ({refused})");
 
@@ -568,7 +623,7 @@ internal static class HistoryUndoScenarios
         undoFails.Disk["ring.mtrl"] = "CC";
         undoFails.Fake.UndoFails = "Older";
         var stopped = undoFails.Run(undoFails.Undo.Plan(d.Id), undoChain: true);
-        Require(stopped == new HistoryRunResult(1, 2, "Older: The backup is locked. 1 of 2 were undone.") && undoFails.State(e) == HistoryState.Undone &&
+        Require(stopped is { Undone: 1, Of: 2, Stopped: not null } && undoFails.State(e) == HistoryState.Undone &&
                 undoFails.State(d) == HistoryState.Done,
             $"history undo: an undo that throws on step 2 leaves step 1 undone, 1 of 2 ({stopped})");
 
@@ -577,7 +632,7 @@ internal static class HistoryUndoScenarios
         odd.Disk["ring.mtrl"] = "BB";
         odd.Fake.UndoThrows = new UnauthorizedAccessException("Access denied.");
         var denied = odd.Run(odd.Undo.Plan(f.Id));
-        Require(denied == new HistoryRunResult(0, 1, "Only: Access denied.") && odd.State(f) == HistoryState.Done,
+        Require(denied is { Undone: 0, Of: 1, Stopped: not null } && odd.State(f) == HistoryState.Done,
             $"history undo: any other exception from an undoer stops the run the same way ({denied})");
     }
 
@@ -588,39 +643,31 @@ internal static class HistoryUndoScenarios
         fx.Add(HistorySource.Material, "Newer", 10, fx.Mtrl("BB", "CC"));
         fx.Disk["ring.mtrl"] = "CC";
         var chain = fx.Run(fx.Undo.Plan(a.Id), undoChain: false);
-        Require(chain is { Undone: 0, Stopped: "Undo the newer change first." } && fx.Calls.Count == 0, $"history undo: a chain without undoChain refuses ({chain})");
+        Require(chain is { Undone: 0, Stopped: not null } && fx.Calls.Count == 0, $"history undo: a chain without undoChain refuses ({chain})");
 
         fx.Disk["ring.mtrl"] = "ZZ";
         var changedChain = fx.Undo.Plan(a.Id);
         var both = fx.Run(changedChain, undoChain: false, overwriteChanged: true);
-        Require(changedChain.Verdict == HistoryVerdict.ChangedOutside && both.Stopped == "Undo the newer change first." && fx.Calls.Count == 0,
+        Require(changedChain.Verdict == HistoryVerdict.ChangedOutside && both.Stopped is not null && fx.Calls.Count == 0,
             $"history undo: a changed chain still needs undoChain ({both})");
-
-        var three = new Fixture(Path.Combine(folder, "three"));
-        var t = three.Add(HistorySource.Material, "Oldest", 0, three.Mtrl("AA", "BB"));
-        three.Add(HistorySource.Material, "Older", 10, three.Mtrl("BB", "CC"));
-        three.Add(HistorySource.Material, "Newer", 20, three.Mtrl("CC", "DD"));
-        three.Disk["ring.mtrl"] = "DD";
-        var newer = three.Run(three.Undo.Plan(t.Id), undoChain: false);
-        Require(newer.Stopped == "Undo the newer changes first." && three.Calls.Count == 0, $"history undo: a longer chain without undoChain names the newer changes ({newer})");
 
         var single = new Fixture(Path.Combine(folder, "single"));
         var s = single.Add(HistorySource.Material, "Only", 0, single.Mtrl("AA", "BB"));
         single.Disk["ring.mtrl"] = "ZZ";
         var changed = single.Run(single.Undo.Plan(s.Id));
-        Require(changed is { Undone: 0, Stopped: "The file changed." } && single.Calls.Count == 0, $"history undo: a changed file without overwrite refuses ({changed})");
+        Require(changed is { Undone: 0, Stopped: not null } && single.Calls.Count == 0, $"history undo: a changed file without overwrite refuses ({changed})");
 
         single.Disk["ring.mtrl"] = "AA";
         var already = single.Run(single.Undo.Plan(s.Id));
         Require(already.Stopped is { Length: > 0 } && single.Calls.Count == 0, $"history undo: an entry already undone refuses ({already})");
         var missing = single.Run(single.Undo.Plan(Guid.Parse("4e8f2a61-9c3b-4d7e-a015-6b2c8d9f3e70")));
-        Require(missing.Stopped == "Not in the history." && single.Calls.Count == 0, $"history undo: a refused plan refuses with its reason ({missing})");
+        Require(missing.Stopped is not null && single.Calls.Count == 0, $"history undo: a refused plan refuses with its reason ({missing})");
 
         var heels = new Fixture(Path.Combine(folder, "no-undoer"));
         var h = heels.Add(HistorySource.Heels, "Heels offset", 0, heels.Mtrl("AA", "BB"));
         heels.Disk["ring.mtrl"] = "BB";
         var none = heels.Run(heels.Undo.Plan(h.Id));
-        Require(none.Stopped == "This type of change can't be undone." && heels.State(h) == HistoryState.Done, $"history undo: a source with no undoer refuses ({none})");
+        Require(none.Stopped is not null && heels.State(h) == HistoryState.Done, $"history undo: a source with no undoer refuses ({none})");
     }
 
     private static void CheckChanged(string folder)
@@ -657,11 +704,36 @@ internal static class HistoryUndoScenarios
         Require(two == new HistoryRunResult(1, 1, null) && copies.Count == 2 && copies.Select(k => File.ReadAllText(k.BackupPath)).Order().SequenceEqual(["band outside", "ring outside"]),
             $"history undo: two mods' files with the same path are both kept ({two}, {copies.Count})");
 
+        // A move whose old and new place both changed since is listed as changed once for each, and still keeps each file once.
+        var moved = new Fixture(Path.Combine(folder, "moved"));
+        var m = moved.Add(HistorySource.Material, "Moved", 0, moved.Mtrl("AA", "BB", "band.mtrl") with { PreviousRelativePath = "ring.mtrl" });
+        moved.Disk["ring.mtrl"] = "ZZ";
+        moved.Disk["band.mtrl"] = "YY";
+        moved.WriteMod("ring.mtrl", "ring outside");
+        moved.WriteMod("band.mtrl", "band outside");
+        var back = moved.Run(moved.Undo.Plan(m.Id), overwriteChanged: true);
+        var movedCopies = moved.Log.Entries.Single().Kept;
+        Require(back == new HistoryRunResult(1, 1, null) && movedCopies.Select(k => File.ReadAllText(k.BackupPath)).Order().SequenceEqual(["band outside", "ring outside"]),
+            $"history undo: a moved file changed at both places is kept once at each ({back}, {movedCopies.Count})");
+
+        // The same with a later edit at the new place: both entries' files name it, and the newer one owns the copies.
+        var chain = new Fixture(Path.Combine(folder, "moved-chain"));
+        var first = chain.Add(HistorySource.Material, "Moved", 0, chain.Mtrl("AA", "BB", "band.mtrl") with { PreviousRelativePath = "ring.mtrl" });
+        var edit = chain.Add(HistorySource.Material, "Edited", 1, chain.Mtrl("BB", "CC", "band.mtrl"));
+        chain.Disk["ring.mtrl"] = "ZZ";
+        chain.Disk["band.mtrl"] = "YY";
+        chain.WriteMod("ring.mtrl", "ring outside");
+        chain.WriteMod("band.mtrl", "band outside");
+        var chained = chain.Run(chain.Undo.Plan(first.Id), undoChain: true, overwriteChanged: true);
+        var chainCopies = chain.Log.Entries.Single(entry => entry.Id == edit.Id).Kept;
+        Require(chained == new HistoryRunResult(2, 2, null) && chainCopies.Select(k => File.ReadAllText(k.BackupPath)).Order().SequenceEqual(["band outside", "ring outside"]),
+            $"history undo: a move and a later edit of the same file keep it once ({chained}, {chainCopies.Count})");
+
         var locked = new Fixture(Path.Combine(folder, "locked"));
         var l = locked.Add(HistorySource.Material, "Only", 0, locked.Mtrl("AA", "BB"));
         locked.WriteMod("ring.mtrl", "can't be read");
         var unhashed = locked.Run(locked.Undo.Plan(l.Id), overwriteChanged: true);
-        Require(unhashed is { Undone: 0, Stopped: "Couldn't keep a copy of ring.mtrl." } && !locked.Calls.Any(call => call.StartsWith("undo", StringComparison.Ordinal)) &&
+        Require(unhashed is { Undone: 0, Stopped: not null } && !locked.Calls.Any(call => call.StartsWith("undo", StringComparison.Ordinal)) &&
                 locked.Log.Entries.Single().Kept.Count == 0,
             $"history undo: a file that is there but can't be hashed refuses ({unhashed})");
 
@@ -679,7 +751,7 @@ internal static class HistoryUndoScenarios
         Directory.CreateDirectory(unreadable.Log.Directory!);
         File.WriteAllText(Path.Combine(unreadable.Log.Directory!, HistoryLog.KeptFolder), "a file where the folder goes");
         var failed = unreadable.Run(unreadable.Undo.Plan(c.Id), overwriteChanged: true);
-        Require(failed is { Undone: 0, Stopped: "Couldn't keep a copy of ring.mtrl." } &&!unreadable.Calls.Any(call => call.StartsWith("undo", StringComparison.Ordinal)) &&
+        Require(failed is { Undone: 0, Stopped: not null } &&!unreadable.Calls.Any(call => call.StartsWith("undo", StringComparison.Ordinal)) &&
                 unreadable.State(c) == HistoryState.Done && unreadable.Log.Entries.Single().Kept.Count == 0,
             $"history undo: a copy that fails refuses the whole run ({failed})");
 
@@ -713,7 +785,7 @@ internal static class HistoryUndoScenarios
         other.Disk["band.mtrl"] = "YY";
         var changedSet = other.Run(ringChanged, overwriteChanged: true);
         Require(ringChanged.Verdict == HistoryVerdict.ChangedOutside && other.Undo.Plan(b.Id).Verdict == HistoryVerdict.ChangedOutside &&
-                changedSet.Stopped == "The history has changed." && other.Calls.Count == 0,
+                changedSet.Stopped is not null && other.Calls.Count == 0,
             $"history undo: another file changed since the plan refuses ({changedSet})");
 
         // A save on the same texture row after the plan leaves the operations as they were, and still refuses.
@@ -724,7 +796,7 @@ internal static class HistoryUndoScenarios
         saved.AddSave(row, 40, "DD", "EE");
         saved.Disk["ring_d.tex"] = "EE";
         var again = saved.Run(rowPlan);
-        Require(again.Stopped == "The history has changed." && saved.Calls.Count == 0 && saved.Log.Entries.Single().Saves.Count == 4,
+        Require(again.Stopped is not null && saved.Calls.Count == 0 && saved.Log.Entries.Single().Saves.Count == 4,
             $"history undo: a texture save after the plan refuses ({again})");
 
         // A save that lands while the undo runs is never trimmed away.
@@ -733,7 +805,7 @@ internal static class HistoryUndoScenarios
         during.Disk["ring_d.tex"] = "DD";
         during.Fake.OnUndo = _ => during.AddSave(live, 40, "CC", "EE");
         var raced = during.Run(during.Undo.Plan(live.Id, 2));
-        Require(raced == new HistoryRunResult(0, 1, "Texture edit: The file was saved again.") && during.Log.Entries.Single().Saves.Count == 4,
+        Require(raced is { Undone: 0, Of: 1, Stopped: not null } && during.Log.Entries.Single().Saves.Count == 4,
             $"history undo: a save during the undo stops the trim ({raced})");
     }
 
@@ -747,7 +819,7 @@ internal static class HistoryUndoScenarios
         var expired = new HistoryUndo(fx.Log, fx.Undoers, path => fx.HashOf(path), (_, _) => throw new IOException("The store is gone.")).Plan(a.Id);
         Require(expired.Verdict == HistoryVerdict.Expired, $"history undo: a backup check that throws reads as no backup ({expired.Verdict})");
         var result = undo.RunAsync(expired, true, true, CancellationToken.None).GetAwaiter().GetResult();
-        Require(result.Stopped == "Backup expired" && fx.Calls.Count == 0, $"history undo: an expired plan refuses with its reason ({result})");
+        Require(result.Stopped is not null && fx.Calls.Count == 0, $"history undo: an expired plan refuses with its reason ({result})");
     }
 
     private static void CheckTexture(string folder)

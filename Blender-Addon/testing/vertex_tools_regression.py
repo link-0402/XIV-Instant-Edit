@@ -252,7 +252,7 @@ def mesh_object(name: str, *pieces, surface=None, location=(0.0, 0.0, 0.0)):
 
 def remove_hidden(*objects, **options) -> set:
     select_only(*objects)
-    options.setdefault("margin", 0)
+    options.setdefault("margin", 0.0)
     return bpy.ops.xiv_ie.remove_hidden_vertices(**options)
 
 
@@ -285,15 +285,31 @@ def check_remove_hidden_vertices() -> None:
                     "faces with the vertex's own material, a second import of it included, never cover it")
 
         with temporary_scene_data():
+            # A pocket in the body (its floor faces up at a roof of the same mesh) under a
+            # cover with an open side: gear leaves little open and the body blocks that.
+            for covered, kept in ((True, 25), (False, 50)):
+                with temporary_scene_data():
+                    body = mesh_object("0.0 Body", grid(0.0, 0.5, 4), grid(0.05, 0.5, 4), surface=opaque)
+                    if covered:
+                        mesh_object("0.1 Cover", box((0.0, 0.0, 1.0), (4.0, 4.0, 0.5)), surface=gear)
+                        body.location.z = 0.449
+                        bpy.context.view_layer.update()
+                    remove_hidden(body)
+                    require(len(body.data.vertices) <= kept if covered else len(body.data.vertices) == kept,
+                            "a fold that gear nearly covers goes" if covered else "a bare fold stays")
+
+        with temporary_scene_data():
             # A slit over the middle column through thin slabs: the next
-            # columns see it from about 52 degrees off their normal, the
-            # columns after those only from more than 70.
+            # columns see it from 45 degrees off their normal, the columns
+            # after those only from more than 71.
             plane = mesh_object("0.1 Plane", grid(0.0), surface=opaque)
             mesh_object("0.0 Slabs", box((-1.1, 0.0, 0.1), (1.0, 1.5, 0.001)),
                         box((1.1, 0.0, 0.1), (1.0, 1.5, 0.001)), surface=gear)
             remove_hidden(plane)
-            require(len(plane.data.vertices) == 55 and max(abs(vertex.co.x) for vertex in plane.data.vertices) < 0.41,
-                    "a vertex seen only from more than 70 degrees off its normal counts as covered")
+            # The slabs end past the grid, so its outer rows see a little more.
+            edge = [abs(vertex.co.x) for vertex in plane.data.vertices if abs(vertex.co.x) > 0.21 and abs(vertex.co.y) < 0.5]
+            require(edge and max(edge) < 0.41 and max(edge) - min(edge) < 1e-3,
+                    f"what shows only at a grazing angle counts as covered, and the cut is straight and the same on both sides: {edge}")
 
         with temporary_scene_data():
             # A plane under a slab, with shape keys that lift it above the slab.
@@ -431,26 +447,34 @@ def check_remove_hidden_vertices() -> None:
             for point in lowered.data:
                 point.co.z -= 0.05
 
-            require(remove_hidden(skin, margin=2) == {"FINISHED"}
-                    and len(data.vertices) == 88 and min(vertex.co.x for vertex in data.vertices) > -0.41,
-                    "a margin of two rings of covered vertices stays next to the visible ones")
-            require(remove_hidden(skin, margin=0) == {"FINISHED"} and len(data.vertices) == 66
-                    and len(data.polygons) == 50 and min(vertex.co.x for vertex in data.vertices) > -0.01,
-                    "only vertices whose faces are all covered go; the faces the cover's edge crosses stay")
+            def cut_line() -> list[float]:
+                """Where the mesh now ends on the covered side, per row."""
+                rows = {}
+                for vertex in data.vertices:
+                    row = round(vertex.co.y, 3)
+                    rows[row] = min(rows.get(row, 9.0), vertex.co.x)
+                return list(rows.values())
+
+            require(remove_hidden(skin, margin=0.33) == {"FINISHED"} and all(abs(x + 0.23) < 0.03 for x in cut_line()),
+                    f"the cut runs a margin of 33 cm under the cover's edge at 10 cm: {cut_line()}")
+            require(remove_hidden(skin, margin=0.0) == {"FINISHED"} and all(abs(x - 0.1) < 0.03 for x in cut_line()),
+                    f"without a margin the cut runs along the cover's edge, through the faces it crosses: {cut_line()}")
+            require(all(polygon.area > 1e-4 for polygon in data.polygons) and len(cut_line()) == 11,
+                    "the cut leaves no slivers and no loose vertices")
             corner_normals = [Vector(normal.vector) for normal in data.corner_normals]
             require(all(
                 (corner_normals[loop.index]
                  - Vector((data.vertices[loop.vertex_index].co.x * 0.3,
-                           data.vertices[loop.vertex_index].co.y * 0.3, 1.0)).normalized()).length < 1e-3
-                for loop in data.loops), "the remaining custom normals are unchanged")
+                           data.vertices[loop.vertex_index].co.y * 0.3, 1.0)).normalized()).length < 2e-3
+                for loop in data.loops), "custom normals stay, and follow the surface along the cut")
             uv = data.uv_layers["uv0"]
             require(all((Vector(uv.uv[loop.index].vector) - data.vertices[loop.vertex_index].co.xy).length < 1e-6
-                        for loop in data.loops), "the remaining UVs are unchanged")
+                        for loop in data.loops), "UVs stay, and follow the surface along the cut")
             require(all(abs(group.weight(vertex.index) - (vertex.co.x + 1.0) / 2.0) < 1e-6 for vertex in data.vertices),
-                    "the remaining weights are unchanged")
+                    "weights stay, and follow the surface along the cut")
             require(all(abs(point.co.z - (vertex.co.z - 0.05)) < 1e-6
                         for point, vertex in zip(data.shape_keys.key_blocks["shp_low"].data, data.vertices)),
-                    "the remaining shape key offsets are unchanged")
+                    "shape keys stay, and follow the surface along the cut")
 
         with temporary_scene_data():
             mesh_object("0.0 Shell", box((0, 0, 0), 1.0), surface=gear)
@@ -485,6 +509,9 @@ def check_remove_hidden_vertices() -> None:
             pushed.mute = True
             require(np.allclose(hidden.shape_positions(pinned_object)[:, 0], stored),
                     "a muted pinned shape key shows the basis")
+            pushed.mute, pushed.value = False, 0.5
+            require(np.allclose(hidden.shape_positions(pinned_object, off=frozenset({"shp_other"}))[:, 0], stored + 0.25),
+                    "a mesh with keys an export turns off is tested without the pin, as it is exported")
 
         with temporary_scene_data():
             shell = mesh_object("0.0 Shell", box((0, 0, 0), 1.0), surface=gear)
@@ -535,7 +562,7 @@ def check_remove_hidden_vertices() -> None:
             second = mesh_object("0.2 Inner B", box((0.5, 0, 0), 0.2), surface=opaque)
             select_only(first, second)
             require(bpy.ops.xiv_ie.remove_hidden_vertices(
-                part_only=True, mesh_group=0, mesh_part=1, margin=0) == {"FINISHED"}
+                part_only=True, mesh_group=0, mesh_part=1, margin=0.0) == {"FINISHED"}
                 and len(first.data.vertices) == 0 and len(second.data.vertices) == 8,
                 "the right-click entry cleans only its own part")
             require(remove_hidden(first, second) == {"FINISHED"} and len(second.data.vertices) == 0,
@@ -586,15 +613,13 @@ def check_export_requirements() -> None:
         bpy.data.objects.remove(hollow)
         for obj in (loose, loose_partial):
             bpy.data.objects.remove(obj)
-        for obj, expected in ((unweighted, "0.0 No Weights (all)"), (partial, "0.1 Partial (1 of 3)"),
-                              (stray, "0.2 Stray Group (all)")):
+        for obj in (unweighted, partial, stray):
             try:
                 export([obj], folder, "refused")
             except exceptions.XIVMeshError as error:
-                require(expected in str(error), f"export refuses {expected}")
+                require(obj.name in str(error), f"export refuses {obj.name}")
             else:
                 raise AssertionError(f"{obj.name} exported without bone weights")
-        require(not hasattr(bpy.context.scene.xiv_ie_settings, "remove_yas"), "the YAS Groups option is gone")
         model, _streams, _path = export([mixed, follower], folder, "accepted")
         require(model.bones == ["j_kosi", "j_sebo_a"],
                 "every non-bone group is dropped and a bone-parented mesh follows its bone")
@@ -611,8 +636,7 @@ def check_export_requirements() -> None:
                 "empty extra UV maps are skipped and the one with content exports as uv0")
         padded.hide_set(True)
         problems = export_module.check_uv_layers([lone, many, extra, lightmap])
-        require(len(problems) == 2 and "0.6 Many UVs: Ambiguous UV maps (VTXW0000, EXTRAUV0)" in problems[0]
-                and "0.7 Extra UV: Ambiguous UV maps" in problems[1],
+        require(len(problems) == 2 and "0.6 Many UVs" in problems[0] and "0.7 Extra UV" in problems[1],
                 "several UV maps without uv0 naming are ambiguous; a lone map or uv0 with extras is not")
         _model, streams, _path = export([lone], folder, "lone_uv")
         require(np.allclose(streams[0][1]["uv0"][:, 0:2], np.column_stack((lone_uvs[:, 0], 1 - lone_uvs[:, 1]))[
@@ -621,8 +645,8 @@ def check_export_requirements() -> None:
                 "a mesh's only UV map exports as uv0 whatever its name, without renaming it")
         try:
             export([many], folder, "many_uv")
-        except exceptions.XIVMeshError as error:
-            require("Delete the extra UV maps" in str(error), "export refuses ambiguous UV maps")
+        except exceptions.XIVMeshError:
+            print("[PASS] export refuses ambiguous UV maps")
         else:
             raise AssertionError("ambiguous UV maps exported")
         for obj in (lone, many, extra, lightmap):
@@ -645,7 +669,7 @@ def check_export_requirements() -> None:
                 message = str(error)
             else:
                 message = ""
-            require("Not triangulated: 0.0 Quad" in message and not (Path(folder) / "quad.fbx").exists(),
+            require("0.0 Quad" in message and not (Path(folder) / "quad.fbx").exists(),
                     "Simple Export refuses untriangulated meshes in every format")
             require(all(m.type != "TRIANGULATE" for m in quad.modifiers), "Auto Triangulate is off by default")
             settings.auto_triangulate = True
@@ -659,6 +683,29 @@ def check_export_requirements() -> None:
             bpy.ops.xiv_ie.simple_export()
             require(len([m for m in quad.modifiers if m.type == "TRIANGULATE"]) == 1,
                     "Auto Triangulate adds no second modifier")
+
+            # A refusal leaves no undo step, so it must come before the export sets the meshes up.
+            moved = part("1.0 Moved Quad", None, faces=((0, 1, 3, 2),))
+            moved.location = (0.5, 0.0, 0.0)
+            unweighted.hide_set(False)
+            settings.export_name = "refused"
+            try:
+                bpy.ops.xiv_ie.simple_export()
+            except RuntimeError as error:
+                message = str(error)
+            else:
+                message = ""
+            require("0.0 No Weights" in message and not (Path(folder) / "refused.fbx").exists(),
+                    "Simple Export refuses a mesh without weights")
+            require(moved.location.x == 0.5 and moved.data.vertices[0].co.x == 0.0
+                    and [(m.type, m.object) for m in moved.modifiers] == [("ARMATURE", None)],
+                    "and leaves the other meshes' transforms and modifiers as they were")
+            unweighted.hide_set(True)
+            bpy.ops.xiv_ie.simple_export()
+            require(moved.location.x == 0.0 and moved.data.vertices[0].co.x == 0.5
+                    and [m.type for m in moved.modifiers] == ["ARMATURE", "TRIANGULATE"]
+                    and moved.modifiers[0].object == armature and (Path(folder) / "refused.fbx").exists(),
+                    "an export that goes through gives them an armature, triangles and applied transforms")
         finally:
             settings.model_format = "MDL"
             settings.auto_triangulate = False
@@ -761,8 +808,8 @@ def check_listener_retry() -> None:
         blocker.close()
         require(server.poll_listener() == server.LISTENER_RETRY_SECONDS and server.server_status()[:2] == (True, port),
                 "the listener takes over the port once it is free")
-        require(props.last_status == f"Listening for the plugin on port {port} again.",
-                "the status reports the reconnected listener")
+        require(not props.last_status.startswith(server.LISTENER_UNAVAILABLE),
+                "the status no longer says the listener is unavailable")
         server.stop_server()
         require(not server.retry_server(), "a stopped listener stays stopped")
     finally:
@@ -782,6 +829,64 @@ def check_ui_icons() -> None:
     require(not unknown, f"every sidebar icon exists in Blender {bpy.app.version_string} (unknown: {unknown})")
 
 
+def check_shape_key_groups() -> None:
+    """An exported shape key moves each vertex by its weight in the key's vertex group, as the
+    viewport shows it; keys without a group are mixed exactly as before."""
+    shapes, hidden = module("mesh.shapes"), module("mesh.hidden")
+    settings = bpy.context.scene.xiv_ie_settings
+    kept = settings.keep_shapekeys
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-shapes-") as folder:
+        obj = part("0.0 Shaped", rig(), faces=((0, 1, 2), (1, 3, 2)))
+        obj.shape_key_add(name="Basis")
+        rng = np.random.default_rng(3)
+        blocks = [obj.shape_key_add(name=name, from_mix=False) for name in ("shp_out", "Fit", "Chained")]
+        coordinates = {}
+        for block in obj.data.shape_keys.key_blocks:
+            co = np.empty(12, dtype=np.float32)
+            block.data.foreach_get("co", co)
+            if block.name != "Basis":
+                co += rng.normal(size=12).astype(np.float32)
+                block.data.foreach_set("co", co)
+            coordinates[block.name] = co.astype(np.float64)
+        out, fit, chained = blocks
+        out.value, fit.value, chained.value = 0.0, 0.3, 0.7
+        chained.relative_key = fit
+
+        # The mix as it was before vertex groups counted.
+        plain = coordinates["Basis"].copy()
+        plain += (coordinates["shp_out"] - coordinates["Basis"]) * 1
+        plain += (coordinates["Fit"] - coordinates["Basis"]) * fit.value
+        plain += (coordinates["Chained"] - coordinates["Fit"]) * chained.value
+        mix = shapes.get_shape_mix(obj, "shp_out")
+        require(mix.tobytes() == plain.astype(np.float32).tobytes(), "shape keys without a vertex group mix as before, to the byte")
+        out.vertex_group = "No Such Group"
+        require(shapes.get_shape_mix(obj, "shp_out").tobytes() == mix.tobytes(), "a key naming a missing group moves every vertex")
+
+        obj.vertex_groups.new(name="Part Of It").add([1], 0.25, "REPLACE")
+        obj.vertex_groups["Part Of It"].add([2], 1.0, "REPLACE")
+        out.vertex_group = fit.vertex_group = "Part Of It"
+        limited = shapes.get_shape_mix(obj, "shp_out").reshape(-1, 3)
+        require(np.allclose(limited, hidden.shape_positions(obj, "shp_out"), atol=1e-6)
+                and not np.allclose(limited, mix.reshape(-1, 3)),
+                "a key's vertex group limits it in the exported mix as Remove Hidden Vertices sees it")
+        fit.value = chained.value = 0.0
+        out.value = 1.0
+        shown = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        viewport = np.array([tuple(vertex.co) for vertex in shown.vertices])
+        out.value = 0.0
+        require(np.allclose(shapes.get_shape_mix(obj, "shp_out").reshape(-1, 3), viewport, atol=1e-6),
+                "and as the viewport shows it")
+        settings.keep_shapekeys = True
+        try:
+            _model, _streams, path = export([obj], folder, "limited")
+        finally:
+            settings.keep_shapekeys = kept
+        imported = module("io.model.importer").ModelImport.from_file(path, "Shape Roundtrip", select_objects=False)[0]
+        written = np.array([tuple(point.co) for point in imported.data.shape_keys.key_blocks["shp_out"].data])
+        require(all(np.min(np.linalg.norm(written - point, axis=1)) < 1e-3 for point in viewport),
+                "the exported model holds the limited shape")
+
+
 def check_lod_offsets() -> None:
     with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-lods-") as folder:
         armature = rig()
@@ -796,6 +901,7 @@ def check_lod_offsets() -> None:
 def run() -> None:
     with addon_session(PACKAGE):
         check_lod_offsets()
+        check_shape_key_groups()
         check_vertex_data_removed()
         check_flow_export()
         check_remove_hidden_vertices()

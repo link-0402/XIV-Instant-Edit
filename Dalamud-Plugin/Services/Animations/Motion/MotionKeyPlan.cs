@@ -156,7 +156,7 @@ internal static class MotionKeyPlans
             if (move.Bone != null)
                 continue;
             var match = Nearest(poses, move.Source);
-            if (match is { End: true } && move.Change != MotionKeyChange.Added)
+            if (move.Change != MotionKeyChange.Added && !Inside(move.Source, length))
                 continue;
             switch (move.Change)
             {
@@ -226,7 +226,7 @@ internal static class MotionKeyPlans
                 if (move.Bone != bone)
                     continue;
                 var match = Nearest(slots, move.Source);
-                if (match is { End: true } && move.Change != MotionKeyChange.Added)
+                if (move.Change != MotionKeyChange.Added && !Inside(move.Source, length))
                     continue;
                 switch (move.Change)
                 {
@@ -365,12 +365,17 @@ internal static class MotionKeyPlans
 
     private static bool Inside(float source, int length) => source > 0 && source < length;
 
-    /// <summary>The key whose source is nearest <paramref name="source"/>, within <see cref="Reach"/>; the earlier on a tie.</summary>
+    /// <summary>
+    /// The key whose source is nearest <paramref name="source"/>, within <see cref="Reach"/>; the earlier on a tie. Never an end,
+    /// nor a key another change already took: after a cut two changes can lie closer than that, and each keeps its own key.
+    /// </summary>
     private static Slot? Nearest(List<Slot> slots, float source)
     {
         Slot? best = null;
         foreach (var slot in slots)
         {
+            if (slot.End || slot.Edited && slot.Source != source)
+                continue;
             var distance = MathF.Abs(slot.Source - source);
             if (distance <= Reach && (best == null || distance < MathF.Abs(best.Source - source) ||
                                       distance == MathF.Abs(best.Source - source) && slot.Source < best.Source))

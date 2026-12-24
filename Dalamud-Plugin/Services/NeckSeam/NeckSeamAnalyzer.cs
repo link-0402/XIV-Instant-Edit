@@ -47,6 +47,7 @@ internal enum NeckSeamFixKind
 {
     None,
     NeckMorph,
+    MuscleTone,
     Material,
     Textures,
     Weld,
@@ -77,6 +78,10 @@ internal sealed class NeckSeamReport
     public required IReadOnlySet<uint> TexturesToBlend { get; init; }
     public bool TexturesDiffer => TexturesToBlend.Count > 0;
     public required bool HasNeckMorphs { get; init; }
+    /// <summary> Whether the face lost its vertex colours at the neck, so the muscle slider changes its skin and not the body's. </summary>
+    public required bool MuscleToneLost { get; init; }
+    /// <summary> Whether both sides of the neck draw the same face texels but need different colours there, which one texture can't give them. </summary>
+    public required bool MirroredSidesDiffer { get; init; }
 
     internal required NeckSeamAnalyzer.Seam Seam { get; init; }
     internal required NeckSeamAnalyzer.Side FaceSide { get; init; }
@@ -87,7 +92,7 @@ internal sealed class NeckSeamReport
     internal required IReadOnlyDictionary<uint, SeamImage> FaceImages { get; init; }
     internal required IReadOnlyDictionary<uint, SeamImage> BodyImages { get; init; }
 
-    public bool AnyFix => NeckMorphs.Count > 0 || Material.Any || TexturesDiffer;
+    public bool AnyFix => NeckMorphs.Count > 0 || MuscleToneLost || Material.Any || TexturesDiffer;
     public NeckSeamSeverity Worst => Findings.Count == 0 ? NeckSeamSeverity.Ok : Findings.Max(f => f.Severity);
 }
 
@@ -114,6 +119,8 @@ internal static class NeckSeamAnalyzer
     /// <summary> Skin tone influence scales the diffuse by up to about its own size on dark skin, so it gets the colour's limit: 0.007 at the sides measured 1.5 of 255. </summary>
     private const float InfluenceLimit = ColourLimit;
     private const float DensityBand = 0.03f;
+    /// <summary> Vertex colours further apart than this at the neck are listed. </summary>
+    private const float VertexColourLimit = 0.05f;
     private const int BodyTextureEdge = 1024;
     private static readonly Regex FaceModel = new(@"^chara/human/c(?<race>\d{4})/obj/face/f\d{4}/model/c\d{4}f\d{4}_fac\.mdl$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -223,7 +230,7 @@ internal static class NeckSeamAnalyzer
         var findings = new List<NeckSeamFinding>();
 
         // ---- Geometry ----------------------------------------------------------------------------
-        var (vertexGap, vertexAngle, weightDiff, colorDiff) = CompareRings(face, body.Side);
+        var (vertexGap, vertexAngle, weightDiff, faceColor, bodyColor) = CompareRings(face, body.Side);
         findings.Add(new NeckSeamFinding("Neck ring fit", $"{face.Ring.Length} vertices", $"{body.Side.Ring.Length} vertices",
             vertexGap.Max > SnapRadius ? NeckSeamSeverity.Problem : vertexGap.Max > 0.0005f ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
             $"The body's neck edge is {Mm(vertexGap.Mean)} from the face's on average (up to {Mm(vertexGap.Max)})." +
@@ -255,10 +262,24 @@ internal static class NeckSeamAnalyzer
                 : "Both edges follow the same bones, so they stay together when the head moves.",
             NeckSeamFixKind.None));
 
-        if (colorDiff.X > 0.05f || colorDiff.Z > 0.05f || colorDiff.W > 0.05f)
-            findings.Add(new NeckSeamFinding("Vertex colour at the edge", "", $"R {colorDiff.X:0.00} · B {colorDiff.Z:0.00} · A {colorDiff.W:0.00}",
+        // The shader scales the normal map by 1 + red × (muscle tone − 1), so red that differs shows once the slider isn't at 100.
+        var muscleToneLost = false;
+        if (MathF.Abs(faceColor.X - bodyColor.X) > VertexColourLimit)
+        {
+            // Game bodies and faces hold 0 at the neck. A face that lost its colours is white there, and only that is safe to undo.
+            muscleToneLost = bodyColor.X <= VertexColourLimit &&
+                             face.Ring.Select(w => face.Mesh.Colors[face.Topology.Representative[w]]).All(c => c == Vector4.One || c.X <= VertexColourLimit) &&
+                             faceModel.WithoutLostMuscleTone(face.Mesh.Material) is not null;
+            findings.Add(new NeckSeamFinding("Muscle tone", $"{faceColor.X:0.00}", $"{bodyColor.X:0.00}", NeckSeamSeverity.Warning,
+                "How much the muscle slider changes the skin (vertex colour red). A difference shows when the slider isn't at 100." +
+                (muscleToneLost ? "" : " Fix it in Blender."),
+                muscleToneLost ? NeckSeamFixKind.MuscleTone : NeckSeamFixKind.None));
+        }
+        var colorDiff = Vector4.Abs(faceColor - bodyColor);
+        if (colorDiff.Z > VertexColourLimit || colorDiff.W > VertexColourLimit)
+            findings.Add(new NeckSeamFinding("Vertex colour at the edge", "", $"B {colorDiff.Z:0.00} · A {colorDiff.W:0.00}",
                 NeckSeamSeverity.Info,
-                "Vertex colour at the edge: red is muscle tone, blue is specular strength, alpha is the detail tile. Fix differences in Blender.",
+                "Vertex colour at the edge: blue is specular strength, alpha is the detail tile. Fix differences in Blender.",
                 NeckSeamFixKind.None));
 
         // ---- Textures: the face's whole, the body's at a smaller mip (it is only sampled at the seam) ----
@@ -353,6 +374,7 @@ internal static class NeckSeamAnalyzer
 
         // ---- Textures along the seam -------------------------------------------------------------
         var channels = CompareTextures(seam, faceImages, bodyImages, snapped: true);
+        var sidesDiffer = false;
         var blend = new HashSet<uint>();
         // Judged where the two sides differ most, not by the ring's averages: a difference at the sides or back alone shows there.
         void Channel(string title, uint sampler, Pair pair, float threshold, string detail, string format = "0.000")
@@ -370,9 +392,11 @@ internal static class NeckSeamAnalyzer
             var off = diffuse.MaxDifference > ColourLimit;
             if (off)
                 blend.Add(SkinMaterial.DiffuseSampler);
+            sidesDiffer = off && MirroredSides(seam, faceImages[SkinMaterial.DiffuseSampler], bodyImages[SkinMaterial.DiffuseSampler]);
             findings.Add(new NeckSeamFinding("Skin colour at the seam", Rgb(diffuse.Face), Rgb(diffuse.Body),
                 off ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
-                $"Diffuse colour across the neck, smoothed over 1 cm (max difference: {diffuse.MaxDifference * 255:0.#} of 255).",
+                $"Diffuse colour across the neck, smoothed over 1 cm (max difference: {diffuse.MaxDifference * 255:0.#} of 255)." +
+                (sidesDiffer ? " The body's left and right differ but the face is mirrored: make the face asymmetric first." : ""),
                 off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
         if (channels.SkinInfluence is { } influence)
@@ -421,6 +445,8 @@ internal static class NeckSeamAnalyzer
             Material = match,
             TexturesToBlend = blend,
             HasNeckMorphs = hasMorphs,
+            MuscleToneLost = muscleToneLost,
+            MirroredSidesDiffer = sidesDiffer,
             Seam = seam,
             FaceSide = face,
             FaceModelBytes = faceInput.Bytes,
@@ -602,7 +628,7 @@ internal static class NeckSeamAnalyzer
 
     private readonly record struct Stat(float Mean, float Max);
 
-    private static (Stat Gap, Stat Angle, float Weights, Vector4 Colors) CompareRings(Side face, Side body)
+    private static (Stat Gap, Stat Angle, float Weights, Vector4 FaceColor, Vector4 BodyColor) CompareRings(Side face, Side body)
     {
         var gaps = new List<float>();
         var angles = new List<float>();
@@ -621,8 +647,7 @@ internal static class NeckSeamAnalyzer
             faceColor += face.Mesh.Colors[fv];
             bodyColor += body.Mesh.Colors[bv];
         }
-        var colors = Vector4.Abs(faceColor - bodyColor) / face.Ring.Length;
-        return (new Stat(gaps.Average(), gaps.Max()), new Stat(angles.Average(), angles.Max()), weightDiff, colors);
+        return (new Stat(gaps.Average(), gaps.Max()), new Stat(angles.Average(), angles.Max()), weightDiff, faceColor / face.Ring.Length, bodyColor / face.Ring.Length);
     }
 
     /// <summary> A surface's normal at a point on it, blended from its triangle's corners. </summary>
@@ -777,6 +802,30 @@ internal static class NeckSeamAnalyzer
             Channel(faceMask, bodyMask, c => c.Z),
             normal,
             faceNormal?.Average(c => c.W) ?? 0f);
+    }
+
+    /// <summary>
+    /// Whether points mirrored left to right read the same face texels but need colour corrections further
+    /// apart than <see cref="ColourLimit"/>. The body may have a tattoo or shading on one side of the neck.
+    /// </summary>
+    private static bool MirroredSides(Seam seam, SeamImage face, SeamImage body)
+    {
+        const float mirrorReach = 0.002f, sameUv = 0.002f;
+        var wanted = Smooth(seam, seam.BodyUv.Zip(seam.FaceUv, (b, f) => body.Sample(b) - face.Sample(f)).ToArray());
+        for (var i = 0; i < seam.Count; i++)
+        {
+            if (seam.Positions[i].X <= 0)
+                continue;
+            var mirrored = seam.Positions[i] with { X = -seam.Positions[i].X };
+            var other = 0;
+            for (var j = 1; j < seam.Count; j++)
+                if (Vector3.DistanceSquared(seam.Positions[j], mirrored) < Vector3.DistanceSquared(seam.Positions[other], mirrored))
+                    other = j;
+            if (Vector3.Distance(seam.Positions[other], mirrored) <= mirrorReach && Vector2.Distance(seam.FaceUv[other], seam.FaceUv[i]) <= sameUv &&
+                MaxComponent(Vector4.Abs(wanted[i] - wanted[other])) > ColourLimit)
+                return true;
+        }
+        return false;
     }
 
     // ---- Shader math ---------------------------------------------------------------------------------

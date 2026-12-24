@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
@@ -31,17 +32,23 @@ public sealed class OnScreenService : IDisposable
     private readonly ResourceSourceAttributor _sourceAttributor;
     private readonly IPluginLog _log;
     private readonly Lock _lock = new();
-    private readonly HashSet<string> _reportedAmbiguities = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _reported = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _lifetime = new();
-    private readonly ResourceUiNames _uiNames = new();
+    private readonly SnapshotFreshness _freshness = new();
+    // The collections whose mod settings changed since the last look; Penumbra tells on its thread.
+    private readonly ConcurrentDictionary<Guid, byte> _changedCollections = new();
+    private volatile bool _modsChanged;
 
-    /// <summary> The object-table slots the game puts GPose actors in. </summary>
-    private const int GPoseFirstIndex = 201, GPoseLastIndex = 242;
+    /// <summary> How long a capture that got nothing from Penumbra waits before the next try. </summary>
+    private const long RetryMs = 5000;
 
     private IReadOnlyList<OnScreenObject> _items = Array.Empty<OnScreenObject>();
     private bool _refreshing;
-    // A refresh with fresh names was asked for while another ran.
-    private bool _freshAgain;
+    // A refresh was asked for by hand while another ran.
+    private bool _again;
+    // What the game had loaded when the last capture was made; null before the first, after a failed one and without Penumbra.
+    private ulong? _captured;
+    private long _nextLook;
 
     internal OnScreenService(
         IObjectTable objects,
@@ -57,9 +64,23 @@ public sealed class OnScreenService : IDisposable
         _penumbra = penumbra;
         _sourceAttributor = sourceAttributor;
         _log = log;
+        _penumbra.ModSettingChanged += OnModSettingChanged;
+        _penumbra.ModsChanged += OnModsChanged;
     }
 
-    public void Dispose() => _lifetime.Cancel();
+    /// <summary> The item a worn model shows; null until the Mod Browser's game data is there. </summary>
+    internal Func<WornModel, string?>? ItemName { get; set; }
+
+    public void Dispose()
+    {
+        _penumbra.ModSettingChanged -= OnModSettingChanged;
+        _penumbra.ModsChanged -= OnModsChanged;
+        _lifetime.Cancel();
+    }
+
+    private void OnModSettingChanged(Guid collection, string mod) => _changedCollections.TryAdd(collection, 0);
+
+    private void OnModsChanged() => _modsChanged = true;
 
     public bool IsRefreshing
     {
@@ -72,52 +93,50 @@ public sealed class OnScreenService : IDisposable
     }
 
     /// <summary>
-    /// Whether a change to the actor at this address can alter the snapshot: it is one of
-    /// the listed actors, or nothing has been captured yet. Safe to call from any thread.
+    /// Refreshes the snapshot once it no longer matches what the game has loaded, or a mod setting of the listed
+    /// actors' collections changed. Call every frame a window that shows it is drawn; it looks four times a second.
     /// </summary>
-    public bool ShowsActor(nint address)
+    public void KeepFresh()
     {
-        var items = Items;
-        return items.Count == 0 || items.Any(item => item.Address == address);
+        var now = Environment.TickCount64;
+        if (now < _nextLook || IsRefreshing)
+            return;
+        _nextLook = now + SnapshotFreshness.SampleMs;
+        var asked = TakeModChange();
+        ulong? captured;
+        lock (_lock)
+            captured = _captured;
+        if (_freshness.Due(now, LoadedResources.Read(_clientState.IsGPosing), captured, asked))
+            RequestRefresh();
     }
 
-    /// <summary>
-    /// Whether a redraw of the object at this index can change the snapshot: your character, an object
-    /// it owns, or one listed now. Other players' redraws, which sync plugins cause all the time, can't.
-    /// Call on the framework thread: it reads the object table.
-    /// </summary>
-    public bool Concerns(int objectIndex)
+    /// <summary> Whether mods, or the settings of a collection a listed actor uses, changed since the last call. Sync plugins change other players' all the time. </summary>
+    private bool TakeModChange()
     {
-        if (Items.Any(item => item.ObjectIndex == objectIndex))
-            return true;
-        // GPose actors (Penumbra lists the posed copies with the player's trees): one that just
-        // appeared isn't listed or owned yet. Only posing tools redraw them, so it stays rare.
-        if (_clientState.IsGPosing && objectIndex is >= GPoseFirstIndex and <= GPoseLastIndex)
-            return true;
-        if (_objects.LocalPlayer is not { } player)
-            return false;
-        if (objectIndex == player.ObjectIndex)
-            return true;
-        var candidate = _objects[objectIndex];
-        return candidate is not null && candidate.Address != nint.Zero &&
-               IsSupportedOwnedObject(candidate) && IsOwnedByLocalPlayer(candidate, player);
+        var changed = _modsChanged;
+        _modsChanged = false;
+        if (_changedCollections.IsEmpty)
+            return changed;
+        var collections = _changedCollections.Keys.ToArray();
+        foreach (var collection in collections)
+            _changedCollections.TryRemove(collection, out _);
+        // A change without a collection applies to all of them.
+        return changed || collections.Contains(Guid.Empty) ||
+               Items.Select(item => (int)item.ObjectIndex).Prepend(0).Distinct().Any(index => _penumbra.CollectionIdOnFramework(index) is { } used && collections.Contains(used));
     }
 
-    /// <summary> Collects a new snapshot; <paramref name="fresh"/> (a refresh you asked for) also asks Penumbra for every UI name again. </summary>
+    /// <summary> Collects a new snapshot; with <paramref name="fresh"/> (a refresh you asked for) one that starts after this call. </summary>
     public void RequestRefresh(bool fresh = false)
     {
         lock (_lock)
         {
             if (_refreshing)
             {
-                // Asked for while one runs (a chat command): run again with fresh names once it ends.
-                _freshAgain |= fresh;
+                _again |= fresh;
                 return;
             }
             _refreshing = true;
         }
-        if (fresh)
-            _uiNames.Forget();
 
         try
         {
@@ -135,31 +154,36 @@ public sealed class OnScreenService : IDisposable
         }
     }
 
-    private void OnCollected(Task<List<OnScreenObject>> task)
+    private void OnCollected(Task<(List<OnScreenObject> Items, ulong? Loaded)> task)
     {
         if (task.IsFaulted && !_lifetime.IsCancellationRequested)
-            _log.Error(task.Exception?.GetBaseException(), "Failed to collect player resource trees.");
+            ReportOnce("collect", $"Could not collect the player's resource trees: {task.Exception?.GetBaseException().Message}");
 
         bool again;
         lock (_lock)
         {
-            _items = task.IsCompletedSuccessfully ? task.Result : Array.Empty<OnScreenObject>();
+            // A failed capture keeps the list it would have replaced, and is tried again.
+            _captured = null;
+            if (task.IsCompletedSuccessfully)
+                (_items, _captured) = task.Result;
+            if (_captured is null)
+                _nextLook = Environment.TickCount64 + RetryMs;
             _refreshing = false;
-            again = _freshAgain;
-            _freshAgain = false;
+            again = _again;
+            _again = false;
         }
         if (again && !_lifetime.IsCancellationRequested)
             RequestRefresh(fresh: true);
     }
 
     /// <summary> Runs on a worker; only <see cref="CollectTrees"/> visits the framework thread. </summary>
-    private List<OnScreenObject> CollectSnapshot()
+    private (List<OnScreenObject> Items, ulong? Loaded) CollectSnapshot()
     {
         var token = _lifetime.Token;
 
         // Block this worker, not the frame, until the next framework tick. Awaiting instead
         // would resume the pruning below inline on the framework thread that completes it.
-        var joined = _framework.RunOnTick(CollectTrees, cancellationToken: token)
+        var (joined, loaded) = _framework.RunOnTick(CollectTrees, cancellationToken: token)
             .GetAwaiter().GetResult();
 
         var result = new List<OnScreenObject>(joined.Count);
@@ -177,7 +201,7 @@ public sealed class OnScreenService : IDisposable
             }
         }
 
-        return result;
+        return (result, loaded);
     }
 
     /// <summary>
@@ -199,19 +223,21 @@ public sealed class OnScreenService : IDisposable
             _objects.LocalPlayer is not { Address: not 0 } localPlayer)
             return null;
         ushort[] index = [localPlayer.ObjectIndex];
-        if (NamedTrees(index) is not [{ } tree])
+        if (_penumbra.GetResourceTrees(index, withUiData: false) is not [{ } tree])
             return null;
         var paths = _penumbra.GetResourcePaths(index);
         return new JoinedTree(localPlayer.ObjectIndex, localPlayer.Address, Actors.ActorLabels.You,
             ActorPresentationCategory.Player, tree, paths.Length > 0 ? paths[0] : null, HiddenGearOf(localPlayer),
-            SlotSkinMaterialsOf(localPlayer));
+            SlotSkinMaterialsOf(localPlayer), WornNamesOf(tree, localPlayer));
     }
 
     /// <summary> An immutable, pruned and attributed copy of one joined tree; null when nothing in it is kept. </summary>
     private OnScreenObject? ToOnScreenObject(JoinedTree entry)
     {
+        var names = ResourceNames.Of(entry.Tree, entry.Worn, model => ItemName?.Invoke(model),
+            entry.Category == ActorPresentationCategory.Player ? null : entry.Name);
         IReadOnlyList<ResourceNode> roots = (entry.Tree.Nodes ?? [])
-            .Select(node => CopyPrunedNode(node, entry.HiddenGear, entry.SlotSkinMaterials))
+            .Select(node => CopyPrunedNode(node, names, entry.HiddenGear, entry.SlotSkinMaterials))
             .Where(node => node is not null)
             .Cast<ResourceNode>()
             .OrderBy(node => SectionOrder(node.ResourceSection))
@@ -238,22 +264,29 @@ public sealed class OnScreenService : IDisposable
     /// Fetches Penumbra's player trees on the framework thread, joins them to the object
     /// table and recovers missing owned objects. Only plain values leave this method.
     /// </summary>
-    private List<JoinedTree> CollectTrees()
+    private (List<JoinedTree> Trees, ulong? Loaded) CollectTrees()
     {
         // IClientState has no LocalPlayer property in the installed Dalamud API. It is
         // injected to gate snapshots on a live client; IObjectTable.LocalPlayer is the
         // supported local-player identity source for this API version.
         if (_lifetime.IsCancellationRequested || !_clientState.IsLoggedIn ||
             _objects.LocalPlayer is not { Address: not 0 } localPlayer)
-            return [];
+            return ([], 0);
 
-        var trees = NamedPlayerTrees();
+        // In the same visit as the trees, so anything that loads later counts as a change.
+        var loaded = LoadedResources.Read(_clientState.IsGPosing).Signature;
+        // Without Penumbra the list is empty, and tried again until it is back.
+        if (!_penumbra.Available)
+            return ([], null);
+        var trees = _penumbra.GetPlayerResourceTrees(withUiData: false);
         var resolvedPaths = _penumbra.GetPlayerResourcePaths();
 
         var treeEntries = trees
             .Select(entry => new TreeEntry(entry.Key, entry.Value, resolvedPaths.GetValueOrDefault(entry.Key)))
             .ToList();
         AddMissingOwnedTrees(treeEntries, localPlayer);
+        if (trees.Count == 0 && HasDrawObject(localPlayer))
+            throw new InvalidOperationException("Penumbra returned no resource tree for your character.");
 
         var joined = new List<JoinedTree>(treeEntries.Count);
         foreach (var (index, tree, paths) in treeEntries)
@@ -263,7 +296,7 @@ public sealed class OnScreenService : IDisposable
                 var candidate = _objects[index];
                 if (candidate is null || candidate.Address == nint.Zero)
                 {
-                    ReportAmbiguityOnce("missing-candidate", "A Penumbra player-tree candidate was absent from the object table.");
+                    ReportOnce("missing-candidate", "A Penumbra player-tree candidate was absent from the object table.");
                     continue;
                 }
 
@@ -273,7 +306,7 @@ public sealed class OnScreenService : IDisposable
                 // Your character is You; a minion, mount or summon keeps its game name.
                 var name = category == ActorPresentationCategory.Player ? Actors.ActorLabels.You : candidate.Name.TextValue ?? "Unknown";
                 joined.Add(new JoinedTree(index, candidate.Address, name, category, tree, paths,
-                    HiddenGearOf(candidate), SlotSkinMaterialsOf(candidate)));
+                    HiddenGearOf(candidate), SlotSkinMaterialsOf(candidate), WornNamesOf(tree, candidate)));
             }
             catch (Exception e)
             {
@@ -281,7 +314,7 @@ public sealed class OnScreenService : IDisposable
             }
         }
 
-        return joined;
+        return (joined, loaded);
     }
 
     private void AddMissingOwnedTrees(List<TreeEntry> treeEntries, IGameObject localPlayer)
@@ -314,7 +347,7 @@ public sealed class OnScreenService : IDisposable
         // Penumbra's per-object tree and path IPCs index Dalamud's object table, so these
         // rare recoveries (usually one mount or minion) stay in the framework visit.
         var indices = missing.ToArray();
-        var recovered = NamedTrees(indices);
+        var recovered = _penumbra.GetResourceTrees(indices, withUiData: false);
         var recoveredPaths = _penumbra.GetResourcePaths(indices);
         for (var i = 0; i < missing.Count && i < recovered.Length; i++)
         {
@@ -322,65 +355,6 @@ public sealed class OnScreenService : IDisposable
             if (recoveredTree is not null)
                 treeEntries.Add(new TreeEntry(missing[i], recoveredTree, i < recoveredPaths.Length ? recoveredPaths[i] : null));
         }
-    }
-
-    /// <summary>
-    /// The player's trees with their UI names: fetched without them, named from earlier snapshots, and only
-    /// trees not seen before fetched again with them (see <see cref="ResourceUiNames"/>). Call on the framework thread.
-    /// </summary>
-    private IReadOnlyDictionary<ushort, ResourceTreeDto> NamedPlayerTrees()
-    {
-        var named = new Dictionary<ushort, ResourceTreeDto>();
-        var unnamedTrees = new Dictionary<ushort, ResourceTreeDto>();
-        foreach (var (index, tree) in _penumbra.GetPlayerResourceTrees(withUiData: false))
-        {
-            if (_uiNames.Named(tree) is { } withNames)
-                named[index] = withNames;
-            else
-                unnamedTrees[index] = tree;
-        }
-        if (unnamedTrees.Count == 0)
-            return named;
-        // Kept unnamed if Penumbra fails to name them.
-        foreach (var (index, tree) in unnamedTrees)
-            named[index] = tree;
-        var unnamed = unnamedTrees.Keys.ToArray();
-        var fetched = _penumbra.GetResourceTrees(unnamed, withUiData: true);
-        for (var i = 0; i < unnamed.Length && i < fetched.Length; i++)
-        {
-            if (fetched[i] is not { } tree)
-                continue;
-            _uiNames.Learn(tree);
-            named[unnamed[i]] = tree;
-        }
-        return named;
-    }
-
-    /// <summary> <see cref="NamedPlayerTrees"/> for explicit object-table indices. Call on the framework thread. </summary>
-    private ResourceTreeDto?[] NamedTrees(ushort[] indices)
-    {
-        var trees = _penumbra.GetResourceTrees(indices, withUiData: false);
-        var unnamed = new List<int>();
-        for (var i = 0; i < trees.Length; i++)
-        {
-            if (trees[i] is not { } tree)
-                continue;
-            if (_uiNames.Named(tree) is { } withNames)
-                trees[i] = withNames;
-            else
-                unnamed.Add(i);
-        }
-        if (unnamed.Count == 0)
-            return trees;
-        var fetched = _penumbra.GetResourceTrees(unnamed.Select(i => indices[i]).ToArray(), withUiData: true);
-        for (var i = 0; i < unnamed.Count && i < fetched.Length; i++)
-        {
-            if (fetched[i] is not { } tree)
-                continue;
-            _uiNames.Learn(tree);
-            trees[unnamed[i]] = tree;
-        }
-        return trees;
     }
 
     /// <summary> The gear models other gear hides on a character; none when it isn't drawn as a person. Call on the framework thread. </summary>
@@ -394,6 +368,15 @@ public sealed class OnScreenService : IDisposable
         => candidate is ICharacter && candidate.Address != nint.Zero
             ? ModelVisibility.SlotSkinMaterials(((NativeCharacter*)candidate.Address)->GetCharacterBase())
             : new Dictionary<nint, nint>();
+
+    /// <summary> What the names of a character's rows need from its draw object. Call on the framework thread, in the visit that fetched the tree. </summary>
+    private static unsafe WornNames WornNamesOf(ResourceTreeDto tree, IGameObject candidate)
+        => candidate is ICharacter && candidate.Address != nint.Zero
+            ? ResourceNames.Read(tree, ((NativeCharacter*)candidate.Address)->GetCharacterBase())
+            : WornNames.None;
+
+    private static unsafe bool HasDrawObject(IGameObject candidate)
+        => ((NativeCharacter*)candidate.Address)->GetCharacterBase() != null;
 
     private static bool IsSupportedOwnedObject(IGameObject candidate)
         => candidate.ObjectKind is ObjectKind.Companion or ObjectKind.Mount or ObjectKind.FollowMount ||
@@ -431,7 +414,7 @@ public sealed class OnScreenService : IDisposable
                 category = ActorPresentationCategory.Summon;
                 return true;
             default:
-                ReportAmbiguityOnce($"unsupported:{candidate.ObjectKind}:{candidate.SubKind}", $"Omitting unsupported player-tree candidate {candidate.ObjectKind}/{candidate.SubKind}.");
+                ReportOnce($"unsupported:{candidate.ObjectKind}:{candidate.SubKind}", $"Omitting unsupported player-tree candidate {candidate.ObjectKind}/{candidate.SubKind}.");
                 category = default;
                 return false;
         }
@@ -450,7 +433,8 @@ public sealed class OnScreenService : IDisposable
         ResourceTreeDto Tree,
         Dictionary<string, HashSet<string>>? ResolvedPaths,
         HiddenGearModels HiddenGear,
-        IReadOnlyDictionary<nint, nint> SlotSkinMaterials);
+        IReadOnlyDictionary<nint, nint> SlotSkinMaterials,
+        WornNames Worn);
 
     /// <summary>
     /// Penumbra's tree DTO serializes its hierarchy and exposes a game path only when
@@ -574,30 +558,33 @@ public sealed class OnScreenService : IDisposable
             ? PathRules.NormalizeGamePath(actualPath)
             : actualPath;
 
-    private ResourceNode? CopyPrunedNode(ResourceNodeDto node, HiddenGearModels hiddenGear, IReadOnlyDictionary<nint, nint> slotSkinMaterials)
+    private ResourceNode? CopyPrunedNode(ResourceNodeDto node, IReadOnlyDictionary<ResourceNodeDto, (string Name, string Icon)> names,
+        HiddenGearModels hiddenGear, IReadOnlyDictionary<nint, nint> slotSkinMaterials)
     {
         // Penumbra lists a gear slot's skin material under its model, though none of the model's meshes use it.
         var skinMaterial = node.Type == ResourceType.Mdl ? slotSkinMaterials.GetValueOrDefault(node.ObjectAddress) : nint.Zero;
         var children = (node.Children ?? [])
             .Where(child => skinMaterial == nint.Zero || child.Type != ResourceType.Mtrl || child.ObjectAddress != skinMaterial)
-            .Select(child => CopyPrunedNode(child, hiddenGear, slotSkinMaterials))
+            .Select(child => CopyPrunedNode(child, names, hiddenGear, slotSkinMaterials))
             .Where(child => child is not null)
             .Cast<ResourceNode>()
             .OrderBy(child => SectionOrder(child.ResourceSection))
             .ThenBy(child => child.SortOrder)
             .ToArray();
         var source = _sourceAttributor.AttributionFor(node.ActualPath);
-        if (source.State is not (ResourceSourceState.LoadedMod or ResourceSourceState.GameData) && children.Length == 0)
+        // A file outside every mod stays, as one of a preview: the character draws it.
+        if (source.State == ResourceSourceState.SourceUnavailable && children.Length == 0)
             return null;
 
         var actualPath = NormalizeActualPath(node.ActualPath ?? string.Empty, source.State);
         var gamePath = PathRules.NormalizeGamePath(node.GamePath);
-        var presentation = ResourcePresentation.For(node.Type.ToString(), node.Name ?? string.Empty, node.Icon.ToString(), gamePath);
+        var (name, icon) = names[node];
+        var presentation = ResourcePresentation.For(node.Type.ToString(), name, icon, gamePath);
         return new ResourceNode
         {
             Type = node.Type.ToString(),
-            Icon = node.Icon.ToString(),
-            Name = node.Name ?? string.Empty,
+            Icon = icon,
+            Name = name,
             GamePath = gamePath,
             ActualPath = actualPath,
             Children = children,
@@ -618,11 +605,11 @@ public sealed class OnScreenService : IDisposable
         };
     }
 
-    private void ReportAmbiguityOnce(string key, string message)
+    private void ReportOnce(string key, string message)
     {
-        lock (_reportedAmbiguities)
+        lock (_reported)
         {
-            if (!_reportedAmbiguities.Add(key))
+            if (!_reported.Add(key))
                 return;
         }
 

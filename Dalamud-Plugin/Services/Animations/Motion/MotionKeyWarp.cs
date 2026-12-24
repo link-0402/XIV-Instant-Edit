@@ -70,8 +70,8 @@ internal static class MotionKeyWarp
     /// <summary>
     /// A bone's clean curves where deleted keys smooth it: across each smoothed span, from the key at its start to the key at its
     /// end (at their frames, valued with the entering motion at their sources), eased the start key's way: a value key's own where
-    /// the layer has one at its frame, else the layer's. Keys the user added inside a span don't shape it; their value changes go
-    /// on top of it.
+    /// the layer has one at its frame, else the layer's (Flow as Smooth, <see cref="MotionEvaluator.CurveOf(MotionLayer, MotionKey)"/>).
+    /// Keys the user added inside a span don't shape it; their value changes go on top of it.
     /// </summary>
     private sealed class Curve
     {

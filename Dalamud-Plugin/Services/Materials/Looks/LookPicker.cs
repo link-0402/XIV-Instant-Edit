@@ -52,7 +52,7 @@ internal sealed record PickModelCheck(string File, string GamePath, string? Scal
 /// models) is read on the framework thread; files, posing and the trace run on a worker. Parsed models are kept by
 /// file until <see cref="Dispose"/>.
 /// </summary>
-internal sealed class LookPicker : IDisposable
+internal sealed partial class LookPicker : IDisposable
 {
     private const int MaximumModels = 64;
     private const int MaximumPartials = 16;

@@ -148,7 +148,7 @@ public sealed class PenumbraService : IDisposable
         var hair = HairSkeletons = new HairSkeletonService(framework, log, data, Ipc, estEntries, hairSkeletons);
         RaceExports = new RaceExportService(framework, log, _exportGate, data, backups, Sources, activation, writer, attributes, est,
             history);
-        SizesExports = new SizesExportService(framework, log, _exportGate, Sources, activation, writer, attributes, est,
+        SizesExports = new SizesExportService(framework, log, _exportGate, backups, Sources, activation, writer, attributes, est,
             RaceExports, history);
         ModelExports = new ModelExportService(Ipc, framework, log, _exportGate, backups, Sources, activation, writer, attributes,
             est, RaceExports, hair, newModAuthor, history);

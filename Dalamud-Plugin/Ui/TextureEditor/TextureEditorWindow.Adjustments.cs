@@ -5,6 +5,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.TextureEditor;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui.TextureEditing;
 
@@ -45,6 +46,7 @@ internal sealed partial class TextureEditorWindow
         {
             if (Lu.IconTextButton(FontAwesomeIcon.Plus, "Add"))
                 ImGui.OpenPopup(AddPopup);
+            TourTargets.Mark(TourTargetIds.TexAdjustmentAdd);
             using (var popup = ImRaii.Popup(AddPopup))
             {
                 if (popup.Success)

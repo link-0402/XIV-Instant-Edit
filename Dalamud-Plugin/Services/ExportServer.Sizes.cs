@@ -130,7 +130,7 @@ public sealed partial class ExportServer
             (ResultCode Code, string Message)? stageError = null;
             foreach (var size in sizes)
             {
-                var stageResult = await StageExportFileAsync(size.FilePath!, size.Size, size.Sha256!).ConfigureAwait(false);
+                var stageResult = await StageModelAsync(reservation.Context, size.FilePath!, size.Size, size.Sha256!).ConfigureAwait(false);
                 if (stageResult.Export is not null)
                     staged.Add(stageResult.Export);
                 if (stageResult.Error is not null)

@@ -4,12 +4,17 @@ namespace InstantEdit.Services.Materials;
 
 /// <summary>
 /// Groups the colours of a diffuse texture loosely into parts: a port of Resurface's <c>texture_classes</c> (indexmap.py)
-/// and its helpers, with the same names. Texel arrays are flat (<c>y * width + x</c>); neighbours wrap at the texture edges.
+/// and its helpers, with the same names (<see cref="MergeShading"/> replaces its <c>merge_gradients</c>). Texel arrays are flat (<c>y * width + x</c>); neighbours wrap at the texture edges.
 /// </summary>
 internal static class DiffuseGrouping
 {
     private static readonly (int Dy, int Dx)[] N4 = [(0, 1), (1, 0), (0, -1), (-1, 0)];
     private static readonly (int Dy, int Dx)[] N8 = [(0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)];
+
+    /// <summary> <see cref="MergeShading"/>'s limits: a gradual border, the delta E between a shade and the colour dimmed, and the
+    /// luminance of a group's darkest region against its brightest. </summary>
+    private const double SoftBorder = 0.5;
+    private const float ShadeDistance = 5f, DarkestShade = 0.25f;
 
     /// <summary>
     /// Material classes of the texels in use. <paramref name="lab"/> holds the L*a*b* colour of every texel, <paramref name="domain"/>
@@ -90,7 +95,7 @@ internal static class DiffuseGrouping
         cls = AbsorbSmall(cls, domain, width, height, minArea, radius, colours: f0);
         if (n > 1)
         {
-            cls = MergeGradients(cls, domain, width, height, f0, ClassMeans(cls, f, n).Means);
+            cls = MergeShading(cls, domain, width, height, f0);
             cls = AbsorbSmall(cls, domain, width, height, minArea, radius, colours: f0);
             // classes that became alike (e.g. shading joined) merge
             var (means, cnt) = ClassMeans(cls, f, n);
@@ -692,16 +697,24 @@ internal static class DiffuseGrouping
         return best;
     }
 
-    /// <summary> Joins neighbouring regions whose shared border is a gradual colour change (baked shading, a fade) rather than an
-    /// edge: the median edge strength along the border is below <paramref name="ratio"/> times the distance between the two classes.
-    /// A joined group takes the class of its largest region. </summary>
-    internal static int[] MergeGradients(int[] lab, int[] dom, int w, int h, Vector3[] f, Vector3[] centres, double ratio = 0.35)
+    /// <summary> Joins neighbouring regions that are one colour under more and less light (baked shading). Their shared border is
+    /// gradual: its median edge strength is under <see cref="SoftBorder"/> times the distance between their colours. And the
+    /// darker colour is the lighter one dimmed, within <see cref="ShadeDistance"/>. The softest border goes first and each join
+    /// is judged on what the groups have become, down to <see cref="DarkestShade"/> of a group's brightest region, so a chain of
+    /// fades never ends in another colour. A joined group takes the class of its largest region. </summary>
+    internal static int[] MergeShading(int[] lab, int[] dom, int w, int h, Vector3[] f)
     {
         var (reg, area) = TexelComponents(lab, dom, w, h);
         var (p, q, horizontal) = BorderPairs(reg, dom, w, h);
         if (p.Length == 0)
             return lab;
         var n = area.Length;
+        var linear = new Vector3[f.Length];
+        for (var i = 0; i < f.Length; i++)
+            if (reg[i] >= 0)
+                linear[i] = DyeableColour.LabToLinear(f[i]);
+        var mean = ClassMeans(reg, linear, n).Means;
+
         var strength = EdgeStrength(f, reg, dom, w, h, p, q, horizontal);
         var keys = new long[p.Length];
         for (var t = 0; t < p.Length; t++)
@@ -710,11 +723,7 @@ internal static class DiffuseGrouping
             keys[t] = (long)Math.Min(a, b) * n + Math.Max(a, b);
         }
         Array.Sort(keys, strength);
-        var regLab = RegionLabels(lab, reg, n);
-        var parent = new int[n];
-        for (var g = 0; g < n; g++)
-            parent[g] = g;
-        var anySoft = false;
+        var borders = new List<(double Softness, int A, int B)>();
         for (var s = 0; s < keys.Length;)
         {
             var e = s;
@@ -722,18 +731,39 @@ internal static class DiffuseGrouping
                 e++;
             var len = e - s;
             Array.Sort(strength, s, len);
-            var median = strength[s + len / 2];
             int ka = (int)(keys[s] / n), kb = (int)(keys[s] % n);
-            var gap = Vector3.Distance(centres[regLab[ka]], centres[regLab[kb]]);
-            if (median < ratio * gap && len >= 3)
-            {
-                Union(parent, ka, kb);
-                anySoft = true;
-            }
+            var gap = Vector3.Distance(DyeableColour.LinearToLab(mean[ka]), DyeableColour.LinearToLab(mean[kb]));
+            var softness = strength[s + len / 2] / Math.Max(gap, 1e-3);
+            if (len >= 3 && softness < SoftBorder)
+                borders.Add((softness, ka, kb));
             s = e;
         }
-        if (!anySoft)
+        if (borders.Count == 0)
             return lab;
+        borders.Sort(); // ties by region, so the same input always joins the same way
+
+        var parent = Enumerable.Range(0, n).ToArray();
+        var weight = area.Select(a => (double)a).ToArray();
+        var darkest = mean.Select(Luminance).ToArray();
+        var brightest = (float[])darkest.Clone();
+        foreach (var (_, ka, kb) in borders)
+        {
+            int a = Find(parent, ka), b = Find(parent, kb);
+            if (a == b)
+                continue;
+            float low = Math.Min(darkest[a], darkest[b]), high = Math.Max(brightest[a], brightest[b]);
+            var (light, dark) = Luminance(mean[a]) >= Luminance(mean[b]) ? (mean[a], mean[b]) : (mean[b], mean[a]);
+            var dimmed = light * (Luminance(dark) / Math.Max(Luminance(light), 1e-5f));
+            if (low < DarkestShade * high || Vector3.Distance(DyeableColour.LinearToLab(dimmed), DyeableColour.LinearToLab(dark)) > ShadeDistance)
+                continue;
+            var joined = (mean[a] * (float)weight[a] + mean[b] * (float)weight[b]) / (float)(weight[a] + weight[b]);
+            var total = weight[a] + weight[b];
+            Union(parent, a, b);
+            var root = Find(parent, a);
+            (mean[root], weight[root], darkest[root], brightest[root]) = (joined, total, low, high);
+        }
+
+        var regLab = RegionLabels(lab, reg, n);
         var big = new int[n];
         Array.Fill(big, -1);
         for (var g = 0; g < n; g++)
@@ -748,6 +778,8 @@ internal static class DiffuseGrouping
                 outLab[i] = regLab[big[Find(parent, reg[i])]];
         return outLab;
     }
+
+    private static float Luminance(Vector3 linear) => 0.2126f * linear.X + 0.7152f * linear.Y + 0.0722f * linear.Z;
 
     /// <summary> Mean of <paramref name="f"/> per label 0 to n-1 and the texel count per label. </summary>
     internal static (Vector3[] Means, double[] Count) ClassMeans(int[] lab, Vector3[] f, int n)

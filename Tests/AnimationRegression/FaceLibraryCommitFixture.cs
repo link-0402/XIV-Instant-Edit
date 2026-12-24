@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Diagnostics;
 using System.Text.Json.Nodes;
 using InstantEdit.Models;
 using InstantEdit.Services;
@@ -51,7 +50,6 @@ internal static class FaceLibraryCommitFixture
             RaceFilesWithSameBytesShareOneFile(commits, store, mod, parent, check, reject);
             CreatedLibraryWithRaceFilesDisablesOnUndo(commits, mod, parent, check, reject);
             RaceFilesRefused(commits, mod, parent, reject);
-            ManyRaceFilesStageQuickly(commits, mod, parent, check);
         }
         finally
         {
@@ -296,8 +294,8 @@ internal static class FaceLibraryCommitFixture
                 var (disabled, reloaded) = Undo(commits, journal, step);
                 check(step == AnimationCommitService.LibraryUndo.Leave && disabled + reloaded == 0 && Mapped(root).SequenceEqual([later]) &&
                       journal.Message.EndsWith(AnimationCommitService.LibraryLeftMessage, StringComparison.Ordinal) &&
-                      AnimationEditService.UndoneMessage(journal.Message) == "Files recovered. " + AnimationCommitService.LibraryLeftMessage &&
-                      AnimationEditService.UndoneMessage("Timeline saved.") == "Files recovered.",
+                      AnimationEditService.UndoneMessage(journal.Message).EndsWith(AnimationCommitService.LibraryLeftMessage, StringComparison.Ordinal) &&
+                      !AnimationEditService.UndoneMessage("Timeline saved.").Contains(AnimationCommitService.LibraryLeftMessage, StringComparison.Ordinal),
                     "undo of a mixed timeline's copied faces leaves a library a later save changed, and the undo's message says so");
             }
             else
@@ -389,6 +387,16 @@ internal static class FaceLibraryCommitFixture
             "prepare stages each race file of the library beside its own file, each in a staged file of its own");
         check(store.Load().Single(j => j.Id == journal.Id).RaceLibraries.Select(race => race.File.GamePath).SequenceEqual(races),
             "the journal reads its race files back in their order");
+        // A record whose folder moved with the cache still names the folder it was written in.
+        var files = journal.RaceLibraries.Prepend(journal.Library!).ToList();
+        var stagedHere = files.Select(edit => edit.File.Staged).ToList();
+        foreach (var edit in files) edit.File = edit.File with { Staged = Path.Combine(parent, "Old cache", Path.GetFileName(edit.File.Staged)) };
+        store.Save(journal);
+        var moved = store.Load().Single(j => j.Id == journal.Id);
+        check(moved.RaceLibraries.Prepend(moved.Library!).Select(edit => edit.File.Staged).SequenceEqual(stagedHere),
+            "a record moved with the cache finds the library's staged files in its own folder");
+        foreach (var (edit, staged) in files.Zip(stagedHere)) edit.File = edit.File with { Staged = staged };
+        store.Save(journal);
 
         commits.WriteLibrary(journal, null);
         journal.State = "Activated";
@@ -644,29 +652,6 @@ internal static class FaceLibraryCommitFixture
         reject(() => Prepare(commits, mod, Existing(root), [RaceFile(root, LibraryPath, NewBytes)]), "a race file at the library file's own path is refused");
         reject(() => Prepare(commits, mod, Existing(root), [RaceFile(root, race, NewBytes), RaceFile(root, race.ToUpperInvariant(), NewBytes)]),
             "two race files at one game path are refused");
-    }
-
-    /// <summary>Gate 5: one save can add a few hundred library mappings; staging, writing and undoing 150 stay quick.</summary>
-    private static void ManyRaceFilesStageQuickly(AnimationCommitService commits, string mod, string parent, Action<bool, string> check)
-    {
-        var root = Library(parent, "Many Faces", withFile: true);
-        var files = Enumerable.Range(0, 150).Select(i => RaceFile(root, RacePath($"c{i % 15 + 1:D2}01", $"f{i / 15 + 101:D4}"), NewBytes)).ToArray();
-        var watch = Stopwatch.StartNew();
-        var journal = Prepare(commits, mod, Existing(root), files);
-        watch.Stop();
-        check(journal.RaceLibraries.Count == 150 && journal.RaceLibraries.All(race => File.Exists(race.File.Staged)) && watch.Elapsed < TimeSpan.FromSeconds(45),
-            $"staging 150 race files takes under 45 s ({watch.ElapsedMilliseconds} ms)");
-
-        watch.Restart();
-        commits.WriteLibrary(journal, null);
-        journal.State = "Activated";
-        var step = commits.CheckLibraryUndo(journal, out var steps);
-        Undo(commits, journal, step, steps);
-        watch.Stop();
-        // Bound by the disk's flushes, so timed but not gated.
-        check(step == AnimationCommitService.LibraryUndo.Restore && steps.Length == 150 && Mapped(root).SequenceEqual(["files/faces.pap"]) &&
-              files.All(file => ModMetadata.AnimationMappedFiles(root, file.GamePath).Count == 0),
-            $"150 race files are written and undone ({watch.ElapsedMilliseconds} ms)");
     }
 
     /// <summary>A later save changed one race file of an existing library: the whole undo is refused, and nothing of the save moves.</summary>

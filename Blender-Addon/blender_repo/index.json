@@ -7,7 +7,7 @@
       "id": "xiv_instant_edit",
       "name": "XIV Instant Edit",
       "tagline": "Instant FFXIV model editing and focused model export",
-      "version": "3.0.4",
+      "version": "3.1.0",
       "type": "add-on",
       "maintainer": "Luci_xiv",
       "license": [
@@ -26,9 +26,9 @@
         "Rigging",
         "User Interface"
       ],
-      "archive_url": "https://github.com/link-0402/XIV-Instant-Edit/releases/download/3.0.4/XIV-Instant-Edit-Blender.zip",
-      "archive_size": 341910,
-      "archive_hash": "sha256:0d951b1b47c1d57f6287f798c86c65c759afa9b0c93ff41d544993906fa8cc24"
+      "archive_url": "https://github.com/link-0402/XIV-Instant-Edit/releases/download/3.1.0/XIV-Instant-Edit-Blender.zip",
+      "archive_size": 358866,
+      "archive_hash": "sha256:813c810e198496c3197d23d9a7acdba3260872550e3907e481307ab41d96574c"
     }
   ]
 }

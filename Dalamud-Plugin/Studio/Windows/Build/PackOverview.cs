@@ -8,6 +8,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Studio.Windows.Build;
 
@@ -202,7 +203,11 @@ internal sealed class PackOverview
         Lu.Tooltip(_details.SavedHint);
 
         string name = _details.Get(ModDetail.Name);
-        if (Lu.LabeledInput("Name", "##ModName", ref name, 128, _details.NameHint, _details.NameHelp))
+        bool renamed = Lu.LabeledInput("Name", "##ModName", ref name, 128, _details.NameHint, _details.NameHelp);
+        // The build tour points here, in the draft's window only.
+        if (_details is DraftDetails)
+            TourTargets.Mark(TourTargetIds.BuildName);
+        if (renamed)
             _details.Set(ModDetail.Name, name);
 
         Lu.Label("Description");

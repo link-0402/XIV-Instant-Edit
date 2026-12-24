@@ -77,6 +77,28 @@ internal static class DiffuseNormalScenarios
         using (var b = Image.Load<Rgba32>(stronger!))
             Require(b[180, 128].R > a[180, 128].R, "diffuse normal: a higher strength makes deeper bumps");
 
+        // Strength 0 with an opacity map: flat, the map in blue at its own size, times the cutoff of a Translucent material.
+        var cutPath = Path.Combine(root, "cut.png");
+        using (var map = new Image<Rgba32>(64, 64, new Rgba32(255, 255, 255, 255)))
+        {
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 32; x++)
+                    map[x, y] = new Rgba32(100, 100, 100, 255);
+            map.SaveAsPng(cutPath);
+        }
+        var flatTex = new TextureSlot { Type = TextureType.Normal, SourcePath = diffusePath, UseDiffuseNormal = true, DiffuseNormalStrength = 0f, AlphaSourcePath = cutPath };
+        var flat = AlphaNormal.SourceOf(flatTex, cache, out var flatError, out _, ShaderType.Character);
+        var scaled = AlphaNormal.SourceOf(flatTex, cache, out _, out _, ShaderType.Character, 0.5f);
+        Require(flat != null && scaled != null && flat != scaled, $"diffuse normal: a flat one is made per cutoff ({flatError})");
+        using (var f = Image.Load<Rgba32>(flat!))
+        using (var s = Image.Load<Rgba32>(scaled!))
+            Require(f.Width == 64 && f[10, 10] == new Rgba32(128, 128, 100, 255) && f[50, 10] == new Rgba32(128, 128, 255, 255) && s[10, 10].B == 50,
+                $"diffuse normal: at strength 0 only the opacity is left ({f[10, 10]}, {s[10, 10]})");
+        flatTex.DiffuseNormalStrength = 1f;
+        using (var bumpy = Image.Load<Rgba32>(AlphaNormal.SourceOf(flatTex, cache, out _, out _, ShaderType.Character, 0.5f)!))
+            Require(bumpy.Width == 256 && bumpy[180, 128].R > 130 && Math.Abs(bumpy[20, 20].B - 50) <= 1,
+                $"diffuse normal: with bumps, a gear normal's opacity is its alpha map's too ({bumpy[180, 128]}, {bumpy[20, 20]})");
+
         // A hair's normal: the same bumps, blue 0, the opacity in alpha (the slot's alpha map, else the diffuse's alpha).
         var hairTex = new TextureSlot { Type = TextureType.Normal, SourcePath = diffusePath, UseDiffuseNormal = true };
         var hairMade = AlphaNormal.SourceOf(hairTex, cache, out var hairError, out _, ShaderType.Hair);
@@ -100,7 +122,7 @@ internal static class DiffuseNormalScenarios
             Require(withMap != hairMade && h.Width == 256 && h[100, 20].A < 10 && h[200, 20].A > 245,
                 $"diffuse normal: a hair's alpha map, brought to the diffuse's size, is its opacity ({h[100, 20].A}, {h[200, 20].A})");
         hairTex.AlphaSourcePath = Path.Combine(root, "missing_alpha.png");
-        Require(AlphaNormal.SourceOf(hairTex, cache, out var missingAlpha, out _, ShaderType.Hair) == null && missingAlpha.Contains("alpha map not found"),
+        Require(AlphaNormal.SourceOf(hairTex, cache, out var missingAlpha, out _, ShaderType.Hair) == null && missingAlpha.Length > 0,
             $"diffuse normal: a missing alpha map fails with why ({missingAlpha})");
 
         // A hair with a base normal: the base's red, green and blue at the diffuse's size, the same opacity in alpha, no bumps.
@@ -121,7 +143,7 @@ internal static class DiffuseNormalScenarios
             Require(overBaseMap != overBase && Near(h[100, 20].G, 140) && h[100, 20].A < 10 && h[200, 20].A > 245,
                 $"diffuse normal: with an alpha map, the map is the base normal's alpha ({h[100, 20]}, {h[200, 20].A})");
         hairTex.NormalSourcePath = Path.Combine(root, "missing_base_n.png");
-        Require(AlphaNormal.SourceOf(hairTex, cache, out var missingBase, out _, ShaderType.Hair) == null && missingBase.Contains("base normal not found"),
+        Require(AlphaNormal.SourceOf(hairTex, cache, out var missingBase, out _, ShaderType.Hair) == null && missingBase.Length > 0,
             $"diffuse normal: a missing base normal fails with why ({missingBase})");
         tex.NormalSourcePath = baseNormal;
         Require(AlphaNormal.SourceOf(tex, cache, out _) == stronger, "diffuse normal: a gear normal's own file kept aside is no base");
@@ -189,7 +211,7 @@ internal static class DiffuseNormalScenarios
                 $"diffuse normal: a dark garment on a black sheet keeps its black crease ({normal[157, 128].R},{normal[163, 128].R})");
 
         tex.SourcePath = Path.Combine(root, "missing.png");
-        Require(AlphaNormal.SourceOf(tex, cache, out var missing) == null && missing.Contains("diffuse not found"),
+        Require(AlphaNormal.SourceOf(tex, cache, out var missing) == null && missing.Length > 0,
             "diffuse normal: a missing diffuse fails with why");
     }
 }

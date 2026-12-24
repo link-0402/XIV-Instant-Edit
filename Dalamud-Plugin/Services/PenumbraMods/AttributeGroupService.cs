@@ -5,6 +5,7 @@ using InstantEdit.Models;
 using Lumina.Data.Files;
 using static InstantEdit.Services.PenumbraMods.ModJson;
 using static InstantEdit.Services.PenumbraMods.ModMetadata;
+using static InstantEdit.Services.PenumbraMods.ModOptionGroups;
 using static InstantEdit.Services.PenumbraMods.ModPaths;
 
 namespace InstantEdit.Services.PenumbraMods;
@@ -13,7 +14,7 @@ namespace InstantEdit.Services.PenumbraMods;
 /// The Penumbra groups an export generates from a model's attributes: an IMC group for the slot's
 /// part toggles (atr_mv_a and the like) and a Multi group of custom atrx_ toggles.
 /// </summary>
-internal sealed class AttributeGroupService
+internal sealed partial class AttributeGroupService
 {
     internal sealed record AttributeModelIdentity(
         int Id, int RaceCode, string AtrSlot, string ObjectType, string EquipSlot, string BodySlot);
@@ -103,10 +104,53 @@ internal sealed class AttributeGroupService
         string resolvedGamePath,
         IReadOnlyList<string> tags,
         IReadOnlyDictionary<string, int>? masks,
-        JsonArray? sourceManipulations)
+        JsonArray? sourceManipulations,
+        string? modelFile = null,
+        bool ownShare = false)
         => WriteAttributeGroupsCore(
             modFolder, resolvedGamePath, tags, masks,
-            identity => PlanImcGroupEntry(identity, sourceManipulations, GameImcEntries(resolvedGamePath, identity)));
+            identity => PlanImcGroupEntry(identity, sourceManipulations, GameImcEntries(resolvedGamePath, identity)),
+            modelFile, ownShare);
+
+    /// <summary>
+    /// <see cref="WriteAttributeGroups"/> for an export into a mod Penumbra has: <paramref name="warnings"/> gets why it failed, and which
+    /// new options start off.
+    /// </summary>
+    /// <returns>The new options that start on, for the reload to turn on (<see cref="ModActivation.ReloadModOnFramework"/>).</returns>
+    internal IReadOnlyList<(string Group, string Option)> WriteExportGroups(
+        string modFolder,
+        string resolvedGamePath,
+        IReadOnlyList<string> tags,
+        IReadOnlyDictionary<string, int>? masks,
+        JsonArray? sourceManipulations,
+        List<string> warnings,
+        string? modelFile = null,
+        bool ownShare = false)
+        => AddExportOptions(modFolder, resolvedGamePath, warnings,
+            () => WriteAttributeGroups(modFolder, resolvedGamePath, tags, masks, sourceManipulations, modelFile, ownShare));
+
+    /// <param name="write">Writes the groups; an error text, or null.</param>
+    internal static IReadOnlyList<(string Group, string Option)> AddExportOptions(
+        string modFolder, string resolvedGamePath, List<string> warnings, Func<string?> write)
+    {
+        string? error = null;
+        IReadOnlyList<(string Group, string Option, bool On)> added = [];
+        try
+        {
+            var before = PartOptions(modFolder, resolvedGamePath);
+            error = write();
+            added = AddedPartOptions(modFolder, resolvedGamePath, before);
+        }
+        catch (Exception e)
+        {
+            // The model is written by now, so this is a warning beside it, not the end of the export's other steps.
+            error ??= $"attribute_group_write_failed: {e.Message}";
+        }
+        if (error is not null)
+            warnings.Add($"Penumbra attribute group setup failed: {AttributeGroupErrorMessage(error)}");
+        warnings.AddRange(OffWarnings(added));
+        return [.. added.Where(option => option.On).Select(option => (option.Group, option.Option))];
+    }
 
     /// <summary> The entry a generated IMC group starts from; with <see cref="OnlyAttributes"/> Penumbra takes everything but the mask from the game's file. </summary>
     private sealed record ImcGroupEntry(JsonObject? Entry, bool OnlyAttributes, string? Error = null);
@@ -116,7 +160,9 @@ internal sealed class AttributeGroupService
         string resolvedGamePath,
         IReadOnlyList<string> tags,
         IReadOnlyDictionary<string, int>? masks,
-        Func<AttributeModelIdentity, ImcGroupEntry> resolveImcEntry)
+        Func<AttributeModelIdentity, ImcGroupEntry> resolveImcEntry,
+        string? modelFile,
+        bool ownShare)
     {
         var inputError = NormalizeAttributeGroupInput(
             resolvedGamePath, tags, masks, out var identity, out var suffixMasks, out _);
@@ -138,11 +184,20 @@ internal sealed class AttributeGroupService
         // meta.json is read and written as one step under the gate Studio's writers take too.
         lock (Studio.Services.Project.ModFiles.Gate)
         {
-            var error = PrepareAttributeGroups(
-                modFolder, resolvedGamePath, tags, masks, imcEntry, out var prepared, withoutImc: refusal is not null);
-            if (error is not null)
-                return error;
-            return (prepared is null ? null : CommitAttributeGroups(prepared)) ?? refusal;
+            try
+            {
+                var error = PrepareAttributeGroups(
+                    modFolder, resolvedGamePath, tags, masks, imcEntry, out var prepared, withoutImc: refusal is not null,
+                    modelFile, ownShare);
+                if (error is not null)
+                    return error;
+                return (prepared is null ? null : CommitAttributeGroups(prepared)) ?? refusal;
+            }
+            catch (Exception error)
+            {
+                // The model is written by now, so this is a warning beside it, not the end of the export's other steps.
+                return $"attribute_group_write_failed: {error.Message}";
+            }
         }
     }
 
@@ -249,7 +304,7 @@ internal sealed class AttributeGroupService
                 entry.DecalId,
                 entry.VfxId,
                 entry.MaterialAnimationId,
-                0,
+                entry.AttributeMask,
                 entry.SoundId > 0x3F ? entry.SoundId >> 10 : entry.SoundId);
     }
 
@@ -291,7 +346,7 @@ internal sealed class AttributeGroupService
                 JsonByteOrZero(entry["DecalId"]),
                 JsonByteOrZero(entry["VfxId"]),
                 JsonByteOrZero(entry["MaterialAnimationId"]),
-                0,
+                JsonIntFlexible(entry["AttributeMask"]),
                 Math.Clamp(JsonIntFlexible(entry["SoundId"]), 0, 0x3F));
         }
         return result;
@@ -310,7 +365,9 @@ internal sealed class AttributeGroupService
         IReadOnlyDictionary<string, int>? masks,
         ImcGroupEntry? imcEntry,
         out AttributeGroupWrite? prepared,
-        bool withoutImc = false)
+        bool withoutImc = false,
+        string? modelFile = null,
+        bool ownShare = false)
     {
         prepared = null;
         var inputError = NormalizeAttributeGroupInput(
@@ -340,10 +397,17 @@ internal sealed class AttributeGroupService
 
         // The groups belong to the item (set ID and slot), shared by every race's model of it. Each model
         // keeps its own tags in them: an export replaces only its model's share, and a group goes once
-        // no model has anything left in it.
+        // no model has anything left in it. A mashup group's model shares the original's game path, so its
+        // share is keyed by its own file too, also when it has no tags yet or lost them all.
         var model = Path.GetFileName(markerPath).ToLowerInvariant();
         var atrShares = Contributions(groups, atrMarker, false);
         var imcShares = Contributions(groups, imcMarker, true);
+        if (modelFile is not null)
+        {
+            var ownKey = $"{model}@{NormalizeGamePath(modelFile).ToLowerInvariant()}";
+            if (ownShare || atrShares.ContainsKey(ownKey) || imcShares.ContainsKey(ownKey) || MashupMaps(groups, modelFile))
+                model = ownKey;
+        }
         if (withoutTags && !atrShares.ContainsKey(model) && !imcShares.ContainsKey(model))
             return null;
         if (customTags.Count > 0)
@@ -406,6 +470,12 @@ internal sealed class AttributeGroupService
         return null;
     }
 
+    /// <summary> Whether a mashup group maps <paramref name="modelFile"/>. </summary>
+    private static bool MashupMaps(JsonArray groups, string modelFile)
+        => groups.OfType<JsonObject>().Any(group =>
+            JsonString(group["Description"])?.StartsWith(MashupPlanning.MashupDescriptionPrefix, StringComparison.Ordinal) == true &&
+            (group["Options"] as JsonArray ?? []).Any(option => MapsFile(option, modelFile.Replace('\\', '/'))));
+
     private static string? CommitAttributeGroups(AttributeGroupWrite prepared)
     {
         try
@@ -425,10 +495,13 @@ internal sealed class AttributeGroupService
         IReadOnlyList<string> tags,
         IReadOnlyDictionary<string, int>? masks,
         JsonArray? sourceManipulations = null,
-        IReadOnlyList<JsonObject>? gameImcEntries = null)
+        IReadOnlyList<JsonObject>? gameImcEntries = null,
+        string? modelFile = null,
+        bool ownShare = false)
         => WriteAttributeGroupsCore(
             modFolder, resolvedGamePath, tags, masks,
-            identity => PlanImcGroupEntry(identity, sourceManipulations, gameImcEntries));
+            identity => PlanImcGroupEntry(identity, sourceManipulations, gameImcEntries),
+            modelFile, ownShare);
 
     private static string? NormalizeAttributeGroupInput(
         string resolvedGamePath,
@@ -788,6 +861,26 @@ internal sealed class AttributeGroupService
         return highest + 1;
     }
 
+    /// <summary>
+    /// The options' names, in their order. One already there keeps its name, as the user may have renamed it and a reload puts
+    /// each collection's picks back by name; a new one whose name such an option has gets a number after it.
+    /// </summary>
+    private static string[] OptionNames<T>(IReadOnlyList<T> order, Func<T, int> earlierIndex, IReadOnlyList<JsonObject> earlier, Func<T, string> nameOf)
+    {
+        var names = order.Select(key => earlierIndex(key) is >= 0 and var at ? JsonString(earlier[at]["Name"]) : null).ToArray();
+        var used = names.OfType<string>().ToHashSet(StringComparer.Ordinal);
+        for (var index = 0; index < names.Length; index++)
+        {
+            if (names[index] is { Length: > 0 })
+                continue;
+            var name = nameOf(order[index]);
+            for (var number = 2; !used.Add(name); number++)
+                name = $"{nameOf(order[index])} ({number})";
+            names[index] = name;
+        }
+        return names!;
+    }
+
     private static string UniqueAttributeGroupName(JsonArray groups, string requested)
     {
         var names = groups.OfType<JsonObject>()
@@ -834,16 +927,18 @@ internal sealed class AttributeGroupService
         result["DefaultEntry"] = groupEntry;
         // Penumbra keeps an Imc group's settings as a bitmask by option too, so the options keep their places
         // (found by their mask, one bit per suffix) and new suffixes go last, switched on.
-        var earlier = (existing?["Options"] as JsonArray ?? []).OfType<JsonObject>()
+        var options = (existing?["Options"] as JsonArray ?? []).OfType<JsonObject>().ToList();
+        var earlier = options
             .Select(option => option["AttributeMask"] is JsonValue mask && mask.TryGetValue<int>(out var bits) ? bits : 0).ToList();
         var order = earlier.Where(bits => suffixMasks.Values.Contains(bits)).Distinct()
             .Concat(suffixMasks.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Value).Where(bits => !earlier.Contains(bits)))
             .ToList();
         var suffixOf = suffixMasks.ToDictionary(pair => pair.Value, pair => pair.Key);
-        result["Options"] = new JsonArray(order.Select(bits => (JsonNode)new JsonObject
+        var names = OptionNames(order, earlier.IndexOf, options, bits => suffixOf[bits].ToUpperInvariant());
+        result["Options"] = new JsonArray(order.Select((bits, index) => (JsonNode)new JsonObject
         {
             ["Id"] = Guid.NewGuid().ToString("D"),
-            ["Name"] = suffixOf[bits].ToUpperInvariant(),
+            ["Name"] = names[index],
             ["Description"] = $"Enable model parts tagged with suffix _{suffixOf[bits]}.",
             ["AttributeMask"] = bits,
         }).ToArray());
@@ -886,31 +981,41 @@ internal sealed class AttributeGroupService
             ["SoundId"] = soundId,
         };
 
+    /// <param name="turnOn">Names for tags whose options, when new, start on; an export's new options start off, named after their tag.</param>
     private static JsonObject BuildAtrAttributeGroup(
         JsonObject? existing,
         AttributeModelIdentity identity,
-        IReadOnlyList<string> customTags)
+        IReadOnlyList<string> customTags,
+        IReadOnlyDictionary<string, string>? turnOn = null)
     {
         var result = existing?.DeepClone() as JsonObject ?? new JsonObject();
         result["Type"] = "Multi";
         // Penumbra keeps a Multi group's settings as a bitmask by option, so the options keep their places
         // (found by the tag they toggle, as the user may rename them) and new tags go last.
-        var earlier = (existing?["Options"] as JsonArray ?? []).OfType<JsonObject>().Select(OptionTag).ToList();
+        var options = (existing?["Options"] as JsonArray ?? []).OfType<JsonObject>().ToList();
+        var earlier = options.Select(OptionTag).ToList();
         var order = earlier.OfType<string>().Where(tag => customTags.Contains(tag)).Distinct(StringComparer.Ordinal)
             .Concat(customTags.Where(tag => !earlier.Contains(tag)).OrderBy(tag => tag, StringComparer.Ordinal)).ToList();
         ulong? defaults = existing?["DefaultSettings"] is JsonValue value && value.TryGetValue<ulong>(out var mask) ? mask : null;
-        result["Options"] = new JsonArray(order.Select(tag => (JsonNode)new JsonObject
+        var names = OptionNames(order, tag => earlier.IndexOf(tag), options, tag => turnOn?.GetValueOrDefault(tag) ?? tag);
+        result["Options"] = new JsonArray(order.Select((tag, index) => (JsonNode)new JsonObject
         {
             ["Id"] = Guid.NewGuid().ToString("D"),
-            ["Name"] = tag,
+            ["Name"] = names[index],
             ["Description"] = $"Enable {tag}.",
             ["Manipulations"] = new JsonArray(BuildAtrManipulation(identity, tag, true)),
         }).ToArray());
         foreach (var property in new[] { "AllVariants", "OnlyAttributes", "Identifier", "DefaultEntry", "DefaultSettings" })
             result.Remove(property);
-        if (defaults is { } old)
+        if (defaults is not null || turnOn is not null)
+        {
             // The default settings follow their options to their new places.
-            result["DefaultSettings"] = MovedDefaults(order, earlier.IndexOf, old, false);
+            var moved = MovedDefaults(order, earlier.IndexOf, defaults ?? 0, false);
+            for (var index = 0; index < order.Count && index < 64; index++)
+                if (turnOn?.ContainsKey(order[index]) == true && !earlier.Contains(order[index]))
+                    moved |= 1UL << index;
+            result["DefaultSettings"] = moved;
+        }
         return result;
 
         static string? OptionTag(JsonObject option)
@@ -989,6 +1094,25 @@ internal sealed class AttributeGroupService
                     AtrManipulationMatchesIdentity(manipulation, identity) &&
                     IsFalse(manipulation["Entry"])))
                 manipulations.Add(BuildAtrManipulation(identity, tag, false));
+    }
+
+    /// <summary>
+    /// <paramref name="manipulations"/> without the atrx_ toggles of the model at <paramref name="resolvedGamePath"/>, for a new mod that
+    /// gets toggle groups of its own: the import captured them as they were switched in the source mod, and in the default data
+    /// they would count as someone else's toggles for the same model.
+    /// </summary>
+    internal static JsonArray WithoutAtrToggles(JsonArray? manipulations, string resolvedGamePath)
+    {
+        var result = CloneManipulations(manipulations);
+        if (ParseAttributeModelIdentity(resolvedGamePath) is not { } identity)
+            return result;
+        for (var index = result.Count - 1; index >= 0; --index)
+            if (result[index] is JsonObject item && TryGetAtrManipulation(item, out var manipulation, out _) &&
+                (IsLegacyHumanAtrManipulation(manipulation, identity) ||
+                 (string.Equals(JsonString(manipulation["Slot"]), identity.AtrSlot, StringComparison.Ordinal) &&
+                  JsonIntFlexible(manipulation["Id"]) == identity.Id)))
+                result.RemoveAt(index);
+        return result;
     }
 
     internal static JsonArray ManipulationsWithAtrDefaults(

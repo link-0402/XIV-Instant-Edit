@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace InstantEdit.Services;
 
 /// <summary>
-/// Moves files to the Windows Recycle Bin, so a delete can be undone there. The shell asks before deleting a file
+/// Moves files and folders to the Windows Recycle Bin, so a delete can be undone there. The shell asks before deleting a file
 /// for good, on a drive without a Recycle Bin. It runs on a thread of its own, so that question never stops the game.
 /// </summary>
 internal static partial class RecycleBin
@@ -53,8 +53,10 @@ internal static partial class RecycleBin
     private static unsafe void Move(string path)
     {
         var full = Path.GetFullPath(path);
-        if (!File.Exists(full))
+        bool folder = Directory.Exists(full);
+        if (!folder && !File.Exists(full))
             throw new FileNotFoundException("The file no longer exists.", full);
+        var what = folder ? "folder" : "file";
         // The shell reads a list of paths, each ended by a null and the list by another.
         var from = full + "\0\0";
         int result;
@@ -71,8 +73,8 @@ internal static partial class RecycleBin
             aborted = operation.Aborted != 0;
         }
         if (aborted)
-            throw new OperationCanceledException("The file was kept.");
-        if (result != 0 || File.Exists(full))
-            throw new IOException($"The file could not be moved to the Recycle Bin (error {result}).");
+            throw new OperationCanceledException($"The {what} was kept.");
+        if (result != 0 || File.Exists(full) || Directory.Exists(full))
+            throw new IOException($"The {what} could not be moved to the Recycle Bin (error {result}).");
     }
 }

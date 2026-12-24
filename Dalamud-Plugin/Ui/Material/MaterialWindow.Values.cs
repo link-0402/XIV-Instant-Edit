@@ -26,16 +26,20 @@ internal sealed partial class MaterialWindow
             Lu.EmptyState(FontAwesomeIcon.SlidersH, "No values", "This shader doesn't read any material values.");
             return;
         }
+        var tourValue = TourFocus && Tours.TourTargets.Active ? TourValue(rows) : null;
         foreach (var group in ShaderLabels.Groups)
         {
             var shown = rows.Where(row => row.Read && row.Label.Group == group).ToList();
             if (shown.Count == 0)
                 continue;
+            // The tour's value stays in sight while its step shows.
+            if (tourValue?.Label.Group == group && Tours.TourTargets.Store.Wants(Tours.TourTargetIds.MatFirstValue))
+                ImGui.SetNextItemOpen(true);
             if (!ImGui.CollapsingHeader($"{group}##values-{group}", ImGuiTreeNodeFlags.DefaultOpen))
                 continue;
             if (group == ShaderLabels.Alpha && Services.Materials.Presets.PresetChecks.NoPixelAlpha(doc.ShaderPackage))
                 NoPixelAlphaWarning();
-            DrawValueTable(current, group, shown, ignored: false);
+            DrawValueTable(current, group, shown, ignored: false, tourValue);
         }
         var ignored = rows.Where(row => !row.Read && row.InMaterial).ToList();
         if (ignored.Count > 0 && ImGui.CollapsingHeader($"{IgnoredGroup} ({ignored.Count})##values-ignored"))
@@ -68,7 +72,23 @@ internal sealed partial class MaterialWindow
 
     private static int Order(uint id) => ShaderPackages.Param(id)?.ByteOffset ?? int.MaxValue;
 
-    private void DrawValueTable(MaterialSession current, string group, IReadOnlyList<ValueRow> rows, bool ignored)
+    /// <summary>The value the tour points at: the first colour shown, else the first slider, else the first other field; null for none.</summary>
+    private static ValueRow? TourValue(IReadOnlyList<ValueRow> rows)
+        => ShaderLabels.Groups.SelectMany(group => rows.Where(row => row.Read && row.Label.Group == group))
+            .Where(row => TourRank(row) < 3).MinBy(TourRank);
+
+    /// <summary>What <see cref="DrawValueControl"/> draws for the row: 0 a colour, 1 a slider, 2 another field, 3 nothing to edit.</summary>
+    private static int TourRank(ValueRow row) => (row.Label.Kind, row.Values.Length) switch
+    {
+        (ValueKind.Hidden, _) or (_, 0) => 3,
+        (ValueKind.Color, >= 3) => 0,
+        (ValueKind.Percent, 1) => 1,
+        (ValueKind.Int or ValueKind.TileIndex or ValueKind.SphereMapIndex or ValueKind.ShaderId, 1) => 2,
+        (_, 1) when row.Label.Max > row.Label.Min => 1,
+        _ => 2,
+    };
+
+    private void DrawValueTable(MaterialSession current, string group, IReadOnlyList<ValueRow> rows, bool ignored, ValueRow? tourValue = null)
     {
         using var table = ImRaii.Table($"##values-table-{group}", 3, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.PadOuterX);
         if (!table.Success)
@@ -91,7 +111,11 @@ internal sealed partial class MaterialWindow
                 ImGui.TextColored(Theme.Muted, string.Join(", ", row.Values.Select(value => value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture))));
             }
             else
+            {
                 DrawValueControl(current, row);
+                if (ReferenceEquals(row, tourValue))
+                    TourMark(Tours.TourTargetIds.MatFirstValue);
+            }
             ImGui.TableNextColumn();
             if (ignored)
             {

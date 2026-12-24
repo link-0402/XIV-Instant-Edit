@@ -89,8 +89,8 @@ internal static class SkinToneFixer
         {
             // Scaled where the target has influence to scale, so lower values (nails, lips) keep their share; raised evenly where it has none.
             Remap(normal, null, null, blue.From > 0.02f ? b => b * blue.To / blue.From : b => b + (blue.To - blue.From));
-            changes.Add($"Normal map blue (skin tone influence): {blue.From:0.00} → {blue.To:0.00}");
-            expected.Add($"Skin tone influence: {blue.From:0.00} → {blue.To:0.00} (the {comparison.BaseName}: {blue.To:0.00})");
+            changes.Add($"Normal map blue (skin tone influence): {blue.From:0.000} → {blue.To:0.000}");
+            expected.Add($"Skin tone influence: {blue.From:0.000} → {blue.To:0.000} (the {comparison.BaseName}: {blue.To:0.000})");
         }
         if (maskOffset != Vector3.Zero && Edit(SkinMaterial.MaskSampler) is { } mask)
         {

@@ -97,7 +97,7 @@ internal static class TextureCopies
         var rewritten = MashupPlanning.RewriteMaterialTexturePaths(material,
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [plan.MaterialTexture] = plan.CopyTexture });
         var metaFile = Path.Combine(modRoot, "meta.json");
-        var metaText = File.ReadAllText(metaFile);
+        var metaBefore = File.ReadAllBytes(metaFile);
         var meta = LoadV4ModMetadata(modRoot);
         var mapped = 0;
         foreach (var files in MaterialContainers(meta, plan.MaterialRelativePath))
@@ -114,63 +114,46 @@ internal static class TextureCopies
         var target = Path.Combine(modRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
         var materialFile = Path.Combine(modRoot, plan.MaterialRelativePath.Replace('/', Path.DirectorySeparatorChar));
         TextureFiles.EnsureLocalPath(target);
-        WriteBytesAtomic(modRoot, relativePath, tex);
+        // One only this copy's game paths map was left by a save that stopped part-way: it is written over.
+        var leftOver = File.Exists(target) ? File.ReadAllBytes(target) : null;
+        var file = TextureModBackend.ModRelativeKey(relativePath);
+        var unused = leftOver != null && !DataContainers(meta).Select(container => container["Files"]).OfType<JsonObject>().SelectMany(files => files)
+            .Any(pair => JsonString(pair.Value) is { } path && string.Equals(TextureModBackend.ModRelativeKey(path), file, StringComparison.OrdinalIgnoreCase) &&
+                         !plan.CopyGamePaths.Contains(pair.Key, StringComparer.OrdinalIgnoreCase));
+        WriteBytesAtomic(modRoot, relativePath, tex, overwrite: unused);
         var metaWritten = false;
         var temp = materialFile + $".{Guid.NewGuid():N}.tmp";
         try
         {
             WriteJsonAtomic(metaFile, meta);
             metaWritten = true;
+            ModFileWrite.Step("write", materialFile);
             File.WriteAllBytes(temp, rewritten);
             var backup = backups.Create(materialFile, modDirectory, plan.MaterialRelativePath);
             if (TextureFiles.Hash(TextureFiles.Read(materialFile)) != TextureFiles.Hash(material))
                 throw new TextureConflictException("The texture's material changed during the save. Discard this session and make the copy again.");
+            ModFileWrite.Step("move", materialFile);
             File.Replace(temp, materialFile, null);
             return backup;
         }
         catch
         {
-            if (metaWritten)
-            {
-                // Through a temp file like the forward write, so a failed rollback never leaves half a meta.json.
-                var restore = metaFile + $".{Guid.NewGuid():N}.tmp";
-                try
-                {
-                    File.WriteAllText(restore, metaText);
-                    File.Move(restore, metaFile, true);
-                }
-                finally { if (File.Exists(restore)) File.Delete(restore); }
-            }
-            if (File.Exists(target)) File.Delete(target);
+            // Through a temp file like the forward write, so a failed rollback never leaves half a meta.json.
+            if (metaWritten) ModFileWrite.Replace(metaFile, metaBefore);
+            if (leftOver != null) ModFileWrite.Replace(target, leftOver);
+            else if (File.Exists(target)) ModFileWrite.Delete(target);
             throw;
         }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+        finally { if (File.Exists(temp)) ModFileWrite.Delete(temp); }
     }
 
     /// <summary>The Files maps of the mod's default data and every option that maps the material's file.</summary>
     private static List<JsonObject> MaterialContainers(JsonObject meta, string materialRelativePath)
     {
-        var result = new List<JsonObject>();
-        var key = RelativeKey(materialRelativePath);
-        void Add(JsonNode? container)
-        {
-            if (container is JsonObject value && value["Files"] is JsonObject files &&
-                files.Any(pair => JsonString(pair.Value) is { } path && string.Equals(RelativeKey(path), key, StringComparison.OrdinalIgnoreCase)))
-                result.Add(files);
-        }
-        Add(meta["DefaultData"]);
-        foreach (var group in (meta["Groups"] as JsonArray ?? []).OfType<JsonObject>())
-            foreach (var name in new[] { "Options", "Containers" })
-                foreach (var container in (group[name] as JsonArray ?? []).OfType<JsonObject>())
-                    Add(container);
-        return result;
-    }
-
-    private static string RelativeKey(string path)
-    {
-        var normalized = path.Replace('\\', '/').Trim();
-        while (normalized.StartsWith("./", StringComparison.Ordinal))
-            normalized = normalized[2..];
-        return normalized.TrimStart('/');
+        var key = TextureModBackend.ModRelativeKey(materialRelativePath);
+        return DataContainers(meta).Select(container => container["Files"]).OfType<JsonObject>()
+            .Where(files => files.Any(pair => JsonString(pair.Value) is { } path &&
+                                              string.Equals(TextureModBackend.ModRelativeKey(path), key, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
     }
 }

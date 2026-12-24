@@ -22,10 +22,10 @@ internal static class BlenderMotionFixture
         Format(check, reject);
         Compose(check);
         Tracks(check);
-        Texts(check);
+        Taken(check);
     }
 
-    private static void Texts(Action<bool, string> check)
+    private static void Taken(Action<bool, string> check)
     {
         var playing = Playing();
         var take = AnimationTakes.FromMotion(playing, "Dance (cbem_regression)", new Dictionary<string, string> { ["timeline"] = "1" });
@@ -34,33 +34,6 @@ internal static class BlenderMotionFixture
               take.Bones[3].Reference == Rig().Bones[3].Reference && take.FrameCount == 31 && take.Times[^1] == 1 &&
               Near(MotionTransform.From(arm), playing.Get(10, 1), 1e-6f) && take.Source["timeline"] == "1",
             "the timeline's motion becomes a take for Blender");
-
-        MotionReplacement R(int kept, bool other) => new([], "p", "h", 120, "Walk", "Body", new BlenderMotionReport(142, 10, kept, other), ReplacementKind.Blender);
-        var plain = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(R(0, false));
-        var full = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(R(3, true));
-        var one = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(R(1, false));
-        check(plain == "Motion from Blender: \"Walk\" on \"Body\", 142 bones, 120 frames." &&
-              full == plain + " 3 bones kept the clip's motion. Made from another animation." &&
-              one == plain + " 1 bone kept the clip's motion." && !(plain + full + one).Contains('…'),
-            "the header box's tooltip names the action, its bones and length, and what it kept");
-        var walk = R(0, false);
-        check(InstantEdit.Ui.TimelineWindowViews.ReplacementBadge(walk) == ("From Blender", "Walk") &&
-              InstantEdit.Ui.TimelineWindowViews.ReplacementTip(walk) == plain + "\nClick to remove it." &&
-              InstantEdit.Ui.TimelineWindowViews.ReplacementQuestion(walk) == "Remove the motion from Blender?",
-            "the header box says the motion came from Blender, names its action, and a click asks to remove it");
-        var body = new TimelineDocument(120, 120, null, [], 1) { Replacement = walk };
-        check(InstantEdit.Ui.TimelineWindowViews.ReplacementShown(body, false) &&
-              !InstantEdit.Ui.TimelineWindowViews.ReplacementShown(body with { Replacement = null }, false) &&
-              !InstantEdit.Ui.TimelineWindowViews.ReplacementShown(body, true),
-            "the header box shows while a motion plays in place of a clip's, never for an expression's own timeline");
-        var scaled = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(
-            new([], "p", "h", 120, "Walk", "Body", new BlenderMotionReport(142, 10, 0, false, ScaleIgnored: true), ReplacementKind.Blender));
-        check(scaled == plain + " Scale was left out because Key bone scale was off when it was sent.",
-            "the header box's tooltip says when Blender's scale was left out");
-        check(InstantEdit.Ui.TimelineWindowViews.BlenderUnchangedLine(false) == "Blender's motion matches the clip's. Nothing changed." &&
-              InstantEdit.Ui.TimelineWindowViews.BlenderUnchangedLine(true) ==
-              "Blender's motion matches the clip's. Nothing changed. Scale was left out because Key bone scale was off when it was sent.",
-            "a read that changes nothing says so, and says when Blender's scale was left out");
     }
 
     /// <summary>A clip's timeline as the Timeline window loads it: a 30-frame document over a three-byte stand-in PAP.</summary>

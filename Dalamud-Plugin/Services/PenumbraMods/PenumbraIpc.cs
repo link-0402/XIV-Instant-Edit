@@ -188,6 +188,21 @@ internal sealed class PenumbraIpc : IDisposable
     public async Task<PenumbraCollectionTarget?> GetCollectionTargetAsync(int gameObjectIndex)
         => await _framework.RunOnFrameworkThread(() => GetCollectionTargetOnFramework(gameObjectIndex)).ConfigureAwait(false);
 
+    /// <summary> The id of the collection an object uses, another plugin's temporary one included; null when it can't be told. Framework thread. </summary>
+    internal Guid? CollectionIdOnFramework(int gameObjectIndex)
+    {
+        try
+        {
+            var (valid, _, (id, _)) = _getCollectionForObject.Invoke(gameObjectIndex);
+            return valid ? id : null;
+        }
+        catch (Exception e)
+        {
+            _log.Debug($"Could not read an object's collection: {e.Message}");
+            return null;
+        }
+    }
+
     /// <summary> <see cref="GetCollectionTargetAsync"/> for a caller already on the framework thread. </summary>
     internal PenumbraCollectionTarget? GetCollectionTargetOnFramework(int gameObjectIndex)
     {
@@ -239,7 +254,7 @@ internal sealed class PenumbraIpc : IDisposable
     /// public UI labels and icons. The returned index is the current object-table index.
     /// Call it on the framework thread: Penumbra builds the trees on the calling thread and
     /// reads each character's ObjectIndex there, which Dalamud rejects on other threads.
-    /// UI data costs about 150 ms there (Penumbra re-reads the shader packages each call); see <see cref="ResourceUiNames"/>.
+    /// UI data costs 200 to 350 ms there (Penumbra re-reads the shader packages each call); <see cref="ResourceNames"/> names the rows instead.
     /// </summary>
     public IReadOnlyDictionary<ushort, ResourceTreeDto> GetPlayerResourceTrees(bool withUiData)
     {
@@ -467,47 +482,21 @@ internal sealed class PenumbraIpc : IDisposable
             RaiseResourcesChanged();
             RaiseModSettingChanged(collection, mod);
         });
-        _gameObjectRedrawn = GameObjectRedrawn.Subscriber(pi, (_, index) => ObjectRedrawn?.Invoke(index));
+        _gameObjectRedrawn = GameObjectRedrawn.Subscriber(pi, (_, index) =>
+            EventHandlers.Raise(ObjectRedrawn, handler => handler(index), e => _log.Debug($"A redraw handler failed: {e.Message}")));
         _modAdded = ModAdded.Subscriber(pi, _ => RaiseModsChanged());
         _modDeleted = ModDeleted.Subscriber(pi, _ => RaiseModsChanged());
         _modMoved = ModMoved.Subscriber(pi, (_, _) => RaiseModsChanged());
     }
 
     private void RaiseResourcesChanged()
-    {
-        try
-        {
-            ResourcesChanged?.Invoke();
-        }
-        catch (Exception e)
-        {
-            _log.Debug($"A resource change handler failed: {e.Message}");
-        }
-    }
+        => EventHandlers.Raise(ResourcesChanged, handler => handler(), e => _log.Debug($"A resource change handler failed: {e.Message}"));
 
     private void RaiseModSettingChanged(Guid collection, string mod)
-    {
-        try
-        {
-            ModSettingChanged?.Invoke(collection, mod);
-        }
-        catch (Exception e)
-        {
-            _log.Debug($"A mod setting change handler failed: {e.Message}");
-        }
-    }
+        => EventHandlers.Raise(ModSettingChanged, handler => handler(collection, mod), e => _log.Debug($"A mod setting change handler failed: {e.Message}"));
 
     private void RaiseModsChanged()
-    {
-        try
-        {
-            ModsChanged?.Invoke();
-        }
-        catch (Exception e)
-        {
-            _log.Debug($"A mod list change handler failed: {e.Message}");
-        }
-    }
+        => EventHandlers.Raise(ModsChanged, handler => handler(), e => _log.Debug($"A mod list change handler failed: {e.Message}"));
 
     /// <summary> Opens Penumbra's main window on the Mods tab with the given mod selected. </summary>
     public void OpenModInPenumbra(string modDirectory, string modName)

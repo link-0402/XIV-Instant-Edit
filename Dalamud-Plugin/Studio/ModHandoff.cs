@@ -318,9 +318,9 @@ internal static class ModHandoffCopies
                 var full = PathNormalizer.ToDiskPath(modFolder, plan[i].RelPath);
                 Directory.CreateDirectory(Path.GetDirectoryName(full)!);
                 var temp = full + PenumbraModMeta.TempSuffix;
-                File.WriteAllBytes(temp, files[i].Bytes);
                 try
                 {
+                    File.WriteAllBytes(temp, files[i].Bytes);
                     File.Move(temp, full, overwrite: false);
                 }
                 catch

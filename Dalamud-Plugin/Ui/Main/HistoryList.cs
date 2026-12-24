@@ -7,6 +7,7 @@ using InstantEdit.Services.Animations;
 using InstantEdit.Services.History;
 using InstantEdit.Services.Previews;
 using InstantEdit.Ui.Timeline;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui.Main;
 
@@ -40,6 +41,7 @@ internal sealed class HistoryList(HistoryLog log, HistoryUndo undo, HistoryUndoF
     private IReadOnlyList<HistoryEntry> _entries = [];
     private Dictionary<Guid, HistoryEntry> _byId = [];
     private List<HistoryRow> _rows = [];
+    private bool _anyDone;
     private volatile HashSet<Guid> _expired = [];
     private volatile Notice? _notice;
     private volatile bool _restoring;
@@ -77,8 +79,12 @@ internal sealed class HistoryList(HistoryLog log, HistoryUndo undo, HistoryUndoF
         {
             var expired = _expired;
             _rows = [.. _entries.Select(entry => HistoryViews.RowOf(entry, expired.Contains(entry.Id)))];
+            _anyDone = _rows.Any(row => row.State == HistoryRowState.Done);
         }
     }
+
+    /// <summary> The list shows a save that can be undone, as of its last draw: read again when the log changes, not every frame. </summary>
+    public bool HasRows => log.Available && _anyDone;
 
     /// <summary>
     /// Checks which done entries' backups are gone, off the framework thread (the backups are looked up on disk, no file is hashed); one pass
@@ -124,6 +130,15 @@ internal sealed class HistoryList(HistoryLog log, HistoryUndo undo, HistoryUndoF
     }
 
     public void Draw()
+    {
+        var top = ImGui.GetCursorScreenPos();
+        var width = ImGui.GetContentRegionAvail().X;
+        DrawList();
+        // The tours point at the section from its header to its last row.
+        TourTargets.MarkVisibleRect(TourTargetIds.HistoryListArea, top, new System.Numerics.Vector2(top.X + width, ImGui.GetCursorScreenPos().Y));
+    }
+
+    private void DrawList()
     {
         Refresh();
         var service = animations();
@@ -222,6 +237,10 @@ internal sealed class HistoryList(HistoryLog log, HistoryUndo undo, HistoryUndoF
         var opened = _open == key;
         if (ImGui.Selectable("##row", opened, ImGuiSelectableFlags.AllowItemOverlap, new System.Numerics.Vector2(0, frame)))
             _open = opened ? null : key;
+        // The tours point at the first save that can be undone, and at its Undo below.
+        var done = row.State == HistoryRowState.Done;
+        if (done)
+            TourTargets.Mark(TourTargetIds.HistoryFirstRow);
         var below = ImGui.GetCursorScreenPos();
         ImGui.SetCursorScreenPos(start);
         ImGui.AlignTextToFramePadding();
@@ -263,6 +282,8 @@ internal sealed class HistoryList(HistoryLog log, HistoryUndo undo, HistoryUndoF
         }
         ImGui.SameLine(0, row.CanEditAgain ? style.ItemSpacing.X : Theme.Gap);
         UndoButton("##undo", row, busy, service, unfinished);
+        if (done)
+            TourTargets.Mark(TourTargetIds.HistoryRowUndo);
         if (ImGui.GetCursorScreenPos().Y < below.Y)
             ImGui.SetCursorScreenPos(below);
 
@@ -494,6 +515,12 @@ internal sealed class HistoryList(HistoryLog log, HistoryUndo undo, HistoryUndoF
     {
         if (restoreVersion is not { } restore || _restoring)
             return;
+        // Another list or window may have started an undo since the button was drawn; it could write this very file.
+        if (undo.TryHold() is not { } hold)
+        {
+            _notice = new Notice("Another undo is running.", true);
+            return;
+        }
         _restoring = true;
         _notice = null;
         _ = Task.Run(async () =>
@@ -512,6 +539,7 @@ internal sealed class HistoryList(HistoryLog log, HistoryUndo undo, HistoryUndoF
             }
             finally
             {
+                hold.Dispose();
                 _restoring = false;
             }
         });

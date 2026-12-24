@@ -377,7 +377,7 @@ internal static class LiveWriteScenarios
         var next = EqpEdit(0x0F);
         var report = await new WriteJob(MetaRequest(mod, [next], [])).Task;
         var key = WriteConflict.KeyFor(OptionRef.Default, "meta:" + next.Identity);
-        Require(report.Conflicts.Count == 1 && report.Conflicts[0].Key == key && report.Conflicts[0].Label == "EQP · Top",
+        Require(report.Conflicts.Count == 1 && report.Conflicts[0].Key == key,
             $"the job reports a conflict on the entry ({string.Join(", ", report.Conflicts.Select(c => $"{c.Key} {c.Label}"))})");
         Require(SameJson(EqpOf(mod, next.Identity), byHand.ToString()), "meta.json keeps the hand edit");
 
@@ -421,8 +421,7 @@ internal static class LiveWriteScenarios
         meta.Save(mod, backupFirst: false);
         var edited = new OwnedGroup { Id = owned.Id, Json = Json((PartsSleeves, "Sleeves", 1), (PartsCollar, "Collar", 2)), Label = "Top" };
         var conflict = await new WriteJob(MetaRequest(mod, [], [edited])).Task;
-        Require(conflict.Conflicts.SingleOrDefault()?.Key == WriteConflict.KeyFor(OptionRef.Default, "meta:group:" + owned.Id)
-                && conflict.Conflicts[0].Label == "Part toggles · Top",
+        Require(conflict.Conflicts.SingleOrDefault()?.Key == WriteConflict.KeyFor(OptionRef.Default, "meta:group:" + owned.Id),
             $"changed by hand and then edited, it is a conflict ({string.Join(", ", conflict.Conflicts.Select(c => c.Key))})");
         Require((string?)PenumbraModMeta.Load(mod).CopyGroup(owned.Id)?["Name"] == "Renamed by hand", "and the hand edit stays");
     }

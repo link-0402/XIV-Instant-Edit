@@ -270,28 +270,98 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
 
     /// <summary>
     /// Adds a subject to the modpack (loading any set-up saved for it earlier), or finds it if it
-    /// is already there, and selects and reveals its node.
+    /// is already there, and selects and reveals its node. From the game's item browser a new item goes into
+    /// <see cref="AddInto"/>, and the browser stays open for the next one.
     /// </summary>
     public PortItem AddItem(PortSubject subject)
     {
         EnsureLoaded();
-        var item = FindItem(subject.Key);
-        if (item == null)
+        if (FindItem(subject.Key) is { } there)
         {
-            bool fresh = !Draft.HasSavedSetup(subject.Key);
-            item = LoadItem(subject, out var unused);
-            if (fresh)
-                ShowEverything(item);
-            Items.Add(item);
-            Draft.Add(subject.Key);
-            MarkDirty();
-            if (unused.Count > 0)
-                Notify($"Kept {string.Join(", ", unused)} as separate materials because mesh slots now map directly to materials.", Severity.Warning);
+            Focus(new Target(TargetKind.Item, subject.Key));
+            return there;
         }
 
-        Focus(new Target(TargetKind.Item, subject.Key));
+        bool browsing = ActiveStage == StageId.Browse;
+        var item = AddNew(subject, out var kept);
+        // With the default files, an item added back keeps the place it had.
+        if (browsing && AddInto is { Length: > 0 } into && WhyNotPlace(item, into) == null)
+        {
+            item.Meta.Option = into;
+            JoinOwnAnimations(item);
+        }
+        Show(item);
+        if (kept != null)
+            Notify(kept, Severity.Warning);
+        else if (browsing)
+            Notify($"Added {subject.DisplayName} to {Label(PlaceOf(item))}.", Severity.Info);
         return item;
     }
+
+    /// <summary>
+    /// Puts gear dropped on <paramref name="place"/> there: added to the modpack if it is new, else moved, with the status
+    /// saying from where to where. Refused (see <see cref="SetPlace(PortItem, string)"/>) when it would meet its own copy there.
+    /// </summary>
+    public void PutInto(PortSubject subject, string place)
+    {
+        EnsureLoaded();
+        string? kept = null;
+        var there = FindItem(subject.Key);
+        var item  = there ?? AddNew(subject, out kept);
+        Show(item);
+        var from = PlaceOf(item);
+        if (from != place && !SetPlace(item, place))
+            return;
+        if (kept != null)
+            Notify(kept, Severity.Warning);
+        else if (there == null)
+            Notify($"Added {subject.DisplayName} to {Label(place)}.", Severity.Info);
+        else if (from != place)
+            Notify($"Moved {subject.DisplayName} from {Label(from)} to {Label(place)}.", Severity.Info);
+    }
+
+    /// <summary>Adds a subject that isn't in the modpack; <paramref name="kept"/> is what to say about materials its saved set-up no longer maps.</summary>
+    private PortItem AddNew(PortSubject subject, out string? kept)
+    {
+        bool fresh = !Draft.HasSavedSetup(subject.Key);
+        var item = LoadItem(subject, out var unused);
+        if (fresh)
+            ShowEverything(item);
+        Items.Add(item);
+        Draft.Add(subject.Key);
+        MarkDirty();
+        kept = unused.Count > 0 ? $"Kept {string.Join(", ", unused)} as separate materials because mesh slots now map directly to materials." : null;
+        return item;
+    }
+
+    /// <summary>
+    /// Shows an item just added or moved: its set-up, or, while the game's item browser is open, its row on the left with
+    /// the browser staying. An option being filled from the browser stays picked.
+    /// </summary>
+    private void Show(PortItem item)
+    {
+        var target = new Target(TargetKind.Item, item.Key);
+        if (ActiveStage != StageId.Browse)
+        {
+            Focus(target);
+            return;
+        }
+        if (AddInto.Length > 0)
+            return;
+        Select(target);
+        _reveal = target;
+    }
+
+    private string? _addInto;
+
+    /// <summary>
+    /// Where the game's item browser puts new items: the option that was picked when it was opened, else the default
+    /// files (""), also once that option is gone.
+    /// </summary>
+    public string AddInto => Valid(_addInto);
+
+    /// <summary>The draft counts as read, for a session made without the game's data.</summary>
+    internal void LoadedForRegression() => Loaded = true;
 
     /// <summary>
     /// A new gear item starts with EQP flags that hide nothing (see <see cref="EqpInfo.ShowAll"/>), marked as the default:
@@ -314,6 +384,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     int    IItemShelf.ShelfCount     => Items.Count;
     uint   IItemShelf.ShelfSelection => CurrentItem?.Key ?? 0;
     bool   IItemShelf.OnShelf(uint key) => IsInModpack(key);
+    string? IItemShelf.AddsTo        => Label(AddInto);
     void   IItemShelf.AddToShelf(PortSubject subject) => AddItem(subject);
 
     /// <summary>Removes an item from the modpack. Its saved models/materials are kept, so adding it back restores them.</summary>
@@ -323,9 +394,10 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var item = FindItem(key);
         if (item == null) return;
 
-        Flush();   // keep its latest edits
+        if (_draft != null)
+            Flush();   // keep its latest edits; an open mod's item has left the mod by now, and a save would put it back
         Items.Remove(item);
-        Draft.Remove(key);
+        _draft?.Remove(key);
 
         if (Selection is { } sel && sel.Item == key)
             Selection = null;
@@ -336,7 +408,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>
-    /// Starts a new mod: every item is removed and its saved models and materials are deleted, so
+    /// Starts a new mod: every item is removed and every saved set-up is deleted (also of items removed before), so
     /// adding one again starts from scratch, and the name, description and id go too — the next
     /// build makes a mod of its own, and the one built before stays in Penumbra as it is.
     /// </summary>
@@ -344,17 +416,17 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     {
         var draft = Draft;
         int count = Items.Count;
-        var keys = Items.Select(i => i.Key).ToList();
         Items.Clear();
         _variantFiles.Clear();
         ModName        = string.Empty;
         ModDescription = string.Empty;
         Selection = null;
         _reveal = null;
+        _addInto = null;
         _dirty = false;
         PendingDyeableFit = null;
         DyeableBuild.Clear();
-        draft.Reset(keys);   // also forgets the last build's report: the new modpack has not been built
+        draft.Reset();   // also forgets the last build's report: the new modpack has not been built
         Revision++;
         _undo?.Edited();   // a step like any other: Undo brings the modpack back
         Notify($"Started a new mod. {count} item(s) removed from the modpack.", Severity.Info);
@@ -415,27 +487,11 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>
-    /// The skeleton this hair uses on a race: the entry the user set, else the one the game ships
-    /// for this id. Null when neither exists (the hair has no extra bones).
-    /// </summary>
-    public ushort? EffectiveHairSkeleton(PortItem item, RaceGender race)
-        => EffectiveHairSkeleton(item, race, null, PlaceOf(item), _host.GameData.VanillaHairSkeleton, _host.GameData.HasHairSkeleton);
-
-    /// <summary>The skeleton this race's hair loads in <paramref name="place"/>: the place's own entry first (see <see cref="ItemMeta.InPlaces"/>), then the item's.</summary>
-    public ushort? EffectiveHairSkeleton(PortItem item, RaceGender race, string place)
-        => EffectiveHairSkeleton(item, race, place == PlaceOf(item) ? null : place, PlaceOf(item), _host.GameData.VanillaHairSkeleton, _host.GameData.HasHairSkeleton);
-
-    /// <summary>
     /// The skeleton this race's hair loads: what the user set, else the game's own entry for that
-    /// race, else the entry of the race the port was opened for — a race the game has no entry for
+    /// race, else the entry of the race the port was opened for, as a race the game has no entry for
     /// still needs one, and the port's own skeleton is the one its model fits. Null when there is
     /// nothing sensible to write, which is when the fallback skeleton does not exist for the race.
-    /// </summary>
-    public static ushort? EffectiveHairSkeleton(PortItem item, RaceGender race, GameDataService gameData)
-        => EffectiveHairSkeleton(item, race, null, item.Meta.Option ?? PackPlace.Default, gameData.VanillaHairSkeleton, gameData.HasHairSkeleton);
-
-    /// <summary>
-    /// As above, in <paramref name="place"/> (null: the item's own place, <paramref name="itemPlace"/>): what that place set
+    /// Read in <paramref name="place"/> (null: the item's own place, <paramref name="itemPlace"/>): what that place set
     /// for the race, else what the item set, else what the default files set for an item in an option, else the game's
     /// entries, read through <paramref name="vanillaSkeleton"/> and <paramref name="hasSkeleton"/>.
     /// </summary>
@@ -745,25 +801,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         => FitDefaults(material, _host.Configuration.HairBaseMask, _host.Configuration.HairBaseNormal);
 
     /// <summary>
-    /// What a fitted material starts with (see <see cref="TextureDefaults"/>). A hair's made mask and normal
-    /// take the base mask and base normal picked in Settings as their bases; one with no diffuse takes them as its
-    /// files (the normal with its alpha map added, unless the base is a game .tex), and keeps its placeholders without
-    /// them. A placeholder keeps an alpha map picked for it but doesn't use it. A base moved or deleted since it was
+    /// What a fitted material starts with (see <see cref="TextureDefaults"/>). A hair's made mask takes the base mask
+    /// picked in Settings as its base; its normal is made from its own diffuse, since a base normal's strands lie across
+    /// the hair's and are often far steeper. A hair with no diffuse takes both as its files (the normal with its alpha
+    /// map added, unless the base is a game .tex), and keeps its placeholders without them. A placeholder keeps an alpha map picked for it but doesn't use it. A base moved or deleted since it was
     /// picked is left out.
     /// </summary>
     internal static void FitDefaults(MaterialSetup material, string hairBaseMask = "", string hairBaseNormal = "")
     {
         if (material.ShaderType == ShaderType.Hair && File.Exists(hairBaseNormal)
-            && material.Textures.FirstOrDefault(t => t.Type == TextureType.Normal) is { UseVariants: false, IsShared: false } normal)
+            && material.Textures.FirstOrDefault(t => t.Type == TextureType.Normal) is { UseVariants: false, IsShared: false, UseWhiteDummy: true } normal
+            && string.IsNullOrWhiteSpace(normal.SourcePath))
         {
-            if (normal.UseDiffuseNormal && string.IsNullOrWhiteSpace(normal.NormalSourcePath))
-                normal.NormalSourcePath = hairBaseNormal;
-            else if (normal.UseWhiteDummy && string.IsNullOrWhiteSpace(normal.SourcePath))
-            {
-                normal.UseWhiteDummy   = false;
-                normal.SourcePath      = hairBaseNormal;
-                normal.UseAlphaOverlay = !string.IsNullOrWhiteSpace(normal.AlphaSourcePath) && !TextureSources.IsTex(hairBaseNormal);
-            }
+            normal.UseWhiteDummy   = false;
+            normal.SourcePath      = hairBaseNormal;
+            normal.UseAlphaOverlay = !string.IsNullOrWhiteSpace(normal.AlphaSourcePath) && !TextureSources.IsTex(hairBaseNormal);
         }
         if (material.ShaderType == ShaderType.Hair && File.Exists(hairBaseMask)
             && material.Textures.FirstOrDefault(t => t.Type == TextureType.Mask) is { UseVariants: false, IsShared: false } mask)
@@ -788,6 +840,9 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// <summary>Switches the visible stage. Remembered across sessions with the next save.</summary>
     public void GoToStage(StageId stage)
     {
+        // The browser adds into the option it was opened from.
+        if (stage == StageId.Browse && ActiveStage != StageId.Browse)
+            _addInto = SelectedIn ?? (Selection is { Kind: TargetKind.Option } picked ? picked.Option : null);
         ActiveStage = stage;
         if (_draft != null)
             _draft.LastStage = (int)stage;
@@ -797,13 +852,16 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     public void Focus(Target target)
     {
         if (target.Kind != TargetKind.Build)
-        {
-            Selection = target;
-            if (target.Item != 0 && _draft != null && _draft.LastItem != target.Item)
-                _draft.LastItem = target.Item;   // any subject key; saved with the next flush
-        }
+            Select(target);
         GoToStage(target.Stage);
         _reveal = target;
+    }
+
+    private void Select(Target target)
+    {
+        Selection = target;
+        if (target.Item != 0 && _draft != null && _draft.LastItem != target.Item)
+            _draft.LastItem = target.Item;   // any subject key; saved with the next flush
     }
 
     /// <summary>What <see cref="Focus"/> asked to bring into view and no view has shown yet.</summary>
@@ -816,8 +874,6 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         _reveal = null;
         return true;
     }
-
-    public bool IsSelected(Target t) => Selection == t;
 
     /// <summary>The item the selection lies in.</summary>
     public PortItem? CurrentItem => Selection is { } s ? FindItem(s.Item) : null;
@@ -899,9 +955,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             return;
         }
 
-        var materialNames = item.Materials
-            .Select(m => $"{MaterialNaming.SanitizeFileName(subject.MaterialNameFor(m.Name, entry.RaceGender))}.mtrl")
-            .ToList();
+        var materialNames = DummyModelBuilder.MaterialNames(subject, item.Materials, entry.RaceGender);
 
         byte[] bytes;
         try
@@ -916,12 +970,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         }
 
         var dir = Path.Combine(Path.GetTempPath(), "InstantEdit.Studio", "vanilla-models");
-        Directory.CreateDirectory(dir);
         var fileName = subject is GearSubject gear
             ? $"{SanitizeFolderName(gear.Item.Name)}_{entry.RaceGender.RaceCode}_{SlotInfo.KeyMap[gear.Item.Slot]}.mdl"
             : Path.GetFileName(gamePath);
         var path = Path.Combine(dir, fileName);
-        File.WriteAllBytes(path, bytes);
+        try
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(path, bytes);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StudioServices.Log.Warning(ex, "[Studio] Failed to save dummy model {0}", path);
+            Notify($"Could not save the dummy model: {ex.Message}", Severity.Error);
+            return;
+        }
 
         ImGuiSetClipboard(path);
         var borrowed = fromHair != null ? $", using hair {fromHair}'s skeleton" : string.Empty;
@@ -955,7 +1018,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// <summary>Adds a material from a preset, or an empty one (shader only, no textures) when <paramref name="preset"/> is null.</summary>
     public void AddMaterial(PortItem item, MaterialPreset? preset, ShaderType emptyShader = ShaderType.Character)
     {
-        string name = item.Subject.DefaultMaterialName(item.Materials.Count + 1, NamingRace(item));
+        string name = NewMaterialName(item, NamingRace(item));
         var material = preset != null
             ? MaterialSetup.FromPreset(preset, name)
             : new MaterialSetup { Name = name, ShaderType = emptyShader };
@@ -964,6 +1027,13 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         item.Materials.Add(material);
         Focus(new Target(TargetKind.Material, item.Key, item.Materials.Count - 1));
         MarkDirty();
+    }
+
+    /// <summary>The first default name no material of the item has, also not under another race's code: a build writes both for each race.</summary>
+    internal static string NewMaterialName(PortItem item, RaceGender? race)
+    {
+        var taken = item.Materials.Select(m => item.Subject.MaterialNameFor(m.Name, race)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return Enumerable.Range(1, item.Materials.Count + 1).Select(n => item.Subject.DefaultMaterialName(n, race)).First(name => !taken.Contains(name));
     }
 
     /// <summary>
@@ -1291,9 +1361,10 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
 
     /// <summary>
     /// A deep copy of everything the build needs for every item in the modpack, taken on the
-    /// render thread so the worker never reads lists the UI is editing.
+    /// render thread so the worker never reads lists the UI is editing. With <paramref name="replaces"/> the mod takes that
+    /// one's place.
     /// </summary>
-    public BuildRequest CreateBuildRequest(string modRoot)
+    public BuildRequest CreateBuildRequest(string modRoot, BuiltModFolder? replaces = null)
     {
         EnsureLoaded();
         _undo?.FollowedUp();   // what starting a build changes (the mod id made) is no step
@@ -1325,10 +1396,13 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
                 Description = ModDescription,
                 Version     = draft.ModVersion,
                 Website     = draft.ModWebsite,
+                Tags        = draft.ModTags.ToList(),
             },
             Items  = items,
             Groups = Groups.Select(g => g.Clone()).ToList(),
+            Extras = _store.Extras.Clone(),
             HairSkeletons = _host.HairSkeletons,
+            Replaces      = replaces,
         };
     }
 
@@ -1353,7 +1427,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
                 Materials          = new List<MaterialSetup>(),
                 ModelMaterialSlots = new List<ModelMaterialSlot>(),
                 NativeRaces        = new HashSet<RaceGender>(),
-                AnimationFiles     = AnimationPlan(animation),
+                AnimationFiles     = AnimationPlan(source, animation),
             };
         }
         FollowPastedTextures();
@@ -1548,9 +1622,13 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         };
     }
 
-    /// <summary>Where an animation item's files go for every race it is written for (see <see cref="Services.Animation.AnimationPathPlanner"/>).</summary>
-    public IReadOnlyList<Services.Animation.AnimationFilePlan> AnimationPlan(AnimationSetup animation)
-        => Services.Animation.AnimationPathPlanner.Plan(animation, AllRaceCodes, _host.GameData.PapResolver());
+    /// <summary>
+    /// Where an animation item's files go for every race it is written for (see <see cref="Services.Animation.AnimationPathPlanner"/>).
+    /// Those of an option no longer there, or of the item's own place, are left out.
+    /// </summary>
+    public IReadOnlyList<Services.Animation.AnimationFilePlan> AnimationPlan(PortItem item, AnimationSetup animation)
+        => Services.Animation.AnimationPathPlanner.Plan(animation, AllRaceCodes, _host.GameData.PapResolver())
+            .Where(p => p.Place == null || Exists(p.Place) && Valid(p.Place) != PlaceOf(item)).ToList();
 
     /// <summary>Every playable race's code, in the order the race lists show them.</summary>
     public static IReadOnlyList<string> AllRaceCodes { get; } = RaceInfo.AllRaces.Select(r => r.RaceCode).ToList();
@@ -1602,6 +1680,37 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     {
         Draft.ForgetModId();
         _undo?.FollowedUp();
+    }
+
+    /// <summary>
+    /// Undoes or redoes one step of an open mod's set-ups (see <see cref="ModStore.Steps"/>). An undo with nothing left to take back
+    /// drops the step, and the one before it is next; an item changed since loses its steps, as putting one back would undo that too.
+    /// </summary>
+    public StepOutcome StepSetUps(SetUpStep step, bool undo)
+    {
+        if (_mod is not { } mod)
+            return StepOutcome.Nothing;
+        if (undo && mod.AlreadyUndone(step, Items))
+        {
+            mod.Steps.Undone(step, dropped: true);
+            return StepOutcome.Nothing;
+        }
+        if (mod.ChangedSince(step, Items) is { Count: > 0 } changed)
+        {
+            mod.Steps.Forget(changed);
+            return StepOutcome.Changed;
+        }
+        var put = mod.PutBack(step, Items, redo: !undo);
+        Items.Clear();
+        Items.AddRange(put);
+        foreach (var change in step.Changes)
+            if (FindItem(change.Key) is { } item)
+                ItemReindexed(item);
+        if (undo) mod.Steps.Undone(step);
+        else      mod.Steps.Redone(step, DateTimeOffset.UtcNow);
+        RefreshVariantFiles();
+        MarkDirty();
+        return StepOutcome.Done;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1722,6 +1831,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     {
         0 => "XIV Instant Edit - Mod",
         1 => SubjectModName(Items[0].Subject),
+        _ when Items.TrueForAll(i => i.Subject is AnimationSubject) => $"{SubjectModName(Items[0].Subject)} and {Items.Count - 1} more",
         _ => $"XIV Instant Edit - Modpack ({Items.Count} items)",
     };
 
@@ -1730,6 +1840,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         GearSubject gear       => $"XIV Instant Edit - {SanitizeFolderName(gear.Item.Name)}",
         WeaponSubject weapon   => $"XIV Instant Edit - {SanitizeFolderName(weapon.DisplayName)}",
         CreatureSubject creature => $"XIV Instant Edit - {SanitizeFolderName(creature.DisplayName)}",
+        AnimationSubject animation => $"XIV Instant Edit - {SanitizeFolderName(animation.DisplayName)}",
         FeatureSubject feature => $"XIV Instant Edit - {FeatureNaming.KindLabel(feature.Kind)} {feature.Id} ({SanitizeFolderName(feature.Race.DisplayName)})",
         _                      => "XIV Instant Edit - Mod",
     };

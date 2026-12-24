@@ -16,9 +16,9 @@ namespace InstantEdit.Services.ItemEffects;
 
 /// <summary>
 /// The item's IMC rows and the effect file it shows now (null without one, or when it can't be read), read from effect id
-/// <paramref name="EffectId"/> (0 without one).
+/// <paramref name="EffectId"/> (0 without one). <paramref name="Mod"/> is the mod a worn item's effect file comes from, when one.
 /// </summary>
-internal sealed record ItemEffectState(ItemEffectRows Rows, byte[]? Effect, byte EffectId = 0);
+internal sealed record ItemEffectState(ItemEffectRows Rows, byte[]? Effect, byte EffectId = 0, ItemEffectMod? Mod = null);
 
 /// <summary>
 /// An effect the editor offers: from an effect library (<paramref name="LibraryRoot"/> and <paramref name="LibraryFile"/> set),
@@ -68,6 +68,7 @@ internal sealed class ItemEffectService : IDisposable
     private TimelineCatalogData? gameSoundData;
     private IReadOnlyList<ItemEffectSoundChoice> gameSoundList = [];
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> playsSound = new(StringComparer.OrdinalIgnoreCase);
+    private readonly NewModWriter newMods;
     private readonly SemaphoreSlim exportGate;
     private readonly Func<string> cacheRoot;
     private readonly Func<string?> author;
@@ -94,6 +95,7 @@ internal sealed class ItemEffectService : IDisposable
         this.framework = framework;
         this.objects = objects;
         this.log = log;
+        newMods = new NewModWriter(penumbra, activation, framework, log, exportGate);
         this.sounds = sounds;
         this.exportGate = exportGate;
         this.cacheRoot = cacheRoot;
@@ -119,7 +121,7 @@ internal sealed class ItemEffectService : IDisposable
     {
         var collection = await penumbra.GetCollectionTargetAsync(objectIndex).ConfigureAwait(false)
             ?? throw new IOException("Your character's Penumbra collection is unavailable.");
-        var (meta, variant) = await framework.RunOnFrameworkThread(() => (penumbra.GetMetaManipulations(objectIndex), WornVariantOnFramework(objectIndex, target)))
+        var (meta, variant) = await framework.RunOnFrameworkThread(() => (penumbra.GetMetaManipulations(objectIndex), WornVariantOnFramework(objects, objectIndex, target)))
             .ConfigureAwait(false);
         var imcFile = (await penumbra.ResolveCollectionPathsAsync(collection.Id, [target.ImcPath]).ConfigureAwait(false))[0] ?? target.ImcPath;
         await FrameworkThread.LeaveFrameworkThread();
@@ -128,14 +130,18 @@ internal sealed class ItemEffectService : IDisposable
             ?? throw new IOException("The item's IMC file can't be read.");
         var id = rows.Rows.FirstOrDefault(row => row.Variant == variant)?.Entry.VfxId is > 0 and var worn ? worn : rows.Ids.FirstOrDefault();
         byte[]? effect = null;
+        ItemEffectMod? mod = null;
         if (id > 0)
         {
             var path = target.EffectPath(id);
             var file = (await penumbra.ResolveCollectionPathsAsync(collection.Id, [path]).ConfigureAwait(false))[0] ?? path;
+            var (root, mods) = await framework.RunOnFrameworkThread(() => (penumbra.GetModDirectory(), penumbra.TryGetModList(out var listed) ? listed : null))
+                .ConfigureAwait(false);
             await FrameworkThread.LeaveFrameworkThread();
             effect = Read(file);
+            mod = ItemEffectMod.Of(file, root, mods);
         }
-        return new ItemEffectState(rows, effect, id);
+        return new ItemEffectState(rows, effect, id, mod);
     }
 
     /// <summary>The item as the mod at <paramref name="modFolder"/> makes it: the game's IMC file under the mod's IMC edits, and its effect file.</summary>
@@ -165,10 +171,10 @@ internal sealed class ItemEffectService : IDisposable
     public byte[] GameImc(ItemEffectTarget target) => Read(target.ImcPath) ?? throw new IOException("The game's IMC file for the item can't be read.");
 
     /// <summary>Whether the character at <paramref name="objectIndex"/> has the item's set drawn in its slot. Framework thread.</summary>
-    public bool WearsOnFramework(int objectIndex, ItemEffectTarget target) => WornVariantOnFramework(objectIndex, target) != null;
+    public bool WearsOnFramework(int objectIndex, ItemEffectTarget target) => WornVariantOnFramework(objects, objectIndex, target) != null;
 
     /// <summary>The variant of the item the character at <paramref name="objectIndex"/> draws, or null when it doesn't. Framework thread.</summary>
-    private unsafe byte? WornVariantOnFramework(int objectIndex, ItemEffectTarget target)
+    internal static unsafe byte? WornVariantOnFramework(IObjectTable objects, int objectIndex, ItemEffectTarget target)
     {
         if (objectIndex < 0 || objectIndex >= objects.Length || objects[objectIndex] is not { Address: not 0 } actor)
             return null;
@@ -670,15 +676,16 @@ internal sealed class ItemEffectService : IDisposable
     /// <summary>
     /// Writes <paramref name="save"/> into <paramref name="option"/> of the installed mod <paramref name="modDirectory"/> (its files as
     /// new files, its IMC edits over the option's of the same rows; see <see cref="ItemEffectModWrite.Apply"/>), keeping meta.json in the
-    /// Mod Browser's backups (and so the save history), then reloads the mod. Returns Penumbra's warning, or null.
+    /// Mod Browser's backups (and so the save history), then reloads the mod. Returns Penumbra's warning, or why the save can't be undone later, or null.
     /// </summary>
     /// <exception cref="IOException">Nothing was saved; the message is for the user.</exception>
     public async Task<string?> SaveIntoModAsync(string modDirectory, OptionRef option, ItemEffectSave save)
     {
+        Exception? unrecorded;
         await exportGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var folder = Path.Combine(await ModRootAsync().ConfigureAwait(false), modDirectory);
+            var folder = Path.Combine(await newMods.ModRootAsync().ConfigureAwait(false), modDirectory);
             if (!PenumbraMods.ModPaths.IsSafeModName(modDirectory) || !Directory.Exists(folder))
                 throw new IOException("The mod is no longer installed.");
             using var backup = backups.Begin(folder, ModBackupStore.IdOf(folder), "Item effect", cacheRoot());
@@ -698,92 +705,34 @@ internal sealed class ItemEffectService : IDisposable
                     throw;
                 }
             }
-            backup.Commit();
+            unrecorded = backup.CommitDone();
         }
         finally
         {
             exportGate.Release();
         }
-        return (await framework.RunOnFrameworkThread(() => activation.ReloadModOnFramework(modDirectory)).ConfigureAwait(false))?.Message;
+        if (unrecorded is not null)
+            log.Warning(unrecorded, "The backup of an item effect save couldn't be recorded.");
+        return (await framework.RunOnFrameworkThread(() => activation.ReloadModOnFramework(modDirectory)).ConfigureAwait(false))?.Message
+            ?? (unrecorded is null ? null : ModBackupStore.NotSaved);
     }
 
     /// <summary>
     /// Writes <paramref name="write"/> as a new mod named <paramref name="name"/> and turns it on above the other mods in the collection
-    /// of the character at <paramref name="objectIndex"/>. Returns the warnings.
+    /// of the character at <paramref name="objectIndex"/>. Returns the mod and the warnings.
     /// </summary>
     /// <exception cref="IOException">Nothing was saved; the message is for the user.</exception>
-    public async Task<IReadOnlyList<string>> SaveNewModAsync(string name, string itemName, ItemEffectWrite write, int objectIndex)
+    public async Task<(ItemEffectMod Mod, IReadOnlyList<string> Warnings)> SaveNewModAsync(string name, string itemName, ItemEffectWrite write, int objectIndex)
     {
         name = name.Trim();
-        if (!PenumbraMods.ModPaths.IsSafeNewModName(name))
-            throw new IOException($"\"{name}\" isn't a valid mod name.");
-        var collection = await penumbra.GetCollectionTargetAsync(objectIndex).ConfigureAwait(false)
-            ?? throw new IOException("Your character's Penumbra collection is unavailable.");
-        await exportGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var listed = await framework.RunOnFrameworkThread(() => penumbra.TryGetModList(out var mods) ? mods : null).ConfigureAwait(false)
-                ?? throw new IOException("Could not retrieve the Penumbra mod list.");
-            var root = await ModRootAsync().ConfigureAwait(false);
-            if (listed.Keys.Any(key => string.Equals(key, name, StringComparison.OrdinalIgnoreCase)) ||
-                listed.Values.Any(value => string.Equals(value, name, StringComparison.OrdinalIgnoreCase)) ||
-                Directory.Exists(Path.Combine(root, name)) || File.Exists(Path.Combine(root, name)))
-                throw new IOException($"Another mod is already called {name}. Pick another name.");
-            var target = Path.GetFullPath(Path.Combine(root, name));
-            if (!PathRules.IsPathWithin(target, root))
-                throw new IOException("The new mod folder is outside Penumbra's mod folder.");
-            var staging = Path.Combine(root, $".instant-edit-item-effect-{Guid.NewGuid():N}.tmp");
-            try
-            {
-                Directory.CreateDirectory(staging);
-                ItemEffectModWrite.CreateMod(staging, name, ModMetadata.AuthorOrDefault(author()), $"Effect and sound changes for {itemName}.", write);
-                Directory.Move(staging, target);
-            }
-            catch (InvalidDataException e)
-            {
-                throw new IOException(e.Message);
-            }
-            finally
-            {
-                try
-                {
-                    if (Directory.Exists(staging))
-                        Directory.Delete(staging, true);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                {
-                    log.Debug(e, "Could not delete {Folder}.", staging);
-                }
-            }
-        }
-        finally
-        {
-            exportGate.Release();
-        }
-        var warnings = new List<string>();
-        if (await activation.AddNewModAsync(name).ConfigureAwait(false) is { } added)
-            warnings.Add(added.Message);
-        var configure = await activation.ConfigureModForCollectionAsync(name, collection.Id, collection.Name, redraw: false).ConfigureAwait(false);
-        if (!configure.Success)
-            warnings.Add(configure.Message);
-        warnings.AddRange(configure.WarningList);
-        return warnings;
+        var root = await newMods.ModRootAsync().ConfigureAwait(false);
+        var warnings = await newMods.CreateAsync(name, objectIndex, folder =>
+            ItemEffectModWrite.CreateMod(folder, name, ModMetadata.AuthorOrDefault(author()), $"Effect and sound changes for {itemName}.", write)).ConfigureAwait(false);
+        return (new ItemEffectMod(name, name, Path.Combine(root, name)), warnings);
     }
 
     /// <summary>Redraws the character at <paramref name="objectIndex"/>, so it shows what was saved.</summary>
     public Task<string?> RedrawAsync(int objectIndex) => penumbra.RedrawObjectAsync(objectIndex);
-
-    private async Task<string> ModRootAsync()
-    {
-        var root = await framework.RunOnFrameworkThread(penumbra.GetModDirectory).ConfigureAwait(false);
-        await FrameworkThread.LeaveFrameworkThread();
-        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
-            throw new IOException("Penumbra's mod folder is unavailable.");
-        root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("Penumbra's mod folder can't be a linked folder.");
-        return root;
-    }
 
     /// <summary>Removes the preview and redraws the character it was on. Waits briefly when called off the framework thread.</summary>
     public void Dispose()

@@ -47,9 +47,9 @@ internal sealed class FakeItemVariants : IItemVariants
 }
 
 /// <summary>A player's collection: the game paths other mods provide, under X:\Penumbra\&lt;mod&gt;\.</summary>
-internal sealed class FakeCollectionView(Dictionary<string, string> provided, bool? enabled = true) : ICollectionView
+internal sealed class FakeCollectionView(Dictionary<string, string> provided, bool? enabled = true, bool? enabledAnywhere = null) : ICollectionView
 {
-    public CollectionContext Context { get; } = new("Test Collection", enabled, 0, null);
+    public CollectionContext Context { get; } = new("Test Collection", enabled, 0, null, enabledAnywhere);
 
     public IReadOnlyDictionary<string, string?> Resolve(IReadOnlyList<string> gamePaths)
         => gamePaths.ToDictionary(path => path, path => provided.GetValueOrDefault(path));

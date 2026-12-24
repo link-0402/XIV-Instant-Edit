@@ -13,8 +13,9 @@ internal readonly record struct NaturalBoneSurvey(string Bone, int Samples, int 
 /// <summary>
 /// A run of timeline frames <paramref name="First"/> to <paramref name="Last"/> a Natural joints fix changed, with its worst bone:
 /// the degrees it was past its range and its stretch. <paramref name="Moved"/> when a hand or foot could not stay where it was.
+/// <paramref name="Partner"/> when the bone is a Fix clipping layer's partner's.
 /// </summary>
-internal readonly record struct NaturalSpan(int First, int Last, bool Moved, string Bone, float Degrees, float Stretch);
+internal readonly record struct NaturalSpan(int First, int Last, bool Moved, string Bone, float Degrees, float Stretch, bool Partner = false);
 
 /// <summary>What a Natural joints fix changed, frame runs in order.</summary>
 internal sealed record NaturalMarks(ImmutableArray<NaturalSpan> Spans)
@@ -113,6 +114,9 @@ internal static class NaturalJoints
 
     // Degrees past a range below this are float noise.
     private const float Inside = 1e-3f;
+
+    // How far apart in degrees the head's turns at a loop's two ends may be and still count as the same moment: compression moves them a little.
+    private const float SeamDegrees = .5f;
 
     /// <summary>
     /// <paramref name="bone"/>'s twist about its own X in degrees at each sample, read along time: sample 0 the short way round,
@@ -253,19 +257,22 @@ internal static class NaturalJoints
         var elbows = Elbows(skeleton, allowed);
         var worst = new (string Bone, float Degrees, float Stretch)?[clip.Samples];
         var moved = new bool[clip.Samples];
+        // One sample's poses, refilled for each corrected one: this call's own, so bakes on two threads never share them.
+        MotionTransform[] Buffer() => new MotionTransform[clip.Bones];
+        MotionTransform[] source = Buffer(), local = Buffer(), kept = Buffer(), unstretched = Buffer(), targets = Buffer(), model = Buffer();
+        // Read only for the fixes that change the sample, which write theirs first; the others' are left from samples before.
+        var turns = new Quaternion[fixes.Count];
         for (var i = 0; i < clip.Samples; i++)
         {
             if ((i & 63) == 0)
                 token.ThrowIfCancellationRequested();
             if (weights[i] <= 0 || !fixes.Any(fix => fix.Changes(i)))
                 continue;
-            var source = new MotionTransform[clip.Bones];
             for (var b = 0; b < source.Length; b++)
                 source[b] = clip.Get(i, b);
-            var local = source.ToArray();
+            source.CopyTo(local, 0);
             // The weight goes onto the corrections themselves, in angles: a slerp afterwards would take a correction past 180° the
             // short way round, and the hold below then keeps the hand or foot exact at any strength.
-            var turns = new Quaternion[fixes.Count];
             for (var f = 0; f < fixes.Count; f++)
             {
                 var fix = fixes[f];
@@ -277,12 +284,12 @@ internal static class NaturalJoints
                     worst[i] = (skeleton.Bones[fix.Bone].Name, fix.Past[i], fix.Stretch[i]);
             }
             // Hands and feet hold where the stretch fix left them: a limb back at its rest length can't also keep its old reach.
-            var unstretched = MotionEvaluator.ModelSpace(skeleton, source);
-            var targets = MotionEvaluator.ModelSpace(skeleton, local);
+            MotionEvaluator.ModelSpace(skeleton, source, unstretched);
+            MotionEvaluator.ModelSpace(skeleton, local, targets);
             for (var f = 0; f < fixes.Count; f++)
                 if (fixes[f].Changes(i))
                     local[fixes[f].Bone] = local[fixes[f].Bone] with { Rotation = turns[f] };
-            var model = MotionEvaluator.ModelSpace(skeleton, local);
+            MotionEvaluator.ModelSpace(skeleton, local, model);
             foreach (var limb in limbs)
             {
                 var tip = limb.Chain.End;
@@ -294,7 +301,7 @@ internal static class NaturalJoints
                     moved[i] = true;
                     continue;
                 }
-                var kept = local.ToArray();
+                local.CopyTo(kept, 0);
                 // Out of reach within the ranges, the limb keeps the hold's last try, the nearest it came with its joints in range,
                 // so the hand or foot moves as little as it must and its neighbours' holds don't jump away from it.
                 if (HoldLimb(skeleton, local, model, limb.Chain, targets[tip], checks))
@@ -303,7 +310,7 @@ internal static class NaturalJoints
                 if (limb.Chain.Bones.Append(tip).All(b => Finite(local[b])))
                     continue;
                 kept.CopyTo(local, 0);
-                model = MotionEvaluator.ModelSpace(skeleton, local);
+                MotionEvaluator.ModelSpace(skeleton, local, model);
             }
             // The elbow helpers keep their place against their forearms, whatever turned them.
             foreach (var (forearm, helper) in elbows)
@@ -475,13 +482,17 @@ internal static class NaturalJoints
             }
             share[i] = lo;
         }
+        // A loop eases across its seam, as in Axis: its last sample is its first again.
+        var period = clip.Loops && n > 2 &&
+            2 * MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(turns[0], turns[n - 1])), 0, 1)) * 180 / MathF.PI <= SeamDegrees ? n - 1 : 0;
+        int? At(int j) => j >= 0 && j < n ? j : period > 0 ? ((j % period) + period) % period : null;
         for (var i = 0; i < n; i++)
         {
             // The deepest pull of any sample within the window, easing off with distance, so the head never jumps.
             var eased = 1f;
             for (var d = -Window; d <= Window; d++)
-                if (i + d >= 0 && i + d < n)
-                    eased = Math.Min(eased, 1 - (1 - share[i + d]) * Kernel(Math.Abs(d)));
+                if (At(i + d) is { } j)
+                    eased = Math.Min(eased, 1 - (1 - share[j]) * Kernel(Math.Abs(d)));
             var keep = 1 - (1 - eased) * Math.Min(weights[i], 1);
             if (keep >= 1 - 1e-6f)
                 continue;
@@ -520,7 +531,7 @@ internal static class NaturalJoints
             if (!index.TryGetValue(end, out var e) || !index.TryGetValue(upper, out var u) || !index.TryGetValue(lower, out var l) ||
                 !PinChains.IsBelow(skeleton, l, u) || !PinChains.IsBelow(skeleton, e, l))
                 continue;
-            var chain = PinChains.Chain(skeleton, index, new MotionPin(end, Top: upper));
+            var chain = PinChains.Chain(skeleton, index, new PinSpec(end, upper));
             limbs.Add((chain, allowed.Contains(e) && chain.Bones.All(allowed.Contains)));
         }
         return limbs;
@@ -602,10 +613,10 @@ internal static class NaturalJoints
             below = local[b].Position + Vector3.Transform(below, local[b].Rotation);
         float Cost(float z) =>
             MathF.Abs((local[mid].Position + Vector3.Transform(below, JointLimits.FromAngles(rest, now with { Z = z }))).Length() - reach) + 1e-5f * MathF.Abs(z - now.Z);
-        var best = range.Lo;
+        var (best, least) = (range.Lo, Cost(range.Lo));
         for (var z = range.Lo; z <= range.Hi; z += 1)
-            if (Cost(z) < Cost(best))
-                best = z;
+            if (Cost(z) is var cost && cost < least)
+                (best, least) = (z, cost);
         var (lo, hi) = (Math.Max(range.Lo, best - 1), Math.Min(range.Hi, best + 1));
         for (var step = 0; step < 30; step++)
         {

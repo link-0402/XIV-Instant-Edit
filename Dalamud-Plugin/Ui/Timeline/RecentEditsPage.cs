@@ -52,10 +52,14 @@ internal sealed class RecentEditsPage(TimelineSession session, Func<IEnumerable<
         _ => "in place",
     } + (request.Option is { } option ? ": " + option.Option : "");
 
-    /// <summary>Whether <paramref name="journal"/>'s edit wrote the file the open timeline lives in: an edited file, or an All races copy.</summary>
+    /// <summary>
+    /// Whether <paramref name="journal"/>'s edit wrote the file the open timeline lives in: an edited file, or an All races copy; a mod's file
+    /// edited as that file (<see cref="AnimationFileChange.EveryMapping"/>) at any game path.
+    /// </summary>
     internal static bool EditsFile(AnimationEditJournal journal, AnimationTimelineSource open) =>
         journal.Request.Capture.CollectionId == open.Capture.CollectionId &&
-        journal.Files.Any(f => (f.AddedFor == null && !f.Twin || f.RaceCopy) && string.Equals(f.GamePath, open.Resource.GamePath, StringComparison.Ordinal));
+        journal.Files.Any(f => (f.AddedFor == null && !f.Twin || f.RaceCopy) && (string.Equals(f.GamePath, open.Resource.GamePath, StringComparison.Ordinal) ||
+            f.EveryMapping && string.Equals(f.Target, open.Resource.ResolvedPath, StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>
     /// Why <paramref name="journal"/> can't be undone now, or null: <paramref name="open"/> are the workspaces showing a clip it wrote (each

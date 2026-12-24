@@ -24,20 +24,24 @@ internal readonly record struct SlappyRow(SlappyPair Pair, string Giver, string 
 
 /// <summary>
 /// The Slappy popup this frame: its stage, whether DPS is off, the actors on offer, the picks (null while unpicked or no longer
-/// offered), why Add is off (null when it is on), Slappy's pairs and why Slappy refused the last Add.
+/// offered), why Add is off (null when it is on), Slappy's pairs, why Slappy refused the last Add and whether an actor was left out
+/// for its body.
 /// </summary>
 internal sealed record SlappyPopup(SlappyStage Stage, bool DpsOff, IReadOnlyList<SlappyActor> Actors, SlappyActor? Giver, SlappyActor? Receiver,
-    int Spot, string? AddBlocked, IReadOnlyList<SlappyRow> Rows, string? Refused);
+    int Spot, string? AddBlocked, IReadOnlyList<SlappyRow> Rows, string? Refused, bool LeftOut);
 
 /// <summary>
 /// The Timeline's Slappy popup, which pairs actors for Slappy &amp; Grabby's GPose DPS through its IPC. The picks are kept by object
 /// index, so a pick that leaves the offered actors (a despawn, You moving to another target) drops. The pairs are read each time
-/// the popup is built, so pairs made in Slappy's own window show too.
+/// the popup is built, so pairs made in Slappy's own window show too. Only adult bodies are offered, and a pair whose actor turns into
+/// another body goes (<see cref="DropUnfit"/>).
 /// </summary>
 /// <param name="inGPose">Whether GPose is on.</param>
 /// <param name="actors">The actors on offer: You, then each spawned, shown partner.</param>
 /// <param name="objectName">The game object's name at an index (<see cref="ActorLabels.You"/> for your character), for a pair with an actor not on offer; null when there is none.</param>
-internal sealed class SlappyPairs(ISlappy slappy, Func<bool> inGPose, Func<IReadOnlyList<SlappyActor>> actors, Func<int, string?> objectName)
+/// <param name="adult">Whether the actor at an index has an adult body (<see cref="SlappyBodies.At"/>); null while that can't be told.</param>
+internal sealed class SlappyPairs(ISlappy slappy, Func<bool> inGPose, Func<IReadOnlyList<SlappyActor>> actors, Func<int, string?> objectName,
+    Func<int, bool?> adult)
 {
     /// <summary>Slappy keeps at most this many pairs.</summary>
     public const int MaxPairs = 16;
@@ -68,7 +72,8 @@ internal sealed class SlappyPairs(ISlappy slappy, Func<bool> inGPose, Func<IRead
             return Empty(SlappyStage.OutsideGPose);
         if (!slappy.Enabled)
             return Empty(SlappyStage.Off);
-        var offered = actors();
+        var present = actors();
+        var offered = present.Where(actor => adult(actor.Index) == true).ToArray();
         var pairs = slappy.Pairs();
         var pickedGiver = Find(offered, giver);
         var pickedReceiver = Find(offered, receiver);
@@ -78,7 +83,21 @@ internal sealed class SlappyPairs(ISlappy slappy, Func<bool> inGPose, Func<IRead
         if (pickedReceiver == null)
             receiver = null;
         return new SlappyPopup(SlappyStage.Form, !slappy.DpsOn, offered, pickedGiver, pickedReceiver, spot,
-            AddBlocked(pickedGiver, pickedReceiver, spot, pairs), [.. pairs.Select(pair => Row(pair, offered, objectName))], refused);
+            AddBlocked(pickedGiver, pickedReceiver, spot, pairs), [.. pairs.Select(pair => Row(pair, present, objectName))], refused,
+            present.Any(actor => adult(actor.Index) == false));
+    }
+
+    /// <summary>
+    /// Takes away every pair, made here or in Slappy, with an actor whose body isn't adult: its look may change after it was paired. An actor
+    /// between two bodies is left alone. Each framework update, the popup open or not.
+    /// </summary>
+    public void DropUnfit()
+    {
+        if (!inGPose() || slappy.Availability != SlappyAvailability.Ready)
+            return;
+        foreach (var pair in slappy.Pairs())
+            if (adult(pair.Giver) == false || adult(pair.Receiver) == false)
+                slappy.Remove(pair);
     }
 
     public void PickGiver(int index)
@@ -176,5 +195,5 @@ internal sealed class SlappyPairs(ISlappy slappy, Func<bool> inGPose, Func<IRead
         return null;
     }
 
-    private SlappyPopup Empty(SlappyStage stage) => new(stage, false, [], null, null, spot, PickBoth, [], null);
+    private SlappyPopup Empty(SlappyStage stage) => new(stage, false, [], null, null, spot, PickBoth, [], null, false);
 }

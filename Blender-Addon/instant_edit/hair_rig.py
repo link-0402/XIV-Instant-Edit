@@ -18,6 +18,7 @@ from mathutils import Matrix
 import numpy as np
 
 from ..materials import _EST_RACE_PATTERN, group_mesh_objects
+from ..mesh.objects import armature_for_object
 from .animation import GAME_TO_BLENDER
 
 RIG_PROPERTY = "xiv_hair_rig"
@@ -34,6 +35,13 @@ _SCALE_TOLERANCE = 1e-4
 # A chain's tip must be this far from its last bone, and each chain bone from the one before, in metres.
 _MIN_CHAIN_TIP = 0.001
 _BLENDER_TO_GAME = Matrix(GAME_TO_BLENDER.tolist()).inverted()
+# How far a chain's hair reaches past it toward the body (`_chain_reach`): the kinds whose physics collides with the body,
+# the least weight a vertex has on the chain to be its hair, how far beside the chain it may lie (metres; farther out it
+# lies round the body's curve), and the share of the hair within the reach (single hairs beyond it don't count).
+_REACHING_KINDS = ("side", "back", "ponytail")
+_REACH_WEIGHT = 0.3
+_REACH_BESIDE = 0.03
+_REACH_SHARE = 0.95
 # The game's hair bones point along X, Blender's along Y: this turn makes the bone's Y its X.
 _ALONG_X = Matrix(((0.0, -1.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
 
@@ -58,8 +66,9 @@ def _weighted_groups(obj, wanted) -> set[str]:
     return found
 
 
-def _rig_armatures(objects) -> list:
-    """The armatures of the meshes' Armature modifiers that carry RIG_PROPERTY, in name order."""
+def _rig_armatures(objects, fallback=None) -> list:
+    """The armatures of the meshes' Armature modifiers that carry RIG_PROPERTY, in name order.
+    ``fallback`` stands for the armature of meshes without one."""
     found = {}
     for obj in objects:
         if getattr(obj, "type", None) != "MESH":
@@ -68,6 +77,8 @@ def _rig_armatures(objects) -> list:
             armature = getattr(modifier, "object", None) if modifier.type == "ARMATURE" else None
             if armature is not None and RIG_PROPERTY in armature:
                 found[armature.name] = armature
+        if fallback is not None and RIG_PROPERTY in fallback and armature_for_object(obj) is None:
+            found[fallback.name] = fallback
     return [found[name] for name in sorted(found)]
 
 
@@ -129,6 +140,88 @@ def _rig_bones(armature, matrix) -> list[dict]:
             "model": [*translation, rotation.x, rotation.y, rotation.z, rotation.w, 1.0, 1.0, 1.0],
         })
     return bones
+
+
+def _hair_weights(obj, names) -> tuple[np.ndarray, np.ndarray]:
+    """``obj``'s vertices weighted to the groups ``names``: (their indices, each one's weight on each of them)."""
+    column = {group.index: names[group.name] for group in obj.vertex_groups if group.name in names}
+    rows, columns, weights = [], [], []
+    if column:
+        for vertex in obj.data.vertices:
+            for element in vertex.groups:
+                if element.weight > 0.0 and element.group in column:
+                    rows.append(vertex.index)
+                    columns.append(column[element.group])
+                    weights.append(element.weight)
+    index, row = np.unique(np.array(rows, dtype=np.int64), return_inverse=True)
+    result = np.zeros((len(index), len(names)))
+    result[row, columns] = weights
+    return index, result
+
+
+def _chain_reach(points, line, axis) -> list[float]:
+    """How far the hair ``points`` ((n, 3)) of a chain reaches past it toward the head's vertical axis through ``axis``, at
+    each point of its ``line`` ((m, 3), its bones' heads, then its tip), Z up: 0 where the hair all lies on its outer
+    side. Each point counts at the nearer end of the bone it lies beside, measured from the bone, so a chain's slope
+    isn't taken for its hair's thickness."""
+    result = np.zeros(len(line))
+    start, span = line[:-1], np.diff(line, axis=0)
+    size = np.maximum((span * span).sum(axis=1), 1e-12)
+    along = np.clip(((points[:, None] - start) * span).sum(axis=2) / size, 0.0, 1.0)
+    away = np.linalg.norm(points[:, None] - start - along[:, :, None] * span, axis=2)
+    bone = away.argmin(axis=1)
+    along = along[np.arange(len(points)), bone]
+    on = start[bone] + along[:, None] * span[bone]
+    inward = (axis - on) * (1.0, 1.0, 0.0)
+    inward /= np.maximum(np.linalg.norm(inward, axis=1), 1e-9)[:, None]
+    off = points - on
+    reach = (off * inward).sum(axis=1)
+    beside = np.linalg.norm(off - reach[:, None] * inward, axis=1) <= _REACH_BESIDE
+    node = bone + (along > 0.5)
+    for k in range(len(line)):
+        mine = reach[beside & (node == k)]
+        if len(mine):
+            result[k] = max(float(np.quantile(mine, _REACH_SHARE)), 0.0)
+    return result.tolist()
+
+
+def _reaches(chains, armature, matrix, objects) -> list[dict]:
+    """``chains`` with each one's "reach" (`_chain_reach`, metres), measured on the weighted hair of ``objects`` at rest.
+    The physics makes a node as big as that where there is room, so the hair stays out of the body and not just the
+    bone inside it. A chain whose kind collides with nothing, or without hair of its own, gets none. Modifiers other than
+    the armature's aren't applied first: hair they add counts for nothing here."""
+    bones = armature.data.bones
+    measured = [chain for chain in chains if chain["kind"] in _REACHING_KINDS]
+    names = {name: k for k, name in enumerate(name for chain in measured for name in chain["bones"])}
+    if not names or "j_kao" not in bones:
+        return chains
+    to_armature = armature.matrix_world.inverted_safe()
+    points, weights = [], []
+    for obj in objects:
+        index, weight = _hair_weights(obj, names)
+        if not len(index):
+            continue
+        co = np.empty(len(obj.data.vertices) * 3)
+        obj.data.vertices.foreach_get("co", co)
+        place = np.array(to_armature @ obj.matrix_world)
+        points.append(co.reshape(-1, 3)[index] @ place[:3, :3].T + place[:3, 3])
+        weights.append(weight)
+    if not points:
+        return chains
+    # The armature's own space, then its (uniform) scale and turn: Z is up there as in the world.
+    turn = np.array(matrix)
+    points = np.vstack(points) @ turn[:3, :3].T
+    weights = np.vstack(weights)
+    axis = turn[:3, :3] @ np.array(bones["j_kao"].head_local)
+    result = []
+    for chain in chains:
+        columns = [names[name] for name in chain["bones"]] if chain["kind"] in _REACHING_KINDS else []
+        mine = weights[:, columns].sum(axis=1) >= _REACH_WEIGHT if columns else np.zeros(0, dtype=bool)
+        if mine.any():
+            line = np.array([bones[name].head_local for name in chain["bones"]] + [bones[chain["bones"][-1]].tail_local])
+            chain = {**chain, "reach": _chain_reach(points[mine], line @ turn[:3, :3].T, axis)}
+        result.append(chain)
+    return result
 
 
 def _game_point(matrix, point) -> list[float]:
@@ -239,19 +332,22 @@ def with_keep_flags(rig: dict, objects, build_skeleton: bool, build_physics: boo
     return rig
 
 
-def hair_skeleton_payload(objects, reset_scaling: bool = False) -> tuple[dict | None, str]:
+def hair_skeleton_payload(objects, reset_scaling: bool = False, fallback=None,
+                          reach: bool = False) -> tuple[dict | None, str]:
     """Return the hairSkeleton Quick Export sends for the meshes' hair rig, and any problem.
 
     ``(None, "")`` means the meshes use no rig: no mesh is weighted to a ``j_ex_hair_`` vertex group,
     whatever their armature carries. ``None`` comes with a message naming the bone or mesh when the
-    rig can't be sent as it is. ``reset_scaling`` is the Reset Armature Scaling setting.
+    rig can't be sent as it is. ``reset_scaling`` is the Reset Armature Scaling setting, ``fallback``
+    the armature the export will give meshes without one (mesh/export.py export_armature). An export that
+    sends the rig asks for its chains' ``reach`` too (`_reaches`); a check of the scene leaves it out.
     """
     meshes = [obj for obj in objects if getattr(obj, "type", None) == "MESH"]
     weighted_hair = {obj: _weighted_groups(obj, lambda name: name.startswith(BONE_PREFIX)) for obj in meshes}
     hair_groups = set().union(*weighted_hair.values())
     if not hair_groups:
         return None, ""
-    armatures = _rig_armatures([obj for obj, groups in weighted_hair.items() if groups])
+    armatures = _rig_armatures([obj for obj, groups in weighted_hair.items() if groups], fallback)
     if not armatures:
         return None, (
             f"Meshes are weighted to hair bones ({_listed(hair_groups)}), but none of their armatures "
@@ -315,4 +411,6 @@ def hair_skeleton_payload(objects, reset_scaling: bool = False) -> tuple[dict | 
                 f"Mesh {group.mesh_index} is weighted to {weighted} bones; "
                 f"a mesh can use at most {MAX_MESH_BONES}."
             )
+    if reach:
+        chains = _reaches(chains, armature, matrix, meshes)
     return {"race": race, "bones": bones, "chains": chains}, ""

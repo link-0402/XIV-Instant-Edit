@@ -8,9 +8,10 @@ namespace InstantEdit.Services.Animations.Motion;
 /// How a noise layer wobbles its bones: each leans up to <paramref name="Tilt"/> degrees any way in the floor plane and
 /// turns up to <paramref name="Twist"/> degrees about the up axis, and the top bone of each chain moves up to
 /// <paramref name="Slide"/> metres in the floor plane, in the character's axes. <paramref name="Speed"/> is about how many
-/// changes of direction a second; another <paramref name="Seed"/> gives another wobble.
+/// changes of direction a second; another <paramref name="Seed"/> gives another wobble. <paramref name="Mirrored"/>
+/// (<see cref="MotionFlip"/>) wobbles each bone as its twin does without it, seen in a mirror.
 /// </summary>
-internal sealed record MotionNoise(float Tilt = 5, float Twist = 0, float Slide = 0, float Speed = 1, int Seed = 1);
+internal sealed record MotionNoise(float Tilt = 5, float Twist = 0, float Slide = 0, float Speed = 1, int Seed = 1, bool Mirrored = false);
 
 /// <summary>
 /// Noise layers: their settings checked, and their wobble played onto a pose or a whole clip. Each bone has five streams
@@ -129,7 +130,7 @@ internal static class MotionNoises
                 var top = true;
                 for (var parent = (int)bones[b].Parent; parent >= 0 && top; parent = bones[parent].Parent)
                     top = !picked.Contains(parent);
-                return new NoiseBone(b, bones[b].Name, top);
+                return new NoiseBone(b, layer.Noise?.Mirrored == true ? MotionMirror.Twin(bones[b].Name) ?? bones[b].Name : bones[b].Name, top);
             }),
         ];
     }
@@ -180,6 +181,8 @@ internal static class MotionNoises
         float frame, float loop, float end, float weight)
     {
         var noise = layer.Noise!;
+        // Mirrored: turns about X stay, those about Y and Z and moves along X reverse, and the plan names each bone's twin.
+        var across = noise.Mirrored ? -1 : 1;
         var rotate = layer.Components.HasFlag(PoseComponents.Rotation) && (noise.Tilt > 0 || noise.Twist > 0);
         var move = layer.Components.HasFlag(PoseComponents.Position) && noise.Slide > 0;
         var next = 0;
@@ -194,10 +197,10 @@ internal static class MotionNoises
                 if (rotate)
                 {
                     // The lean is a way in the floor plane, at most 1 long, so it never passes Tilt whichever way it goes.
-                    var lean = noise.Tilt > 0 ? Disc(Value(layer, bone.Name, LeanX, frame, loop, end), Value(layer, bone.Name, LeanZ, frame, loop, end)) : Vector2.Zero;
+                    var lean = noise.Tilt > 0 ? Disc(Value(layer, bone.Name, LeanX, frame, loop, end), across * Value(layer, bone.Name, LeanZ, frame, loop, end)) : Vector2.Zero;
                     var twist = noise.Twist > 0 ? Math.Clamp(Value(layer, bone.Name, Twist, frame, loop, end), -1, 1) : 0;
                     var size = lean.Length();
-                    var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitY, twist * noise.Twist * weight * MathF.PI / 180);
+                    var turn = Quaternion.CreateFromAxisAngle(Vector3.UnitY, across * twist * noise.Twist * weight * MathF.PI / 180);
                     if (size > 1e-7f)
                         turn *= Quaternion.CreateFromAxisAngle(new Vector3(lean.X / size, 0, lean.Y / size), size * noise.Tilt * weight * MathF.PI / 180);
                     local = local with { Rotation = Quaternion.Normalize(Quaternion.Inverse(parentModel) * turn * parentModel * local.Rotation) };
@@ -205,7 +208,7 @@ internal static class MotionNoises
                 // The move is in character space; in the parent's space it turns with the parent.
                 if (move && bone.Slides)
                 {
-                    var slide = Disc(Value(layer, bone.Name, SlideX, frame, loop, end), Value(layer, bone.Name, SlideZ, frame, loop, end)) * (noise.Slide * weight);
+                    var slide = Disc(across * Value(layer, bone.Name, SlideX, frame, loop, end), Value(layer, bone.Name, SlideZ, frame, loop, end)) * (noise.Slide * weight);
                     local = local with { Position = local.Position + Vector3.Transform(new Vector3(slide.X, 0, slide.Y), Quaternion.Inverse(parentModel)) };
                 }
                 pose[b] = local;
@@ -223,5 +226,5 @@ internal static class MotionNoises
     }
 }
 
-/// <summary>One bone a noise layer wobbles: its index, its name (the hash's input) and whether it slides (the top bone of its chain).</summary>
+/// <summary>One bone a noise layer wobbles: its index, the name its wobble comes from (its own, or mirrored its twin's) and whether it slides (the top bone of its chain).</summary>
 internal readonly record struct NoiseBone(int Bone, string Name, bool Slides);

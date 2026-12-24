@@ -100,7 +100,7 @@ public sealed partial class ExportServer
         StagedExport? staged = null;
         try
         {
-            var stageResult = await StageExportFileAsync(export.FilePath!, export.Size, export.Sha256!).ConfigureAwait(false);
+            var stageResult = await StageModelAsync(reservation.Context, export.FilePath!, export.Size, export.Sha256!).ConfigureAwait(false);
             staged = stageResult.Export;
             var target = reservation.Context;
             var race = (ushort)int.Parse(export.Race!.AsSpan(1));

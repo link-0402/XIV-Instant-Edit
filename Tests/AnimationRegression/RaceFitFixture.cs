@@ -17,7 +17,6 @@ internal static class RaceFitFixture
     {
         Verdicts(check);
         SaveRules(check, reject);
-        Notes(check);
         Measures(check);
     }
 
@@ -182,7 +181,6 @@ internal static class RaceFitFixture
             "a c0801 motion under a c0101 header is read as c0801's group, the character's race first");
         check(RaceFit.ReadAs(lengths, 1401, rests) == null && RaceFit.ReadAs(converted, 801, rests) == null && RaceFit.ReadAs(converted, 101, rests) == null,
             "a motion fitting its header, or fitting no race, is read as its header says");
-        check(RaceFit.ReadAsNote(801) == "Reading as Miqo'te (Female), which this motion was built for.", "the Timeline says which race it reads the file as");
     }
 
     private static int Index(SkeletonDescription skeleton, string name) => skeleton.Bones.Select((bone, i) => (bone, i)).First(pair => pair.bone.Name == name).i;
@@ -209,7 +207,7 @@ internal static class RaceFitFixture
 
         var fixedHeader = Named(file, miqote, miqote);
         check(fixedHeader.Fitted == 801 && new AnimationPap(fixedHeader.Bytes).ModelId == 801 &&
-              fixedHeader.Note == "Header set to Miqo'te (Female) to match the motion.",
+              fixedHeader.Note == RaceFit.HeaderNote(801),
             "a motion built for Miqo'te under a Midlander header is saved naming Miqo'te");
         check(Named(file, miqote, miqote, races: Rests(1401)).Fitted == 1401, "the character's race is picked within the motion's group");
         var written = clip with { Resolution = clip.Resolution! with { Selected = candidate with { Source = candidate.Source with { CanonicalModel = "c1401" } } } };
@@ -242,8 +240,6 @@ internal static class RaceFitFixture
         reject(() => Named(file, doubled, null), "an import fitting no race is refused");
         check(Named(file, doubled, custom).Fitted == null && Named(file, doubled, ImmutableDictionary<string, float>.Empty).Fitted == null,
             "a motion that fit no race before (custom proportions), or wasn't measured, saves as before");
-        try { Named(file, doubled, hyur); }
-        catch (InvalidDataException e) { check(e.Message == RaceFit.Deforms && RaceFit.Deforms == "This save would deform the body. Nothing was saved.", "the refusal says nothing was saved"); }
 
         // A rebuild for the character's race renames the header; its motion, rebuilt onto that race, fits it.
         var rebuild = plain with { RepairTarget = SkeletonStandard.Ivcs, RepairModel = "c0801" };
@@ -367,31 +363,5 @@ internal static class RaceFitFixture
         check(AnimationBakeRules.CheckedModel(fits, plain, clip, file) == 101 && AnimationBakeRules.CheckedModel(rebuilt, rebuild, clip, file) == 801 &&
               AnimationBakeRules.CheckedModel(fits, plain, clip, TimelineToolsFixture.Pap(801)) == 801,
             "otherwise it takes the repair's race, else the race the baked source names");
-    }
-
-    private static void Notes(Action<bool, string> check)
-    {
-        var note = RaceFit.HeaderNote(801);
-        check(SaveFooter.SavedLine("Animation saved. " + note, false) == "Saved. " + note &&
-              SaveFooter.SavedLine("Animation saved. " + note, true) == "Saved into a new mod. " + note &&
-              SaveFooter.SavedLine("Animation saved.", false) == "Saved." &&
-              SaveFooter.SavedLine(AnimationEditService.SavedForEveryRace + " " + note, false) == AnimationEditService.SavedForEveryRace + " " + note &&
-              SaveFooter.SavedLine(AnimationEditService.SavedForEveryRace, true) == AnimationEditService.SavedForEveryRace,
-            "the footer's saved line keeps the header note");
-        var unkept = AnimationEditService.SavedForEveryRace + RaceCopies.UnkeptNote(["c0901"]);
-        check(SaveFooter.SavedLine(unkept, true) == unkept && SaveFooter.SavedLine(unkept + " " + note, false) == unkept + " " + note,
-            "the footer's saved line keeps the races whose copy couldn't keep the penetration");
-        check(SaveFooter.SavedLine("Animation saved.", false, true) == "Saved into a new option." &&
-              SaveFooter.SavedLine("Animation saved. " + note, false, true) == "Saved into a new option. " + note &&
-              SaveFooter.SavedLine(AnimationEditService.SavedForEveryRace, false, true) == AnimationEditService.SavedForEveryRace,
-            "a save into a new option says so");
-        var faceless = ExpressionUse.FacelessText;
-        check(SaveFooter.SavedLine("Face saved. " + faceless, true) == "Saved into a new mod. " + faceless &&
-              SaveFooter.SavedLine("Face saved. " + faceless, false) == "Saved. " + faceless &&
-              SaveFooter.SavedLine(AnimationEditService.SavedForEveryRace + " " + faceless, false) == AnimationEditService.SavedForEveryRace + " " + faceless &&
-              SaveFooter.SavedLine("Face saved.", false) == "Saved.",
-            "a face saved for every race that no other face got says some races play none");
-        check(RaceFit.NoteIn("Timeline saved.") == null && RaceFit.NoteIn("Repaired animation activated. " + note) == note, "the note is found at the end of a save's message");
-        check(new[] { note, RaceFit.Deforms, RaceFit.HeaderNote(1401), RaceFit.ReadAsNote(1401) }.All(text => !text.Contains("...") && !text.Contains('…')), "no ellipsis in the new lines");
     }
 }

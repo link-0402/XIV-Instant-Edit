@@ -46,6 +46,8 @@ internal static partial class TimelineWindowViews
     public static readonly ImmutableArray<MotionLayerKind> FaceLayerKinds =
         [.. LayerMenu.Items(true).Select(LayerMenu.KindOf).OfType<MotionLayerKind>().Where(kind => TimelineFace.Allows(kind, null))];
 
+    public const string LipsCopyTip = "Lips follow their sound. Copy the sound.";
+
     /// <summary>The layer menu's Pin layer pop-out's second item: a pin layer that plants both feet.</summary>
     public const string PinFeetName = "Pin feet";
     public const string PinFeetHint = "Keep both feet from sliding where the motion plants them.";
@@ -89,9 +91,9 @@ internal static partial class TimelineWindowViews
     public const string FixClippingHint = "Move hands and forearms out of the body and away from each other.";
     public const string MeasureAgainTip = "Measure the character again after changing outfit or body.";
 
-    /// <summary>A Fix clipping mark's tooltip: the bone whose body part a hand or forearm went into and how deep, in cm.</summary>
+    /// <summary>A Fix clipping mark's tooltip: the bone whose body part, or the partner's, a hand or forearm went into and how deep, in cm.</summary>
     public static string ClipSpanTip(NaturalSpan span) => span.Bone.Length == 0 ? "Eased next to a fix."
-        : string.Create(CultureInfo.InvariantCulture, $"{AnimationPresentation.BoneName(span.Bone)}: {span.Degrees:0.0} cm deep");
+        : string.Create(CultureInfo.InvariantCulture, $"{(span.Partner ? "Partner's " : "")}{AnimationPresentation.BoneName(span.Bone)}: {span.Degrees:0.0} cm deep");
 
     /// <summary>A fix layer's mark tooltip by its <paramref name="kind"/>: a Fix clipping's or a Natural joints'.</summary>
     public static string MarkTip(MotionFixKind? kind, NaturalSpan span) => kind == MotionFixKind.Clipping ? ClipSpanTip(span) : NaturalSpanTip(span);
@@ -341,6 +343,15 @@ internal static partial class TimelineWindowViews
             ? LinkStateText(known, MotionImpacts.AsLink(layer), nameOf, ownName)
             : null;
 
+    /// <summary>
+    /// Why Fix clipping layer <paramref name="layer"/>'s partner doesn't count now: a link's line for its link (<see cref="ClipPartners.AsLink"/>,
+    /// <see cref="LinkStateText"/>) while its <paramref name="state"/> isn't On. Null while it counts, or the layer follows none or is off itself.
+    /// </summary>
+    public static string? ClipPartnerText(LinkState? state, MotionLayer layer, Func<Guid?, string?> nameOf, string ownName) =>
+        ClipPartners.FollowsPartner(layer) && state is { } known && known != LinkState.On
+            ? LinkStateText(known, ClipPartners.AsLink(layer), nameOf, ownName)
+            : null;
+
     /// <summary>The impact Partner combo's entry for no partner.</summary>
     public const string ImpactNoPartner = "None";
 
@@ -470,8 +481,9 @@ internal static partial class TimelineWindowViews
     /// <paramref name="states"/> isn't On): the save leaves that partner's edits out. It names the first such partner, one with a
     /// name before one whose preset is gone. Then, when only a look-at that follows a partner is off, that one's line; then, for an
     /// acting pin on a partner's bone that is off, its line, named as a link's is; then, for a penetration layer that is off, its line,
-    /// named the same way; then, for an impact layer whose partner's hits are off, its line, named the same way. Null when every link,
-    /// look, pin, penetration and impact at a partner is on or off itself.
+    /// named the same way; then, for an impact layer whose partner's hits are off, its line, named the same way; then, for a Fix clipping
+    /// layer whose partner is off, its line, named the same way. Null when every link, look, pin, penetration, impact and Fix clipping at a
+    /// partner is on or off itself.
     /// </summary>
     public static string? LinkOffWarning(TimelineDocument doc, IReadOnlyDictionary<string, LinkState> states, Func<Guid?, string?> nameOf)
     {
@@ -483,6 +495,8 @@ internal static partial class TimelineWindowViews
         string? penetrationNamed = null;
         var impactOff = false;
         string? impactNamed = null;
+        var clippingOff = false;
+        string? clippingNamed = null;
         foreach (var layer in doc.Motion)
             if (MotionLinks.MayChange(layer) && states.TryGetValue(layer.Key, out var state) && state is not (LinkState.On or LinkState.Frozen))
             {
@@ -494,7 +508,7 @@ internal static partial class TimelineWindowViews
             {
                 lookOff |= MotionLooks.MayChange(layer) && states.TryGetValue(layer.Key, out var looking) && looking != LinkState.On;
                 if (MotionPins.MayChange(layer))
-                    foreach (var pin in PinChains.Acting(layer))
+                    foreach (var pin in PinLayers.Acting(layer))
                         if (pin.Partner != null && states.TryGetValue(MotionPins.TrackKey(layer.Key, pin.Bone), out var pinning) && pinning != LinkState.On)
                         {
                             pinOff = true;
@@ -511,12 +525,18 @@ internal static partial class TimelineWindowViews
                     impactOff = true;
                     impactNamed ??= PartnerName(MotionImpacts.AsLink(layer), nameOf);
                 }
+                if (ClipPartners.MayChange(layer) && states.TryGetValue(layer.Key, out var clipping) && clipping != LinkState.On)
+                {
+                    clippingOff = true;
+                    clippingNamed ??= PartnerName(ClipPartners.AsLink(layer), nameOf);
+                }
             }
         return off ? "The link to a partner is off. Their edits aren't in this save."
             : lookOff ? LookOffWarning
             : pinOff ? pinNamed is { } named ? PinOffNamed(named) : PinOffWarning
             : penetrationOff ? penetrationNamed is { } partner ? PenetrationOffNamed(partner) : PenetrationOffWarning
             : impactOff ? impactNamed is { } hitter ? ImpactOffNamed(hitter) : ImpactOffWarning
+            : clippingOff ? clippingNamed is { } skipped ? ClipPartnerOffNamed(skipped) : ClipPartnerOffWarning
             : null;
     }
 
@@ -536,6 +556,11 @@ internal static partial class TimelineWindowViews
 
     public static string ImpactOffNamed(string name) =>
         name == You ? "Hits from you are off. They aren't in this save." : $"Hits from {name} are off. They aren't in this save.";
+
+    /// <summary>The save footer's line for a Fix clipping layer whose partner is off, without a name, and named (<see cref="You"/> for the player).</summary>
+    public const string ClipPartnerOffWarning = "Fix clipping skips a partner in this save.";
+
+    public static string ClipPartnerOffNamed(string name) => name == You ? "Fix clipping skips you in this save." : $"Fix clipping skips {name} in this save.";
 
     /// <summary> The save footer's line for a look-at that follows a partner clip that isn't open. </summary>
     public const string LookOffWarning = "A look-at layer follows a partner clip that isn't open.";
@@ -560,7 +585,7 @@ internal static partial class TimelineWindowViews
 
     /// <summary>
     /// The partners a save that bakes <paramref name="doc"/>'s layers in ends a link with: those of its own link layers, looks, pins,
-    /// penetrations and impacts at a partner that may change the motion, named by <paramref name="nameOf"/> (a deleted preset's left out), then <paramref name="linkedBy"/>, the other
+    /// penetrations, impacts and Fix clipping at a partner that may change the motion, named by <paramref name="nameOf"/> (a deleted preset's left out), then <paramref name="linkedBy"/>, the other
     /// workspaces linking to this clip (<see cref="LinkedBy"/>); each once, in that order.
     /// </summary>
     public static IReadOnlyList<string> LinkBakeNames(TimelineDocument doc, Func<Guid?, string?> nameOf, IEnumerable<string> linkedBy)
@@ -570,9 +595,10 @@ internal static partial class TimelineWindowViews
         {
             IEnumerable<MotionLink> links = MotionLinks.MayChange(layer) ? [layer.Link!]
                 : MotionLooks.MayChange(layer) ? [MotionLooks.AsLink(layer)]
-                : MotionPins.MayChange(layer) ? PinChains.Acting(layer).Where(MotionPins.FollowsPartner).Select(MotionPins.AsLink)
+                : MotionPins.MayChange(layer) ? PinLayers.Acting(layer).Where(MotionPins.FollowsPartner).Select(MotionPins.AsLink)
                 : MotionPenetrations.MayChange(layer) ? [MotionPenetrations.AsLink(layer)]
                 : MotionImpacts.MayChange(layer) && MotionImpacts.FollowsPartner(layer) ? [MotionImpacts.AsLink(layer)]
+                : ClipPartners.MayChange(layer) ? [ClipPartners.AsLink(layer)]
                 : [];
             foreach (var link in links)
                 if (PartnerName(link, nameOf) is { } name && !names.Contains(name, StringComparer.Ordinal))
@@ -669,7 +695,7 @@ internal static partial class TimelineWindowViews
 
     /// <summary>
     /// Whether a Drag on <paramref name="primary"/> in <paramref name="layer"/> moves it with the body following: the head or a bone of the
-    /// back below it, on a layer that moves bones, of a skeleton whose back the hips carry (<see cref="HeadSolver.Back(SkeletonDescription, string)"/>).
+    /// back below it, on a layer that moves bones, of a skeleton whose back the hips carry (<see cref="HeadSolver.Back(PoseRig, string)"/>).
     /// Otherwise the bone drags as other bones do.
     /// </summary>
     public static bool HeadDrag(MotionLayer layer, string? primary, SkeletonDescription? skeleton) =>
@@ -682,14 +708,52 @@ internal static partial class TimelineWindowViews
     /// Whether the header shows its box for the motion in place of the clip's: one Remove can take out, so not a face's
     /// (its holds and neutral face keep their status line note) or an expression's.
     /// </summary>
-    public static bool ReplacementShown(TimelineDocument doc, bool fixedLength) => doc.Replacement != null && doc.Face == null && !fixedLength;
+    public static bool ReplacementShown(TimelineDocument doc, bool fixedLength) => doc.Replacement?.Origin != null && doc.Face == null && !fixedLength;
+
+    /// <summary>The clip band's menu items that mirror this clip, and the other actors' with it.</summary>
+    public const string MirrorAnimation = "Mirror animation", MirrorWithPartners = "Mirror with partners";
+
+    /// <summary>What a mirrored clip's first part says after its frames on the clip band.</summary>
+    public const string MirroredPart = " (mirrored)";
+
+    /// <summary>The note on props a mirrored clip left on their old side.</summary>
+    public static string MirrorPropStayed(IReadOnlyList<StayedProp> props) => (props.Count == 1 ? "The prop stayed" : $"{props.Count} props stayed") + HandOf(props, false) + ".";
+
+    /// <summary>That note's button.</summary>
+    public static string MirrorPropButton(IReadOnlyList<StayedProp> props) => "Move" + HandOf(props, true);
+
+    // The hand the props are in, or the side they are on; with other, the one across from it. Props on both sides are only on their old ones.
+    private static string HandOf(IReadOnlyList<StayedProp> props, bool other)
+    {
+        var sides = props.Select(prop => MotionMirror.Side(prop.Bone)).Distinct().ToList();
+        if (sides.Count != 1)
+            return other ? " to the other side" : " on their old sides";
+        var side = (sides[0] == 'r') != other ? "right" : "left";
+        // The game holds weapons and props on the n_buki bones under the hands.
+        var hand = props.All(prop => prop.Bone.StartsWith("j_te_", StringComparison.Ordinal) || prop.Bone.StartsWith("n_buki_", StringComparison.Ordinal));
+        return other ? hand ? $" to {side} hand" : $" to {side} side" : hand ? $" in the {side} hand" : $" on the {side} side";
+    }
+
+    /// <summary>The note on another actor's clip that isn't mirrored as this one is, and its button; <paramref name="name"/> tells several partners apart.</summary>
+    public static (string Text, string Button) MirrorOther(bool you, string? name) =>
+        you ? ("Your own clip isn't mirrored.", "Mirror yours") : ((name ?? "Your partner") + " isn't mirrored.", "Mirror partner");
 
     /// <summary>The header box's two lines: where the motion came from, and its action or the frame it holds.</summary>
     public static (string Title, string Detail) ReplacementBadge(MotionReplacement replacement) => replacement.Kind switch
     {
         ReplacementKind.Still => ("Still pose", replacement.Action.Length > 0 ? char.ToUpperInvariant(replacement.Action[0]) + replacement.Action[1..] : ""),
+        ReplacementKind.Appended => ("Appended", replacement.Action),
         _ => ("From Blender", replacement.Action),
     };
+
+    /// <summary>Why <paramref name="item"/> of the animation list can't go after a timeline; null when it can. Movement's clips have no file of their own.</summary>
+    public static string? AppendRefused(AnimationLibraryItem item) =>
+        item.Face || item.Group == AnimationLibraryGroup.Expressions ? "Expressions can't be appended."
+        : item.Group == AnimationLibraryGroup.Movement ? "Movement can't be appended." : null;
+
+    /// <summary>The looped section's frames, on the play bar and its ruler handles; null with none set.</summary>
+    public static string? SectionText(SectionLoop section) =>
+        section.Span is { } span ? $"{(section.On ? "Loops" : "Section")} {span.From} to {span.To}" : null;
 
     /// <summary>The header box's tooltip: what the motion is and kept, then what a click does.</summary>
     public static string ReplacementTip(MotionReplacement replacement) => BlenderMotionLine(replacement) + "\nClick to remove it.";
@@ -698,6 +762,7 @@ internal static partial class TimelineWindowViews
     public static string ReplacementQuestion(MotionReplacement replacement) => replacement.Kind switch
     {
         ReplacementKind.Still => "Remove the still pose?",
+        ReplacementKind.Appended => "Remove the appended animations?",
         _ => "Remove the motion from Blender?",
     };
 
@@ -705,13 +770,15 @@ internal static partial class TimelineWindowViews
     public const string ReplacementRemoveHint = "The clip will play its own motion again.";
 
     /// <summary>
-    /// The details of a motion from Blender (where it came from and what it kept) or a still pose (the frame it holds), for the
+    /// The details of a motion from Blender (where it came from and what it kept), a still pose (the frame it holds) or appended animations, for the
     /// header box's tooltip, and the status line's note for a face's hold or neutral face.
     /// </summary>
     public static string BlenderMotionLine(MotionReplacement replacement)
     {
         if (replacement.Action == AnimationEditService.NeutralFaceAction)
             return "Neutral face: the face at rest.";
+        if (replacement.Kind == ReplacementKind.Appended)
+            return $"Appended: {replacement.Action}, {replacement.Frames} frames in all.";
         if (replacement.Report is not { } report)
             return $"Still pose: {replacement.Action} held for {replacement.Frames} frames.";
         var line = $"Motion from Blender: \"{replacement.Action}\" on \"{replacement.Armature}\", {report.FromBlender} bones, {replacement.Frames} frames.";
@@ -973,12 +1040,13 @@ internal static partial class TimelineWindowViews
 
     /// <summary>The ways a layer can take its keys to the next one, in menu order. A key can also have its own curve.</summary>
     public static readonly ImmutableArray<MotionInterpolation> LayerEases =
-        [MotionInterpolation.Linear, MotionInterpolation.Smooth, MotionInterpolation.EaseIn, MotionInterpolation.EaseOut, MotionInterpolation.Step];
+        [MotionInterpolation.Linear, MotionInterpolation.Smooth, MotionInterpolation.Flow, MotionInterpolation.EaseIn, MotionInterpolation.EaseOut, MotionInterpolation.Step];
 
     public static string EaseName(MotionInterpolation mode) => mode switch
     {
         MotionInterpolation.Linear => "Linear",
         MotionInterpolation.Smooth => "Smooth",
+        MotionInterpolation.Flow => "Flow",
         MotionInterpolation.EaseIn => "Slow start",
         MotionInterpolation.EaseOut => "Slow end",
         MotionInterpolation.Step => "Hold",
@@ -989,6 +1057,7 @@ internal static partial class TimelineWindowViews
     {
         MotionInterpolation.Linear => "Same speed all the way.",
         MotionInterpolation.Smooth => "Starts slow and ends slow.",
+        MotionInterpolation.Flow => "Moves through the keys without stopping.",
         MotionInterpolation.EaseIn => "Starts slow, ends at full speed.",
         MotionInterpolation.EaseOut => "Starts at full speed, ends slow.",
         MotionInterpolation.Step => "Stays put, then jumps at the next key.",
@@ -1270,10 +1339,10 @@ internal static partial class TimelineWindowViews
         if (skeleton == null)
             return [];
         var names = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var pin in PinChains.Acting(layer))
+        foreach (var pin in PinLayers.Acting(layer))
             try
             {
-                names.UnionWith(PinChains.Changed(skeleton, pin).Select(bone => skeleton.Bones[bone].Name));
+                names.UnionWith(PinLayers.Changed(skeleton, pin).Select(bone => skeleton.Bones[bone].Name));
             }
             catch (InvalidDataException)
             {
@@ -1825,6 +1894,48 @@ internal static partial class TimelineWindowViews
     public const string BlendFrames = "Blend frames";
 
     public const string BlendFramesTip = "Blend length. Everything after it shifts, changing the clip length.";
+
+    /// <summary>How a blend part goes from pose to pose, in the part panel.</summary>
+    public const string Transition = "Transition";
+
+    public const string TransitionTip = "Natural steps, sits down or gets up as a person would. Direct glides from pose to pose.";
+
+    public static string TransitionName(bool natural) => natural ? "Natural" : "Direct";
+
+    /// <summary>Which foot a natural blend moves first, in the part panel.</summary>
+    public const string FirstStep = "First step";
+
+    public static string FirstStepName(FirstStep first) => first switch
+    {
+        Services.Animations.Motion.FirstStep.Left => "Left",
+        Services.Animations.Motion.FirstStep.Right => "Right",
+        _ => "Auto",
+    };
+
+    public const string TransitionLoading = "Loading game animations";
+
+    /// <summary>What a natural blend came out as, in the part panel; true when it blends directly for lack of frames.</summary>
+    public static (string Text, bool Short) TransitionLine(TransitionResult result)
+    {
+        var (one, other) = result.Steps.LeftFirst ? ("left", "right") : ("right", "left");
+        return result.Route switch
+        {
+            TransitionRoute.Steps => (result.Steps.Count switch
+            {
+                1 => $"Steps {one}.",
+                2 => $"Steps {one}, then {other}.",
+                _ => $"Steps {one}, {other}, then {one}.",
+            }, false),
+            TransitionRoute.InPlace => ("The feet stay in place.", false),
+            TransitionRoute.Guide => ($"Follows the game's {result.Guide}.", false),
+            TransitionRoute.TooShort => ("Too short. Blends directly.", true),
+            TransitionRoute.NeedsGuides => ("Could not load the game's animations. Blends directly.", false),
+            _ => ("No natural transition fits. Blends directly.", false),
+        };
+    }
+
+    /// <summary>Makes a blend that is too short as long as a natural one needs.</summary>
+    public static string UseFrames(int frames) => $"Use {frames} frames";
 
     /// <summary>The clip band's tooltip on a blend part's own edge, and on its neighbour's edge next to it.</summary>
     public const string BlendEdgeTip = "Drag to change the blend length. Everything after it shifts.";

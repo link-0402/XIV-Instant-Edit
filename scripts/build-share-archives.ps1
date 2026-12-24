@@ -95,7 +95,7 @@ try {
 } finally {
     $archive.Dispose()
 }
-foreach ($required in @('InstantEdit.dll', 'InstantEdit.json', 'Penumbra.Api.dll')) {
+foreach ($required in @('InstantEdit.dll', 'InstantEdit.json', 'InstantEdit.deps.json', 'Penumbra.Api.dll', 'NVorbis.dll')) {
     if ($required -notin $entryNames) {
         throw "Dalamud package is missing $required."
     }

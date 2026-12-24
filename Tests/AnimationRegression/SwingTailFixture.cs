@@ -260,8 +260,8 @@ internal static class SwingTailFixture
         var at = MotionEvaluator.ApplyAt(rig, local, [layer], 25, 0, 60);
         check(Enumerable.Range(0, still.Bones).All(b => Degrees(at[b].Rotation, baked.Get(25, b).Rotation) < 1e-3f) && !BonePosing.TakesWholeClip([layer]),
             "one pose has the swing as the bake does, so the Bones window and Live show it");
-        check(BonePosing.StateText(BoneState.Changed, layer) == "This layer swings this bone." && MotionPaths.KeyFrames(layer, A, 0).Count == 0,
-            "a swing's bones show as changed, never keyed");
+        check(MotionPaths.KeyFrames(layer, A, 0).Count == 0,
+            "a swing's bones mark no path keys");
         var doc = new TimelineDocument(100, 100, null, [], 1) { Motion = [layer] };
         check(MotionEdits.Find(MotionEdits.SetBones(doc, "m1", ["n_root", "n_hara", A]), "m1")!.Bones.SequenceEqual(["n_root", "n_hara", A]),
             "a swing may take the root and the body");

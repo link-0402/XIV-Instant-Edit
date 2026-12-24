@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Windows.Studio;
@@ -39,6 +40,14 @@ internal sealed class LiveFocus
 
     public LiveCanvas Canvas
         => Files ? LiveCanvas.Files : Item != 0 ? LiveCanvas.ItemSetUp : OptionPicked ? LiveCanvas.OptionSetUp : LiveCanvas.Root;
+
+    /// <summary>
+    /// Whether a picked option's view shows the option's own files instead of what it changes in the items: it changes nothing
+    /// there (<paramref name="changesItems"/>), so files of its own would show nowhere. Not while the items are still
+    /// <paramref name="reading"/>: its files may turn out to be theirs.
+    /// </summary>
+    public static bool ShowsOwnFiles(bool changesItems, bool reading, ResourceRoot? carried)
+        => !changesItems && !reading && carried is { Nodes.Count: > 0 };
 
     /// <summary>The item set-up's pick, as <see cref="Track"/> takes it: none while the part picked is one seen from an option's view.</summary>
     public static uint PickedItem(uint selected, string? selectedIn) => selectedIn != null ? 0 : selected;

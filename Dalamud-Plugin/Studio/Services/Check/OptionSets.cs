@@ -46,6 +46,10 @@ internal sealed class CheckContainer
 
 internal enum MetaIssueKind
 {
+    /// <summary>A split file of the old layout that can't be read (<see cref="PenumbraModMeta.UnreadableFiles"/>).</summary>
+    UnreadableFile,
+    /// <summary>A split file of the old layout that never went into meta.json (<see cref="UnreadableFile.NotMerged"/>).</summary>
+    NotMergedFile,
     NonStringMapping,
     EscapingPath,
     InvalidGamePath,
@@ -53,8 +57,8 @@ internal enum MetaIssueKind
     MalformedManipulation,
 }
 
-/// <summary>Something in meta.json Penumbra skips. <see cref="Location"/> is the JSON path of the entry.</summary>
-internal sealed record MetaIssue(MetaIssueKind Kind, string Location, string Message, string? GamePath = null);
+/// <summary>Something in meta.json Penumbra skips. <see cref="File"/> is the file it is in, <see cref="Location"/> the JSON path of the entry there.</summary>
+internal sealed record MetaIssue(MetaIssueKind Kind, string Location, string Message, string? GamePath = null, string File = PenumbraModMeta.FileName);
 
 /// <summary>A redirection Penumbra skips (its game path is not one); its file still counts as used.</summary>
 internal sealed record SkippedMapping(CheckContainer Container, string Key, string RelPath);
@@ -339,6 +343,15 @@ internal sealed class CheckModel
             }
         }
 
+        for (var i = 0; i < issues.Count; ++i)
+        {
+            var (file, location) = meta.SourceOf(issues[i].Location);
+            issues[i] = issues[i] with { File = file, Location = location };
+        }
+        foreach (var unreadable in meta.UnreadableFiles)
+            issues.Add(unreadable.NotMerged ? new MetaIssue(MetaIssueKind.NotMergedFile, string.Empty, $"{unreadable.Name}: {unreadable.Reason}.", File: unreadable.Name)
+                : new MetaIssue(MetaIssueKind.UnreadableFile, string.Empty,
+                $"{unreadable.Name} {(unreadable.Damaged ? "isn't valid JSON" : "could not be opened")}: {unreadable.Reason.TrimEnd('.')}.", File: unreadable.Name));
         return new CheckModel(containers, mappings, skipped, issues, imcGroups, manipulations, swaps, auxiliary);
     }
 

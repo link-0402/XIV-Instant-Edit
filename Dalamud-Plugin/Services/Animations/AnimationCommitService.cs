@@ -17,7 +17,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// imported sounds, keyed by game path) next to the edited animation they belong to. In
     /// place, an added file lands in that animation's mod and every option mapping its owner
     /// maps it too: the file <c>Owners</c> names for it (an edited copy's original), else the
-    /// animation. A copy <c>Copies</c> lists is mapped only where its original is the file it was
+    /// animation. A race copy's owner may be another file of <paramref name="outputs"/> (an expression's face): in place it then
+    /// lands in that file's mod. A copy <c>Copies</c> lists is mapped only where its original is the file it was
     /// made from, and the copies made from the original's other files go beside it at the same game path.
     /// <paramref name="manipulations"/> are attach overrides the edit adds (a placed prop's), for the edited animation
     /// <c>For</c>: a new mod carries them, and in place every option mapping that animation gets them.
@@ -41,6 +42,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// copy) gets a fresh name, so each save holds and undoes its own.
     /// In place, the added files of <paramref name="besideOwnFile"/> (an expression's timeline retimed for the face the save writes) are mapped
     /// only where the edited file's own file, as this save writes it, is mapped, not wherever its game path is (the mod's options for other faces).
+    /// With <paramref name="everyMapping"/> (a mod's own file edited as that file, in place) each output takes every mapping of its file
+    /// (<see cref="AnimationFileChange.EveryMapping"/>).
     /// </summary>
     public async Task<AnimationEditJournal> PrepareAsync(AnimationBakeRequest request, AnimationDependencyManifest manifest,
         ImmutableDictionary<string, byte[]> outputs, CancellationToken token,
@@ -51,8 +54,10 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         IReadOnlyList<ImcManipulation>? imc = null, (string For, IReadOnlyCollection<ushort> Sets)? dropSlots = null,
         IReadOnlyList<LibraryFile>? raceLibraries = null, IReadOnlyDictionary<string, (string GamePath, string File)>? raceOwners = null,
         IReadOnlyList<(string GamePath, byte[] Bytes)>? facePacks = null, string? facePacksFor = null, IReadOnlySet<string>? ownFiles = null,
-        IReadOnlySet<string>? besideOwnFile = null, bool shareSameRaceFiles = false)
+        IReadOnlySet<string>? besideOwnFile = null, bool shareSameRaceFiles = false, bool everyMapping = false)
     {
+        if (everyMapping && (request is not { Destination: AnimationDestination.InPlace, Operation: AnimationOperation.EditTimeline } || added != null))
+            throw new InvalidDataException("A mod's file can only be edited in place, without added files.");
         if (raceLibraries is { Count: > 0 } && library == null)
             throw new InvalidDataException("Race library files need the main library file.");
         if (request.Destination == AnimationDestination.Library && (library == null || !outputs.IsEmpty || added != null || manipulations != null ||
@@ -144,7 +149,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             if (AnimationPap.Hash(await File.ReadAllBytesAsync(staged, token)) != after) throw new IOException("The temporary output file could not be verified.");
             // A no-target pair is the edit's courtesy: what its path resolves to after the rename never fails the save, only its file is checked.
             journal.Files.Add(new AnimationFileChange(gamePath, target, mod, root, relative, before, after, "", staged, renamedFrom,
-                RenamedFor: option?.GamePath, RenamedForFile: option?.File, RaceCopy: IsNoTargetPair(request, gamePath)));
+                RenamedFor: option?.GamePath, RenamedForFile: option?.File, RaceCopy: IsNoTargetPair(request, gamePath), EveryMapping: everyMapping));
         }
         if (added is { } extra)
         {
@@ -157,6 +162,12 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 token.ThrowIfCancellationRequested();
                 if (!AddedGamePath(gamePath, request) || files.ContainsKey(gamePath))
                     throw new InvalidDataException($"{gamePath} can't be added to the mod.");
+                var owner = extra.Owners?.GetValueOrDefault(gamePath) ?? extra.For;
+                // A race copy and a no-target pair play where the edited file does now, and in place so does a file that goes only with the
+                // edited file's own (besideOwnFile): that file's rename is committed first, and the mappings follow it.
+                var raceCopy = WritesBeside(request, gamePath);
+                if (!AnimationDependencies.SafeGamePath(owner) || (files.ContainsKey(owner) && owner != extra.For && !raceCopy) || extra.Files.ContainsKey(owner))
+                    throw new InvalidDataException($"{gamePath} can't be mapped beside {owner}.");
                 string mod, root;
                 var relative = AddedRelative(request, gamePath, journal.OptionFolder);
                 if (AnimationBakeRules.IsCopy(request.Destination))
@@ -165,19 +176,13 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 }
                 else
                 {
-                    var source = manifest.Resources.Single(r => r.GamePath == extra.For);
+                    var source = manifest.Resources.Single(r => r.GamePath == (raceCopy ? owner : extra.For));
                     mod = source.ModDirectory!; root = source.ModRoot!;
                     // A library copy another clip of the mod holds already, in an option this clip isn't in: this save writes its own.
                     if (ownFiles?.Contains(gamePath) == true && File.Exists(Path.GetFullPath(Path.Combine(root, relative))))
                         relative = AnimationFileRename.NextRelativePath(relative);
                 }
-                var owner = extra.Owners?.GetValueOrDefault(gamePath) ?? extra.For;
-                if (!AnimationDependencies.SafeGamePath(owner) || (files.ContainsKey(owner) && owner != extra.For) || extra.Files.ContainsKey(owner))
-                    throw new InvalidDataException($"{gamePath} can't be mapped beside {owner}.");
                 var copies = request.Destination == AnimationDestination.InPlace ? extra.Copies?.GetValueOrDefault(gamePath) : null;
-                // A race copy and a no-target pair play where the edited file does now, and in place so does a file that goes only with the
-                // edited file's own (besideOwnFile): that file's rename is committed first, and the mappings follow it.
-                var raceCopy = WritesBeside(request, gamePath);
                 var ownFile = raceCopy || request.Destination == AnimationDestination.InPlace && besideOwnFile?.Contains(gamePath) == true;
                 var ownerFile = ownFile ? journal.Files.FirstOrDefault(file => file.AddedFor == null && file.GamePath == owner)?.RelativePath
                     ?? throw new InvalidDataException($"{gamePath} can't be mapped beside {owner}.") : copies?.From;
@@ -252,7 +257,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// already maps for the clip is renamed in place on any save, stripped from the new output; a timeline save stages a new one where
     /// the mod's Sounds and effects switch can take it (<see cref="SilentTwinMeta.Place"/>: not in a Combining group or a full one). A save
     /// that takes out the clip's last sound and effect stages none: the commit takes its twin out. A timeline save with <see cref="AnimationBakeRequest.SilentTwin"/>
-    /// off stages none either. A rebake of a clip without a twin reads nothing.
+    /// off stages none either, nor does a mod's file edited as that file (<see cref="AnimationFileChange.EveryMapping"/>), which only keeps the
+    /// twins it has at any of its game paths. A rebake of a clip without a twin reads nothing.
     /// </summary>
     private static async Task StageTwinsAsync(AnimationEditJournal journal, AnimationBakeRequest request, string dir, CancellationToken token)
     {
@@ -273,16 +279,19 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         foreach (var clip in clips)
         {
             token.ThrowIfCancellationRequested();
-            var existing = inPlace && Current(clip.ModRoot) is { } now
-                ? SilentTwinMeta.Twins(now, clip.GamePath, clip.RenamedFromRelativePath ?? clip.RelativePath, SilentTwinMeta.SameFileIn(clip.ModRoot)) : [];
+            var before = clip.RenamedFromRelativePath ?? clip.RelativePath;
+            IReadOnlyList<string> existing = !inPlace || Current(clip.ModRoot) is not { } now ? []
+                : !clip.EveryMapping ? SilentTwinMeta.Twins(now, clip.GamePath, before, SilentTwinMeta.SameFileIn(clip.ModRoot))
+                : [.. ModMetadata.GamePathsOf(now, before).SelectMany(path => SilentTwinMeta.Twins(now, path, before, SilentTwinMeta.SameFileIn(clip.ModRoot)))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)];
             string? fresh = null;
             if (existing.Count == 0)
             {
-                if (!timeline || !request.SilentTwin) continue;
+                if (!timeline || !request.SilentTwin || clip.EveryMapping) continue;
                 fresh = AnimationFileRename.NextRelativePath(TwinFolder(journal, request, clip.GamePath) + clip.GamePath);
                 var meta = !inPlace ? Written() : Current(clip.ModRoot) is not { } mod ? null
                     : clip.AddedFor == null ? mod : MappedBeside(mod, clip, journal.Files);
-                var relative = inPlace ? clip.RenamedFromRelativePath ?? clip.RelativePath : clip.RelativePath;
+                var relative = inPlace ? before : clip.RelativePath;
                 if (meta == null || SilentTwinMeta.Place(meta, clip.GamePath, relative, fresh,
                         sameFile: SilentTwinMeta.SameFileIn(inPlace ? clip.ModRoot : journal.ModRoot)).Edits.Count == 0) continue;
             }
@@ -329,7 +338,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             var after = AnimationPap.Hash(bytes);
             if (AnimationPap.Hash(await File.ReadAllBytesAsync(staged, token)) != after) throw new IOException("The temporary output file could not be verified.");
             journal.Files.Add(new AnimationFileChange(clip.GamePath, target, clip.ModDirectory, clip.ModRoot, relative, before, after, "", staged,
-                renamedFrom, RaceCopy: clip.RaceCopy, Twin: true, TwinOf: clip.RelativePath));
+                renamedFrom, RaceCopy: clip.RaceCopy, Twin: true, TwinOf: clip.RelativePath, EveryMapping: clip.EveryMapping && renamedFrom != null));
         }
     }
 
@@ -638,8 +647,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                     journal.Files.Where(file => file.AddedFor == null && !file.Twin && !file.FacePack).Select(file => file.GamePath)).ToJsonString();
                 if (metadata != manifest.ManipulationsJson) throw new IOException("The collection changed during baking. Refresh and retry.");
             }
-            foreach (var file in journal.Files) ValidateTarget(journal, file);
-            foreach (var file in journal.DroppedFiles) ValidateDropped(journal, file, store.DirectoryFor(journal.Id));
+            ValidateTargets(journal);
+            ValidateDroppedFiles(journal);
             if (journal.Request.Destination is AnimationDestination.InPlace or AnimationDestination.NewOption)
                 foreach (var group in journal.Files.GroupBy(f => (f.ModDirectory, f.ModRoot)))
                     await animationMods.CheckAnimationModRootAsync(group.Key.ModDirectory, group.Key.ModRoot);
@@ -669,7 +678,9 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                     DropSlotFiles(journal, file => DroppedBackup(store.DirectoryFor(journal.Id), file), () => store.Save(journal));
                 for (var i = 0; i < journal.Files.Count; i++)
                 {
-                    var file = journal.Files[i]; ValidateTarget(journal, file);
+                    var file = journal.Files[i];
+                    // An alias writes nothing of its own: its file's entry is checked again here.
+                    if (file.AliasOf == null) ValidateTarget(journal, file);
                     // The face packs go with their group, off the game thread (WriteFacePacks).
                     if (file.FacePack) continue;
                     if (file.AddedFor != null)
@@ -687,8 +698,9 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                         var backup = backups.Create(preEditTarget, file.ModDirectory, renamed ? file.RenamedFromRelativePath! : file.RelativePath);
                         RequireHash(backup, file.BeforeHash);
                         journal.Files[i] = file = file with { Backup = backup }; store.Save(journal);
-                        // A twin's game path resolves to its clip: only the Sounds and effects switch maps the twin.
-                        if (!file.Twin)
+                        // A twin's game path resolves to its clip: only the Sounds and effects switch maps the twin. A mod's file edited as
+                        // that file may be of an option that is off: its rename checks that the mod still maps it.
+                        if (!file.Twin && !file.EveryMapping)
                         {
                             var mapping = await animationMods.ResolveAnimationPathAsync(journal.Request.Capture.CollectionId, file.GamePath);
                             if (!PathRules.SamePhysicalPath(mapping, preEditTarget)) throw new IOException($"The mapping for {file.GamePath} changed while saving.");
@@ -748,7 +760,9 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                     path => races.TryGetValue(path, out var resolved) ? Task.FromResult(resolved)
                         : animationMods.ResolveAnimationPathAsync(journal.Request.Capture.CollectionId, path),
                     file => RequireHash(file.Target, file.AfterHash),
-                    () => animationMods.RedrawAnimationAsync(journal.Request.Capture.ActorIndex));
+                    // A mod's files edited as files are saved many in a row: the run redraws once at its end.
+                    () => journal.Files.Any(file => file.EveryMapping) ? Task.CompletedTask
+                        : animationMods.RedrawAnimationAsync(journal.Request.Capture.ActorIndex));
                 if (journal.Request.Destination == AnimationDestination.NewMod) journal.ModFileHashes = ModHashes(journal.ModRoot);
                 // Activated and verified: the library files stay from here on, also on Undo last save.
                 journal.LibraryFilesKept = true;
@@ -806,7 +820,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             // option picked, the clip's game path resolves to the twin this save wrote for it, which is as good.
             // A face pack plays only while the mod's Expressions and lip sync group is On where the actor plays: only its file is checked.
             // A library file copied in may be given by another mod with the same bytes, so which mod wins is Penumbra's decision: only its file is checked.
-            if (!file.RaceCopy && !file.Twin && !file.FacePack && !file.SharedDependency && (file.AddedForFile == null || checkedPaths.Add(file.GamePath)))
+            // A mod's file edited as that file may be of an option that is off: only its file is checked.
+            if (!file.RaceCopy && !file.Twin && !file.FacePack && !file.SharedDependency && !file.EveryMapping && (file.AddedForFile == null || checkedPaths.Add(file.GamePath)))
             {
                 var resolved = await resolve(file.GamePath);
                 if (!PathRules.SamePhysicalPath(resolved, file.Target) && !list.Any(twin => twin.Twin &&
@@ -1067,8 +1082,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     {
         foreach (var journal in newestFirst.Where(journal => journal.State != "Prepared"))
         {
-            foreach (var file in journal.Files) ValidateTarget(journal, file);
-            foreach (var file in journal.DroppedFiles) ValidateDropped(journal, file, store.DirectoryFor(journal.Id));
+            ValidateTargets(journal);
+            ValidateDroppedFiles(journal);
             foreach (var file in journal.DroppedFacePacks) ValidateDroppedFacePack(journal, file);
             ValidateLibraries(journal);
             if (!journal.LibraryFilesKept) foreach (var file in journal.LibraryFiles) ValidateLibraryFile(journal, file);
@@ -1181,7 +1196,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
 
     /// <summary>
     /// Before a new mod's undo: the mod's files are the ones it was made with, but for meta.json and Penumbra's .bak copies,
-    /// which Penumbra rewrites, and the lip records in the mod root (<see cref="Timeline.ModLipRecords.FileName"/>), which this save and
+    /// which Penumbra rewrites, the Mod Browser's own files beside meta.json (its backup, its temporary copy and its project file), and the
+    /// lip records in the mod root (<see cref="Timeline.ModLipRecords.FileName"/>), which this save and
     /// later ones into the mod write after their commits (the undo only turns the mod off); and its meta.json maps no default file the
     /// save didn't and holds no option but the save's own, its Sounds and effects switch's and Expressions and lip sync group's included. The options of <paramref name="newer"/>, saves into this mod
     /// that an undo takes out first, and their files don't count, nor do the face packs they took out, which their undo puts back.
@@ -1194,6 +1210,9 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         var theirs = (newer ?? []).SelectMany(other => other.Files.Concat(other.DroppedFacePacks)).Select(f => Path.GetFullPath(f.Target))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         bool Kept(string relative) => !relative.Equals("meta.json", StringComparison.OrdinalIgnoreCase) &&
+            !relative.Equals("meta.json" + Studio.Services.Project.PenumbraModMeta.BackupSuffix, StringComparison.OrdinalIgnoreCase) &&
+            !relative.Equals("meta.json" + Studio.Services.Project.PenumbraModMeta.TempSuffix, StringComparison.OrdinalIgnoreCase) &&
+            !relative.Equals(Studio.Models.Project.StudioProject.FileName, StringComparison.OrdinalIgnoreCase) &&
             !relative.Equals(Timeline.ModLipRecords.FileName, StringComparison.OrdinalIgnoreCase) &&
             !relative.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) && !theirs.Contains(Path.GetFullPath(Path.Combine(journal.ModRoot, relative)));
         var made = journal.ModFileHashes.Where(p => Kept(p.Key)).ToArray();
@@ -1222,7 +1241,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     internal static void FinishRename(AnimationFileChange file, IReadOnlyList<AnimationFileChange>? files = null)
     {
         var stillReferenced = ModMetadata.RenameAnimationFileMapping(file.ModRoot, file.GamePath, file.RenamedFromRelativePath!, file.RelativePath,
-            RenameOwner(file, files));
+            RenameOwner(file, files), file.EveryMapping);
         if (!stillReferenced)
             try { File.Delete(OldTargetPath(file)); } catch (IOException) { }
     }
@@ -1250,14 +1269,18 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         var oldTarget = OldTargetPath(file);
         if (!File.Exists(oldTarget) || HashFile(oldTarget) != file.BeforeHash)
             AnimationJournalStore.WriteAtomic(oldTarget, File.ReadAllBytes(backup()));
-        try { ModMetadata.RenameAnimationFileMapping(file.ModRoot, file.GamePath, file.RelativePath, file.RenamedFromRelativePath!); }
+        try { ModMetadata.RenameAnimationFileMapping(file.ModRoot, file.GamePath, file.RelativePath, file.RenamedFromRelativePath!, every: file.EveryMapping); }
         catch (InvalidDataException) { /* Already points back at the original path. */ }
         try { File.Delete(file.Target); } catch (IOException) { }
     }
 
+    /// <summary>Why a record kept only for its layers (<see cref="AnimationEditJournal.LayersOnly"/>) can't be undone: its backups are gone.</summary>
+    internal const string ExpiredMessage = "This edit record has expired.";
+
     /// <param name="libraryInUse">A later save plays its faces from the library file this one wrote (see <see cref="CheckLibraryUndo"/>).</param>
-    public Task UndoFilesAsync(AnimationEditJournal journal, bool libraryInUse = false) =>
-        animationMods.AnimationExportAsync(() => UndoFilesCoreAsync(journal, libraryInUse), CancellationToken.None);
+    /// <param name="redraw">Redraws the character once the files are back; false when another undo that does follows.</param>
+    public Task UndoFilesAsync(AnimationEditJournal journal, bool libraryInUse = false, bool redraw = true) =>
+        journal.LayersOnly ? Task.FromException(new IOException(ExpiredMessage)) : animationMods.AnimationExportAsync(() => UndoFilesCoreAsync(journal, libraryInUse, redraw), CancellationToken.None);
 
     /// <summary>
     /// Whether nothing of <paramref name="journal"/>'s files is left to put back. FilesUndone: they were put back, or never
@@ -1270,11 +1293,11 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         journal.Request.Destination == AnimationDestination.NewMod && !modFolderExists &&
         journal.State is "Committing" or "RecoveryRequired" && journal.ModFileHashes.Count == 0;
 
-    private async Task UndoFilesCoreAsync(AnimationEditJournal journal, bool libraryInUse = false)
+    private async Task UndoFilesCoreAsync(AnimationEditJournal journal, bool libraryInUse = false, bool redraw = true)
     {
         if (journal.State == "Prepared")
         { journal.State = "FilesUndone"; journal.Message = "This save had not changed any files."; store.Save(journal); return; }
-        foreach (var file in journal.Files) ValidateTarget(journal, file);
+        ValidateTargets(journal);
         foreach (var file in journal.DroppedFacePacks) ValidateDroppedFacePack(journal, file);
         ValidateLibraries(journal);
         if (!journal.LibraryFilesKept) foreach (var file in journal.LibraryFiles) ValidateLibraryFile(journal, file);
@@ -1371,14 +1394,14 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                     RequireHash(ResolveBackup(file), file.BeforeHash);
                 }
                 CheckTwinUndo(journal, ResolveBackup);
-                foreach (var file in journal.DroppedFiles) ValidateDropped(journal, file, store.DirectoryFor(journal.Id));
+                ValidateDroppedFiles(journal);
                 CheckDroppedUndo(journal);
             });
             journal.State = "Undoing"; store.Save(journal);
             await UndoLibrary();
             var rolledBack = RemoveLibraryFiles(journal);
             await Task.Run(() => UndoInPlaceFiles(journal, ResolveBackup));
-            await animationMods.ReloadAnimationSourcesAsync(journal.Files.Select(f => f.ModDirectory).Concat(rolledBack), journal.Request.Capture.ActorIndex);
+            await animationMods.ReloadAnimationSourcesAsync(journal.Files.Select(f => f.ModDirectory).Concat(rolledBack), journal.Request.Capture.ActorIndex, redraw);
         }
         journal.State = "FilesUndone"; store.Save(journal);
     }
@@ -1434,9 +1457,9 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 continue;
             var target = Path.GetFullPath(Path.Combine(modRoot, relative));
             if (!PathRules.IsPathWithin(target, modRoot)) continue;
-            TextureFiles.EnsureLocalPath(target);
             if (!hashes.TryGetValue(target, out var hash))
             {
+                TextureFiles.EnsureLocalPath(target);
                 if (!File.Exists(target)) continue;
                 hashes[target] = hash = HashFile(target);
             }
@@ -1463,7 +1486,18 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// A dropped slot file names a slot file at a safe path inside the mod the save writes, beside a safe animation path, with its backup
     /// (once made) in <paramref name="journalFolder"/>.
     /// </summary>
-    internal static void ValidateDropped(AnimationEditJournal journal, AnimationFileChange file, string journalFolder)
+    internal static void ValidateDropped(AnimationEditJournal journal, AnimationFileChange file, string journalFolder) =>
+        ValidateDropped(journal, file, journalFolder, TextureFiles.EnsureLocalPath);
+
+    private void ValidateDroppedFiles(AnimationEditJournal journal)
+    {
+        if (journal.DroppedFiles.Count == 0) return;
+        var journalFolder = store.DirectoryFor(journal.Id);
+        var ensureLocal = EachPathOnce();
+        foreach (var file in journal.DroppedFiles) ValidateDropped(journal, file, journalFolder, ensureLocal);
+    }
+
+    private static void ValidateDropped(AnimationEditJournal journal, AnimationFileChange file, string journalFolder, Action<string> ensureLocal)
     {
         var relative = file.RelativePath.Replace('\\', '/');
         if (file.Backup.Length > 0 && !PathRules.IsPathWithin(file.Backup, journalFolder))
@@ -1477,7 +1511,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             !journal.Files.Any(f => f.AddedFor == null && !f.Twin && f.ModDirectory == file.ModDirectory && PathRules.SamePhysicalPath(f.ModRoot, file.ModRoot)) &&
             !(journal.Manipulations is { } edit && edit.ModDirectory == file.ModDirectory && PathRules.SamePhysicalPath(edit.ModRoot, file.ModRoot)))
             throw new InvalidDataException("Invalid animation recovery target.");
-        TextureFiles.EnsureLocalPath(file.Target);
+        ensureLocal(file.Target);
     }
 
     /// <summary>
@@ -2710,7 +2744,31 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         if (!PathRules.IsPathWithin(path, file.ModRoot)) throw new InvalidDataException("Invalid animation recovery target.");
         return path;
     }
-    internal void ValidateTarget(AnimationEditJournal journal, AnimationFileChange file)
+    internal void ValidateTarget(AnimationEditJournal journal, AnimationFileChange file) =>
+        ValidateTarget(journal, file, store.DirectoryFor(journal.Id), TextureFiles.EnsureLocalPath);
+
+    /// <summary>Every file of the save: a prop's hundreds of aliases share one file, whose path is checked once.</summary>
+    private void ValidateTargets(AnimationEditJournal journal)
+    {
+        if (journal.Files.Count == 0) return;
+        var journalFolder = store.DirectoryFor(journal.Id);
+        var ensureLocal = EachPathOnce();
+        foreach (var file in journal.Files) ValidateTarget(journal, file, journalFolder, ensureLocal);
+    }
+
+    /// <summary><see cref="TextureFiles.EnsureLocalPath"/> for one pass over a save's files, before anything is written.</summary>
+    private static Action<string> EachPathOnce()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return path =>
+        {
+            if (seen.Contains(path)) return;
+            TextureFiles.EnsureLocalPath(path);
+            seen.Add(path);
+        };
+    }
+
+    private static void ValidateTarget(AnimationEditJournal journal, AnimationFileChange file, string journalFolder, Action<string> ensureLocal)
     {
         var safeRelative = file.AddedFor is null
             ? AnimationResources.SafeModRelativePath(file.RelativePath, file.GamePath) && file.AliasOf == null
@@ -2731,14 +2789,14 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             !safeRelative ||
             !string.Equals(Path.GetFullPath(Path.Combine(file.ModRoot, file.RelativePath)), Path.GetFullPath(file.Target), StringComparison.OrdinalIgnoreCase) ||
             !PathRules.IsPathWithin(file.Target, file.ModRoot)) throw new InvalidDataException("Invalid animation recovery target.");
-        TextureFiles.EnsureLocalPath(file.Target);
+        ensureLocal(file.Target);
         if (file.RenamedFromRelativePath is { Length: > 0 } renamedFrom)
         {
             if (!AnimationResources.SafeModRelativePath(renamedFrom, file.GamePath)) throw new InvalidDataException("Invalid animation recovery source.");
-            TextureFiles.EnsureLocalPath(OldTargetPath(file));
+            ensureLocal(OldTargetPath(file));
         }
-        if (!PathRules.IsPathWithin(file.Staged, store.DirectoryFor(journal.Id))) throw new InvalidDataException("Invalid animation staging path.");
-        TextureFiles.EnsureLocalPath(file.Staged);
+        if (!PathRules.IsPathWithin(file.Staged, journalFolder)) throw new InvalidDataException("Invalid animation staging path.");
+        ensureLocal(file.Staged);
     }
     private static string HashFile(string path) { TextureFiles.EnsureLocalPath(path); return AnimationPap.Hash(File.ReadAllBytes(path)); }
     internal static Dictionary<string, string> ModHashes(string root)

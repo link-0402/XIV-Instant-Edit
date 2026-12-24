@@ -17,6 +17,13 @@ internal static class TextureEditorStatus
             : state == LiveSwapState.Lost || failed ? "Not shown on the character"
             : "Character up to date";
 
+    /// <summary>
+    /// The session's status after a save when the footer should show it: the texture was kept uncompressed, or Penumbra
+    /// couldn't show the saved file. Empty for a plain save.
+    /// </summary>
+    public static string SaveNote(string status)
+        => status.Contains("saved uncompressed", StringComparison.Ordinal) || status.Contains("attention", StringComparison.Ordinal) ? status : string.Empty;
+
     public static CloseAction OnClose(bool dirty) => dirty ? CloseAction.AskUnsaved : CloseAction.CloseNow;
 
     public const string FromOnScreen = "Open it from On Screen to use this.";

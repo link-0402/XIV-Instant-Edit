@@ -49,17 +49,19 @@ internal sealed record CompressionRun
     public IReadOnlyList<string> NotRefit { get; init; } = [];
     /// <summary> File names of worn textures, hair and gear whose originals were restored, which only Optimize now changes again. </summary>
     public IReadOnlyList<string> Restored { get; init; } = [];
+    /// <summary> File names of worn textures left uncompressed because a texture session has them. </summary>
+    public IReadOnlyList<string> InSession { get; init; } = [];
 
     /// <summary>
     /// What the card shows after a run. A run that changed nothing and ran into no problems, such as
     /// the one after the redraw that ends a run, or one for an outfit optimized before, only brings
-    /// the lists of kept, restored and not refit files up to date, so the last changes and their
+    /// the lists of kept, restored, skipped and not refit files up to date, so the last changes and their
     /// problems stay.
     /// </summary>
     public static CompressionRun After(CompressionRun? previous, CompressionRun run)
         => previous is null || run.Compressed > 0 || run.Refit > 0 || run.Failed.Count > 0 || run.Warnings.Count > 0
             ? run
-            : previous with { Kept = run.Kept, NotRefit = run.NotRefit, Restored = run.Restored };
+            : previous with { Kept = run.Kept, NotRefit = run.NotRefit, Restored = run.Restored, InSession = run.InSession };
 }
 
 /// <summary> Which of the local player's loads that Penumbra reports can bring new textures. Dalamud-free. </summary>
@@ -399,6 +401,7 @@ internal sealed class TextureCompressionService : IDisposable
         public readonly List<string> NotRefit = [];
         /// <summary> Worn files left alone because their originals were restored, as full paths. </summary>
         public readonly HashSet<string> Restored = new(StringComparer.OrdinalIgnoreCase);
+        public readonly List<string> InSession = [];
         public readonly HashSet<string> Mods = new(StringComparer.OrdinalIgnoreCase);
         public int Compressed, Shrunk, Refit;
         public long Before, After;
@@ -436,6 +439,7 @@ internal sealed class TextureCompressionService : IDisposable
                 Finished = DateTimeOffset.Now, Compressed = tally.Compressed, Shrunk = tally.Shrunk, BytesBefore = tally.Before, BytesAfter = tally.After,
                 Kept = tally.Kept, Failed = tally.Failed, Warnings = tally.Warnings, Refit = tally.Refit, NotRefit = tally.NotRefit,
                 Restored = tally.Restored.Select(Path.GetFileName).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToList(),
+                InSession = tally.InSession,
             };
             Volatile.Write(ref _lastRun, CompressionRun.After(LastRun, finished));
             _progress = string.Empty;
@@ -479,8 +483,15 @@ internal sealed class TextureCompressionService : IDisposable
         foreach (var candidate in candidates)
         {
             token.ThrowIfCancellationRequested();
-            if (candidate.InPreview || !candidate.Source.IsModFile || edited.Contains(candidate.File))
+            if (candidate.InPreview || !candidate.Source.IsModFile)
                 continue;
+            if (edited.Contains(candidate.File))
+            {
+                if (!Backups.IsRestored(candidate.File) && ReadHeader(candidate.File) is { } open && CompressionCapture.Compressible(open) &&
+                    UnchangedVerdict(candidate.File) is null)
+                    tally.InSession.Add(candidate.FileName);
+                continue;
+            }
             if (Backups.IsRestored(candidate.File))
             {
                 tally.Restored.Add(candidate.File);

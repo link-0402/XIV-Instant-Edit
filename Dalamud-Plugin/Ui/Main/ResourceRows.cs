@@ -7,6 +7,7 @@ using Dalamud.Plugin.Services;
 using InstantEdit.Models;
 using InstantEdit.Services;
 using InstantEdit.Services.PenumbraMods;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui.Main;
 
@@ -60,6 +61,11 @@ internal sealed class ResourceRows
 
     /// <summary> The Item effects window's open; gear model rows of a character offer it once attached. </summary>
     public void AttachItemEffects(Action<ResourceView, ActorView> edit) => _editItemEffects = edit;
+
+    private Action<ResourceView, ActorView>? _editModelParts;
+
+    /// <summary> The Model parts window's open; model rows of a character offer it once attached. </summary>
+    public void AttachModelParts(Action<ResourceView, ActorView> edit) => _editModelParts = edit;
 
     private bool IsItemEffectRow(ActorView actor, ResourceView node)
         => _editItemEffects is not null && actor.Entity is not null && node.IsModel &&
@@ -169,12 +175,30 @@ internal sealed class ResourceRows
         }
     }
 
+    /// <summary> The model, texture and material rows the tours that edit point at, as On Screen picked them this frame. </summary>
+    internal (ResourceView? Model, ResourceView? Texture, ResourceView? Material) TourRows { get; set; }
+
+    /// <summary>
+    /// How well a row of <paramref name="kind"/> suits a tour that edits it, lower first: it opens as its button does, and a texture
+    /// that is the base colour comes before the others. Below 0 when it doesn't open.
+    /// </summary>
+    internal int TourRank(ResourceView node, ResourceKinds kind) => kind switch
+    {
+        ResourceKinds.Model => node.IsModel && ResourceViews.IsSafeModel(node) ? 0 : -1,
+        ResourceKinds.Texture => !TextureSessionsTab.IsTextureRow(node) || !TextureSessionsTab.TextureEditAvailable(node) ? -1
+            : node.TextureRole == TextureRole.Base ? 0 : 1,
+        ResourceKinds.Material => IsMaterialRow(node) && _materialBlock!(node) is null ? 0 : -1,
+        _ => -1,
+    };
+
     public void DrawRowActions(ActorView actor, ResourceView node)
     {
         if (node.IsModel && ResourceViews.IsSafeModel(node))
         {
             if (Lu.IconButton("##edit-model", FontAwesomeIcon.Pen, "Edit this model in Blender"))
                 _models.TryEditNode(node, actor);
+            if (TourTargets.Active && ReferenceEquals(node, TourRows.Model))
+                TourTargets.Mark(TourTargetIds.OnScreenRowPencilPick);
             ImGui.SameLine(0, Theme.Scaled(2));
             if (_painter.CanPaint(actor, node))
             {
@@ -214,12 +238,25 @@ internal sealed class ResourceRows
             var blocked = _materialBlock!(node);
             if (Lu.IconButton("##edit-material", FontAwesomeIcon.Palette, blocked ?? "Edit this material", blocked is null))
                 _editMaterial!(node, actor);
+            // The material tour points only at a palette that opens (TourRank).
+            if (TourTargets.Active && ReferenceEquals(node, TourRows.Material))
+                TourTargets.Mark(TourTargetIds.OnScreenRowPalettePick);
             ImGui.SameLine(0, Theme.Scaled(2));
         }
 
         if (Lu.GhostIconButton("##more", FontAwesomeIcon.EllipsisH, "More actions"))
             ImGui.OpenPopup(RowMenuPopup);
     }
+
+    // The frame the menu of a character's texture row last drew, and of the texture row the tours picked, for the tours.
+    private int _textureMenuFrame = int.MinValue / 2;
+    private int _pickedTextureMenuFrame = int.MinValue / 2;
+
+    /// <summary> The menu of a character's texture row is open (drawn this frame or the last). </summary>
+    public bool TextureMenuOpen => ImGui.GetFrameCount() - _textureMenuFrame <= 1;
+
+    /// <summary> The menu of the texture row the tours picked is open (drawn this frame or the last). </summary>
+    public bool PickedTextureMenuOpen => ImGui.GetFrameCount() - _pickedTextureMenuFrame <= 1;
 
     /// <summary>
     /// The row's context menu; opened by right-click on the name or the ⋯ button.
@@ -234,8 +271,14 @@ internal sealed class ResourceRows
 
         var safeModel = node.IsModel && ResourceViews.IsSafeModel(node);
         var texture = TextureSessionsTab.IsTextureRow(node);
+        if (texture && actor.Entity is not null)
+            _textureMenuFrame = ImGui.GetFrameCount();
+        if (texture && ReferenceEquals(node, TourRows.Texture))
+            _pickedTextureMenuFrame = ImGui.GetFrameCount();
         if (safeModel && ImGui.MenuItem("Edit model in Blender"))
             _models.TryEditNode(node, actor);
+        if (safeModel && _editModelParts is not null && actor.Entity is not null && ImGui.MenuItem("Edit model parts"))
+            _editModelParts(node, actor);
         if (IsItemEffectRow(actor, node) && ImGui.MenuItem("Edit item effect"))
             _editItemEffects!(node, actor);
         if (_painter.CanPaint(actor, node))
@@ -246,16 +289,24 @@ internal sealed class ResourceRows
         }
         if (texture)
         {
-            var editable = TextureSessionsTab.TextureEditAvailable(node) && !_textureTab.Busy.IsBusy;
+            var available = TextureSessionsTab.TextureEditAvailable(node);
+            var editable = available && !_textureTab.Busy.IsBusy;
+            var reason = available ? null
+                : TextureSessionsTab.TextureEditBlock(node) is { Length: > 0 } block ? block : "This texture doesn't come from a writable mod.";
             using (ImRaii.Disabled(!editable))
+            {
                 if (ImGui.MenuItem("Edit here"))
                     _textureTab.StartInGameEdit(node, actor);
+                TourTargets.Mark(TourTargetIds.OnScreenEditHere);
+            }
+            if (reason is not null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(reason);
             var owned = editable && _textureTab.InGameEditorOwns(node, actor);
             using (ImRaii.Disabled(!editable || owned))
                 if (ImGui.MenuItem("Edit in your image editor"))
                     _textureTab.StartTextureEdit(node, actor);
-            if (owned && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip(TextureEditService.ClaimedMessage);
+            if ((owned ? TextureEditService.ClaimedMessage : reason) is { } blocked && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(blocked);
         }
         // On Screen only: the copy goes into the mod of the material the actor draws.
         if (texture && actor.Entity is not null)
@@ -300,9 +351,12 @@ internal sealed class ResourceRows
         var animation = ResourceViews.IsAnimation(node);
         if (animation)
         {
-            using var disabled = ImRaii.Disabled(_animationSend.AnimationSendBlock(node) is not null);
-            if (ImGui.MenuItem("Send animation to Blender"))
-                _animationSend.OpenAnimationSend(node, animationOwner);
+            var blocked = _animationSend.AnimationSendBlock(node);
+            using (ImRaii.Disabled(blocked is not null))
+                if (ImGui.MenuItem("Send animation to Blender"))
+                    _animationSend.OpenAnimationSend(node, animationOwner);
+            if (blocked is not null && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(blocked);
         }
         var material = IsMaterialRow(node);
         if (material)

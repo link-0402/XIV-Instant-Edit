@@ -34,10 +34,11 @@ internal sealed partial class MaterialWindow
                 SwitchShader(current, picked);
         }
         Tip("Shader used by the game for this material. Switching keeps compatible settings.");
+        TourMark(Tours.TourTargetIds.MatShader);
 
         var flags = doc.ShaderFlags;
         var backfaces = (flags & HideBackfaces) != 0;
-        if (ImGui.Checkbox("Hide backfaces##material-backfaces", ref backfaces))
+        if (Lu.Checkbox("Hide backfaces##material-backfaces", ref backfaces))
             _ = current.Apply(d => d.WithFlags(backfaces ? d.ShaderFlags | HideBackfaces : d.ShaderFlags & ~HideBackfaces), "Hide backfaces");
         Tip(ShaderLabels.Flags[0].Help);
         ImGui.SameLine(0, Theme.Gap * 3);
@@ -45,7 +46,7 @@ internal sealed partial class MaterialWindow
         var translucent = (flags & Translucent) != 0;
         using (ImRaii.Disabled(crashes && !translucent))
         {
-            if (ImGui.Checkbox("Translucent##material-translucent", ref translucent))
+            if (Lu.Checkbox("Translucent##material-translucent", ref translucent))
                 _ = current.Apply(d => d.WithFlags(translucent ? d.ShaderFlags | Translucent : d.ShaderFlags & ~Translucent), "Translucent");
         }
         Tip(crashes ? Services.Materials.Presets.PresetChecks.TranslucentCrashNote : ShaderLabels.Flags[4].Help);

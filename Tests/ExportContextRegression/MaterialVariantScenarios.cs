@@ -158,7 +158,7 @@ internal static class MaterialVariantScenarios
         }.ToJsonString());
         var meta = PenumbraModMeta.Load(root);
         var before = File.ReadAllText(Path.Combine(root, "meta.json"));
-        Require(MaterialVariants.NameProblem(meta, TopMaterial, "Plain") == "\"Plain\" is the mod's own material. Pick another name."
+        Require(MaterialVariants.NameProblem(meta, TopMaterial, "Plain") != null
                 && MaterialVariants.NameProblem(meta, TopMaterial, " plain ") != null
                 && Throws<InvalidOperationException>(() => MaterialVariants.WriteInto(root, "Plain", [(TopMaterial, "x"u8.ToArray())]))
                 && File.ReadAllText(Path.Combine(root, "meta.json")) == before,

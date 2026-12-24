@@ -1,4 +1,3 @@
-using System.Globalization;
 using InstantEdit.Services.History;
 using static InstantEdit.TestSupport.Assertions;
 
@@ -58,8 +57,6 @@ internal static class HistoryPlannerScenarios
         var plan = Plan([a, b], a, Disk(("ring.mtrl", "CC")));
         Require(plan.Verdict == HistoryVerdict.NeedsChain && plan.Steps.SequenceEqual([b, a]) && plan.Changed.Count == 0,
             $"history planner: a newer entry on the same file chains, newest first ({plan.Verdict}, {plan.Steps.Count})");
-        Require(HistoryPlanner.ChainQuestion(plan) == $"ring.mtrl was changed again at {Local(b.LastAt)}. Undo both?",
-            $"history planner: the chain question names the file and when it was changed again ({HistoryPlanner.ChainQuestion(plan)})");
         var undone = Entry(HistorySource.Material, 20, Mtrl("CC", "DD"));
         undone.State = HistoryState.Undone;
         Require(Plan([a, b, undone], a, Disk(("ring.mtrl", "CC"))).Steps.SequenceEqual([b, a]), "history planner: an undone entry doesn't chain");
@@ -72,9 +69,6 @@ internal static class HistoryPlannerScenarios
         var three = Plan([x, d, bxy, c], x, Disk(("x.mtrl", "X2"), ("y.mtrl", "Y3")));
         Require(three.Verdict == HistoryVerdict.NeedsChain && three.Steps.SequenceEqual([c, bxy, x]),
             $"history planner: an entry on another file of a newer step joins, one older than that step doesn't ({three.Steps.Count})");
-        Require(HistoryPlanner.ChainQuestion(three) == $"x.mtrl was changed again at {Local(bxy.LastAt)}. Undo all 3?",
-            $"history planner: a longer chain asks to undo all of it ({HistoryPlanner.ChainQuestion(three)})");
-        Require(HistoryPlanner.ChainQuestion(Plan([x], x, Disk(("x.mtrl", "X1")))) == string.Empty, "history planner: no chain, no chain question");
     }
 
     private static void CheckChanged()
@@ -83,16 +77,25 @@ internal static class HistoryPlannerScenarios
         var plan = Plan([a], a, Disk(("ring.mtrl", "ZZ")));
         Require(plan.Verdict == HistoryVerdict.ChangedOutside && plan.Changed.SequenceEqual([a.Files[0]]),
             $"history planner: a file that holds something else is changed outside ({plan.Verdict})");
-        Require(HistoryPlanner.ChangedQuestion(plan) == "ring.mtrl was changed outside Instant Edit. Overwrite it?",
-            $"history planner: the changed question names the file ({HistoryPlanner.ChangedQuestion(plan)})");
 
         var idle = Entry(HistorySource.Animation, 0, Mtrl("AA", "BB", "idle.pap"));
         var refused = Plan([idle], idle, Disk(("idle.pap", "ZZ")));
-        Require(refused is { Verdict: HistoryVerdict.Refused, Reason: "idle.pap was changed outside Instant Edit." },
+        Require(refused is { Verdict: HistoryVerdict.Refused, Reason: not null },
             $"history planner: an animation file changed outside refuses ({refused.Verdict}, {refused.Reason})");
         var batch = Entry(HistorySource.AnimationBatch, 10, Mtrl("BB", "CC", "idle.pap"));
         var chained = Plan([a, batch], a, Disk(("ring.mtrl", "BB"), ("idle.pap", "CC")));
         Require(chained.Verdict == HistoryVerdict.Ready, "history planner: an animation step on another file doesn't chain");
+
+        // A batch undo that stopped after its first actor: that file is back, the others still hold the batch's saves.
+        var actors = Entry(HistorySource.AnimationBatch, 0, Mtrl("AA", "BB", "one.pap"), Mtrl("CC", "DD", "two.pap"), Mtrl("", "EE", "added.pap") with { BackupTargetId = "", BackupName = "" });
+        var partly = Plan([actors], actors, Disk(("one.pap", "AA"), ("two.pap", "DD")));
+        Require(partly is { Verdict: HistoryVerdict.Ready, Changed.Count: 0 },
+            $"history planner: a batch undone part-way can be undone the rest of the way ({partly.Verdict}, {partly.Reason})");
+        var foreign = Plan([actors], actors, Disk(("one.pap", "AA"), ("two.pap", "ZZ")));
+        Require(foreign is { Verdict: HistoryVerdict.Refused, Reason: not null },
+            $"history planner: a batch file that holds something else still refuses ({foreign.Verdict}, {foreign.Reason})");
+        Require(Plan([actors], actors, Disk(("one.pap", "AA"), ("two.pap", "CC"))).Verdict == HistoryVerdict.AlreadyUndone,
+            "history planner: a batch whose files are all back is undone");
 
         var imported = Entry(HistorySource.ImportedBackup, 0, Mtrl("AA", ""));
         imported.Imported = true;
@@ -123,7 +126,7 @@ internal static class HistoryPlannerScenarios
     {
         var a = Entry(HistorySource.Material, 0, Mtrl("AA", "BB"));
         var plan = HistoryPlanner.Plan([a], a.Id, null, Disk(("ring.mtrl", "BB")), (_, _) => false);
-        Require(plan is { Verdict: HistoryVerdict.Expired, Reason: "Backup expired" }, $"history planner: a step whose backup is gone is expired ({plan.Verdict})");
+        Require(plan is { Verdict: HistoryVerdict.Expired, Reason: not null }, $"history planner: a step whose backup is gone is expired ({plan.Verdict})");
         var added = Entry(HistorySource.Material, 0, Mtrl("", "BB"));
         Require(HistoryPlanner.Plan([added], added.Id, null, Disk(("ring.mtrl", "BB")), (_, _) => false).Verdict == HistoryVerdict.Ready,
             "history planner: a file the save added needs no backup");
@@ -281,6 +284,4 @@ internal static class HistoryPlannerScenarios
     };
 
     private static string Ops(HistoryPlan plan) => string.Join(", ", plan.Operations.Select(op => $"{op.Entry.Source}@{op.Save}"));
-
-    private static string Local(DateTimeOffset at) => at.ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture);
 }

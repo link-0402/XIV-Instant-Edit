@@ -26,11 +26,11 @@ internal static class PinPartners
 
     /// <summary>
     /// The track an attach to <paramref name="partnerBone"/> of <paramref name="partner"/>'s open clip reads, as the partner links build it
-    /// for the pin (<see cref="LinkFollow.Pin"/>): from the partner's own edits, at the partner's size over <paramref name="mine"/>. Throws
+    /// for the pin (<see cref="LinkFollow.Pin"/>): from the partner's own edits, its Fix clipping layers with their tracks, at the partner's size over <paramref name="mine"/>. Throws
     /// <see cref="MotionEvaluator.Missing"/> for a bone the partner lacks.
     /// </summary>
     public static LinkTrack AttachTrack(LinkView partner, string partnerBone, float mine, CancellationToken token) =>
-        MotionLinks.Track(partner.Played, MotionLooks.PartnerOwn(partner.Document.Motion), partnerBone, (partner.Size ?? 0) / mine, token);
+        MotionLinks.Track(partner.Played, MotionLooks.PartnerOwn(partner.Document.Motion), partnerBone, (partner.Size ?? 0) / mine, token, fixes: partner.Fixes);
 
     /// <summary>
     /// The key an attach sets on <paramref name="bone"/> at <paramref name="frame"/>: where <paramref name="beforeModel"/> has it on the

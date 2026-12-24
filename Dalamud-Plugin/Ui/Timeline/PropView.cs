@@ -156,7 +156,7 @@ internal sealed class PropView(TimelineSession session, MotionDecode decode)
         Set = set;
         Editor = new TimelineEditor(new TimelineHistory(current.History, doc => PropMotions.Project(doc, set), Merge))
         {
-            Owner = current, Imports = session.Imports, SelfWorkspace = session.IsSelf, View = current.View, Playhead = current.Playhead,
+            Owner = current, Section = current.Section, Imports = session.Imports, SelfWorkspace = session.IsSelf, View = current.View, Playhead = current.Playhead,
         };
         playhead = current.Playhead;
         frames = current.View;

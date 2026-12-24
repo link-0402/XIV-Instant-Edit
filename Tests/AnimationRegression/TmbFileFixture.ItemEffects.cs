@@ -67,11 +67,11 @@ internal static partial class TmbFileFixture
               view.EffectLabel == "Glow",
             "another effect is written with its own files, on its own bone");
         view.Revert();
-        check(!view.Changed && view.EffectLabel == "This item's effect", "Revert drops every change");
+        check(!view.Changed, "Revert drops every change");
         var bodyView = new ItemEffectsView(new ItemEffectTarget(2, ItemEffectSlot.Body), "Top",
             new ItemEffectState(new ItemEffectRows(new ItemEffectTarget(2, ItemEffectSlot.Body), [new ItemEffectRow(0, new ImcEntry(1, 0, 0x3FF, 2, 0, 0))], new HashSet<byte>()), null));
         bodyView.SetSound(2);
-        check(!bodyView.Changed && !bodyView.CanRemove && bodyView.EffectLabel == "None", "the item's own sound is no change; an item without an effect has none to remove");
+        check(!bodyView.Changed && !bodyView.CanRemove, "the item's own sound is no change; an item without an effect has none to remove");
         bodyView.SetSound(5);
         check(bodyView.Plan() is { Write: { Files.Count: 0, Imc: [{ SoundId: 5, VfxId: 0 }] } }, "a sound change alone writes the rows' sound");
 

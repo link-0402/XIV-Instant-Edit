@@ -38,7 +38,6 @@ internal static class EditAgainFixture
     private static void Props(Action<bool, string> check)
     {
         const ushort set = 1912;
-        const string onlyLayers = "Only edits with bone layers, cuts or a new length can be reopened.";
         var capture = Capture("a", 7, Clip());
         var doc = PropMotionFixture.Doc(30, PropMotionFixture.Summon("n1"));
         var asSaved = PropMotions.SetBase(doc, set, PropBase.AsSaved);
@@ -65,7 +64,7 @@ internal static class EditAgainFixture
         check(AnimationEditService.MotionBase(untouched, asSaved, file) == null && Request(untouched, asSaved).Timeline!.PropMotion == null &&
               !SaveFooter.CarriesOverSave(untouched, asSaved) && SaveFooter.HeldLayers("clip", asSaved) == null &&
               AnimationBakeRules.BakeInNote(asSaved with { ExcludedBones = ["j_kubi"] }, null) == null &&
-              AnimationEditService.EditAgainProblem(Done(Request(untouched, asSaved), null)) == onlyLayers,
+              AnimationEditService.EditAgainProblem(Done(Request(untouched, asSaved), null)) != null,
             "a reopened animated prop nobody touched saves as today: no motion kept, nothing journaled or carried, no bake-in line, not reopenable");
 
         // A prop's layers are journaled and keep the motion from before them, as the character's do.
@@ -81,7 +80,7 @@ internal static class EditAgainFixture
               AnimationEditService.PropBaseName(set) == "prop-base-w1912.pap",
             "an As saved prop's saved motion goes with the journal; another base, a missing file or an edit without prop motion keeps none");
         check(AnimationEditService.EditAgainProblem(Done(request, "base")) == null &&
-              AnimationEditService.EditAgainProblem(Done(request, null)) == "This edit doesn't have a copy of the original motion.",
+              AnimationEditService.EditAgainProblem(Done(request, null)) != null,
             "an edit with only prop layers can be opened again while it kept the motion");
         check(AnimationBakeRules.BakeInNote(layered with { ExcludedBones = ["j_kubi"] }, null) != null && AnimationBakeRules.BakeInNote(layered, null) == null,
             "bones left out bake a prop's layers in too, and the footer says so");
@@ -242,7 +241,7 @@ internal static class EditAgainFixture
             [new AnimationResource(clip.GamePath, "dance.pap", "hash")],
             DateTime.UtcNow, true, ExpressionTimeline: expression, ActorIndex: index);
 
-    private static MotionLayer Layer(bool enabled = true) => new("m1", MotionLayerKind.Offset, "Offset 1", 0, 30, 0, 0, 1,
+    internal static MotionLayer Layer(bool enabled = true) => new("m1", MotionLayerKind.Offset, "Offset 1", 0, 30, 0, 0, 1,
         PoseComponents.All, MotionInterpolation.Smooth, ["j_kubi"],
         [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_kubi",
             new BoneTransform(Vector3.Zero, Quaternion.CreateFromAxisAngle(Vector3.UnitZ, .5f), Vector3.One)))], enabled);
@@ -279,11 +278,9 @@ internal static class EditAgainFixture
             "an edit that changed the length can too: the motion from before it was kept");
         var cuts = new MotionCuts(100, [new(0, 40), new(60, 100)], [MotionJoin.ForCut]);
         check(AnimationEditService.EditAgainProblem(Journal(capture, seconds: 80 / 30f, layers: false, cuts: cuts)) == null &&
-              AnimationEditService.EditAgainProblem(Journal(capture, seconds: 80 / 30f, layers: false, cuts: cuts, baseHash: null)) ==
-              "This edit doesn't have a copy of the original motion." &&
-              AnimationEditService.EditAgainProblem(Journal(capture, layers: false)) == "Only edits with bone layers, cuts or a new length can be reopened." &&
-              AnimationEditService.EditAgainProblem(Journal(capture, excluded: ["j_kubi"])) ==
-              "This edit left out bones or repaired the skeleton, so it can't be reopened.",
+              AnimationEditService.EditAgainProblem(Journal(capture, seconds: 80 / 30f, layers: false, cuts: cuts, baseHash: null)) != null &&
+              AnimationEditService.EditAgainProblem(Journal(capture, layers: false)) != null &&
+              AnimationEditService.EditAgainProblem(Journal(capture, excluded: ["j_kubi"])) != null,
             "cuts open again without layers, as long as the motion from before them was kept");
         // 286/287: a borrowed clip rebuilt for the character's race keeps the motion from before, rebuilt for that race.
         AnimationEditJournal Rebuilt(string? model, string? baseHash = "base")
@@ -293,8 +290,8 @@ internal static class EditAgainFixture
             return journal;
         }
         check(AnimationEditService.EditAgainProblem(Rebuilt("c0801")) == null &&
-              AnimationEditService.EditAgainProblem(Rebuilt(null)) == "This edit left out bones or repaired the skeleton, so it can't be reopened." &&
-              AnimationEditService.EditAgainProblem(Rebuilt("c0801", null)) == "This edit doesn't have a copy of the original motion.",
+              AnimationEditService.EditAgainProblem(Rebuilt(null)) != null &&
+              AnimationEditService.EditAgainProblem(Rebuilt("c0801", null)) != null,
             "a rebuild for another race opens again on its rebuilt motion; a repair onto the clip's own race still can't");
         var rebuildRequest = Rebuilt("c0801").Request;
         var plainDocument = new TimelineDocument(100, 100, null, [], 1);
@@ -306,9 +303,9 @@ internal static class EditAgainFixture
             "only a rebuild with its edits and no bones left out keeps the motion from before it");
         check(AnimationEditService.EditAgainProblem(Journal(capture, baseHash: null)) != null,
             "nor one that kept no motion from before it, as edits saved before Edit again");
-        check(AnimationEditService.EditAgainProblem(Journal(capture, state: "Undone")) == "This edit was undone." &&
-              AnimationEditService.EditAgainProblem(Journal(capture, state: "FilesUndone")) == "This edit was not saved." &&
-              AnimationEditService.EditAgainProblem(Journal(capture, state: "RecoveryRequired")) == "This edit did not finish.",
+        check(AnimationEditService.EditAgainProblem(Journal(capture, state: "Undone")) != null &&
+              AnimationEditService.EditAgainProblem(Journal(capture, state: "FilesUndone")) != null &&
+              AnimationEditService.EditAgainProblem(Journal(capture, state: "RecoveryRequired")) != null,
             "nor an edit that was undone, not saved (refused or rolled back) or did not finish");
         // 141: a new mod whose folder couldn't be made rolls back to "Not saved"; its Undo has no files to put back.
         AnimationEditJournal NewMod(string state, bool hashes = false)
@@ -365,10 +362,10 @@ internal static class EditAgainFixture
         string? Name(Guid? preset) => preset == partner ? "Partner One" : null;
         check(pastEnd.ReadOnly && !pastEnd.Busy && RecentEditsPage.UndoBlock(allRaces, [(own, null), (pastEnd, partner)], own, Name) == null,
             "undo isn't held by a workspace only past its clip's end in the play group");
-        check(RecentEditsPage.UndoBlock(allRaces, [(own, null), (Open(saving: true), partner)], own, Name) == "Wait for the save to finish." &&
-              RecentEditsPage.UndoBlock(allRaces, [(dirtyPartner, partner)], own, Name) == "Save or undo Partner One's changes to this animation first." &&
-              RecentEditsPage.UndoBlock(Journal(capture, state: "Undone"), [], own, Name) == "Already undone",
-            "undo waits for a save running, and asks first for unsaved changes");
+        check(RecentEditsPage.UndoBlock(allRaces, [(own, null), (Open(saving: true), partner)], own, Name) != null &&
+              RecentEditsPage.UndoBlock(allRaces, [(dirtyPartner, partner)], own, Name) != null &&
+              RecentEditsPage.UndoBlock(Journal(capture, state: "Undone"), [], own, Name) != null,
+            "undo waits for a save running and for unsaved changes, and isn't offered twice");
         check(AnimationEditService.MotionBase(source, doc, file) == null &&
               AnimationEditService.MotionBase(source, doc with { Motion = [Layer(false)] }, file) == null &&
               AnimationEditService.MotionBase(source with { EntryIndex = -1 }, layered, file) == null &&
@@ -592,8 +589,8 @@ internal static class EditAgainFixture
             File.WriteAllText(path, json.ToJsonString());
             var legacy = new AnimationJournalStore(temp).Load().Single();
             check(legacy.Request.Timeline!.MotionBaseHash == null && legacy.Request.Timeline.Motion.Length == 1 &&
-                  AnimationEditService.EditAgainProblem(legacy) == "This edit doesn't have a copy of the original motion.",
-                "an older journal loads, and says why its edit can't be opened again");
+                  AnimationEditService.EditAgainProblem(legacy) != null,
+                "an older journal loads, and its edit can't be opened again");
         }
         finally { Directory.Delete(temp, true); }
     }

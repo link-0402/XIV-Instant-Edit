@@ -9,8 +9,10 @@ it with metadata produced by the normal exporter.
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import count
 from pathlib import PurePosixPath
 from typing import Iterable
+import json
 import re
 import uuid
 
@@ -20,11 +22,11 @@ import bpy
 SCHEMA = "instant-edit.context"
 VERSION = 3
 SUPPORTED_VERSIONS = {1, 2, 3}
-COLLECTION_TAG = "instant_edit_context_id"
-OBJECT_TAG = "instant_edit_context_id"
 MASHUP_SOURCE_MATERIAL_PROPERTY = "instant_edit_mashup_source_material"
 # A new mod's mashup Context keeps its parts' material aliases here; its meshes stay in their own Contexts.
 MASHUP_ALIASES_FIELD = "mashup_aliases"
+# What an import couldn't read of its model (see store_left_out_parts); only on Contexts it happened to.
+LEFT_OUT_PARTS_FIELD = "left_out_parts"
 
 
 @dataclass(frozen=True)
@@ -79,7 +81,7 @@ CONTEXT_FIELD_NAMES = tuple(field.name for field in CONTEXT_FIELDS)
 
 # Everything clear_context_metadata removes: the context, and what the import added beside it.
 CONTEXT_METADATA_FIELDS = CONTEXT_FIELD_NAMES + (
-    "import_file_name", "collection_kind", "mashup_source_material", MASHUP_ALIASES_FIELD,
+    "import_file_name", "collection_kind", "mashup_source_material", MASHUP_ALIASES_FIELD, LEFT_OUT_PARTS_FIELD,
 )
 
 
@@ -207,6 +209,59 @@ def _parse_mesh_name(obj) -> MeshNameInfo:
     )
 
 
+def mesh_ids_at_end() -> bool:
+    """Whether the preferences ask for "Name 1.2" instead of "1.2 Name"."""
+    try:
+        from ..preferences import get_prefs
+
+        return bool(get_prefs().mesh_ids_at_end)
+    except Exception:
+        return False
+
+
+# The longest object name Blender keeps, in bytes; it cuts longer ones off at the end.
+_NAME_BYTES = 255 if bpy.app.version >= (5, 0, 0) else 63
+
+
+def _fits_before_ids(label: str) -> bool:
+    """Whether "label 1.2" reads back as 1.2: a label like "3.4 Name" would be read as 3.4."""
+    return bool(label) and not _MESH_ID_PREFIX.match(label)
+
+
+def mesh_object_name(mesh_group: int, mesh_part: int, label: str, lod: int | None = 0, *,
+                     at_end: bool | None = None, copy_number: int = 0) -> str:
+    """The object name for a mesh part, with its IDs where the preferences (or `at_end`) put them.
+
+    `copy_number` tells apart names with the IDs at the end, as "Name.001 1.2".
+    """
+    if at_end is None:
+        at_end = mesh_ids_at_end()
+    lod_suffix = f" LOD{lod}" if lod else ""
+    if at_end and _fits_before_ids(label):
+        tail = f"{f'.{copy_number:03d}' if copy_number else ''} {mesh_group}.{mesh_part}{lod_suffix}"
+        room = _NAME_BYTES - len(tail.encode())
+        return label.encode()[:room].decode(errors="ignore").rstrip() + tail
+    return f"{mesh_group}.{mesh_part}{f' {label}' if label else ''}{lod_suffix}"
+
+
+def free_mesh_object_name(mesh_group: int, mesh_part: int, label: str, lod: int | None = 0, *,
+                          at_end: bool | None = None) -> str:
+    """mesh_object_name, kept free of names in use when the IDs are at the end.
+
+    Blender makes a taken name unique by counting up the digits after its last dot. In "Name 1.2"
+    those are the part number, so it would turn into "Name 1.001".
+    """
+    if at_end is None:
+        at_end = mesh_ids_at_end()
+    if not at_end or not _fits_before_ids(label):
+        return mesh_object_name(mesh_group, mesh_part, label, lod, at_end=False)
+    return next(
+        name for number in count()
+        if (name := mesh_object_name(mesh_group, mesh_part, label, lod, at_end=True, copy_number=number))
+        not in bpy.data.objects
+    )
+
+
 def is_safe_game_model_path(value: str) -> bool:
     """Accept only normalized, non-rooted game paths for model contexts."""
     if not isinstance(value, str) or not value or len(value) > 4096:
@@ -296,6 +351,40 @@ def create_collection(scene, metadata: dict):
         _set(collection, name, value)
     _set(collection, "collection_kind", "instant_edit")
     return collection
+
+
+def store_left_out_parts(collection, parts: list[dict]) -> None:
+    """Keep the parts an import couldn't read on its Context: each one's mesh and part number (None
+    for a whole mesh) and the reason. An import without any leaves no record."""
+    if parts:
+        _set(collection, LEFT_OUT_PARTS_FIELD, json.dumps(parts))
+    else:
+        _remove_metadata(collection, (LEFT_OUT_PARTS_FIELD,))
+
+
+def left_out_parts(collection) -> list[dict]:
+    """The parts the Context's import couldn't read; [] when there were none or nothing is known."""
+    stored = _value(collection, LEFT_OUT_PARTS_FIELD, "")
+    try:
+        parts = json.loads(stored) if isinstance(stored, str) and stored else []
+    except ValueError:
+        return []
+    return [part for part in parts if isinstance(part, dict) and "mesh" in part] if isinstance(parts, list) else []
+
+
+def left_out_names(parts: list[dict]) -> list[str]:
+    """The parts as the mesh list numbers them ("1.0"), a whole mesh as "mesh 1"."""
+    return [f"mesh {part['mesh']}" if part.get("part") is None else f"{part['mesh']}.{part['part']}" for part in parts]
+
+
+def left_out_warning(parts: list[dict]) -> str:
+    """One line naming the parts an import couldn't read, or "" when there are none."""
+    if not parts:
+        return ""
+    names = left_out_names(parts)
+    shown = ", ".join(names[:8]) + (f", +{len(names) - 8} more" if len(names) > 8 else "")
+    return (f"1 part could not be read and was left out: {shown}" if len(names) == 1
+            else f"{len(names)} parts could not be read and were left out: {shown}")
 
 
 def _in_scene(scene, collection) -> bool:

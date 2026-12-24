@@ -23,6 +23,9 @@ internal static class HairPhysicsScenarios
         BytesRoundTrip();
         TunedChainsAreKept();
         MovedBoneKeepsTuning();
+        NodesReachAsFarAsTheirHair();
+        SizesSetByHandAreKept();
+        GrownSideNodesKeepTheirAnchors();
         NewRefsGetFreshCollisionFlags();
         KindChangeTakesPreset();
         ShapesKeepTuning();
@@ -49,6 +52,7 @@ internal static class HairPhysicsScenarios
         BackGetsButtShapes();
         PlaneBitClearedOnlyBehindThePlane();
         NoBreastSkinNoChestShape();
+        LalafellAndChildrenGetNoBodyShapes();
         ShapesAreRebuilt();
         NoBodyChangesOnlyPresets();
         ExportBytesUnchanged();
@@ -306,6 +310,98 @@ internal static class HairPhysicsScenarios
         var fresh = Build(Rig(back), Donor()).Simulators[0].Chains[0];
         Require(Near(chain.LastBoneOffset, fresh.LastBoneOffset),
             "Hair physics: a moved bone gets the rig's tip offset");
+    }
+
+    /// <summary>
+    /// A back chain of three bones 4.5 cm off the donor's back plane, whose hair reaches <paramref name="reach"/> past it. The plane sits on
+    /// j_kao, 2 cm thick, so the chain has 2.5 cm of room.
+    /// </summary>
+    private static HairSkeletonRequest Reaching(params float[]? reach)
+    {
+        var back = Chain(4, "back", new(0.045f, 1.6f, 0), Down, 3, 0.06f);
+        back.Chain.Reach = reach;
+        return Rig(back);
+    }
+
+    private static PhybFile PlaneDonor() => Donor("hair_capsule_sako_l", "hair_capsule_sako_r");
+
+    private static float[] NodeRadii(PhybFile file) => [.. file.Simulators.Single().Chains.Single().Nodes.Select(node => node.Radius)];
+
+    private static bool Same(float[] a, params float[] b) => a.Length == b.Length && a.Zip(b).All(pair => Near(pair.First, pair.Second));
+
+    private static void NodesReachAsFarAsTheirHair()
+    {
+        var body = new HairBody(Rest(), [], []);
+        Require(HairSkeletonRequest.Validate(Reaching(0.02f, 0.012f, 0.05f, 0.001f)) is null &&
+                HairSkeletonRequest.Validate(Reaching(0.02f, 0.012f, 0.05f)) == ResultCode.InvalidHairSkeleton &&
+                HairSkeletonRequest.Validate(Reaching(0.02f, float.NaN, 0.05f, 0.001f)) == ResultCode.InvalidHairSkeleton,
+            "Hair reach: a chain sends one per bone and one for its tip, all of them numbers");
+        Require(Same(NodeRadii(Build(Reaching(0.02f, 0.012f, 0.05f, 0.001f), PlaneDonor(), body: body)), 0.01f, 0.012f, 0.025f, 0.005f),
+            "Hair reach: a node is as big as its hair reaches, no bigger than its room at rest, no smaller than its preset, and the root keeps its own");
+        Require(Same(NodeRadii(Build(Reaching(null), PlaneDonor(), body: body)), 0.01f, 0.005f, 0.005f, 0.005f) &&
+                Same(NodeRadii(Build(Reaching(0.02f, 0.012f, 0.05f, 0.001f), PlaneDonor())), 0.01f, 0.005f, 0.005f, 0.005f),
+            "Hair reach: without a reach, or without a body to tell the room, nodes keep their presets");
+        // The donor's shoulders are on bones this body lacks: no telling how near they are.
+        Require(Same(NodeRadii(Build(Reaching(0.02f, 0.012f, 0.05f, 0.001f), Donor(), body: body)), 0.01f, 0.005f, 0.005f, 0.005f),
+            "Hair reach: a node beside a shape that can't be placed keeps its preset");
+        // The room beside each kind of shape, from a point 10 cm in front of the bone.
+        var rest = new Dictionary<string, PhysicsFrame>(StringComparer.Ordinal) { ["j_kao"] = PhysicsFrame.Rest(new(0, 1.5f, 0), Quaternion.Identity) };
+        var kao = PhybName.From("j_kao");
+        var shapes = new PhybCollision();
+        shapes.Spheres.Add(new() { Name = PhybName.From("ball"), Bone = kao, Thickness = 0.03f });
+        shapes.Capsules.Add(new() { Name = PhybName.From("capsule"), StartBone = kao, EndBone = kao, StartOffset = new(-0.1f, 0, 0.05f), EndOffset = new(0.1f, 0, 0.05f), Radius = 0.02f });
+        shapes.NormalPlanes.Add(new() { Name = PhybName.From("plane"), Bone = kao, Offset = new(0, 0, 0.12f), Normal = new(0, 0, 10) });
+        shapes.Ellipsoids.Add(new() { Name = PhybName.From("egg"), Bone = kao, Radius = 0.08f, Offset1 = new(1, 0, 0), Offset2 = new(0, 1, 0), Offset3 = new(0, 0, 0.5f) });
+        float Room(string name)
+        {
+            var simulator = new PhybSimulator();
+            simulator.Collisions.Add(new() { Name = PhybName.From("another") });
+            simulator.Collisions.Add(new() { Name = PhybName.From(name) });
+            return HairBodyShapes.Room(shapes, simulator, new PhybNode { CollisionFlags = 2 }, new(0, 1.5f, 0.1f), rest);
+        }
+        Require(Near(Room("ball"), 0.07f) && Near(Room("capsule"), 0.03f) && Near(Room("plane"), -0.02f) && Near(Room("egg"), 0.06f) && Room("none") == 0,
+            "Hair reach: the room beside a ball, a capsule, a plane it rests behind and an ellipsoid, counting only the shapes it collides with");
+    }
+
+    private static void SizesSetByHandAreKept()
+    {
+        var body = new HairBody(Rest(), [], []);
+        var radii = new Dictionary<string, float[]>();
+        PhybFile Export(HairSkeletonRequest rig, PhybFile? previous, IReadOnlyDictionary<string, float[]>? recorded)
+        {
+            radii = [];
+            return HairPhysicsBuilder.Build(rig, HairSkeletonLayout.Bones(rig, Kao), PlaneDonor(), previous, HairPhysicsPresets.Version, [], null, body, recorded, radii);
+        }
+        var first = Export(Reaching(0, 0.012f, 0.02f, 0.015f), null, null);
+        var recorded = radii;
+        Require(recorded.Keys.SequenceEqual(["j_ex_hair_04_a"]) && Same(recorded["j_ex_hair_04_a"], NodeRadii(first)), "Hair reach: the sizes are handed over for the record");
+        first.Simulators[0].Chains[0].Nodes[2].Radius = 0.017f;
+        first.Simulators[0].Chains[0].Nodes[3].Radius = 0.005f;
+        var second = Export(Reaching(0, 0.02f, 0.01f, 0.01f), Reread(first), recorded);
+        Require(Same(NodeRadii(second), 0.01f, 0.02f, 0.017f, 0.005f),
+            "Hair reach: a re-export measures its own sizes again and keeps those set by hand, also one set back to the preset");
+        Require(Same(NodeRadii(Export(Reaching(0, 0.02f, 0.01f, 0.01f), Reread(second), radii)), 0.01f, 0.02f, 0.017f, 0.005f),
+            "Hair reach: and so does the export after it");
+        // A file from before sizes were recorded had the presets'.
+        var older = Export(Reaching(null), null, null);
+        older.Simulators[0].Chains[0].Nodes[1].Radius = 0.008f;
+        Require(Same(NodeRadii(Export(Reaching(0, 0.02f, 0.02f, 0.01f), Reread(older), null)), 0.01f, 0.008f, 0.02f, 0.01f),
+            "Hair reach: without a record, a size other than the preset's counts as set by hand");
+    }
+
+    private static void GrownSideNodesKeepTheirAnchors()
+    {
+        // The middle node rests straight in front of the left chest shape's centre, about 3.1 cm off it.
+        var left = Chain(2, "side", new(0.142f, 1.399f, 0.158f), Down, 2, 0.06f);
+        left.Chain.Reach = [0.05f, 0.05f, 0.05f];
+        var side = Build(Rig(left), Donor("sidehair_capsule_sako_l"), body: Chest()).Simulators.Single();
+        var nodes = side.Chains.Single().Nodes;
+        Require(nodes[1].Radius is > 0.025f and < 0.027f && nodes[2].Radius == HairPhysicsPresets.MaxRadius,
+            $"Hair reach: a side node beside the chest leaves its anchor's clearance free ({nodes[1].Radius}, {nodes[2].Radius})");
+        var tip = left.Chain.Tip!;
+        Require(Vector3.Distance(Anchored(side.Attracts[0]), new(0.142f, 1.339f, 0.158f)) < 1e-5f &&
+                Vector3.Distance(Anchored(side.Attracts[1]), new(tip[0], tip[1], tip[2])) < 1e-5f,
+            "Hair reach: a grown side node's anchor stays at its rest place");
     }
 
     private static void NewRefsGetFreshCollisionFlags()
@@ -785,7 +881,7 @@ internal static class HairPhysicsScenarios
             ("j_mune_l", ["iv_c_mune_l"], new(0.07f, 0.01f, 0), 0.05f, 300),
             ("j_kosi", ["iv_shiri_l"], new(0.08f, -0.05f, -0.07f), 0.1f, 300));
         static Vector3 Half(PhybEllipsoid e) => e.Radius * new Vector3(e.Offset1.X, e.Offset2.Y, e.Offset3.Z);
-        var hair = HairBodyFit.Measured(body, Skeleton(Rest()), []);
+        var hair = HairBodyFit.Measured(801, body, Skeleton(Rest()), null, []);
         var skin = HairBodyFit.Fit(body, "hair_mune_l", "j_mune_l", ["j_mune_l", "iv_c_mune_l"])!;
         var butt = HairBodyFit.Fit(body, "hair_shiri_l", "j_kosi", ["iv_shiri_l"])!;
         Require(Near(Half(hair.Chest.Single()), Half(skin) + new Vector3(HairBodyFit.ChestMargin)) && Near(hair.Chest[0].Offset4, skin.Offset4) &&
@@ -858,7 +954,7 @@ internal static class HairPhysicsScenarios
             ("j_mune_l", ["iv_c_mune_l"], new(0.07f, 0, 0), 0.05f, 200),
             ("j_mune_r", ["iv_c_mune_r"], new(0.07f, 0, 0), 0.05f, 200));
         var notes = new List<string>();
-        var hair = HairBodyFit.Measured(body, Skeleton(Rest()), notes);
+        var hair = HairBodyFit.Measured(801, body, Skeleton(Rest()), null, notes);
         Require(hair.Butt.Select(e => (e.Name.Text, e.Bone.Text)).SequenceEqual([("hair_shiri_l", "j_kosi"), ("hair_shiri_r", "j_kosi")]) &&
                 hair.Chest.Select(e => (e.Name.Text, e.Bone.Text)).SequenceEqual([("hair_mune_l", "j_mune_l"), ("hair_mune_r", "j_mune_r")]) &&
                 notes.Count == 0 && hair.Rest.ContainsKey("j_sebo_b"),
@@ -895,7 +991,7 @@ internal static class HairPhysicsScenarios
             ("j_kosi", ["iv_shiri_r"], new(-0.08f, -0.05f, -0.07f), 0.1f, 200),
             ("j_kosi", ["j_sebo_c"], new(0, 0.3f, 0), 0.1f, 200));
         var notes = new List<string>();
-        var hair = HairBodyFit.Measured(body, Skeleton(Rest()), notes);
+        var hair = HairBodyFit.Measured(801, body, Skeleton(Rest()), null, notes);
         Require(hair.Chest.Count == 0 && hair.Butt.Count == 2 &&
                 notes is ["No chest found on your character, so side hair won't collide with it."],
             "Hair physics: a body without breast skin gets no chest shape, with a note");
@@ -903,9 +999,122 @@ internal static class HairPhysicsScenarios
         Require(file.Simulators.Where(s => s.Group is 24 or 25).All(s => s.Collisions.Count == 3 && s.Chains.All(c => c.Nodes.All(n => n.CollisionFlags == 7))),
             "Hair physics: side hair without chest shapes keeps its three shapes and bits");
         notes.Clear();
-        HairBodyFit.Measured(SkinBody(pose, ("j_mune_l", ["iv_c_mune_l"], new(0.07f, 0, 0), 0.05f, 200)), Skeleton(Rest()), notes);
-        Require(notes is ["No butt bones found on your character, so back hair won't collide with the butt."],
-            "Hair physics: a body without butt bones is noted");
+        HairBodyFit.Measured(801, SkinBody(pose, ("j_mune_l", ["iv_c_mune_l"], new(0.07f, 0, 0), 0.05f, 200)), Skeleton(Rest()), null, notes);
+        Require(notes is ["No butt found on your character, so back hair won't collide with it."],
+            "Hair physics: a body without a butt is noted");
+    }
+
+    private static void LalafellAndChildrenGetNoBodyShapes()
+    {
+        var body = SkinBody(MeasuringPose(),
+            ("j_kosi", ["iv_shiri_l"], new(0.08f, -0.05f, -0.07f), 0.1f, 200),
+            ("j_mune_l", ["iv_c_mune_l"], new(0.07f, 0, 0), 0.05f, 200));
+        foreach (var race in new[] { 1101, 1201, 104, 204, 804, 1104 })
+        {
+            var notes = new List<string>();
+            var hair = HairBodyFit.Measured(race, body, Skeleton(Rest()), null, notes);
+            Require(hair.Chest.Count == 0 && hair.Butt.Count == 0 && hair.Rest.ContainsKey("j_sebo_b") &&
+                    notes is ["Chest and butt are never measured on Lalafell or children, so hair won't collide with them."],
+                $"Hair physics: c{race:D4} gets no chest or butt shape, whatever its skin, with a note");
+        }
+        Require(new[] { 101, 201, 801, 1001, 1301, 1801 }.All(race => HairBodyFit.Measured(race, body, Skeleton(Rest()), null, []) is { Chest.Count: 1, Butt.Count: 1 }),
+            "Hair physics: every adult race gets the shapes its skin gives");
+    }
+
+    /// <summary>The game's Hyur woman: each bone, its parent and its rest place in model space (mm). The right side mirrors the left.</summary>
+    private const string GameBones =
+        "n_root - 0 0 0;n_hara n_root 0 1037 0;j_kosi n_hara 0 1037 0;j_sebo_a n_hara 0 1037 0;j_sebo_b j_sebo_a 0 1158 -12;j_sebo_c j_sebo_b 0 1284 -15;" +
+        "j_kubi j_sebo_c 0 1399 -10;j_kao j_kubi 0 1494 40;j_mune_l j_sebo_b 35 1220 -9;j_sako_l j_sebo_c 25 1314 -20;j_ude_a_l j_sako_l 128 1345 -14;" +
+        "n_hkata_l j_ude_a_l 128 1345 -14;j_ude_b_l j_ude_a_l 309 1163 -40;n_hhiji_l j_ude_b_l 309 1163 -40;n_hte_l j_ude_b_l 470 1003 -14;j_te_l j_ude_b_l 470 1003 -14;" +
+        "j_asi_a_l j_kosi 86 922 17;j_asi_b_l j_asi_a_l 86 555 28;j_asi_c_l j_asi_b_l 86 495 27;j_asi_d_l j_asi_c_l 86 87 -13;j_asi_e_l j_asi_d_l 86 14 88;" +
+        "j_sk_b_a_l j_kosi 74 1038 -106;j_sk_b_b_l j_sk_b_a_l 74 862 -128;j_sk_b_c_l j_sk_b_b_l 74 573 -163;j_sk_f_a_l j_kosi 74 1038 106;j_sk_f_b_l j_sk_f_a_l 74 646 155;" +
+        "j_sk_f_c_l j_sk_f_b_l 74 532 169;j_sk_s_a_l j_kosi 148 1038 11;j_sk_s_b_l j_sk_s_a_l 174 831 11;j_sk_s_c_l j_sk_s_b_l 205 573 11";
+
+    private static PhysicsSkeleton GameSkeleton()
+    {
+        var places = new Dictionary<string, Vector3>(StringComparer.Ordinal) { ["-"] = Vector3.Zero };
+        var bones = new List<PhysicsBone>();
+        foreach (var bone in GameBones.Split(';'))
+        {
+            var words = bone.Split(' ');
+            void Add(string name, string parent, float side)
+            {
+                places[name] = new Vector3(side * int.Parse(words[2]), int.Parse(words[3]), int.Parse(words[4])) / 1000;
+                bones.Add(new PhysicsBone(name, parent == "-" ? "" : parent, places[name] - places[parent], Quaternion.Identity));
+            }
+            Add(words[0], words[1], 1);
+            if (words[0].EndsWith("_l", StringComparison.Ordinal))
+                Add(words[0][..^1] + "r", words[1].EndsWith("_l", StringComparison.Ordinal) ? words[1][..^1] + "r" : words[1], -1);
+        }
+        return new PhysicsSkeleton(bones);
+    }
+
+    /// <summary>The game's own underwear and tops on its Hyur woman: what the skin gives stays as it is, and only what it leaves out is filled.</summary>
+    public static void CheckGameBody(Lumina.GameData game)
+    {
+        PhysicsBodyModel? Model(string file) => game.GetFile($"chara/equipment/{file[5..10]}/model/{file}")?.Data is { } bytes
+            ? new PhysicsBodyModel(file, bytes, null, null, 0, GamePath: $"chara/equipment/{file[5..10]}/model/{file}") : null;
+        var legs = Model("c0201e0000_dwn.mdl");
+        // Underwear, a camise, a robe (without the part its wearer turns off) and a tabard; the last two have too few points on the breast for a fit.
+        var tops = new[] { "c0201e0000_top.mdl", "c0201e0001_top.mdl", "c0201e0007_top.mdl", "c0201e0011_top.mdl" }.Select(Model)
+            .Select(model => model is { Name: "c0201e0007_top.mdl" } ? model with { EnabledAttributes = ~8u } : model).ToList();
+        if (legs is null || tops.Contains(null))
+        {
+            Console.WriteLine("[SKIP] Hair physics: the game's underwear and tops aren't readable");
+            return;
+        }
+        var skeleton = GameSkeleton();
+        var rest = PhysicsBody.RestPose(skeleton);
+        // Without a bust or Customize+, and with both.
+        var plain = PhysicsPose.Reference(skeleton, null, Vector3.One);
+        var shaped = PhysicsPose.Reference(skeleton, null, new Vector3(1.08f, 1.2f, 1.2f));
+        shaped["j_kosi"] = shaped["j_kosi"] with { Scale = new(1.1f) };
+        static byte[] Bytes(IEnumerable<PhybEllipsoid> shapes)
+        {
+            var file = Donor();
+            file.Collision.Ellipsoids.AddRange(shapes);
+            return file.ToBytes();
+        }
+        var fits = new List<int>();
+        foreach (var top in tops)
+            foreach (var pose in new[] { plain, shaped })
+            {
+                PhysicsBodyModel[] worn = [top!, legs];
+                var body = PhysicsBody.Measure(worn, rest, pose).Symmetric(rest, out _);
+                var shape = PhysicsBodyShape.Measure(worn, skeleton, 201, null, body.Pose);
+                var skin = new[] { "l", "r" }.Select(side => HairBodyFit.Fit(body, $"hair_mune_{side}", $"j_mune_{side}", [$"j_mune_{side}", $"iv_c_mune_{side}"],
+                    HairBodyFit.ChestMargin)).OfType<PhybEllipsoid>().ToList();
+                var notes = new List<string>();
+                var hair = HairBodyFit.Measured(201, body, skeleton, shape, notes);
+                Require(hair.Chest.Count == 2 && hair.Butt.Count == 2 && notes.Count == 0, $"Hair physics: {top!.Name} has both chest and both butt shapes");
+                fits.Add(skin.Count);
+                if (skin.Count > 0)
+                    Require(Bytes(hair.Chest).AsSpan().SequenceEqual(Bytes(skin)), $"Hair physics: {top.Name}'s chest shapes are the ones its skin gives, byte for byte");
+                else
+                {
+                    var (centre, radius) = shape.Breast(true)!.Value;
+                    var left = hair.Chest[0];
+                    Require(left is { Name.Text: "hair_mune_l", Bone.Text: "j_mune_l" } && Near(left.Radius, radius + HairBodyFit.ChestMargin) &&
+                            Vector3.Distance(body.Pose["j_mune_l"].Place(left.Offset4), centre) < 1e-5f && radius is > 0.04f and < 0.12f && centre is { X: > 0.02f, Y: > 1.1f and < 1.3f, Z: > 0 },
+                        $"Hair physics: {top.Name}'s breasts, too few points for a fit, get the library's balls and the margin (radius {radius * 1000:F0} mm)");
+                }
+                var (cheek, wide) = shape.Cheek(true)!.Value;
+                Require(hair.Butt.Select(e => (e.Name.Text, e.Bone.Text)).SequenceEqual([("hair_shiri_l", "j_kosi"), ("hair_shiri_r", "j_kosi")]) &&
+                        Near(hair.Butt[0].Radius, wide) && Vector3.Distance(body.Pose["j_kosi"].Place(hair.Butt[0].Offset4), cheek) < 1e-5f &&
+                        wide is > 0.05f and < 0.15f && cheek is { X: > 0.02f, Y: > 0.8f and < 1.05f },
+                    $"Hair physics: {top.Name}, on a body without butt bones, gets a ball on each cheek, without a margin (radius {wide * 1000:F0} mm)");
+                var round = SkinBody(MeasuringPose(),
+                    ("j_kosi", ["iv_shiri_l"], new(0.08f, -0.05f, -0.07f), 0.1f, 200), ("j_kosi", ["iv_shiri_r"], new(-0.08f, -0.05f, -0.07f), 0.1f, 200),
+                    ("j_mune_l", ["iv_c_mune_l"], new(0.07f, 0, 0), 0.05f, 200), ("j_mune_r", ["iv_c_mune_r"], new(0.07f, 0, 0), 0.05f, 200));
+                var (found, without) = (HairBodyFit.Measured(201, round, Skeleton(Rest()), shape, []), HairBodyFit.Measured(201, round, Skeleton(Rest()), null, []));
+                Require(Bytes(found.Chest.Concat(found.Butt)).AsSpan().SequenceEqual(Bytes(without.Chest.Concat(without.Butt))),
+                    $"Hair physics: a body with skin on its breast and butt bones takes nothing from {top.Name}'s balls");
+            }
+        Require(fits.SequenceEqual([2, 2, 2, 2, 0, 0, 0, 0]), $"Hair physics: the underwear and camise fit a chest, the robe and tabard don't (got {string.Join(", ", fits)})");
+        // The library itself refuses them too.
+        var small = new[] { 1201, 204 }.Select(race => PhysicsBodyShape.Measure([tops[0]! with { GamePath = "" }, legs with { GamePath = "" }], skeleton, (ushort)race, null, plain));
+        Require(small.All(shape => shape.Breast(true) is null && shape.Breast(false) is null && shape.Cheek(true) is null && shape.Cheek(false) is null),
+            "Hair physics: a Lalafell or child has no measured breast or cheek");
     }
 
     private static void ShapesAreRebuilt()

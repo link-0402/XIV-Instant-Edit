@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using InstantEdit.Models;
@@ -26,7 +27,7 @@ internal sealed record HairSkeletonSources(
     Func<int, IReadOnlyDictionary<string, PhysicsFrame>?>? BodyRest = null);
 
 /// <summary>Your character's body, measured for the hair physics of your gender-race.</summary>
-internal sealed record HairPlayerBody(int GenderRace, PhysicsBody Body, PhysicsSkeleton Skeleton);
+internal sealed record HairPlayerBody(int GenderRace, PhysicsBody Body, PhysicsSkeleton Skeleton, PhysicsBodyShape? Shape = null);
 
 /// <summary>One race's skeleton and physics files at their game paths; the mod holds them under <see cref="HairSkeletonFiles.ContentPath"/>.</summary>
 internal sealed record HairSkeletonFile(int GenderRace, string GamePath, byte[] Bytes, string PhysicsPath, byte[] Physics);
@@ -37,10 +38,12 @@ internal sealed record HairSkeletonFile(int GenderRace, string GamePath, byte[] 
 /// uses it, and those of an earlier move that didn't finish.
 /// <paramref name="ChainKinds"/> maps each physics chain's first bone to its kind, for the record.
 /// <paramref name="PhysicsKept"/>: some race keeps the physics file the mod had (<see cref="HairSkeletonRequest.KeepPhysics"/>).
+/// <paramref name="NodeRadii"/> are the sizes of the chains' nodes, for the record (<see cref="ManagedHairSkeleton.NodeRadii"/>).
 /// </summary>
 internal sealed record HairSkeletonPlan(
     string Model, int SkeletonId, IReadOnlyList<HairSkeletonFile> Files, IReadOnlyList<string> Notes,
-    IReadOnlyList<int>? PreviousIds = null, IReadOnlyDictionary<string, string>? ChainKinds = null, bool PhysicsKept = false);
+    IReadOnlyList<int>? PreviousIds = null, IReadOnlyDictionary<string, string>? ChainKinds = null, bool PhysicsKept = false,
+    IReadOnlyDictionary<string, float[]>? NodeRadii = null);
 
 /// <summary>
 /// A mod's custom hair skeleton for one model file: one <c>.sklb</c> and one <c>.phyb</c> per race the
@@ -149,6 +152,7 @@ internal static partial class HairSkeletonFiles
         var physicsKept = false;
         // The physics builder's notes, each with the races it was made for.
         var raceNotes = new OrderedDictionary<string, List<string>>(StringComparer.Ordinal);
+        var radii = new Dictionary<string, float[]>(StringComparer.Ordinal);
         foreach (var race in races)
         {
             var label = RaceLabel(race);
@@ -167,8 +171,15 @@ internal static partial class HairSkeletonFiles
                 : tuningId is { } own ? ReadPhysicsFile(modFolder, MappedFile(meta, HairPhysicsBuilder.PhysicsPath(race, own))) : default;
             var physics = rig.KeepPhysics == true && KeptPhysics(rig, label, previous, raceNotes) is { } ownPhysics
                 ? ownPhysics
-                : Physics(rig, bones, race, sources, previous, record, player?.GenderRace == race ? player : null, notes, raceNotes);
-            physicsKept |= ReferenceEquals(physics, previous.Bytes);
+                : Physics(rig, bones, race, sources, previous, record, player?.GenderRace == race ? player : null, notes, raceNotes, radii);
+            if (ReferenceEquals(physics, previous.Bytes))
+            {
+                // A kept file still has the sizes recorded for it.
+                physicsKept = true;
+                foreach (var (key, nodes) in record?.NodeRadii ?? new Dictionary<string, float[]>())
+                    if (key.StartsWith(label + "/", StringComparison.Ordinal))
+                        radii[key] = nodes;
+            }
             files.Add(new HairSkeletonFile(race, ModelSkeletonPaths.PartialPath(label, EstSlot.Hair, id),
                 sources.Write(template, bones), physicsPath, physics));
         }
@@ -178,7 +189,7 @@ internal static partial class HairSkeletonFiles
         // A note the same for several races is said once, naming them all.
         notes.AddRange(raceNotes.Select(pair => $"{string.Join(", ", pair.Value)}: {pair.Key}"));
         var kinds = (rig.Chains ?? []).ToDictionary(chain => chain.Bones![0], chain => chain.Kind!, StringComparer.Ordinal);
-        return new HairSkeletonPlan(model, id, files, notes, previousIds.Count > 0 ? previousIds : null, kinds, physicsKept);
+        return new HairSkeletonPlan(model, id, files, notes, previousIds.Count > 0 ? previousIds : null, kinds, physicsKept, radii);
     }
 
     /// <summary>
@@ -291,11 +302,11 @@ internal static partial class HairSkeletonFiles
     /// A race's hair physics: shapes from its h0182 physics, and the settings of chains the mod's file
     /// (<paramref name="previous"/>, written as <paramref name="record"/> says) already has. The body is
     /// <paramref name="player"/>'s when it is this race's, else the race's base skeleton at rest. The
-    /// builder's notes go to <paramref name="raceNotes"/> with the race.
+    /// builder's notes go to <paramref name="raceNotes"/> with the race, its nodes' sizes to <paramref name="radii"/>.
     /// </summary>
     private static byte[] Physics(HairSkeletonRequest rig, ImmutableArray<SkeletonBone> bones, int race,
         HairSkeletonSources sources, (byte[]? Bytes, bool Unreadable) previous, ManagedHairSkeleton? record, HairPlayerBody? player,
-        List<string> notes, OrderedDictionary<string, List<string>> raceNotes)
+        List<string> notes, OrderedDictionary<string, List<string>> raceNotes, Dictionary<string, float[]> radii)
     {
         var label = RaceLabel(race);
         var built = new List<string>();
@@ -312,7 +323,7 @@ internal static partial class HairSkeletonFiles
                 notes.Add($"The mod's hair physics for {label} could not be read, so every chain uses its preset.");
             if (player is not null)
             {
-                body = HairBodyFit.Measured(player.Body, player.Skeleton, built);
+                body = HairBodyFit.Measured(player.GenderRace, player.Body, player.Skeleton, player.Shape, built);
                 body = body with { Yoke = HairBodyFit.Yoke(player.Body, body.Rest, built) };
             }
             else if (sources.BodyRest is { } bodyRest)
@@ -323,7 +334,12 @@ internal static partial class HairSkeletonFiles
                     notes.Add($"The game's body skeleton for {label} could not be read, so its back hair is not anchored to the back.");
             }
         }
-        var file = HairPhysicsBuilder.Build(rig, bones, donor, tuned, record?.PhysicsVersion, built, record?.ChainKinds, body);
+        var recorded = record?.NodeRadii?.Where(pair => pair.Key.StartsWith(label + "/", StringComparison.Ordinal))
+            .ToDictionary(pair => pair.Key[(label.Length + 1)..], pair => pair.Value, StringComparer.Ordinal);
+        var sizes = new Dictionary<string, float[]>(StringComparer.Ordinal);
+        var file = HairPhysicsBuilder.Build(rig, bones, donor, tuned, record?.PhysicsVersion, built, record?.ChainKinds, body, recorded, sizes);
+        foreach (var (bone, nodes) in sizes)
+            radii[$"{label}/{bone}"] = nodes;
         foreach (var note in built)
         {
             if (!raceNotes.TryGetValue(note, out var labels))
@@ -403,7 +419,7 @@ internal static partial class HairSkeletonFiles
         if (legacy is { Folder: null or "" } && previousIds.Contains(legacy.SkeletonId) && (original = CopiedFrom(modFolder, modKey)) != null)
             records.Add(legacy with { Folder = original });
         records.Add(new ManagedHairSkeleton(modKey, model, plan.SkeletonId, previousIds.Count > 0 ? previousIds : null,
-            legacy?.ChainKinds, folder, legacy?.PhysicsVersion));
+            legacy?.ChainKinds, folder, legacy?.PhysicsVersion, legacy?.NodeRadii));
         store.Save(records);
         foreach (var (bytes, path) in targets)
             WriteAtomic(path, bytes);
@@ -449,7 +465,8 @@ internal static partial class HairSkeletonFiles
         store.Save(store.Load().Where(record => !Owns(record, modKey, model, modFolder))
             .Append(new ManagedHairSkeleton(modKey, model, plan.SkeletonId,
                 ChainKinds: plan.PhysicsKept ? legacy?.ChainKinds : plan.ChainKinds, Folder: folder,
-                PhysicsVersion: plan.PhysicsKept ? legacy?.PhysicsVersion : HairPhysicsPresets.Version)));
+                PhysicsVersion: plan.PhysicsKept ? legacy?.PhysicsVersion : HairPhysicsPresets.Version,
+                NodeRadii: plan.NodeRadii)));
         DeleteUnmapped(meta, modFolder, plan.SkeletonId);
 
         var requests = plan.Files
@@ -510,6 +527,10 @@ internal static partial class HairSkeletonFiles
 
     private const string StateSchema = "instant-edit.hair-skeleton-state";
 
+    /// <summary>What the record says of the physics files a hair skeleton state carries (<see cref="ManagedHairSkeleton"/>).</summary>
+    private sealed record StatePhysics(
+        IReadOnlyDictionary<string, string>? ChainKinds, int? PhysicsVersion, IReadOnlyDictionary<string, float[]>? NodeRadii);
+
     /// <summary>The skeleton ID of a hair skeleton or physics file key, or null for any other key.</summary>
     private static int? SkeletonKeyId(string key)
         => SkeletonKey().Match(PathRules.NormalizeGamePath(key)) is { Success: true } match
@@ -520,7 +541,8 @@ internal static partial class HairSkeletonFiles
     /// The keys of the model's recorded skeleton ID in every option that uses the model, with the files
     /// they map and the ID, as a model backup carries them; no keys without a record, and null when the
     /// model is used as no hair. Keys of other IDs (a modder's own, another model's) are never part of it.
-    /// A file mapped in several options carries its bytes once.
+    /// A file mapped in several options carries its bytes once. What the record says of the physics goes with them
+    /// (<see cref="StatePhysics"/>), so restoring doesn't take the sizes of a later export for these files'.
     /// </summary>
     public static JsonObject? CaptureState(string modFolder, string modDirectory, string modelRelativePath, HairSkeletonStore store)
     {
@@ -529,7 +551,8 @@ internal static partial class HairSkeletonFiles
         var users = UsingContainers(meta, model);
         if (users.Count == 0)
             return null;
-        var skeletonId = Record(store.Load(), EstEntryService.EstModKey(modFolder, modDirectory), model, modFolder)?.SkeletonId;
+        var record = Record(store.Load(), EstEntryService.EstModKey(modFolder, modDirectory), model, modFolder);
+        var skeletonId = record?.SkeletonId;
         var entries = new JsonArray();
         var captured = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var container in EstEntryService.EstContainers(meta).Where(container => users.Contains(container.Key)))
@@ -555,6 +578,8 @@ internal static partial class HairSkeletonFiles
             ["schema"] = StateSchema,
             ["version"] = 1,
             ["skeletonId"] = skeletonId,
+            ["physics"] = record is null ? null
+                : JsonSerializer.SerializeToNode(new StatePhysics(record.ChainKinds, record.PhysicsVersion, record.NodeRadii)),
             ["entries"] = entries,
         };
     }
@@ -644,13 +669,15 @@ internal static partial class HairSkeletonFiles
             WriteJsonAtomic(Path.Combine(modFolder, "meta.json"), meta);
         }
         // The record follows meta.json before any delete, so a file that can't be deleted never leaves it stale.
-        if (previous != skeletonId || record?.MovingFrom is not null)
+        if (previous is not null || skeletonId is not null)
         {
+            // A backup from before states carried their physics' record had no sizes recorded either: its nodes have the presets'.
+            var physics = ReadStatePhysics(state) ??
+                          (previous == skeletonId ? new StatePhysics(record?.ChainKinds, record?.PhysicsVersion, null) : null);
             records.RemoveAll(item => Owns(item, modKey, model, modFolder));
             if (skeletonId is { } id)
-                records.Add(new ManagedHairSkeleton(modKey, model, id,
-                    ChainKinds: previous == skeletonId ? record?.ChainKinds : null, Folder: FolderName(modFolder),
-                    PhysicsVersion: previous == skeletonId ? record?.PhysicsVersion : null));
+                records.Add(new ManagedHairSkeleton(modKey, model, id, ChainKinds: physics?.ChainKinds, Folder: FolderName(modFolder),
+                    PhysicsVersion: physics?.PhysicsVersion, NodeRadii: physics?.NodeRadii));
             store.Save(records);
         }
         foreach (var id in previous is { } recorded ? moving.Prepend(recorded).Distinct() : moving)
@@ -660,6 +687,13 @@ internal static partial class HairSkeletonFiles
 
     /// <summary>One key of a hair skeleton state, with the full path of its file and the bytes it carries.</summary>
     private sealed record StateEntry(string Container, string GamePath, string RelativePath, string Path, byte[]? Data);
+
+    /// <summary>What a hair skeleton state's record said of its physics, or null when it has none or it can't be read.</summary>
+    private static StatePhysics? ReadStatePhysics(JsonObject state)
+    {
+        try { return state["physics"]?.Deserialize<StatePhysics>(); }
+        catch (JsonException) { return null; }
+    }
 
     /// <summary>A hair skeleton state's ID and keys, or null when anything in it is unreadable or unsafe.</summary>
     private static (int? SkeletonId, List<StateEntry> Entries)? ReadState(string modFolder, JsonObject state)
@@ -799,8 +833,9 @@ internal static partial class HairSkeletonFiles
     /// </summary>
     private static void DeleteUnmapped(JsonObject meta, string modFolder, int id)
     {
-        var mapped = EstEntryService.EstContainers(meta)
-            .SelectMany(container => container.Data["Files"] as JsonObject ?? new JsonObject())
+        // Not EstContainers: an option or a group without an Id maps files too.
+        var mapped = DataContainers(meta)
+            .SelectMany(container => container["Files"] as JsonObject ?? new JsonObject())
             .Select(pair => PathRules.NormalizeGamePath(JsonString(pair.Value)))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var root = Path.GetFullPath(modFolder);

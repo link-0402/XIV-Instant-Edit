@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using InstantEdit.Models;
+using InstantEdit.Services.Animations.Motion;
 
 namespace InstantEdit.Services.Animations;
 

@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Models;
 using InstantEdit.Services;
 using InstantEdit.Services.Materials;
+using InstantEdit.Ui.Tours;
 using FileDrop = InstantEdit.Studio.Windows.UI.FileDrop;
 
 namespace InstantEdit.Ui.Main;
@@ -93,6 +94,7 @@ internal sealed class OnScreenTab
         var counts = _counter.Count(actors, chips.Counts);
         if (Lu.Chip("All", counts[0], _kinds.IsAll))
             _kinds.Clear();
+        var chipsMin = ImGui.GetItemRectMin();
         for (var i = 0; i < chips.Chips.Count; i++)
         {
             ImGui.SameLine(0, Theme.Gap);
@@ -100,6 +102,7 @@ internal sealed class OnScreenTab
             if (Lu.Chip(label, counts[i + 1], _kinds.Contains(kind), KindSwatch(kind)))
                 _kinds.Toggle(kind);
         }
+        TourTargets.MarkRect(TourTargetIds.OnScreenChips, chipsMin, ImGui.GetItemRectMax());
         ImGui.SameLine(0, Theme.Gap);
         Lu.HelpTip("All shows the resource tree. Pick one or more types to list only those rows.");
 
@@ -107,11 +110,12 @@ internal sealed class OnScreenTab
             return;
         ImGui.SameLine(0, Theme.Scaled(16));
         var includeVanilla = _config.IncludeVanillaResources;
-        if (ImGui.Checkbox("Include vanilla", ref includeVanilla))
+        if (Lu.Checkbox("Include vanilla", ref includeVanilla))
         {
             _config.IncludeVanillaResources = includeVanilla;
             _saveConfig();
         }
+        TourTargets.Mark(TourTargetIds.OnScreenVanilla);
         ImGui.SameLine(0, Theme.Gap);
         Lu.HelpTip("Also lists files from game data so you can edit vanilla models and textures.");
         DrawPlayerCost();
@@ -209,6 +213,8 @@ internal sealed class OnScreenTab
         using var browser = ImRaii.Child("##resource-browser", new Vector2(0, viewportHeight), true);
         if (!browser.Success)
             return;
+        TourTargets.MarkRect(TourTargetIds.OnScreenList, ImGui.GetWindowPos(), ImGui.GetWindowPos() + ImGui.GetWindowSize());
+        _rows.TourRows = TourTargets.Active ? PickTourRows(actors) : default;
         if (actors.Count == 0)
         {
             if (emptyMessage is null && _onScreen.IsRefreshing)
@@ -295,6 +301,12 @@ internal sealed class OnScreenTab
         ImGui.TableSetupColumn("Path", ImGuiTableColumnFlags.WidthStretch, .48f);
         ImGui.TableSetupColumn("##actions", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoHide, _rows.ActionsColumnWidth());
         ImGui.TableHeadersRow();
+        // The Source header's cell, for the tours.
+        if (TourTargets.Active)
+        {
+            var cell = ImGuiP.TableGetCellBgRect(ImGuiP.GetCurrentTable(), 1);
+            TourTargets.MarkRect(TourTargetIds.OnScreenSourceColumn, cell.Min, cell.Max);
+        }
     }
 
     private void DrawSection(ActorView actor, ResourceSection section, string label, string key)
@@ -509,6 +521,9 @@ internal sealed class OnScreenTab
     {
         ImGui.TableSetColumnIndex(1);
         ResourceRows.DrawSourceBadge(node);
+        // The tours point at the Source of the model your character sent to Blender.
+        if (TourSourcePath is { } sent && actor.Entity is { ObjectIndex: 0 } && string.Equals(node.GamePath, sent, StringComparison.OrdinalIgnoreCase))
+            TourTargets.Mark(TourTargetIds.OnScreenRowSource);
 
         ImGui.TableSetColumnIndex(2);
         LocalWidgets.PathText(UiText.Safe(node.SourceRelativePath, UiText.Safe(node.GamePath, node.ActualPath)), UiText.Safe(node.ActualPath));
@@ -517,7 +532,45 @@ internal sealed class OnScreenTab
         if (TextureSessionsTab.IsTextureRow(node))
             _textureTab.DrawTextureDrop(actor, node, rowLeft);
         _rows.DrawRowActions(actor, node);
+        // The tours point at the ⋯ of your character's first texture row that Edit here can open, and of the texture row they picked.
+        if (actor.Entity is { ObjectIndex: 0 } && TextureSessionsTab.IsTextureRow(node) && TextureSessionsTab.TextureEditAvailable(node))
+        {
+            TourTargets.Mark(TourTargetIds.OnScreenRowMore);
+            if (ReferenceEquals(node, _rows.TourRows.Texture))
+                TourTargets.Mark(TourTargetIds.OnScreenRowMorePick);
+        }
     }
+
+    /// <summary>
+    /// The model, texture and material rows the tours that edit point at: on your character's gear in the best slot
+    /// (<see cref="TourPicks.Slots"/>), among the rows the list draws now (the kinds picked and the search), modded or Game data.
+    /// </summary>
+    private (ResourceView? Model, ResourceView? Texture, ResourceView? Material) PickTourRows(IReadOnlyList<ActorView> actors)
+    {
+        if (actors.FirstOrDefault(actor => actor.Entity is { ObjectIndex: 0 }) is not { } you)
+            return default;
+        var filterBySearch = _search.Active && !_search.ActorIdentityMatches(you);
+        // As DrawSection lists them.
+        var items = you.RootsInSection(ResourceSection.Gear)
+            .Where(root => _kinds.AdmitsSubtree(root) && (!filterBySearch || _search.Matches(root)))
+            .Select(root => (UiText.Safe(root.Slot), root.Flattened.Where(row => _kinds.Admits(row) && (!filterBySearch || _search.Matches(row)))))
+            .ToList();
+        ResourceView? Pick(ResourceKinds kind) => TourPicks.Row(items, row => _rows.TourRank(row, kind));
+        return (Pick(ResourceKinds.Model), Pick(ResourceKinds.Texture), Pick(ResourceKinds.Material));
+    }
+
+    /// <summary> The list shows textures: the Textures chip is picked. </summary>
+    internal bool TexturesPicked => _kinds.Contains(ResourceKinds.Texture);
+
+    /// <summary> Lists only <paramref name="kind"/>, as its chip alone does, with no search left to hide its rows. </summary>
+    internal void ShowOnly(ResourceKinds kind)
+    {
+        _kinds.Set(kind);
+        _filter = string.Empty;
+    }
+
+    /// <summary> The game path whose row of your character marks its Source for the tours; null for none. </summary>
+    internal string? TourSourcePath { get; set; }
 
     /// <summary> The On Screen view model: Penumbra's resources, rebuilt only when the snapshot or the vanilla toggle changes. </summary>
     private List<ActorView> ReadActors()

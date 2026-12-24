@@ -10,8 +10,9 @@ namespace InstantEdit.Ui.Main;
 
 /// <summary> What sending one model to Blender produced. </summary>
 /// <param name="Status">The status line a send of this model alone reports.</param>
+/// <param name="Imported">The line once Blender has imported it.</param>
 /// <param name="Notes">Its warnings, each on its own, for the summary of a send of several models.</param>
-internal sealed record ModelSendResult(string FileName, string Status, bool HasWarning, IReadOnlyList<string> Notes, bool Scaled);
+internal sealed record ModelSendResult(string FileName, string Status, string Imported, bool HasWarning, IReadOnlyList<string> Notes, bool Scaled);
 
 /// <summary>
 /// A model of a whole-character send: its entry, the character's skeleton for body models
@@ -60,11 +61,21 @@ internal sealed class ModelSender
         _resourceSources = resourceSources;
         _materialPreviews = new MaterialPreviewBundleBuilder(data, log, resourceSources);
         _feed = feed;
+        StatusLine = new SendStatusLine(feed);
         _lifetime = lifetime;
     }
 
+    /// <summary> The latest send's status line, which follows what Blender reports of it. </summary>
+    public SendStatusLine StatusLine { get; }
+
     /// <summary> Set while a model, or a whole character, is being sent. </summary>
     public BusyFlag Busy { get; } = new();
+
+    /// <summary>
+    /// A model row's send ended: whether it reached Blender, the model's game path and whether it came from game data. Raised on
+    /// the worker that sent it; the tours post it to the framework thread.
+    /// </summary>
+    public event Action<bool, string, bool>? Sent;
 
     /// <summary> The game skeleton reader, once the plugin has started it. </summary>
     public ModelSkeletonResolver? Skeletons { get; set; }
@@ -271,14 +282,17 @@ internal sealed class ModelSender
         BlenderImportOptions importOptions,
         CancellationToken cancellationToken)
     {
+        var gameData = source.SourceState == ResourceSourceState.GameData;
         try
         {
             await _blenderConnection.EnsureReadyForImportAsync(
-                blenderPort, importOptions, source.SourceState == ResourceSourceState.GameData, cancellationToken).ConfigureAwait(false);
+                blenderPort, importOptions, gameData, cancellationToken).ConfigureAwait(false);
+            var send = StatusLine.Begin();
             var sent = await SendModelToBlenderAsync(
-                actor, model, source, blenderPort, listenPort, importOptions, null, cancellationToken).ConfigureAwait(false);
-            _feed.SetStatus(sent.Status, sent.HasWarning ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
+                actor, model, source, blenderPort, listenPort, importOptions, null, send, cancellationToken).ConfigureAwait(false);
+            send.Show(sent.Status, sent.Imported, sent.HasWarning);
             _chat.Print($"XIV Instant Edit: {model.FileName} sent to Blender.");
+            RaiseSent(true, model.GamePath, gameData);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -289,11 +303,19 @@ internal sealed class ModelSender
             _log.Error(e, "Failed to send model to Blender.");
             _feed.SetStatus($"Failed: {e.Message}", FeedbackSeverity.Error);
             _chat.PrintError($"XIV Instant Edit: could not send model to Blender: {e.Message}");
+            RaiseSent(false, model.GamePath, gameData);
         }
         finally
         {
             Busy.Exit();
         }
+    }
+
+    /// <summary> Tells <see cref="Sent"/>'s listeners; one that throws never fails the send. </summary>
+    private void RaiseSent(bool success, string gamePath, bool gameData)
+    {
+        try { Sent?.Invoke(success, gamePath, gameData); }
+        catch (Exception e) { _log.Warning(e, "A listener of a model send failed."); }
     }
 
     /// <summary>
@@ -308,8 +330,16 @@ internal sealed class ModelSender
         int listenPort,
         BlenderImportOptions importOptions,
         CharacterModelSend? character,
+        SendStatusLine.Send send,
         CancellationToken cancellationToken)
     {
+        string? importId = null;
+        void Created(string id)
+        {
+            importId = id;
+            send.Expect(id, model.FileName);
+        }
+
         string? handoffDirectory = null;
         var handoffCached = false;
         try
@@ -412,6 +442,7 @@ internal sealed class ModelSender
                     skeleton: skeleton,
                     racialScaling: scaling?.ToRecord(),
                     character: character?.Entry,
+                    importCreated: Created,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             else
@@ -450,6 +481,7 @@ internal sealed class ModelSender
                     skeleton: skeleton,
                     racialScaling: scaling?.ToRecord(),
                     character: character?.Entry,
+                    importCreated: Created,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
             var notes = new List<string>();
@@ -464,11 +496,14 @@ internal sealed class ModelSender
             if (scalingWarning is not null)
                 notes.Add($"Not racially scaled: {scalingWarning.TrimEnd('.')}.");
             var scaled = scaling is null ? string.Empty : $", scaled from {scaling.Description} (export it with Save as c{scaling.CharacterRace:D4} Model)";
-            var status = $"Sent {model.FileName} to Blender{scaled}.{string.Concat(notes.Select(note => " " + note))}";
-            return new ModelSendResult(model.FileName, status, notes.Count > 0, notes, scaling is not null);
+            var rest = $"{scaled}.{string.Concat(notes.Select(note => " " + note))}";
+            return new ModelSendResult(model.FileName, $"Sent {model.FileName} to Blender{rest}", $"Imported {model.FileName} into Blender{rest}",
+                notes.Count > 0, notes, scaling is not null);
         }
         finally
         {
+            if (!handoffCached && importId is not null)
+                send.Forget(importId);
             if (handoffCached && handoffDirectory is not null)
                 TryDeleteOwnedHandoff(handoffDirectory);
         }

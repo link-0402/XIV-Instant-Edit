@@ -42,13 +42,19 @@ internal sealed class BuildPaths
         {
             foreach (var option in group.Options)
             {
-                var folder = $"{PathNormalizer.SafeSegment(group.Name)}/{PathNormalizer.SafeSegment(option.Name)}";
+                var folder = $"{Segment(group.Name)}/{Segment(option.Name)}";
                 for (int n = 2; !taken.Add(folder); n++)
-                    folder = $"{PathNormalizer.SafeSegment(group.Name)}/{PathNormalizer.SafeSegment(option.Name)} ({n})";
+                    folder = $"{Segment(group.Name)}/{Segment(option.Name)} ({n})";
                 _folders[PackPlace.Of(group.Id, option.Id)] = folder;
             }
         }
+
+        // A combination's name joins those of all its options, which can be longer than a folder's may be.
+        static string Segment(string name) => PathNormalizer.SafeSegment(name.Trim() is { Length: > MaxSegment } full ? full[..MaxSegment] : name);
     }
+
+    /// <summary>The longest folder name a group or option gives.</summary>
+    internal const int MaxSegment = 80;
 
     /// <summary>Every variant file of the build, across all items, so two never share one file.</summary>
     public VariantFileNames VariantFiles { get; } = new();

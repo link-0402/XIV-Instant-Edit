@@ -106,8 +106,45 @@ internal static class ModelSkeletonFixture
         return bytes;
     }
 
+    /// <summary>A human.pbd of two races, the second a child of the first, whose one bone's name sits at <paramref name="name"/> past its entry.</summary>
+    private static byte[] Pbd(ushort name)
+    {
+        var file = new MemoryStream();
+        var w = new BinaryWriter(file);
+        w.Write(2);
+        foreach (var (race, tree, offset) in new[] { ((ushort)101, (short)0, 0), ((ushort)201, (short)1, 44) })
+        {
+            w.Write(race);
+            w.Write(tree);
+            w.Write(offset);
+            w.Write(1f);
+        }
+        foreach (var (parent, entry) in new[] { ((short)-1, (short)0), ((short)0, (short)1) })
+        {
+            w.Write(parent);
+            w.Write(0);
+            w.Write(entry);
+        }
+        w.Write(1);
+        w.Write(name);
+        w.Write((short)0);
+        foreach (var value in new float[] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 })
+            w.Write(value);
+        w.Write("j_kao\0"u8);
+        return file.ToArray();
+    }
+
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
+        // A damaged human.pbd: callers go on without the race's shapes on InvalidDataException only.
+        string Refusal(byte[] pbd)
+        {
+            try { RacialDeformer.Create(pbd, 201, 101); return "read"; }
+            catch (Exception e) { return e.GetType().Name; }
+        }
+        var (good, past) = (Refusal(Pbd(56)), Refusal(Pbd(ushort.MaxValue)));
+        check(good == "read" && past == nameof(InvalidDataException), $"a racial deformer bone name past the end of the file is refused as damaged ({good}, {past})");
+
         // Which skeletons a model is bound to.
         var top = ModelSkeletonPaths.Parse("chara/equipment/e6001/model/c0201e6001_top.mdl");
         check(top is { Id: "c0201", Kind: 'e', Set: 6001, Slot: "top", Human: true, GenderRace: 201 } &&

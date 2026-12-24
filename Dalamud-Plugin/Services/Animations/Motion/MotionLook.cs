@@ -85,7 +85,7 @@ internal static class MotionLooks
     /// <summary>
     /// The partner's layers a look or a pin at it reads, in order: every one but links, penetrations, impacts and looks at a partner, with their
     /// pins on a partner's bone left out, so two looks or pins at each other, or either and a link, a penetration or an impact, never depend on
-    /// each other's result.
+    /// each other's result. A Fix clipping layer stays in, as <see cref="MotionLinks.Own"/> says.
     /// </summary>
     public static ImmutableArray<MotionLayer> PartnerOwn(IReadOnlyList<MotionLayer> partnerLayers) =>
         MotionPins.WithoutPartnerPins(partnerLayers.Where(layer =>
@@ -277,7 +277,7 @@ internal static class MotionLooks
         }
         if (plan.Follow < 0)
         {
-            Turn(skeleton, local, model, plan, MotionEvaluator.Sample(track!.Frames, track.Values, track.Curves, frame, wrap).Position, limit, weight);
+            Turn(skeleton, local, model, plan, MotionEvaluator.Sample(track!, frame, wrap).Position, limit, weight);
             return;
         }
         var target = model[plan.Follow].Position;

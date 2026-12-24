@@ -135,7 +135,7 @@ internal sealed partial class MaterialWindow
         using (ImRaii.Disabled(problem != null))
         {
             var on = adjustMask && problem == null;
-            if (ImGui.Checkbox("Adjust mask", ref on))
+            if (Lu.Checkbox("Adjust mask", ref on))
                 adjustMask = on;
         }
         Tip(problem ?? "Also paints the mask where these rows show.\nThe mask is saved as a copy; the old one stays.");

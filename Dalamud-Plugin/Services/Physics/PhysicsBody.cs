@@ -25,6 +25,9 @@ internal readonly record struct PhysicsFrame(Vector3 Position, Quaternion Rotati
     /// </summary>
     public Vector3 Place(Vector3 offset) => Position + Vector3.Transform(offset, Rotation);
 
+    /// <summary> The offset <see cref="Place"/> puts at a model-space point: without scale, unlike <see cref="ToLocal"/>. </summary>
+    public Vector3 OffsetTo(Vector3 model) => Vector3.Transform(model - Position, Quaternion.Conjugate(Rotation));
+
     /// <summary> A direction in the bone's space, in model space, without scale. </summary>
     public Vector3 Turn(Vector3 direction) => Vector3.Transform(direction, Rotation);
 
@@ -34,10 +37,11 @@ internal readonly record struct PhysicsFrame(Vector3 Position, Quaternion Rotati
 /// <summary>
 /// A model the character draws, to measure: its file, the racial deformer that reshapes it for the
 /// character (null for the character's own race), and the parts and shapes it turns on (null parts
-/// counts every part). <paramref name="Accessory"/> names its slot when it's an accessory's (5 to 9).
+/// counts every part). <paramref name="Accessory"/> names its slot when it's an accessory's (5 to 9), and
+/// <paramref name="GamePath"/> is the path it is loaded as, whose race says what it was made for.
 /// </summary>
 internal sealed record PhysicsBodyModel(string Name, byte[] Bytes, RacialDeformer? Deformer, uint? EnabledAttributes, uint EnabledShapes,
-    string? Accessory = null);
+    string? Accessory = null, string GamePath = "");
 
 /// <summary>
 /// The body as the game draws it this frame: every drawn part of the body models (skin, and the
@@ -55,7 +59,7 @@ internal sealed class PhysicsBody
     private readonly Dictionary<string, int> boneIndex;
 
     private PhysicsBody(string[] bones, Vector3[] points, Vector3[] normals, int[] pointBones, float[] pointWeights, float[] areas,
-        string?[] pointAccessory, IReadOnlyDictionary<string, PhysicsFrame> pose, IReadOnlyList<string> models, int missingBones)
+        string?[] pointAccessory, IReadOnlyDictionary<string, PhysicsFrame> pose, IReadOnlyList<string> models, int missingBones, int[]? triangles = null)
     {
         Bones = bones;
         Points = points;
@@ -67,6 +71,7 @@ internal sealed class PhysicsBody
         Pose = pose;
         Models = models;
         MissingBones = missingBones;
+        Triangles = triangles ?? [];
         boneIndex = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var i = 0; i < bones.Length; i++)
             boneIndex.TryAdd(bones[i], i);
@@ -102,17 +107,23 @@ internal sealed class PhysicsBody
     /// <summary> How many model bones the skeleton lacks: their points stay where the model has them. </summary>
     public int MissingBones { get; }
 
+    /// <summary>
+    /// The drawn triangles, three indices into <see cref="Points"/> each, wound counter-clockwise seen from outside; empty for a
+    /// body not measured from models, and past <see cref="Symmetric"/>.
+    /// </summary>
+    public int[] Triangles { get; }
+
     public int BoneIndex(string bone) => boneIndex.GetValueOrDefault(bone, -1);
 
     /// <summary> A body from points already posed, such as a measurement kept from before or a test's. </summary>
     internal static PhysicsBody Of(IReadOnlyList<string> bones, Vector3[] points, int[] pointBones, float[] pointWeights, float[] areas,
-        IReadOnlyDictionary<string, PhysicsFrame> pose, Vector3[]? normals = null, string?[]? accessory = null)
+        IReadOnlyDictionary<string, PhysicsFrame> pose, Vector3[]? normals = null, string?[]? accessory = null, int[]? triangles = null)
     {
         if (pointBones.Length != points.Length * Influences || pointWeights.Length != pointBones.Length || areas.Length != points.Length ||
             normals is { } given && given.Length != points.Length || accessory is { } slots && slots.Length != points.Length)
             throw new ArgumentException("Each point needs its bones, weights and area.");
         return new PhysicsBody(bones.ToArray(), points, normals ?? new Vector3[points.Length], pointBones, pointWeights, areas,
-            accessory ?? new string?[points.Length], pose, [], 0);
+            accessory ?? new string?[points.Length], pose, [], 0, triangles);
     }
 
     /// <summary> The bone that moves point <paramref name="point"/> most. </summary>
@@ -153,6 +164,7 @@ internal sealed class PhysicsBody
         var areas = new List<float>();
         var accessory = new List<string?>();
         var names = new List<string>();
+        var drawn = new List<int>();
         var missing = new HashSet<string>(StringComparer.Ordinal);
         var heaviest = new int[Influences];
         var heaviestWeights = new float[Influences];
@@ -236,7 +248,9 @@ internal sealed class PhysicsBody
                     areas[b] += third;
                     areas[c] += third;
                     // Faces point out the way the model's own normals do, whichever way its triangles wind.
-                    face *= Outward(part, triangles[t], triangles[t + 1], triangles[t + 2]);
+                    var outward = Outward(part, triangles[t], triangles[t + 1], triangles[t + 2]);
+                    drawn.AddRange(outward < 0 ? [a, c, b] : [a, b, c]);
+                    face *= outward;
                     normals[a] += face;
                     normals[b] += face;
                     normals[c] += face;
@@ -248,7 +262,7 @@ internal sealed class PhysicsBody
         for (var i = 0; i < normals.Count; i++)
             normals[i] = normals[i].LengthSquared() > 1e-20f ? Vector3.Normalize(normals[i]) : Vector3.Zero;
         return new PhysicsBody(bones.ToArray(), points.ToArray(), normals.ToArray(), pointBones.ToArray(), pointWeights.ToArray(), areas.ToArray(),
-            accessory.ToArray(), pose, names, missing.Count);
+            accessory.ToArray(), pose, names, missing.Count, drawn.ToArray());
     }
 
     /// <summary> 1 when a triangle of the unposed model winds the way its vertex normals face, -1 when the other way. </summary>

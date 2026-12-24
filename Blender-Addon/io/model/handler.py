@@ -10,7 +10,7 @@ from collections.abc       import Iterable
    
 from ...properties         import get_settings
 from .com.space            import lin_to_srgb       
-from ...mesh.shapes        import get_shape_mix
+from ...mesh.shapes        import get_shape_mix, shows_shape_mix
 from .com.exceptions       import XIVMeshError, XIVMeshParentError
 from .com.helpers          import WEIGHT_THRESHOLD, unweighted_message
 from ...mesh.objects       import (visible_meshobj, safe_object_delete, copy_mesh_object, quick_copy,
@@ -110,13 +110,15 @@ class SceneHandler:
 
     """
 
-    def __init__(self, depsgraph: Depsgraph=None, batch=False, source_objects=None):
+    def __init__(self, depsgraph: Depsgraph=None, batch=False, source_objects=None, materials=None):
         props                            = get_settings()
         self.depsgraph : Depsgraph       = depsgraph
         self.shapekeys : bool            = props.keep_shapekeys
         self.xiv_mdl   : bool            = props.model_format == 'MDL'
         self.batch     : bool            = batch
         self.source_objects              = source_objects
+        # The material path of each mesh that exports with another than its own; only its copy gets it.
+        self.materials : dict[Object, str] = materials or {}
         self.delete    : list[Object]    = []
         self.tri_method: tuple[str, str] = ("BEAUTY", "BEAUTY")
 
@@ -193,6 +195,9 @@ class SceneHandler:
 
                 self.rename_object(dupe, stats["old_name"])
 
+            if obj in self.materials:
+                dupe["xiv_material"] = self.materials[obj]
+
             if not dupe.parent or dupe.parent.type != "ARMATURE":
                 dupe.parent = stats["armature"]
             elif dupe.parent is not stats["armature"]:
@@ -262,7 +267,7 @@ class SceneHandler:
     def handle_shape_keys(self, shape_keys: list[tuple[Object, Object, list[ShapeKey]]]) -> None:
         vert_mismatches = []
         for dupe, original, keys in shape_keys:
-            if len(original.data.vertices) != len(dupe.data.vertices):
+            if not shows_shape_mix(original, dupe.data):
                 vert_mismatches.append((dupe, original, keys))
                 continue
 
@@ -284,7 +289,7 @@ class SceneHandler:
 
     def _shape_vert_mismatch(self, vert_mismatches: list[tuple[Object, Object, list[ShapeKey]]]) -> None:
         """
-        We take all meshes with a vert mismatch with its original mesh and do a single depsgraph update to get the evaluated shapes we want.
+        We take all meshes whose modifiers moved, added or removed vertices and do a single depsgraph update to get the evaluated shapes we want.
         """
         temp_copies: dict[Object, dict[str, Object]] = defaultdict(dict)
 
@@ -359,7 +364,8 @@ class SceneHandler:
             safe_object_delete(obj)
         self.delete.clear()
     
-        for obj in self.meshes:
+        # Backwards: of objects sharing a mesh, the first noted its key values before they were turned off.
+        for obj in reversed(self.meshes):
             try:
                 obj.name = self.meshes[obj]["old_name"]
                 obj.hide_set(state=self.meshes[obj]["hidden"])

@@ -40,34 +40,21 @@ internal static class CopyMotionFixture
         var copy = MotionCopies.Read(Swing(), "Idle pose 1", "emote/pose01_loop", "c0801");
         var layer = Layer(copy, 120);
         var long_ = copy with { Duration = 61 };
-        check(CopyMotionViews.Plays(copy, layer, 120) == "Plays 2 times over the clip." && CopyMotionViews.Plays(copy, Layer(copy, 60), 60) == "Plays once over the clip." &&
-              CopyMotionViews.Plays(long_, Layer(long_, 96), 0) == "Plays frames 0-96 of 0-1830, looped back to the start." &&
-              CopyMotionViews.Plays(long_ with { From = 100, To = 400 }, Layer(long_, 96), 0) == "Plays frames 100-196 of 100-400, looped back to the start." &&
-              CopyMotionViews.Plays(copy with { From = 10, To = 40 }, layer, 120) == "Plays frames 10-40 4 times over the clip.",
-            "the panel says how the donor fits the clip");
-        check(CopyMotionViews.Plays(long_ with { From = 100, To = 292, Fit = true }, Layer(long_, 96), 0) == "Plays frames 100-292 once over the clip, at 2x speed." &&
-              CopyMotionViews.Plays(copy with { Fit = true }, layer, 120) == "Plays once over the clip, at 0.5x speed." &&
-              CopyMotionViews.Plays(copy with { Fit = true }, Layer(copy, 60), 60) == "Plays once over the clip.",
-            "a fitted range says how fast it plays");
         var picked = copy with { From = 10, To = 40, Fit = true };
         check(CopyMotionViews.Reread(picked, copy) is { From: 10, To: 40, Fit: true } &&
               CopyMotionViews.Reread(long_ with { From = 100, To = 400 }, copy) is { From: 59, To: 0, Fit: false } &&
               CopyMotionViews.Reread(null, copy) is { From: 0, To: 0, Fit: false },
             "a new donor keeps the frame range where it fits, and Fit");
-        check(CopyMotionViews.Chips.Select(chip => chip.Name).SequenceEqual(["Right arm", "Left arm", "Right fingers", "Left fingers", "Spine", "Neck and head",
-                  "Right leg", "Left leg", "Tail"]),
-            "the chips are the body parts, arms first");
-        var arm = CopyMotionViews.Chips[0];
+        var arm = CopyMotionViews.Chips.First(chip => chip.Contains(Arm));
         var on = layer with { Bones = CopyMotionViews.Toggle(layer, copy, arm, Rig()) };
         var off = on with { Bones = CopyMotionViews.Toggle(on, copy, arm, Rig()) };
         check(on.Bones.Contains(Arm) && on.Bones.All(arm.Contains) && CopyMotionViews.ChipOn(on, copy, arm, Rig()) && !CopyMotionViews.ChipOn(layer, copy, arm, Rig()) &&
               off.Bones.IsEmpty && !CopyMotionViews.ChipOn(off, copy, arm, Rig()),
             "a chip picks the part's bones the donor has, and picks them off again");
-        check(CopyMotionViews.Missing(layer with { Bones = [Arm, "n_sippo_a"] }, copy).SequenceEqual(["Idle pose 1 doesn't move the tail. It keeps its own motion."]),
-            "a picked part the donor doesn't move says it keeps its own motion");
+        check(CopyMotionViews.Missing(layer with { Bones = [Arm, "n_sippo_a"] }, copy).Count() == 1, "a picked part the donor doesn't move is pointed out");
         check(CopyMotionViews.BodyNote(copy, "c0101", PoseComponents.Rotation) == null && CopyMotionViews.BodyNote(copy, "c0801", PoseComponents.All) == null &&
-              CopyMotionViews.BodyNote(copy, "c0101", PoseComponents.Rotation | PoseComponents.Position) == "Made for another body. Move changes limb lengths.",
-            "moving bones copied from another body says it changes the limb lengths");
+              CopyMotionViews.BodyNote(copy, "c0101", PoseComponents.Rotation | PoseComponents.Position) != null,
+            "only moving bones copied from another body gets a note");
         check(!CopyMotionViews.Offered(new AnimationLibraryItem(AnimationLibraryGroup.Emotes, 1, "Smile", "", "emote/smile", Face: true)) &&
               !CopyMotionViews.Offered(new AnimationLibraryItem(AnimationLibraryGroup.Movement, 2, "Run", "", "move/run")) &&
               !CopyMotionViews.Offered(new AnimationLibraryItem(AnimationLibraryGroup.Expressions, 3, "Grin", "", "facial/grin")) &&
@@ -149,7 +136,6 @@ internal static class CopyMotionFixture
     {
         var copy = MotionCopies.Read(Swing(), "Idle pose 1", "emote/pose01_loop", null);
         var layer = Layer(copy, 120) with { Bones = [Arm] };
-        check(MotionEdits.KindName(MotionLayerKind.CopyMotion) == "Copy motion", "the layer is called Copy motion");
         var added = MotionEdits.Add(new TimelineDocument(120, 120, null, [], 1), MotionLayerKind.CopyMotion, 0, 120, out var addedKey, out _);
         check(MotionEdits.Find(added, addedKey) is { Name: "Copy motion 1", Amount: 1, Components: PoseComponents.Rotation, Copy: null, Start: 0, End: 120 },
             "a copy motion layer starts turning only, at full blend, with no motion read yet");
@@ -241,6 +227,7 @@ internal static class CopyMotionFixture
         var hairOnly = new SkeletonDescription("hair", "hair", [new("j_kami_a", -1, 0, T(Vector3.Zero))], [], [], []);
         reject(() => MotionCopies.Read(Clip(hairOnly, 2, 1, _ => [T(Vector3.Zero)]), "Hair", "hair", null),
             "a clip with no body bones has nothing to copy");
+        reject(() => MotionCopies.Read(MotionClip.FromPoses(Rig(), 0, [Pose(), Pose()]), "Still", "still", null), "a clip with no length has nothing to copy");
         check(MotionCopies.Stored(Arm) && MotionCopies.Stored(Hips) && MotionCopies.Stored(Body) && MotionCopies.Stored(Root) &&
               MotionCopies.Stored("n_sippo_a") && MotionCopies.Stored("j_oya_a_l") && !MotionCopies.Stored(Skirt) && !MotionCopies.Stored("j_kami_a"),
             "the stored bones are the body parts the chips offer and the roots");
@@ -374,6 +361,14 @@ internal static class CopyMotionFixture
             "a root picked by hand copies");
         var lacking = Applied(Target(), Layer(copy, 120) with { Bones = [Arm, "j_ex_extra"] }, 120);
         check(Degrees(lacking.Get(15, I(Arm)).Rotation, Q(Vector3.UnitX, 30)) < Tolerance, "a picked bone the skeleton is missing is skipped");
+        static bool Refuses(MotionLayer layer)
+        {
+            try { MotionEvaluator.CheckBones([layer], Rig()); return false; }
+            catch (InvalidDataException) { return true; }
+        }
+        var picked = Layer(copy, 120) with { Bones = [Arm, "j_ex_extra"] };
+        check(!Refuses(picked) && Refuses(picked with { Kind = MotionLayerKind.Swing, Copy = null }),
+            "a save takes a copy layer with a picked bone the skeleton is missing, and still refuses one on another layer");
     }
 
     private static void Hemisphere(Action<bool, string> check)

@@ -262,7 +262,7 @@ internal sealed class SoundLibraryWindow : LinkUi.ToolWindow, IDisposable
         pathError = null;
         adds.Clear();
         placing.Clear();
-        linkTarget = null;
+        DropLink();
         cancel.Cancel();
         cancel.Dispose();
         cancel = new CancellationTokenSource();
@@ -278,7 +278,7 @@ internal sealed class SoundLibraryWindow : LinkUi.ToolWindow, IDisposable
         generation++;
         adds.Clear();
         placing.Clear();
-        linkTarget = null;
+        DropLink();
         readError = null;
         var gen = generation;
         var stored = config.SoundEffectLibraries.FirstOrDefault(setting => string.Equals(setting.ModDirectory, dir, StringComparison.OrdinalIgnoreCase))?.Name;
@@ -958,6 +958,13 @@ internal sealed class SoundLibraryWindow : LinkUi.ToolWindow, IDisposable
         }, token);
     }
 
+    // The link import has nowhere to go any more: it stops, so another can start.
+    private void DropLink()
+    {
+        linkTarget = null;
+        linkCancel?.Cancel();
+    }
+
     /// <summary>A link import that ended: cancelled leaves nothing, failed says why in the popup, done is placed as a file is.</summary>
     private void PollLink()
     {
@@ -1003,7 +1010,7 @@ internal sealed class SoundLibraryWindow : LinkUi.ToolWindow, IDisposable
         using (ImRaii.Disabled(Holding))
         {
             if (ImGui.Button("Revert"))
-                Revert();
+                Ask(Revert);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("Discards unsaved changes and reloads the library.");
@@ -1231,7 +1238,7 @@ internal sealed class SoundLibraryWindow : LinkUi.ToolWindow, IDisposable
         ImGui.EndPopup();
     }
 
-    /// <summary>Before switching library or closing with pending changes.</summary>
+    /// <summary>Before switching library, reverting or closing with pending changes.</summary>
     private void DrawDiscard()
     {
         if (openDiscard)

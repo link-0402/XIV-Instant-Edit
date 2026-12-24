@@ -67,6 +67,9 @@ internal interface IPartnerActors
     /// <summary>Puts the actor at <paramref name="offset"/> and <paramref name="yaw"/> relative to your GPose character: why not, or null.</summary>
     string? Place(SpawnedActor actor, Vector3 offset, float yaw);
 
+    /// <summary>Gives the actor another name.</summary>
+    void Rename(SpawnedActor actor, string name);
+
     /// <summary>Takes the actor out of GPose and deletes it.</summary>
     void Delete(SpawnedActor actor);
 

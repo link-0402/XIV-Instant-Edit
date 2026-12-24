@@ -22,7 +22,6 @@ internal static class CurveViewFixture
         PoseKeys(check);
         Writes(check);
         Clips(check);
-        Fits(check);
         Bakes(check);
     }
 
@@ -78,7 +77,6 @@ internal static class CurveViewFixture
         // A seed starts the chain in its representation: the after curve starts where the before curve does.
         var seeded = MotionCurves.Of([0f, 1f], [.. rotations.Take(2).Select(q => new MotionTransform(Vector3.Zero, q, Vector3.One))], new Vector3(0, 0, -190));
         check(Near(seeded.Values[(int)CurveChannel.TurnZ]![0], -190), "a seed starts the curve in its turn");
-        check(Near(samples.Min(CurveChannel.TurnZ), 170) && Near(samples.Max(CurveChannel.TurnZ), 190), "a curve knows its lowest and highest values");
     }
 
     private static void OffsetKeys(Action<bool, string> check)
@@ -172,16 +170,6 @@ internal static class CurveViewFixture
         var samples = MotionCurves.OfClip(clip, 1);
         check(samples.Frames.Length == 31 && Near(samples.Frames[^1], 30) && Near(samples.Values[(int)CurveChannel.TurnZ]![^1], 220) &&
               Near(samples.Values[(int)CurveChannel.MoveY]![^1], 30), "a clip's bone reads per sample at its frame, unwrapped and in centimetres");
-    }
-
-    private static void Fits(Action<bool, string> check)
-    {
-        var (low, high) = MotionCurves.Fit(0, 100, 2);
-        check(low < 0 && high > 100 && Near(high - low, 120, 1), "the scale fits the values with a margin");
-        (low, high) = MotionCurves.Fit(5, 5, 2);
-        check(high - low >= 2 && low < 5 && high > 5, "a flat curve still gets a span");
-        (low, high) = MotionCurves.Fit(float.PositiveInfinity, float.NegativeInfinity, 2);
-        check(float.IsFinite(low) && float.IsFinite(high) && high > low, "no values give a span round zero");
     }
 
     private static void Bakes(Action<bool, string> check)

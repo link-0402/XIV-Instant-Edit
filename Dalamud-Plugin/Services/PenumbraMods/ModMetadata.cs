@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Numerics;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using InstantEdit.Models;
@@ -300,10 +301,11 @@ internal static class ModMetadata
     /// together. Returns true when some other game path still maps to the old
     /// physical file, meaning the caller must not delete it. With <paramref name="owner"/>,
     /// only the containers that map its game path to one of its files are repointed (an option's
-    /// own, as <see cref="OptionMappedFiles"/> reads them): any other mapping of the old file keeps it.
+    /// own, as <see cref="OptionMappedFiles"/> reads them): any other mapping of the old file keeps it. With
+    /// <paramref name="every"/> the file's mappings at other game paths are repointed too, so none is left.
     /// </summary>
     internal static bool RenameAnimationFileMapping(string modRoot, string gamePath, string oldRelativePath, string newRelativePath,
-        (string GamePath, IReadOnlyCollection<string> Files)? owner = null)
+        (string GamePath, IReadOnlyCollection<string> Files)? owner = null, bool every = false)
     {
         var oldNormalized = oldRelativePath.Replace('\\', '/').Trim();
         var renamed = false;
@@ -322,7 +324,7 @@ internal static class ModMetadata
                     !string.Equals(value.Replace('\\', '/').Trim(), oldNormalized, StringComparison.OrdinalIgnoreCase))
                     continue;
                 // Written with the separators the mod used, so undoing the rename gives back exactly what was there.
-                if (own && SameGamePath(pair.Key, gamePath)) { files[pair.Key] = SeparatorsLike(value, newRelativePath); renamed = true; }
+                if (own && (every || SameGamePath(pair.Key, gamePath))) { files[pair.Key] = SeparatorsLike(value, newRelativePath); renamed = true; }
                 else stillReferenced = true;
             }
         }
@@ -348,6 +350,12 @@ internal static class ModMetadata
         }
         return stillReferenced;
     }
+
+    /// <summary>The game paths <paramref name="meta"/> maps to the mod's file <paramref name="relativePath"/> in any DefaultData, group, option or container, each once.</summary>
+    internal static IReadOnlyList<string> GamePathsOf(JsonObject meta, string relativePath) =>
+        [.. AnimationMappingContainers(meta).SelectMany(files => files)
+            .Where(pair => string.Equals(NormalizedModFile(JsonString(pair.Value)), NormalizedModFile(relativePath), StringComparison.OrdinalIgnoreCase))
+            .Select(pair => pair.Key).Distinct(StringComparer.OrdinalIgnoreCase)];
 
     /// <summary><paramref name="path"/> with backslashes when <paramref name="like"/> has them and no forward slashes, else as it is.</summary>
     internal static string SeparatorsLike(string like, string path) =>
@@ -969,43 +977,36 @@ internal static class ModMetadata
     }
 
     internal static void WriteJsonAtomic(string path, JsonObject value)
-    {
-        var tempPath = path + ".tmp." + Guid.NewGuid().ToString("N");
-        try
-        {
-            DurableFile.WriteAllText(tempPath, value.ToJsonString(JsonOpts));
-            File.Move(tempPath, path, true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
-        }
-    }
+        => ModFileWrite.Replace(path, Encoding.UTF8.GetBytes(value.ToJsonString(JsonOpts)), flush: true);
 
     internal static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
     };
 
+    /// <summary>
+    /// What Penumbra reads a mod's files from: the default data, then each group's options and containers, in the file's order and
+    /// whether or not they have an Id. A group's own Files is left out, as Penumbra ignores it.
+    /// </summary>
+    internal static IEnumerable<JsonObject> DataContainers(JsonObject meta)
+    {
+        if (meta["DefaultData"] is JsonObject defaults)
+            yield return defaults;
+        foreach (var group in (meta["Groups"] as JsonArray ?? []).OfType<JsonObject>())
+            foreach (var key in new[] { "Options", "Containers" })
+                foreach (var container in (group[key] as JsonArray ?? []).OfType<JsonObject>())
+                    yield return container;
+    }
+
     /// <summary>The mod-relative files the default data and every option of the mod map.</summary>
     internal static HashSet<string> MappedModFiles(JsonObject meta)
     {
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void Add(JsonNode? container)
-        {
-            if (container is JsonObject value && value["Files"] is JsonObject files)
+        foreach (var container in DataContainers(meta))
+            if (container["Files"] is JsonObject files)
                 foreach (var pair in files)
                     if (JsonString(pair.Value) is { } path)
                         used.Add(path.Replace('\\', '/').TrimStart('/'));
-        }
-        Add(meta["DefaultData"]);
-        if (meta["Groups"] is JsonArray groups)
-            foreach (var group in groups.OfType<JsonObject>())
-                foreach (var key in new[] { "Options", "Containers" })
-                    if (group[key] is JsonArray options)
-                        foreach (var option in options)
-                            Add(option);
         return used;
     }
 }

@@ -21,6 +21,7 @@ internal sealed partial class PhysicsWindow
         var dotGap = Theme.Scaled(6);
         var drawList = ImGui.GetWindowDrawList();
 
+        var start = ImGui.GetCursorScreenPos();
         for (var i = 0; i < found.Files.Count; i++)
         {
             if (i > 0)
@@ -41,6 +42,8 @@ internal sealed partial class PhysicsWindow
             var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
             var min = ImGui.GetItemRectMin();
             var max = ImGui.GetItemRectMax();
+            if (file.Slot is PhysicsSlot.Body or PhysicsSlot.Hair)
+                Tours.TourTargets.Mark(file.Slot == PhysicsSlot.Body ? Tours.TourTargetIds.PhysicsFileBody : Tours.TourTargetIds.PhysicsFileHair);
             var bg = active ? p.Control : hovered && usable && !Busy ? p.FrameActive : p.Panel;
             drawList.AddRectFilled(min, max, ImGui.GetColorU32(bg));
             drawList.AddRect(min, max, ImGui.GetColorU32(p.Border), 0, ImDrawFlags.None, 1f);
@@ -68,9 +71,12 @@ internal sealed partial class PhysicsWindow
                 lines.Add($"Collection: {found.CollectionName}");
                 ImGui.SetTooltip(string.Join("\n", lines));
             }
-            if (clicked && usable && !Busy && !active)
+            // The open tab reads its file again only when your character loads another one, so a stray click keeps the undo steps.
+            if (clicked && usable && !Busy && (!active || PhysicsSlots.LoadsAnother(document!, found)))
                 Pick(file.Slot);
         }
+        if (found.Files.Count > 0)
+            Tours.TourTargets.MarkFrom(Tours.TourTargetIds.PhysicsFiles, start);
 
         if (loading != null)
         {

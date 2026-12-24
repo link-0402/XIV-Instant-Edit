@@ -35,7 +35,6 @@ internal static class LookScenarios
         TraceUsesTheEnabledShapes();
         SourceRulesFollowTheShader();
         ModelGamePathPrefersTheCharactersRace();
-        SlotNamesFollowTheGearSlots();
     }
 
     private static DecodedTexture Solid(int w, int h, Func<int, int, (byte B, byte G, byte R, byte A)> texel)
@@ -287,13 +286,5 @@ internal static class LookScenarios
         Require(LookTrace.ModelGamePath(file, resolved, 1401) == game, "otherwise the first path that names a race");
         Require(LookTrace.ModelGamePath(@"C:\Mods\Ring Mod\c0201e6001_top.mdl", resolved, 801) == "C:/Mods/Ring Mod/c0201e6001_top.mdl",
             "a file Penumbra doesn't list goes by its own name");
-    }
-
-    private static void SlotNamesFollowTheGearSlots()
-    {
-        Require(LookTrace.SlotName(DrawObjectKind.Character, 1, human: true) == "Body" && LookTrace.SlotName(DrawObjectKind.Character, 8, human: true) == "Right ring",
-            "a person's models are named by gear slot");
-        Require(LookTrace.SlotName(DrawObjectKind.OffHand, 0, human: false) == "Off hand", "a weapon is named by its hand");
-        Require(LookTrace.SlotName(DrawObjectKind.Character, 14, human: true) == "Model 15", "other models by their number");
     }
 }

@@ -58,6 +58,12 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
     private string? editError;
     private string collectionSearch = string.Empty, designSearch = string.Empty, profileSearch = string.Empty;
 
+    // The frame the + popup drew last.
+    private int spawnShownFrame = -10;
+
+    /// <summary>The + popup drew this frame or the last, for the guided tours.</summary>
+    internal bool SpawnShown => ImGui.GetFrameCount() - spawnShownFrame <= 1;
+
     /// <summary>"Actor" with the + button, then a row per actor and why a spawn was refused or a partner has problems.</summary>
     public void Draw()
     {
@@ -69,19 +75,24 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
         ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetContentRegionMax().X - width));
         if (Lu.IconButton("##actor-add", FontAwesomeIcon.UserPlus, "Spawn a partner"))
             ImGui.OpenPopup(SpawnPopup);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.ActorAdd);
         if (saveState != null)
         {
             ImGui.SameLine();
+            var start = ImGui.GetCursorScreenPos();
             saveState();
+            Tours.TourTargets.MarkFrom(Tours.TourTargetIds.ActorState, start);
         }
         DrawSpawnPopup(inGPose);
         DrawEditorAtListLevel();
 
         var current = shown();
+        var rows = ImGui.GetCursorScreenPos();
         DrawRow(WorkspaceKey.Self, "You", null, current.IsSelf, inGPose);
         foreach (var preset in partners.Store.Presets.OrderBy(preset => preset.Name, StringComparer.OrdinalIgnoreCase))
             if (partners.Find(preset.Id) is { } view)
                 DrawRow(new WorkspaceKey(preset.Id), view.Name, view, current.Preset == preset.Id, inGPose);
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.ActorRows, rows, new Vector2(rows.X + ImGui.GetContentRegionAvail().X, ImGui.GetCursorScreenPos().Y));
 
         foreach (var preset in partners.Store.Presets)
         {
@@ -114,7 +125,7 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
         // You are always there; a partner once it has spawned.
         var ready = view == null || view.Stage == PartnerStage.Ready;
         var left = ImGui.GetCursorPosX();
-        var index = (ushort)(view?.ObjectIndex ?? AnimationPlayback.GPosePlayerIndex);
+        var index = (ushort)(view?.ObjectIndex ?? YourCopy.Index);
         var visible = ready && inGPose ? partners.Actors.Visible(index) : null;
         var prop = selected ? shownProp(key) : null;
         // The actor's own row is the shown one only while its clip's timeline shows, not a prop's.
@@ -232,7 +243,7 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
     {
         using var id = ImRaii.PushId(key.Id);
         var ready = view == null || view.Stage == PartnerStage.Ready;
-        var index = view?.ObjectIndex ?? AnimationPlayback.GPosePlayerIndex;
+        var index = view?.ObjectIndex ?? YourCopy.Index;
         var prop = selected ? shownProp(key) : null;
         // The icon fills the strip's width; its figure or initials are drawn centred on it.
         var size = new Vector2(Math.Max(1, ImGui.GetContentRegionAvail().X));
@@ -284,6 +295,7 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
             confirming = null;
             return;
         }
+        spawnShownFrame = ImGui.GetFrameCount();
         if (ImGui.IsWindowAppearing() || ImGui.GetTime() - listsRead >= ListsEvery)
             ReadLists();
         var presets = partners.Store.Presets;
@@ -324,6 +336,7 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
         ImGui.Separator();
         if (ImGui.Selectable("New preset##preset-new"))
             Edit(null);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.ActorPresets);
     }
 
     /// <summary>A preset's links joined by " · ", one gone from its loaded plugin's list marked missing, and what a click does.</summary>
@@ -445,6 +458,8 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
         Picker("Collection", "##partner-edit-collection", "Search collections", "Penumbra", penumbra, collections, ref editCollection, ref collectionSearch, labels, field);
         Picker("Design", "##partner-edit-design", "Search designs", "Glamourer", glamourer, designs, ref editDesign, ref designSearch, labels, field);
         Picker("Profile", "##partner-edit-profile", "Search profiles", "Customize+", customizePlus, profiles, ref editProfile, ref profileSearch, labels, field);
+        if (partners.Find(editId) != null)
+            Lu.HintWrapped("Used the next time it spawns.");
         if (ImGui.Button("Save##partner-edit-save"))
         {
             if (partners.Store.Save(new PartnerPreset(editId, editName, editCollection, editDesign, editProfile), partners.Actors.PlayerName, out var error))

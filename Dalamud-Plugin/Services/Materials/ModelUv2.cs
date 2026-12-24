@@ -131,6 +131,9 @@ internal static class ModelUv2
         output.AddRange(bytes.AsSpan((int)cursor).ToArray());
         var result = output.ToArray();
 
+        // Every offset past a widened vertex buffer moves with the geometry, the unused LODs' too; the used LODs' are then set exactly.
+        MdlOffsets.Move(result, layout.LodTable, old => checked((uint)(old + regions
+            .Where(region => region.Vertex && region.Size > 0 && region.Offset + region.Size <= old).Sum(region => lodVertex[region.Lod].Length - region.Size))));
         for (var l = 0; l < layout.LodCount; l++)
         {
             var vertexAt = newOffsets[(l, true)];

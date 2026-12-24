@@ -17,7 +17,7 @@ namespace InstantEdit.Ui.Timeline;
 /// its bones are picked and posed. A field's changes until it is left are one undo step, and Live shows each change as it
 /// is made.
 /// </summary>
-internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, BonePosing posing, Window bonesWindow)
+internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, BonePosing posing, Window bonesWindow, Action pause)
 {
     // The layer the selection last started on: a newly chosen layer with nothing selected starts on its first bone.
     private string? selectionLayer;
@@ -59,8 +59,9 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             TrackLayer(current, renamed, renamed ? layer with { Name = name } : null);
             ImGui.SameLine();
             var on = layer.Enabled;
-            if (ImGui.Checkbox("##layer-on", ref on))
+            if (Lu.Checkbox("##layer-on", ref on))
                 current.Commit(MotionEdits.SetEnabled(current.Document, layer.Key, on));
+            Tours.TourTargets.Mark(Tours.TourTargetIds.LayerPanelOn);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(layer.Enabled ? "On. Untick to preview and save without this layer." : "Off. Tick to apply this layer again.");
@@ -108,10 +109,10 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                     // The Motion keys layer always covers the whole clip: no span or fades to set.
                     else if (!still && layer.Timing == null)
                     {
-                        FrameField(current, layer, "Starts", "##layer-start", layer.Start, start => layer with { Start = start });
-                        FrameField(current, layer, "Ends", "##layer-end", layer.End, end => layer with { End = end });
-                        FrameField(current, layer, "Fade in", "##layer-fade-in", layer.FadeIn, fade => layer with { FadeIn = fade });
-                        FrameField(current, layer, "Fade out", "##layer-fade-out", layer.FadeOut, fade => layer with { FadeOut = fade });
+                        FrameField(current, layer, "Starts", "##layer-start", layer.Start, (began, start) => began with { Start = start });
+                        FrameField(current, layer, "Ends", "##layer-end", layer.End, (began, end) => began with { End = end });
+                        FrameField(current, layer, "Fade in", "##layer-fade-in", layer.FadeIn, (began, fade) => began with { FadeIn = fade });
+                        FrameField(current, layer, "Fade out", "##layer-fade-out", layer.FadeOut, (began, fade) => began with { FadeOut = fade });
                     }
                     DrawAmount(current, layer);
                     // A match or a close loop is anchored to the clip's ends, and a still face has no span to weigh over.
@@ -401,6 +402,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             bonesWindow.IsOpen = true;
             bonesWindow.BringToFront();
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.LayerPanelPoseInBones);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(session.Editor?.Document.Face != null ? "Pick and pose this layer's face bones." : "Pick and pose this layer's bones on a body map.");
     }
@@ -438,9 +440,9 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             string? problem = null;
             try
             {
-                chain = PinChains.Chain(skeleton, index, pin);
+                chain = PinLayers.Chain(skeleton, index, pin);
                 // What Live and the save would refuse, such as riding a bone the solve moves.
-                PinChains.Check(skeleton, layer with { Pins = [pin] });
+                PinLayers.Check(skeleton, layer with { Pins = [pin] });
             }
             catch (InvalidDataException e)
             {
@@ -468,7 +470,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
         string[] untracked;
         try
         {
-            untracked = [.. PinChains.Untracked(skeleton, layer, posing.DecodedTracks(skeleton))];
+            untracked = [.. PinLayers.Untracked(skeleton, layer, posing.DecodedTracks(skeleton))];
         }
         catch (InvalidDataException)
         {
@@ -638,7 +640,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
     {
         TimelineUi.Fact("Weight");
         var on = current.WeightLayer == layer.Key;
-        if (ImGui.Checkbox("##layer-weight", ref on))
+        if (Lu.Checkbox("##layer-weight", ref on))
             current.SetWeightEditing(layer.Key, on);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Edit this layer's weight on its row.");
@@ -649,13 +651,13 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
     }
 
     /// <summary> A frame number field with its time beside it. </summary>
-    private static void FrameField(TimelineEditor current, MotionLayer layer, string label, string id, int value, Func<int, MotionLayer> with)
+    private static void FrameField(TimelineEditor current, MotionLayer layer, string label, string id, int value, Func<MotionLayer, int, MotionLayer> with)
     {
         TimelineUi.Fact(label);
         var number = value;
         ImGui.SetNextItemWidth(Theme.Scaled(90));
         var changed = ImGui.InputInt(id, ref number, 0, 0);
-        TrackLayer(current, changed, changed ? with(Math.Clamp(number, 0, TimelineDocument.MaxFrames)) : null);
+        TrackLayer(current, changed, layer.Key, began => with(began, Math.Clamp(number, 0, TimelineDocument.MaxFrames)));
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Muted, TimelineText.Seconds(value));
     }
@@ -803,6 +805,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
         var percent = layer.Amount * 100;
         ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(90), ImGui.GetContentRegionAvail().X));
         var changed = ImGui.SliderFloat("##layer-amount", ref percent, 0, MotionEdits.MaxAmount(layer.Kind) * 100, "%.0f%%");
+        Tours.TourTargets.Mark(Tours.TourTargetIds.LayerPanelAmount);
         TrackLayer(current, changed, changed ? layer with { Amount = percent / 100 } : null);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(layer.Kind switch
@@ -864,7 +867,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                 ImGui.SameLine(0, Theme.Scaled(10));
             first = false;
             var on = fix.Checks.HasFlag(check);
-            if (ImGui.Checkbox(label + "##natural-" + label, ref on))
+            if (Lu.Checkbox(label + "##natural-" + label, ref on))
                 current.Commit(MotionEdits.Replace(current.Document, layer with { Fix = fix with { Checks = on ? fix.Checks | check : fix.Checks & ~check } }));
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(tip);
@@ -873,7 +876,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
 
     /// <summary>
     /// A Fix clipping fix's checks (hands, forearms, hands together), one checkbox each, a click one undo step; its gap in cm, one
-    /// undo step per drag; and the body it works on, measured on your character, with Measure again.
+    /// undo step per drag; the partner it keeps out of too; and the body it works on, measured on your character, with Measure again for both.
     /// </summary>
     private void DrawClipFields(TimelineEditor current, MotionLayer layer, AnimationTimelineSource loaded, bool readOnly)
     {
@@ -886,7 +889,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                 ImGui.SameLine(0, Theme.Scaled(10));
             first = false;
             var on = fix.Clip.HasFlag(check);
-            if (ImGui.Checkbox(label + "##clip-" + label, ref on))
+            if (Lu.Checkbox(label + "##clip-" + label, ref on))
                 current.Commit(MotionEdits.Replace(current.Document, layer with { Fix = fix with { Clip = on ? fix.Clip | check : fix.Clip & ~check } }));
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(tip);
@@ -900,11 +903,51 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("How far hands are kept from the body. Ctrl+click to type.");
 
-        TimelineUi.Fact("Body");
         var measures = session.ClipMeasure;
         var own = session.OwnBody;
+        // Only your own character's hands are fixed, so only there a partner counts.
+        if (own)
+            DrawClipPartner(current, layer, loaded);
+
+        TimelineUi.Fact("Body");
         var line = ClipBodyLine.For(own, fix.Body != null, measures.Measuring(layer.Key), measures.Problem(layer.Key),
             fix.Body is not { } body || !measures.Faceless(body));
+        DrawClipLine(line);
+        if (!line.Button)
+            return;
+        using (ImRaii.Disabled(readOnly || session.MeasureClipBody == null))
+        {
+            if (ImGui.Button("Measure again###clip-measure"))
+            {
+                measures.Start(own, TimelineSession.ClipKey(loaded), layer.Key, null, session.MeasureClipBody);
+                if (fix.Partner is { } partner)
+                    measures.Start(own, TimelineSession.ClipKey(loaded), layer.Key, null, session.ClipPartnerRead(partner.Workspace), partner);
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(TimelineWindowViews.MeasureAgainTip);
+    }
+
+    /// <summary>The partner a Fix clipping layer keeps hands out of too, None for none, measured when picked, and why it doesn't count now.</summary>
+    private void DrawClipPartner(TimelineEditor current, MotionLayer layer, AnimationTimelineSource loaded)
+    {
+        var fix = layer.Fix!;
+        var name = fix.Partner is { } partner ? session.PartnerName(partner.Workspace) ?? TimelineWindowViews.ImpactPartnerGone : TimelineWindowViews.ImpactNoPartner;
+        if (ImpactFields.DrawPartner("##clip-partner", name, session.ImpactPicker, view => ClipPartnerPick.Current(fix.Partner, view), out var picked) &&
+            ClipPartnerPick.Picked(fix.Partner, picked, out var next) &&
+            current.Commit(MotionEdits.Replace(current.Document, layer with { Fix = fix with { Partner = next } })) && next is { Body: null })
+            session.ClipMeasure.Start(session.OwnBody, TimelineSession.ClipKey(loaded), layer.Key, current.Document, session.ClipPartnerRead(next.Workspace), next);
+        var off = TimelineWindowViews.ClipPartnerText(session.LinkStates.TryGetValue(layer.Key, out var state) ? state : null, layer, session.PartnerName, session.ActorName());
+        if (ClipPartnerPick.Line(fix.Partner, name, session.ClipMeasure.Measuring(layer.Key, partner: true), session.ClipMeasure.Problem(layer.Key, partner: true),
+                off, fix.Partner?.Body is not { } body || !session.ClipMeasure.Faceless(body)) is { } line)
+            DrawClipLine(line);
+        if (ClipPartnerPick.SpotLine(fix.Partner, name, off, fix.Partner != null && session.PartnerElsewhere(fix.Partner.Workspace)) is { } spot)
+            DrawClipLine(spot);
+    }
+
+    /// <summary>A Fix clipping body's line in its tone, with a spinner while it is measured.</summary>
+    private static void DrawClipLine(ClipBodyLine line)
+    {
         if (line.Tone == ClipLineTone.Busy)
         {
             Lu.Spinner();
@@ -913,15 +956,6 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
         if (line.Text.Length > 0)
             using (ImRaii.TextWrapPos(0))
                 ImGui.TextColored(line.Tone == ClipLineTone.Error ? Theme.Error : Theme.Muted, line.Text);
-        if (!line.Button)
-            return;
-        using (ImRaii.Disabled(readOnly || session.MeasureClipBody == null))
-        {
-            if (ImGui.Button("Measure again###clip-measure"))
-                measures.Start(own, TimelineSession.ClipKey(loaded), layer.Key, null, session.MeasureClipBody);
-        }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(TimelineWindowViews.MeasureAgainTip);
     }
 
     /// <summary> A root reset's parts (offset, rotation) and its rotation's axes, one checkbox each; a click is one undo step. </summary>
@@ -935,7 +969,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                 ImGui.SameLine(0, Theme.Scaled(10));
             first = false;
             var on = layer.Components.HasFlag(part);
-            if (ImGui.Checkbox(label + "##reset-" + label, ref on))
+            if (Lu.Checkbox(label + "##reset-" + label, ref on))
                 current.Commit(MotionEdits.Replace(current.Document, layer with { Components = on ? layer.Components | part : layer.Components & ~part }));
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(tip);
@@ -950,7 +984,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                     ImGui.SameLine(0, Theme.Scaled(10));
                 first = false;
                 var on = fix.Axes.HasFlag(axis);
-                if (ImGui.Checkbox(label + "##axis-" + label, ref on))
+                if (Lu.Checkbox(label + "##axis-" + label, ref on))
                     current.Commit(MotionEdits.Replace(current.Document, layer with { Fix = fix with { Axes = on ? fix.Axes | axis : fix.Axes & ~axis } }));
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                     ImGui.SetTooltip(tip);
@@ -973,7 +1007,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                 ImGui.SameLine(0, Theme.Scaled(10));
             first = false;
             var on = layer.Components.HasFlag(part);
-            if (ImGui.Checkbox(part switch { PoseComponents.Rotation => "Rotation", PoseComponents.Position => "Move", _ => "Scale" } + "##part-" + part, ref on))
+            if (Lu.Checkbox(part switch { PoseComponents.Rotation => "Rotation", PoseComponents.Position => "Move", _ => "Scale" } + "##part-" + part, ref on))
                 current.Commit(MotionEdits.Replace(current.Document, layer with { Components = on ? layer.Components | part : layer.Components & ~part }));
         }
     }
@@ -1074,7 +1108,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
 
     /// <summary>
     /// The selected key's way to the next key: the layer's, a preset, or its own curve, drawn below with
-    /// two handles to drag. Dragging a handle makes the curve the key's own.
+    /// two handles to drag. A choice goes to every picked key; dragging a handle makes the curve this key's own.
     /// </summary>
     private void DrawKeyEase(TimelineEditor current, MotionLayer layer, MotionKey key, bool readOnly)
     {
@@ -1088,18 +1122,18 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             ImGui.TextUnformatted("To the next key");
             ImGui.SameLine(0, Theme.Gap);
             ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(120), ImGui.GetContentRegionAvail().X));
-            var preview = key.Ease is { } own ? TimelineWindowViews.EaseName(own) : $"Layer default ({TimelineWindowViews.EaseName(layer.Interpolation)})";
+            var agree = current.EaseKeys(layer, key).All(item => item.Ease == key.Ease);
+            var preview = !agree ? "Mixed" : key.Ease is { } own ? TimelineWindowViews.EaseName(own) : $"Layer default ({TimelineWindowViews.EaseName(layer.Interpolation)})";
             using (var combo = ImRaii.Combo("##key-ease", preview))
             {
                 if (combo.Success)
                 {
-                    if (ImGui.Selectable($"Layer default ({TimelineWindowViews.EaseName(layer.Interpolation)})", key.Ease == null) && key.Ease != null)
-                        current.Commit(MotionEdits.SetEase(current.Document, layer.Key, key.Frame, null));
+                    if (ImGui.Selectable($"Layer default ({TimelineWindowViews.EaseName(layer.Interpolation)})", agree && key.Ease == null))
+                        current.SetKeyEase(layer, key, null);
                     foreach (var mode in TimelineWindowViews.LayerEases.Add(MotionInterpolation.Custom))
                     {
-                        if (ImGui.Selectable(TimelineWindowViews.EaseName(mode), key.Ease == mode) && key.Ease != mode)
-                            current.Commit(MotionEdits.SetEase(current.Document, layer.Key, key.Frame, mode,
-                                mode == MotionInterpolation.Custom ? MotionEvaluator.CurveOf(layer, key) ?? MotionCurve.Linear : null));
+                        if (ImGui.Selectable(TimelineWindowViews.EaseName(mode), agree && key.Ease == mode))
+                            current.SetKeyEase(layer, key, mode);
                         if (ImGui.IsItemHovered())
                             ImGui.SetTooltip(TimelineWindowViews.EaseHint(mode));
                     }
@@ -1109,8 +1143,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                     // The layer's way (null) comes first, as in the list.
                     MotionInterpolation?[] modes = [null, .. TimelineWindowViews.LayerEases, MotionInterpolation.Custom];
                     if (LinkUi.ComboWheel.Pick(modes, key.Ease, steps) is var mode && mode != key.Ease)
-                        current.Commit(MotionEdits.SetEase(current.Document, layer.Key, key.Frame, mode,
-                            mode == MotionInterpolation.Custom ? MotionEvaluator.CurveOf(layer, key) ?? MotionCurve.Linear : null));
+                        current.SetKeyEase(layer, key, mode);
                 }
             }
             DrawEaseCurve(current, layer, key, readOnly);
@@ -1232,7 +1265,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
     /// The layer's keys: click one to move the playhead there and select it. The Motion keys layer's are its key poses, with a value
     /// or without, once they are found.
     /// </summary>
-    private static void DrawLayerKeys(TimelineEditor current, MotionLayer layer)
+    private void DrawLayerKeys(TimelineEditor current, MotionLayer layer)
     {
         var poses = MotionEdits.IsMotionKeys(layer) && current.KeyPlan is { } plan ? plan.Poses : default;
         if (!poses.IsDefault)
@@ -1260,7 +1293,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
     }
 
     /// <summary> "Keys" and a chip per key at its frame, with its <paramref name="tip"/>: a click moves the playhead there and selects it. </summary>
-    private static void DrawKeyChips(TimelineEditor current, MotionLayer layer, IEnumerable<int> frames, Func<int, string> tip)
+    private void DrawKeyChips(TimelineEditor current, MotionLayer layer, IEnumerable<int> frames, Func<int, string> tip)
     {
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Keys");
@@ -1273,10 +1306,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             var chosen = picked.Contains(frame);
             using var colour = ImRaii.PushColor(ImGuiCol.Button, Theme.Selection, chosen);
             if (ImGui.SmallButton($"{TimelineText.Seconds(frame)}##key-{frame}"))
-            {
-                current.Playhead = frame;
-                current.SelectLayer(layer.Key, frame);
-            }
+                LayerStrip.GoToKey(current, layer, frame, pause);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(tip(frame));
         }
@@ -1442,6 +1472,13 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
     private CancellationTokenSource? copyCancel;
     private string? copyLayer, copyClip, copyError;
 
+    /// <summary>Stops the donor reads under way, when the workspace goes.</summary>
+    internal void CancelReads()
+    {
+        idleCancel?.Cancel();
+        copyCancel?.Cancel();
+    }
+
     /// <summary>
     /// A copy motion layer's motion: the animation it copies (any the loader lists, read on a task as the collection plays
     /// it), how it fits the clip, a long donor's From frame, and the body-part chips that pick its bones.
@@ -1493,7 +1530,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("The last frame to copy. Ctrl+click to type.");
             var fit = copy.Fit;
-            if (ImGui.Checkbox("Fit to clip##copy-fit", ref fit))
+            if (Lu.Checkbox("Fit to clip##copy-fit", ref fit))
                 current.Commit(MotionEdits.Replace(current.Document, layer with { Copy = copy with { Fit = fit } }));
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Speeds up or slows down the copied frames to play once over the clip.");
@@ -1795,6 +1832,17 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             current.BeginFieldEdit();
         if (changed && next != null)
             current.Change(MotionEdits.Replace(current.Document, next));
+        if (ImGui.IsItemDeactivated())
+            current.EndFieldEdit();
+    }
+
+    /// <summary> A field edit of a number other values of the layer are trimmed to fit (<see cref="TimelineEditor.SetLayer"/>). </summary>
+    internal static void TrackLayer(TimelineEditor current, bool changed, string layer, Func<MotionLayer, MotionLayer> with)
+    {
+        if (ImGui.IsItemActivated())
+            current.BeginFieldEdit();
+        if (changed)
+            current.SetLayer(layer, with);
         if (ImGui.IsItemDeactivated())
             current.EndFieldEdit();
     }

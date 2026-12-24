@@ -268,13 +268,26 @@ def _bases_from_keys(armature, matched, frames: np.ndarray) -> np.ndarray:
     return bases
 
 
+def _posed(armature) -> list:
+    return [(pose_bone, tuple(pose_bone.location), tuple(pose_bone.rotation_quaternion), tuple(pose_bone.rotation_euler),
+             tuple(pose_bone.rotation_axis_angle), tuple(pose_bone.scale)) for pose_bone in armature.pose.bones]
+
+
+def _pose_again(posed) -> None:
+    for pose_bone, location, quaternion, euler, axis_angle, scale in posed:
+        pose_bone.location = location
+        pose_bone.rotation_quaternion = quaternion
+        pose_bone.rotation_euler = euler
+        pose_bone.rotation_axis_angle = axis_angle
+        pose_bone.scale = scale
+
+
 def _bases_from_scene(scene, armature, matched, names, frames: np.ndarray) -> np.ndarray:
     """Visual bases: each bone's pose relative to its matched ancestor as Blender shows it."""
     bases = np.empty((len(matched), len(frames), 4, 4))
     current, subframe = scene.frame_current, scene.frame_subframe
     # Changing frames plays the action over pose changes the user hasn't keyed; they come back after.
-    posed = [(pose_bone, tuple(pose_bone.location), tuple(pose_bone.rotation_quaternion), tuple(pose_bone.rotation_euler),
-              tuple(pose_bone.rotation_axis_angle), tuple(pose_bone.scale)) for pose_bone in armature.pose.bones]
+    posed = _posed(armature)
     try:
         for column, frame in enumerate(frames):
             whole = math.floor(frame)
@@ -296,12 +309,7 @@ def _bases_from_scene(scene, armature, matched, names, frames: np.ndarray) -> np
                 bases[slot, column] = np.linalg.inv(rest) @ pose
     finally:
         scene.frame_set(current, subframe=subframe)
-        for pose_bone, location, quaternion, euler, axis_angle, scale in posed:
-            pose_bone.location = location
-            pose_bone.rotation_quaternion = quaternion
-            pose_bone.rotation_euler = euler
-            pose_bone.rotation_axis_angle = axis_angle
-            pose_bone.scale = scale
+        _pose_again(posed)
     return bases
 
 
@@ -337,11 +345,13 @@ def _duration(scene, metadata: dict, start: int, end: int) -> float:
 
 
 def _frames(action) -> tuple[int, int]:
-    """An action's own frames: the range its send keyed, else its frame range."""
+    """An action's own frames: the range its send keyed and any keys added outside it, else its frame range."""
     metadata = _metadata(action)
     start, end = metadata.get("frameStart"), metadata.get("frameEnd")
     if isinstance(start, int) and isinstance(end, int) and end >= start:
-        return start, end
+        first, last = action.curve_frame_range
+        # A key a rounding step past a whole frame doesn't add another frame.
+        return min(start, math.floor(first + 1e-3)), max(end, math.ceil(last - 1e-3))
     start, end = action.frame_range
     return int(round(start)), int(round(end))
 
@@ -378,6 +388,7 @@ def _show(context, armature, name: str):
     slot = data.action_slot if previous is not None else None
     position = armature.data.pose_position
     frames = scene.frame_start, scene.frame_end, scene.frame_current
+    posed = _posed(armature)
     show_action(context, armature, action)
     _set_range(scene, *_frames(action))
 
@@ -388,6 +399,7 @@ def _show(context, armature, name: str):
         armature.data.pose_position = position
         _set_range(scene, frames[0], frames[1])
         scene.frame_set(frames[2])
+        _pose_again(posed)
     return restore
 
 

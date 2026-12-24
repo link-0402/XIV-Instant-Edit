@@ -41,11 +41,6 @@ public static class ModelMaterialRewriter
     private const int BoneTableV5Size = 132;
     private const int BoneTableV6HeaderSize = 4;
 
-    // Byte positions inside one LOD struct of the offsets that point elsewhere in the file.
-    private const int LodEdgeGeometryDataOffset = 32;
-    private const int LodVertexDataOffset = 52;
-    private const int LodIndexDataOffset = 56;
-
     // The material count is kept twice: in the file header and in the model header.
     private const int FileHeaderMaterialCount = 14;
     private const int ModelHeaderMaterialCount = 10;
@@ -54,14 +49,10 @@ public static class ModelMaterialRewriter
     private const int MeshMaterialIndex = 8;
     private const int MeshSubmeshCount = 12;
 
-    /// <summary>The material each mesh part references, in the file's own slot order.</summary>
-    /// <exception cref="InvalidDataException">The file is not a model this can read.</exception>
-    public static IReadOnlyList<string> ReadMaterials(byte[] data) => Parse(data).Materials;
-
     /// <summary>
-    /// The same, resolved the way the game and Penumbra resolve it: by walking the string block for
-    /// exactly StringCount entries and matching each reference against those entries' own start
-    /// offsets. A name that comes back empty is one neither of them can load, however readable it
+    /// The material each mesh part references, in the file's own slot order, resolved the way the
+    /// game and Penumbra resolve it: by walking the string block for exactly StringCount entries and
+    /// matching each reference against those entries' own start offsets. A name that comes back empty is one neither of them can load, however readable it
     /// looks in the raw bytes — so the build checks its own output with this before shipping it.
     /// </summary>
     /// <exception cref="InvalidDataException">The file is not a model this can read.</exception>
@@ -328,21 +319,8 @@ public static class ModelMaterialRewriter
         WriteU32(result, mdl.StringHeaderPos + 4, (uint)size);
         WriteU16(result, mdl.ModelDataPos + head + ModelHeaderMaterialCount, (ushort)materials.Length);
 
-        // Everything past the material table moved: the file header's vertex/index offsets…
-        for (int i = 0; i < 3; i++)
-        {
-            Shift(result, 16 + i * 4, delta);
-            Shift(result, 28 + i * 4, delta);
-        }
-
-        // …and the same offsets repeated per LOD, plus its edge geometry.
-        for (int lod = 0; lod < 3; lod++)
-        {
-            long at = mdl.LodsPos + head + lod * LodStructSize;
-            Shift(result, at + LodEdgeGeometryDataOffset, delta);
-            Shift(result, at + LodVertexDataOffset, delta);
-            Shift(result, at + LodIndexDataOffset, delta);
-        }
+        // Everything past the material table moved, the geometry too.
+        InstantEdit.Services.MdlOffsets.Move(result, (int)(mdl.LodsPos + head), offset => (uint)(offset + delta));
 
         for (int i = 0; i < elementParentOffsets.Length; i++)
             WriteU32(result, mdl.ElementIdsPos + head + i * ElementIdStructSize + 4, elementParentOffsets[i]);
@@ -583,14 +561,6 @@ public static class ModelMaterialRewriter
     {
         for (int i = 0; i < offsets.Length; i++)
             WriteU32(buffer, position + i * 4, offsets[i]);
-    }
-
-    /// <summary>Moves one absolute file offset along by <paramref name="delta"/>; 0 means "none" and stays.</summary>
-    private static void Shift(byte[] buffer, long position, int delta)
-    {
-        uint value = BitConverter.ToUInt32(buffer, (int)position);
-        if (value != 0)
-            WriteU32(buffer, position, (uint)(value + delta));
     }
 
     private static void WriteU32(byte[] buffer, long position, uint value)

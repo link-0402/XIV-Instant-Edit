@@ -1,7 +1,5 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface.Textures;
-using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services;
 using InstantEdit.Services.Materials;
@@ -10,43 +8,26 @@ using InstantEdit.Services.Previews;
 namespace InstantEdit.Ui.Material;
 
 /// <summary>
-/// Make dyeable: the Diffuse card's button and its popup. The diffuse is split into colour parts (off the draw thread, one
-/// run at a time), shown in three previews, and the apply step turns the material into a dyeable Dawntrail one in one undo step.
+/// Make dyeable: the Diffuse card's button and its popup. The diffuse is split into colour parts, which can be changed by hand
+/// (<see cref="DyeablePartsEditor"/>), and the apply step turns the material into a dyeable Dawntrail one in one undo step.
 /// </summary>
 internal sealed partial class MaterialWindow
 {
     private const string DyeablePopup = "Make dyeable##material-dyeable";
-    private static readonly string[] DyeableViews = ["Parts", "Diffuse", "Shading"];
 
-    /// <summary>What a slider rerun needs: the decoded diffuse, its UV domain (null: none), the old index's use, and the Diffuse view.</summary>
-    private sealed record DyeableLoad(DecodedTexture Diffuse, int[]? Domain, IndexUsage? OldUsage, IDalamudTextureWrap Preview);
-
-    private sealed record DyeableRun(DyeableAnalysis Analysis, float[] Factor, IDalamudTextureWrap Parts, IDalamudTextureWrap Shading) : IDisposable
+    /// <summary>What the apply step needs beside the parts, set before the parts are first shown: the UV domain (null: none) and the old index's use.</summary>
+    private sealed class DyeableLoad
     {
-        public void Dispose()
-        {
-            Parts.Dispose();
-            Shading.Dispose();
-        }
+        public int[]? Domain;
+        public IndexUsage? OldUsage;
     }
 
     private MaterialSession? dyeableFor;
     // The material the popup was opened on: any change to it (undo, redo) closes the popup.
     private MaterialDocument? dyeableDoc;
-    // One per open, so Cancel stops the work of that open between its steps.
-    private CancellationTokenSource? dyeableCancel;
+    private DyeablePartsEditor? dyeableEditor;
+    private DyeableLoad dyeableLoad = new();
     private bool openDyeable;
-    private Task<(DyeableLoad? Load, string? Problem)>? dyeableLoading;
-    private DyeableLoad? dyeableLoad;
-    private Task<DyeableRun>? dyeableRunning;
-    private float? dyeablePending;
-    private DyeableRun? dyeableShown;
-    private string? dyeableProblem;
-    private float dyeableSlider = DyeableParts.DefaultSlider;
-    private bool dyeableKeepShading = true;
-    private int dyeableView;
-
-    private bool DyeableBusy => dyeableLoading != null || dyeableRunning != null || dyeablePending != null;
 
     /// <summary>Opens the popup and starts reading the diffuse, the models' UVs and the old index.</summary>
     private void OpenDyeable(MaterialSession current)
@@ -66,16 +47,12 @@ internal sealed partial class MaterialWindow
         var (diffuseFile, indexFile, normalFile) = (Resolved(diffusePath), Resolved(indexPath), Resolved(normalPath));
         byte[]? Made(string? path) => path != null && current.NewFiles.TryGetValue(path, out var made) ? made : null;
         var (madeDiffuse, madeIndex, madeNormal) = (Made(diffusePath), Made(indexPath), Made(normalPath));
-        var cancel = CancellationTokenSource.CreateLinkedTokenSource(life.Token);
-        var token = cancel.Token;
-        dyeableCancel = cancel;
+        var load = dyeableLoad = new DyeableLoad();
         dyeableFor = current;
         dyeableDoc = doc;
-        dyeableSlider = DyeableParts.DefaultSlider;
-        dyeableKeepShading = true;
-        dyeableView = 0;
         openDyeable = true;
-        dyeableLoading = Task.Run<(DyeableLoad?, string?)>(async () =>
+        dyeableEditor ??= new DyeablePartsEditor(textures, log, "dyeable");
+        dyeableEditor.Open(async token =>
         {
             var bytes = madeDiffuse ?? await ReadTextureAsync(OwnTextureFile(source, diffusePath, diffuseFile) ?? diffuseFile).ConfigureAwait(false);
             if (bytes == null)
@@ -128,121 +105,23 @@ internal sealed partial class MaterialWindow
                 }
             }
             token.ThrowIfCancellationRequested();
-            var preview = await UploadDyeablePreview(diffuse.Bgra, diffuse.Width, diffuse.Height, "Diffuse").ConfigureAwait(false);
-            return (new DyeableLoad(diffuse, domain, oldUsage, preview), null);
-        }, token);
-    }
-
-    private Task<IDalamudTextureWrap> UploadDyeablePreview(byte[] bgra, int width, int height, string name)
-        => DyeablePreview.Upload(textures, bgra, width, height, name);
-
-    /// <summary>Finds the parts for a slider position; while a run is on its way, the newest position waits for it.</summary>
-    private void StartDyeableRun(float slider)
-    {
-        if (dyeableLoad is not { } load)
-            return;
-        if (dyeableRunning != null)
-        {
-            dyeablePending = slider;
-            return;
-        }
-        if (dyeableCancel is not { } cancel)
-            return;
-        var token = cancel.Token;
-        var tolerance = DyeableParts.Tolerance(slider);
-        dyeableRunning = Task.Run(async () =>
-        {
-            var analysis = DyeableParts.Find(load.Diffuse, load.Domain, tolerance, token);
-            token.ThrowIfCancellationRequested();
-            var factor = DyeableTextures.ShadingFactor(load.Diffuse, analysis);
-            token.ThrowIfCancellationRequested();
-            var parts = await UploadDyeablePreview(DyeablePopupModel.PartsImage(analysis), analysis.Width, analysis.Height, "Parts").ConfigureAwait(false);
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                var shading = await UploadDyeablePreview(DyeablePopupModel.ShadingImage(factor), analysis.Width, analysis.Height, "Shading").ConfigureAwait(false);
-                return new DyeableRun(analysis, factor, parts, shading);
-            }
-            catch
-            {
-                parts.Dispose();
-                throw;
-            }
-        }, token);
-    }
-
-    private void PollDyeable()
-    {
-        if (dyeableLoading is { IsCompleted: true } loaded)
-        {
-            dyeableLoading = null;
-            if (loaded.IsCompletedSuccessfully && loaded.Result.Load is { } load)
-            {
-                dyeableLoad = load;
-                StartDyeableRun(dyeableSlider);
-            }
-            else
-                dyeableProblem = loaded.IsCompletedSuccessfully ? loaded.Result.Problem : Unwrap(loaded.Exception);
-        }
-        if (dyeableRunning is not { IsCompleted: true } ran)
-            return;
-        dyeableRunning = null;
-        if (!ran.IsCompletedSuccessfully)
-        {
-            log.Warning(ran.Exception!, "Make dyeable could not find the parts.");
-            dyeableProblem = Unwrap(ran.Exception);
-        }
-        else if (dyeablePending != null)
-            ran.Result.Dispose();
-        else
-        {
-            dyeableShown?.Dispose();
-            dyeableShown = ran.Result;
-        }
-        if (dyeablePending is { } next)
-        {
-            dyeablePending = null;
-            if (dyeableProblem == null)
-                StartDyeableRun(next);
-        }
+            (load.Domain, load.OldUsage) = (domain, oldUsage);
+            return (new DyeableInput(diffuse, domain), string.Empty);
+        }, DyeableParts.DefaultSlider, keepShading: true, edits: null, life.Token);
     }
 
     /// <summary>Drops the popup's state and textures; work still on its way disposes its textures when it lands.</summary>
     private void ReleaseDyeable()
     {
-        if (dyeableCancel is { } cancel)
-        {
-            cancel.Cancel();
-            // Disposed once the work holding its token has ended.
-            Task.WhenAll(new Task?[] { dyeableLoading, dyeableRunning }.OfType<Task>())
-                .ContinueWith(_ => cancel.Dispose(), TaskScheduler.Default);
-        }
-        dyeableCancel = null;
+        dyeableEditor?.Release();
         dyeableDoc = null;
-        DisposeWhenDone(dyeableLoading, result => result.Load?.Preview.Dispose());
-        DisposeWhenDone(dyeableRunning, result => result.Dispose());
-        dyeableLoading = null;
-        dyeableRunning = null;
-        dyeablePending = null;
-        dyeableShown?.Dispose();
-        dyeableShown = null;
-        dyeableLoad?.Preview.Dispose();
-        dyeableLoad = null;
-        dyeableProblem = null;
         dyeableFor = null;
         openDyeable = false;
     }
 
-    private static void DisposeWhenDone<T>(Task<T>? task, Action<T> dispose)
-        => task?.ContinueWith(done =>
-        {
-            if (done.IsCompletedSuccessfully)
-                dispose(done.Result);
-        }, TaskScheduler.Default);
-
     private void DrawDyeablePopup(MaterialSession current)
     {
-        PollDyeable();
+        dyeableEditor?.Poll();
         if (openDyeable)
         {
             openDyeable = false;
@@ -255,8 +134,8 @@ internal sealed partial class MaterialWindow
                 ReleaseDyeable();
             return;
         }
-        var problem = dyeableProblem;
-        if (problem != null || !ReferenceEquals(dyeableFor, current) || !ReferenceEquals(dyeableDoc, current.Current)
+        var problem = dyeableEditor?.Problem;
+        if (dyeableEditor is not { } editor || problem != null || !ReferenceEquals(dyeableFor, current) || !ReferenceEquals(dyeableDoc, current.Current)
             || !DyeableConversion.CanConvert(current.Current))
         {
             if (problem != null)
@@ -267,90 +146,51 @@ internal sealed partial class MaterialWindow
             return;
         }
 
-        var busy = DyeableBusy;
-        var shown = dyeableShown;
-        var box = new Vector2(Theme.Scaled(240));
-        using (ImRaii.Group())
-        {
-            var wrap = busy ? null : dyeableView switch
-            {
-                0 => shown?.Parts,
-                1 => dyeableLoad?.Preview,
-                _ => shown?.Shading,
-            };
-            if (wrap != null)
-                LocalWidgets.FittedImage(wrap, box);
-            else
-                DyeablePreview.DrawFindingParts(box);
-            var buttonWidth = (box.X - ImGui.GetStyle().ItemSpacing.X * 2) / 3;
-            for (var i = 0; i < DyeableViews.Length; i++)
-            {
-                if (i > 0)
-                    ImGui.SameLine();
-                var active = dyeableView == i;
-                using var colour = ImRaii.PushColor(ImGuiCol.Button, Theme.Selection, active)
-                    .Push(ImGuiCol.ButtonHovered, Theme.WithAlpha(Theme.Selection, .85f), active);
-                if (ImGui.Button($"{DyeableViews[i]}##dyeable-view", new Vector2(buttonWidth, 0)))
-                    dyeableView = i;
-            }
-        }
+        editor.DrawPicture();
         ImGui.SameLine(0, Theme.Scaled(14));
         var width = Theme.Scaled(290);
+        float right;
         using (ImRaii.Group())
         {
-            var left = ImGui.GetCursorPosX();
-            if (shown != null)
-                DyeablePreview.DrawParts(shown.Analysis, dyeableKeepShading, left, width);
-            ImGui.Spacing();
-            ImGui.TextColored(Theme.Label, "Grouping");
-            ImGui.SetNextItemWidth(width);
-            ImGui.SliderFloat("##dyeable-grouping", ref dyeableSlider, 0f, 1f, string.Empty, ImGuiSliderFlags.AlwaysClamp);
-            if (ImGui.IsItemDeactivatedAfterEdit())
-                StartDyeableRun(dyeableSlider);
-            ImGui.TextColored(Theme.Muted, "Loose");
-            ImGui.SameLine();
-            ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), left + width - ImGui.CalcTextSize("Strict").X));
-            ImGui.TextColored(Theme.Muted, "Strict");
-            ImGui.Spacing();
-            ImGui.Checkbox("Keep shading##dyeable-keep-shading", ref dyeableKeepShading);
+            right = ImGui.GetCursorPosX() + width;
+            editor.DrawSide(width);
             var doc = current.Current;
-            var notes = DyeablePopupModel.Notes(doc.Table != null, dyeableLoad?.OldUsage, LegacyConversion.IsLegacyShader(doc.ShaderPackage), shown?.Analysis);
+            var notes = DyeablePopupModel.Notes(doc.Table != null, editor.View != null ? dyeableLoad.OldUsage : null, LegacyConversion.IsLegacyShader(doc.ShaderPackage), editor.View?.Analysis);
             if (notes.Count > 0)
             {
                 ImGui.Spacing();
-                using var wrapText = ImRaii.TextWrapPos(left + width);
+                using var wrapText = ImRaii.TextWrapPos(right);
                 foreach (var note in notes)
                     ImGui.TextColored(note.Warning ? Theme.Warning : Theme.Hint, note.Text);
             }
         }
 
         ImGui.Spacing();
-        var ready = !busy && working == null && shown is { Analysis.Parts.Count: > 0 };
+        var ready = !editor.Busy && working == null && editor.View != null;
         using (ImRaii.Disabled(!ready))
         {
-            if (ImGui.Button("Make dyeable##dyeable-apply") && ready && dyeableLoad is { } load)
+            if (ImGui.Button("Make dyeable##dyeable-apply") && ready && editor.View is { } view)
             {
-                ApplyDyeable(current, shown!, dyeableKeepShading, load);
+                ApplyDyeable(current, view.Split, editor.Edits, editor.KeepShading, dyeableLoad);
                 ImGui.CloseCurrentPopup();
             }
         }
         ImGui.SameLine();
         if (ImGui.Button("Cancel##dyeable-cancel"))
             ImGui.CloseCurrentPopup();
+        editor.DrawUndo(right);
         ImGui.EndPopup();
     }
 
     /// <summary>
-    /// Makes the material dyeable from the shown parts, on the material as it is now: the new table, a new index texture and
+    /// Makes the material dyeable from the shown parts (found again at full size), on the material as it is now: the new table, a new index texture and
     /// (when one is written, <see cref="DyeablePopupModel.NewMask"/>) a new mask, as one undo step. Nothing reaches the disk
     /// before Save.
     /// </summary>
-    private void ApplyDyeable(MaterialSession current, DyeableRun run, bool keepShading, DyeableLoad load)
+    private void ApplyDyeable(MaterialSession current, DyeableSplit split, DyeableEdits? edits, bool keepShading, DyeableLoad load)
     {
         var oldUsage = load.OldUsage;
         var doc = current.Current;
-        var analysis = run.Analysis;
-        var factor = run.Factor;
         var legacy = LegacyConversion.IsLegacyShader(doc.ShaderPackage);
         var kind = LegacyConversion.MaskKind(doc);
         var normal = doc.Slots.FirstOrDefault(slot => slot.SamplerId == NormalSampler && slot.Path.Length > 0)?.Path
@@ -359,7 +199,7 @@ internal sealed partial class MaterialWindow
         var resolvedMask = mask != null && resolvedTextures.TryGetValue(mask, out var found) ? found : mask;
         var madeMask = mask != null && current.NewFiles.TryGetValue(mask, out var made) ? made : null;
         var source = current.Source;
-        var parts = analysis.Parts.Count;
+        var parts = 0;
         var indexPath = string.Empty;
         var maskPath = string.Empty;
         byte[]? indexBytes = null;
@@ -387,9 +227,12 @@ internal sealed partial class MaterialWindow
                     return "Could not read the mask texture format, so nothing changed.";
                 }
             }
+            var analysis = DyeableParts.Finish(split, edits, cancel: life.Token);
+            parts = analysis.Parts.Count;
+            var factor = DyeableTextures.ShadingFactor(split.Diffuse, analysis);
             maskBytes = DyeablePopupModel.NewMask(oldMask, legacy, kind, keepShading, factor, analysis.Width, analysis.Height);
             var old = DyeableConversion.SourceTable(doc);
-            var domain = load.Domain ?? UvDomain.FromAlpha(load.Diffuse.Bgra, load.Diffuse.Width, load.Diffuse.Height);
+            var domain = load.Domain ?? UvDomain.FromAlpha(split.Diffuse.Bgra, split.Diffuse.Width, split.Diffuse.Height);
             table = DyeableConversion.Table(old, oldUsage, analysis, keepShading, DyeableConversion.Template(old, DyeableConversion.DefaultTemplate), domain);
             indexBytes = DyeableTextures.IndexTexture(analysis);
             // the mask the material reads now may be shared, so the new one never takes its path

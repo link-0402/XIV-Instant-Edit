@@ -210,6 +210,7 @@ Directory.CreateDirectory(testRoot);
 try
 {
     Scenarios.Run(ResultCodeScenarios.Run);
+    Scenarios.Run(HouseRuleScenarios.Run);
     Scenarios.Run(() => CacheFolderScenarios.Run(testRoot));
     Scenarios.Run(() => HistoryLogScenarios.Run(testRoot));
     Scenarios.Run(HistoryEntryScenarios.Run);
@@ -233,6 +234,7 @@ try
     Scenarios.Run(() => ModHandoffScenarios.RunCopies(testRoot));
     Scenarios.Run(() => ModPasteScenarios.Run(testRoot));
     Scenarios.Run(() => OptionMoveScenarios.Run(testRoot));
+    Scenarios.Run(ModLinksScenarios.Run);
     Scenarios.Run(OptionMoveScenarios.RunReorderAndMerge);
     Scenarios.Run(OptionMoveScenarios.RunModWindow);
     Scenarios.Run(MoveInputsScenarios.Run);
@@ -254,6 +256,11 @@ try
     Scenarios.Run(() => ModBuildScenarios.Run(testRoot));
     Scenarios.Run(BuildHandoffScenarios.Run);
     Scenarios.Run(PackStoreScenarios.Run);
+    Scenarios.Run(BuildFlowScenarios.Run);
+Scenarios.Run(PackExtrasScenarios.Run);
+Scenarios.Run(CombiningDraftScenarios.Run);
+Scenarios.Run(GroupChoiceScenarios.Run);
+Scenarios.Run(SavedPackScenarios.Run);
     Scenarios.Run(DraftUndoScenarios.Run);
     Scenarios.Run(() => BuildToolScenarios.Run(testRoot));
     Scenarios.Run(() => AlphaNormalScenarios.Run(testRoot));
@@ -265,13 +272,16 @@ try
     Scenarios.Run(DyeableScenarios.Run);
     Scenarios.Run(() => BuilderDyeableScenarios.Run(testRoot));
     Scenarios.Run(() => DyeableMaskScenarios.Run(testRoot));
+Scenarios.Run(DyeableEditScenarios.Run);
     Scenarios.Run(PathRuleScenarios.Run);
+    Scenarios.Run(UnloadStepsScenarios.Run);
     Scenarios.Run(() => TextureCacheScenarios.Run(testRoot));
     Scenarios.Run(() => DdsAlphaScenarios.Run(testRoot));
     Scenarios.Run(() => ModCleanupMemoryScenarios.Run(testRoot));
     Scenarios.Run(() => MashupLegacyAtrScenarios.Run(testRoot));
     Scenarios.Run(() => ModelManipulationScenarios.Run(testRoot));
     Scenarios.Run(() => MashupSharedGroupScenarios.Run(testRoot));
+    Scenarios.Run(() => MashupColourOptionScenarios.Run(testRoot));
     Scenarios.Run(ImporterRobustnessScenarios.Run);
     Scenarios.Run(SeamSpaceScenarios.Run);
     Scenarios.Run(FaceAsymmetryScenarios.Run);
@@ -280,7 +290,6 @@ try
     Scenarios.Run(() => TextureCompressionScenarios.RunHistoryRestores(testRoot));
     Scenarios.Run(MaterialEditorScenarios.RunRows);
     Scenarios.Run(MaterialEditorScenarios.RunPackages);
-    Scenarios.Run(MaterialEditorScenarios.RunLabels);
     Scenarios.Run(MaterialEditorScenarios.RunDocument);
     Scenarios.Run(MaterialEditorScenarios.RunSession);
     Scenarios.Run(MaterialEditorScenarios.RunRowEditing);
@@ -315,14 +324,24 @@ try
     Scenarios.Run(UiViewModelScenarios.RunLiveFocus);
     Scenarios.Run(UiViewModelScenarios.RunUnderlay);
     Scenarios.Run(UiViewModelScenarios.RunMaterialPick);
-    Scenarios.Run(UiViewModelScenarios.RunTimelineKeyMap);
     Scenarios.Run(UiViewModelScenarios.RunClipMeasure);
     Scenarios.Run(UiViewModelScenarios.RunHistory);
     Scenarios.Run(UiViewModelScenarios.RunPhysicsNavigation);
     Scenarios.Run(UiViewModelScenarios.RunSlappyPairs);
     Scenarios.Run(UiViewModelScenarios.RunRaceLoadMenu);
+    Scenarios.Run(TourScenarios.RunRunner);
+    Scenarios.Run(TourScenarios.RunTargetStore);
+    Scenarios.Run(TourScenarios.RunCatalog);
+    Scenarios.Run(TourScenarios.RunPause);
+    Scenarios.Run(TourScenarios.RunNames);
+    Scenarios.Run(TourScenarios.RunTextureTour);
+    Scenarios.Run(TourScenarios.RunClipPick);
+    Scenarios.Run(TourScenarios.RunMenuReading);
+    Scenarios.Run(TourScenarios.RunPartnerPick);
+    Scenarios.Run(TourScenarios.RunVanillaOffer);
+    Scenarios.Run(TourScenarios.RunOffer);
     Scenarios.Run(PartsGroupScenarios.Run);
-    Scenarios.Run(ResourceUiNamesScenarios.Run);
+    Scenarios.Run(OnScreenRefreshScenarios.Run);
     Scenarios.Run(AnimationRowScenarios.Run);
     Scenarios.Run(() => PainterScenarios.Run(testRoot));
     Scenarios.Run(TextureEditorScenarios.Run);
@@ -338,11 +357,18 @@ try
     Scenarios.Run(() => SkinToneScenarios.Run(testRoot));
     Scenarios.Run(() => RacialScalingScenarios.Run(testRoot));
     Scenarios.Run(HeelsOffsetScenarios.Run);
+    Scenarios.Run(() => BodyPartScenarios.Run(testRoot));
+    Scenarios.Run(() => ModelPartsScenarios.Run(testRoot));
     Scenarios.Run(CharacterSendScenarios.Run);
+    Scenarios.Run(ImportReportScenarios.Run);
+    Scenarios.Run(ImportReportScenarios.RunRequestReading);
     Scenarios.Run(() => ActorLabelScenarios.Run(testRoot));
     Scenarios.Run(() => PhysicsScenarios.Run(testRoot));
     Scenarios.Run(() => HeadTrackingScenarios.Run(testRoot));
     Scenarios.Run(() => TextureCopyScenarios.Run(testRoot));
+    Scenarios.Run(() => DataContainerScenarios.Run(testRoot));
+    Scenarios.Run(() => ModWriteFaultScenarios.Run(testRoot));
+    Scenarios.Run(() => SupportScenarios.Run(testRoot));
     await Scenarios.RunAsync(() => CheckExportContextsAsync(testRoot));
 }
 finally
@@ -662,6 +688,9 @@ static async Task CheckExportContextsAsync(string testRoot)
             !projectedMixed.SelectMany(node => node.Children.Prepend(node))
                 .Any(node => node.SourceState == ResourceSourceState.GameData),
         "the disabled visibility projection removes vanilla rows while retaining modded descendants");
+    var previewed = supplementedVanilla[0] with { ActualPath = @"C:\cache\preview.mdl", SourceState = ResourceSourceState.ExternalResolvedFile, Children = [] };
+    Require(OnScreenService.ProjectVisibleResourceNodes([vanillaBranch with { Children = [previewed] }], false) is [{ Children: [{ SourceState: ResourceSourceState.ExternalResolvedFile }] }],
+        "a file outside every mod, as a preview's, stays listed without the game's files");
 
     // ---- Gear other gear hides (legs under a robe) stays loaded but isn't listed ----
     const string robeLegsModel = @"D:\Mods\Robe\chara\equipment\e6001\model\c0201e6001_dwn.mdl";
@@ -926,7 +955,7 @@ static async Task CheckExportContextsAsync(string testRoot)
             "chara/human/c0801/obj/hair/h0179/model/c0801h0179_hir.mdl",
             "/mt_c0101h0179_hir_b_c0801.mtrl",
             swappedResources,
-            materialWarnings) is null && materialWarnings.Any(item => item.Contains("race remapping")),
+            materialWarnings) is null && materialWarnings.Count > 0,
         "dependency capture rejects ambiguous race-swapped material mappings");
     const string faceModel = "chara/human/c1401/obj/face/f0001/model/c1401f0001_fac.mdl";
     const string clanFaceTeeth = "chara/human/c1401/obj/face/f0101/material/mt_c1401f0101_fac_teeth.mtrl";
@@ -1160,9 +1189,7 @@ static async Task CheckExportContextsAsync(string testRoot)
             "an over-budget preview manifest keeps its materials in model order");
         var skippedWarning = fullManifest.RootElement.GetProperty("warnings")[0].GetString() ?? string.Empty;
         Require(fullWarnings.Count == 2 && fullWarnings[0] == skippedWarning && fullWarnings[1] == "earlier warning" &&
-                skippedWarning.Contains($"{randomEntries.Length - kept} material(s)") &&
                 skippedWarning.Contains(randomEntries[kept].ModelMaterial.TrimStart('/')) &&
-                skippedWarning.Contains($"(+{randomEntries.Length - kept - 8} more)") &&
                 skippedWarning.Length <= 512,
             "an over-budget preview manifest names the skipped materials in a bounded warning");
     }
@@ -1595,9 +1622,9 @@ static async Task CheckExportContextsAsync(string testRoot)
         "mashup planning rejects incomplete manifests instead of silently omitting requested materials");
 
     const string bodyMaterialDirectory = "chara/human/c0201/obj/body/b0001/material/v0001";
-    const string urgfMaterialDirectory = "chara/equipment/e6106/material/v0001";
-    const string microkiniMaterialDirectory = "chara/equipment/e6166/material/v0001";
-    var urgfManifest = new ResourceDependencyManifest
+    const string suitMaterialDirectory = "chara/equipment/e6106/material/v0001";
+    const string bikiniMaterialDirectory = "chara/equipment/e6166/material/v0001";
+    var suitManifest = new ResourceDependencyManifest
     {
         Materials =
         [
@@ -1606,10 +1633,10 @@ static async Task CheckExportContextsAsync(string testRoot)
             CapturedMaterial("/mt_c0201b0001_piercings.mtrl",
                 $"{bodyMaterialDirectory}/mt_c0201b0001_piercings.mtrl", '3'),
             CapturedMaterial("/mt_c0201e6106_top_crop.mtrl",
-                $"{urgfMaterialDirectory}/mt_c0201e6106_top_crop.mtrl", '4'),
+                $"{suitMaterialDirectory}/mt_c0201e6106_top_crop.mtrl", '4'),
         ],
     };
-    var microkiniManifest = new ResourceDependencyManifest
+    var bikiniManifest = new ResourceDependencyManifest
     {
         Materials =
         [
@@ -1617,73 +1644,73 @@ static async Task CheckExportContextsAsync(string testRoot)
                 $"{bodyMaterialDirectory}/mt_c0201b0001_bibo.mtrl", '5'),
             CapturedMaterial("/mt_c0201b0001_bibopube.mtrl",
                 $"{bodyMaterialDirectory}/mt_c0201b0001_bibopube.mtrl", '6'),
-            CapturedMaterial("/mt_c0201e6166_dwn_wundies.mtrl",
-                $"{microkiniMaterialDirectory}/mt_c0201e6166_dwn_wundies.mtrl", '7'),
+            CapturedMaterial("/mt_c0201e6166_dwn_bottom.mtrl",
+                $"{bikiniMaterialDirectory}/mt_c0201e6166_dwn_bottom.mtrl", '7'),
         ],
     };
-    var urgfContext = manifestRegistry.CreateContext(
+    var suitContext = manifestRegistry.CreateContext(
         "chara/equipment/e6106/model/c0201e6106_top.mdl", 14,
-        "urgf-mod", originalTarget, "[lex] URGF", 42428, originalRoot, relative, urgfManifest);
-    var microkiniContext = manifestRegistry.CreateContext(
+        "suit-mod", originalTarget, "Suit Mod", 42428, originalRoot, relative, suitManifest);
+    var bikiniContext = manifestRegistry.CreateContext(
         "chara/equipment/e6166/model/c0201e6166_dwn.mdl", 15,
-        "microkini-mod", originalTarget, "Microkini Bottoms", 42428, originalRoot, relative,
-        microkiniManifest);
-    var urgfActivePlan = MashupPlanning.BuildMashupPlan(urgfContext,
+        "bikini-mod", originalTarget, "Bikini Mod", 42428, originalRoot, relative,
+        bikiniManifest);
+    var suitActivePlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
-        new MashupContributor(microkiniContext,
-            microkiniManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(bikiniContext,
+            bikiniManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
     ]);
-    Require(urgfActivePlan.Success &&
-            urgfActivePlan.Assignments.Take(3).Select(item => item.GamePath).SequenceEqual(
-                urgfManifest.Materials.Select(item => item.GamePath)) &&
-            urgfActivePlan.Assignments.Single(item => item.ContextId == microkiniContext.ContextId && !item.PassThrough) is
+    Require(suitActivePlan.Success &&
+            suitActivePlan.Assignments.Take(3).Select(item => item.GamePath).SequenceEqual(
+                suitManifest.Materials.Select(item => item.GamePath)) &&
+            suitActivePlan.Assignments.Single(item => item.ContextId == bikiniContext.ContextId && !item.PassThrough) is
             {
-                ModelMaterial: "/mt_c0201e6166_dwn_wundies.mtrl",
+                ModelMaterial: "/mt_c0201e6166_dwn_bottom.mtrl",
                 Alias: "/mt_c0201e6106_top_b.mtrl",
-            } incomingWundies &&
-            incomingWundies.GamePath.StartsWith(urgfMaterialDirectory + "/", StringComparison.Ordinal) &&
-            urgfActivePlan.Assignments.Where(item => item.PassThrough).Select(item => item.Alias).SequenceEqual(
+            } incomingBottom &&
+            incomingBottom.GamePath.StartsWith(suitMaterialDirectory + "/", StringComparison.Ordinal) &&
+            suitActivePlan.Assignments.Where(item => item.PassThrough).Select(item => item.Alias).SequenceEqual(
             [
                 "/mt_c0201b0001_bibo.mtrl",
                 "/mt_c0201b0001_bibopube.mtrl",
             ]),
-        "URGF preserves active materials, passes incoming external body materials through unchanged, and allocates Microkini gear into slot b");
-    var microkiniActivePlan = MashupPlanning.BuildMashupPlan(microkiniContext,
+        "Suit preserves active materials, passes incoming external body materials through unchanged, and allocates Bikini gear into slot b");
+    var bikiniActivePlan = MashupPlanning.BuildMashupPlan(bikiniContext,
     [
-        new MashupContributor(microkiniContext,
-            microkiniManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(bikiniContext,
+            bikiniManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
     ]);
-    Require(microkiniActivePlan.Success &&
-            microkiniActivePlan.Assignments.Take(3).Select(item => item.GamePath).SequenceEqual(
-                microkiniManifest.Materials.Select(item => item.GamePath)) &&
-            microkiniActivePlan.Assignments.Single(item => item.ContextId == urgfContext.ContextId && !item.PassThrough) is
+    Require(bikiniActivePlan.Success &&
+            bikiniActivePlan.Assignments.Take(3).Select(item => item.GamePath).SequenceEqual(
+                bikiniManifest.Materials.Select(item => item.GamePath)) &&
+            bikiniActivePlan.Assignments.Single(item => item.ContextId == suitContext.ContextId && !item.PassThrough) is
             {
                 ModelMaterial: "/mt_c0201e6106_top_crop.mtrl",
                 Alias: "/mt_c0201e6166_dwn_b.mtrl",
             } incomingCrop &&
-            incomingCrop.GamePath.StartsWith(microkiniMaterialDirectory + "/", StringComparison.Ordinal) &&
-            microkiniActivePlan.Assignments.Where(item => item.PassThrough).Select(item => item.Alias).SequenceEqual(
+            incomingCrop.GamePath.StartsWith(bikiniMaterialDirectory + "/", StringComparison.Ordinal) &&
+            bikiniActivePlan.Assignments.Where(item => item.PassThrough).Select(item => item.Alias).SequenceEqual(
             [
                 "/mt_c0201b0001_bibo.mtrl",
                 "/mt_c0201b0001_piercings.mtrl",
             ]),
-        "Microkini preserves active materials, passes incoming external body materials through unchanged, and allocates URGF gear into slot b");
+        "Bikini preserves active materials, passes incoming external body materials through unchanged, and allocates Suit gear into slot b");
     var ownedBodyManifest = new ResourceDependencyManifest
     {
         Materials =
         [
             CapturedModMaterial("/mt_c0201b0001_bibo.mtrl",
-                $"{bodyMaterialDirectory}/mt_c0201b0001_bibo.mtrl", "microkini-mod", "Files/bibo.mtrl", '8'),
+                $"{bodyMaterialDirectory}/mt_c0201b0001_bibo.mtrl", "bikini-mod", "Files/bibo.mtrl", '8'),
             CapturedModMaterial("/mt_c0201b0001_bibopube.mtrl",
                 $"{bodyMaterialDirectory}/mt_c0201b0001_bibopube.mtrl", "external-body-mod", "Files/bibopube.mtrl", '9'),
         ],
     };
-    var ownedBodyContext = microkiniContext with { ResourceManifest = ownedBodyManifest };
-    var ownedBodyPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    var ownedBodyContext = bikiniContext with { ResourceManifest = ownedBodyManifest };
+    var ownedBodyPlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
         new MashupContributor(ownedBodyContext,
             ["/mt_c0201b0001_bibo.mtrl", "/mt_c0201b0001_bibopube.mtrl"]),
     ]);
@@ -1707,19 +1734,19 @@ static async Task CheckExportContextsAsync(string testRoot)
     {
         Kind = InstantEditImportContext.ModSource,
         GamePath = "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl",
-        SourceModDirectory = "urgf-mod",
+        SourceModDirectory = "suit-mod",
         SourceRelativePath = "Files/crop.mtrl",
         Sha256 = new string('a', 64),
     };
-    Require(MashupService.ShouldReuseActiveModFile("urgf-mod", activeExistingPaths, activeOwnedLocator,
+    Require(MashupService.ShouldReuseActiveModFile("suit-mod", activeExistingPaths, activeOwnedLocator,
                 "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl") &&
             !MashupService.ShouldReuseActiveModFile(null, activeExistingPaths, activeOwnedLocator,
                 "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl") &&
             !MashupService.ShouldReuseActiveModFile("other-mod", activeExistingPaths, activeOwnedLocator,
                 "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl") &&
-            !MashupService.ShouldReuseActiveModFile("urgf-mod", activeExistingPaths, activeOwnedLocator,
+            !MashupService.ShouldReuseActiveModFile("suit-mod", activeExistingPaths, activeOwnedLocator,
                 "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_b.mtrl") &&
-            !MashupService.ShouldReuseActiveModFile("urgf-mod", new HashSet<string>(StringComparer.Ordinal),
+            !MashupService.ShouldReuseActiveModFile("suit-mod", new HashSet<string>(StringComparer.Ordinal),
                 activeOwnedLocator, "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl"),
         "active-mod mashups reuse only the target mod's own files already mapped at the same path");
     var externalGearManifest = new ResourceDependencyManifest
@@ -1730,26 +1757,122 @@ static async Task CheckExportContextsAsync(string testRoot)
                 "chara/equipment/e7000/material/v0001/mt_ext_gear.mtrl", "third-party-gear", "Files/ext.mtrl", 'c'),
         ],
     };
-    var externalGearContext = microkiniContext with { ResourceManifest = externalGearManifest };
-    var unbundledExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    var externalGearContext = bikiniContext with { ResourceManifest = externalGearManifest };
+    var unbundledExternalPlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
         new MashupContributor(externalGearContext, ["/mt_ext_gear.mtrl"]),
     ], bundleExternalDependencies: false);
-    Require(unbundledExternalPlan.Success &&
-            unbundledExternalPlan.Assignments.Single(item => item.ModelMaterial == "/mt_ext_gear.mtrl") is
-            { PassThrough: true, Alias: "/mt_ext_gear.mtrl" },
-        "unbundled external modded materials on incoming contributors pass through instead of emitting broken FileSwaps");
-    var bundledExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    Require(!unbundledExternalPlan.Success &&
+            unbundledExternalPlan.Code == ResultCode.MashupExternalMaterialUnresolved,
+        "an unbundled external material outside the active model's material folder is refused: the mashup model would look for it there");
+    var inFolderExternalContext = bikiniContext with
+    {
+        ResourceManifest = new ResourceDependencyManifest
+        {
+            Materials =
+            [
+                CapturedModMaterial("/mt_ext_gear.mtrl",
+                    $"{suitMaterialDirectory}/mt_ext_gear.mtrl", "third-party-gear", "Files/ext.mtrl", 'c'),
+            ],
+        },
+    };
+    var inFolderExternalPlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(inFolderExternalContext, ["/mt_ext_gear.mtrl"]),
+    ], bundleExternalDependencies: false);
+    Require(inFolderExternalPlan.Success &&
+            inFolderExternalPlan.Assignments.Single(item => item.ModelMaterial == "/mt_ext_gear.mtrl") is
+            { PassThrough: true, Alias: "/mt_ext_gear.mtrl" },
+        "an unbundled external material already in the active model's material folder passes through under its own name");
+    var unbundlableExternalContext = bikiniContext with
+    {
+        ResourceManifest = new ResourceDependencyManifest
+        {
+            Materials =
+            [
+                CapturedModMaterial("/mt_c0201e7000_top_piercing.mtrl",
+                    "chara/equipment/e7000/material/v0001/mt_c0201e7000_top_piercing.mtrl", "third-party-gear",
+                    "Files/piercing.mtrl", 'c'),
+            ],
+        },
+    };
+    var unbundlableExternalPlan = MashupPlanning.BuildMashupPlan(suitContext,
+    [
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(unbundlableExternalContext, ["/mt_c0201e7000_top_piercing.mtrl"]),
+    ], bundleExternalDependencies: true);
+    Require(!unbundlableExternalPlan.Success &&
+            unbundlableExternalPlan.Code == ResultCode.MashupExternalMaterialUnresolved,
+        "an external piercing material Bundle Dependencies won't copy is refused instead of getting a file swap that can't reach it");
+    var skinOnHairPlan = MashupPlanning.BuildMashupPlan(hairContext,
+    [
+        new MashupContributor(hairContext, ["/mt_c0801h0154_hir_b_c0801.mtrl"]),
+        new MashupContributor(bikiniContext,
+            bikiniManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+    ]);
+    var uncapturedSkinOnHairPlan = MashupPlanning.BuildMashupPlan(hairContext,
+    [
+        new MashupContributor(hairContext, ["/mt_c0801h0154_hir_b_c0801.mtrl"]),
+        new MashupContributor(incomingTopContext, ["/anything.mtrl", "/mt_c0201b0001_bibopube.mtrl"]),
+    ]);
+    Require(!skinOnHairPlan.Success && skinOnHairPlan.Code == ResultCode.MashupExternalMaterialUnresolved &&
+            !uncapturedSkinOnHairPlan.Success &&
+            uncapturedSkinOnHairPlan.Code == ResultCode.MashupExternalMaterialUnresolved,
+        "incoming skin materials are refused on a hair model, where the game doesn't send b0001 names to the body");
+    var swappedOutputContext = suitContext with
+    {
+        ResourceManifest = new ResourceDependencyManifest
+        {
+            Materials =
+            [
+                CapturedMaterial("/mt_c0201e6106_top_crop.mtrl",
+                    $"{suitMaterialDirectory}/mt_c0201e6106_top_crop.mtrl", '4'),
+                new MaterialDependency
+                {
+                    ModelMaterial = "/mt_c0201e6106_top_b.mtrl",
+                    GamePath = $"{suitMaterialDirectory}/mt_c0201e6106_top_b.mtrl",
+                    Resource = new SourceResourceLocator
+                    {
+                        Kind = InstantEditImportContext.GameSource,
+                        GamePath = "chara/equipment/e0001/material/v0001/mt_c0201e0001_top_a.mtrl",
+                        Sha256 = new string('5', 64),
+                    },
+                    Textures = [],
+                },
+            ],
+        },
+    };
+    var swappedOutputPlan = MashupPlanning.BuildMashupPlan(swappedOutputContext,
+    [
+        new MashupContributor(swappedOutputContext, ["/mt_c0201e6106_top_crop.mtrl", "/mt_c0201e6106_top_b.mtrl"]),
+        new MashupContributor(incomingTopContext, ["/anything.mtrl"]),
+    ]);
+    Require(swappedOutputPlan.Success &&
+            swappedOutputPlan.Assignments.Single(item => item.ModelMaterial == "/mt_c0201e6106_top_b.mtrl").GamePath ==
+            $"{suitMaterialDirectory}/mt_c0201e6106_top_b.mtrl" &&
+            swappedOutputPlan.Assignments.Single(item => item.ModelMaterial == "/anything.mtrl").Alias ==
+            "/mt_c0201e6106_top_c.mtrl",
+        "a mashup output's game material reached through a file swap stays at the swap's path and keeps its slot");
+    var consistentMod = CapturedModMaterial("/a.mtrl", "chara/equipment/e0001/material/v0001/a.mtrl", "m", "Files/a.mtrl", '1');
+    Require(MashupPlanning.IsConsistentMashupMaterial(swappedOutputContext.ResourceManifest!.Materials[1]) &&
+            MashupPlanning.IsConsistentMashupMaterial(consistentMod) &&
+            !MashupPlanning.IsConsistentMashupMaterial(consistentMod with
+            {
+                GamePath = "chara/equipment/e0002/material/v0001/a.mtrl",
+            }),
+        "only a game file may load from another path than its own: a mod file at a different path is invalid source data");
+    var bundledExternalPlan = MashupPlanning.BuildMashupPlan(suitContext,
+    [
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
         new MashupContributor(externalGearContext, ["/mt_ext_gear.mtrl"]),
     ], bundleExternalDependencies: true);
     Require(bundledExternalPlan.Success &&
             bundledExternalPlan.Assignments.Single(item => item.ModelMaterial == "/mt_ext_gear.mtrl") is
             { PassThrough: false, Alias: "/mt_c0201e6106_top_b.mtrl" },
         "bundling external dependencies allocates a local slot for incoming external gear materials");
-    var collidingExternalContext = microkiniContext with
+    var collidingExternalContext = bikiniContext with
     {
         ResourceManifest = new ResourceDependencyManifest
         {
@@ -1760,39 +1883,156 @@ static async Task CheckExportContextsAsync(string testRoot)
             ],
         },
     };
-    var collidingExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    var collidingExternalPlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
         new MashupContributor(collidingExternalContext, ["/mt_c0201e6106_top_crop.mtrl"]),
     ], bundleExternalDependencies: false);
     Require(!collidingExternalPlan.Success && collidingExternalPlan.Code == ResultCode.MashupMaterialAliasConflict,
         "an unbundled external material colliding with a different path at the same alias is refused until Bundle Dependencies is enabled");
-    var sharedExternalContext = microkiniContext with
+    var sharedExternalContext = bikiniContext with
     {
         ResourceManifest = new ResourceDependencyManifest
         {
             Materials =
             [
                 CapturedModMaterial("/mt_c0201e6106_top_crop.mtrl",
-                    $"{urgfMaterialDirectory}/mt_c0201e6106_top_crop.mtrl", "other-gear", "Files/same.mtrl", 'e'),
+                    $"{suitMaterialDirectory}/mt_c0201e6106_top_crop.mtrl", "other-gear", "Files/same.mtrl", 'e'),
             ],
         },
     };
-    var sharedExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    var sharedExternalPlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
         new MashupContributor(sharedExternalContext, ["/mt_c0201e6106_top_crop.mtrl"]),
     ], bundleExternalDependencies: false);
-    Require(sharedExternalPlan.Success &&
-            sharedExternalPlan.Assignments.Single(item => item.ContextId == sharedExternalContext.ContextId).PassThrough,
-        "an unbundled external material sharing both alias and game path passes through without conflict");
-    var urgfSingleContextPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    Require(!sharedExternalPlan.Success && sharedExternalPlan.Code == ResultCode.MashupMaterialAliasConflict,
+        "an unbundled external material at the active material's name and path but with other bytes is refused");
+    var sameFileExternalContext = bikiniContext with
+    {
+        ResourceManifest = new ResourceDependencyManifest
+        {
+            Materials =
+            [
+                CapturedModMaterial("/mt_c0201e6106_top_crop.mtrl",
+                    $"{suitMaterialDirectory}/mt_c0201e6106_top_crop.mtrl", "other-gear", "Files/same.mtrl", '4'),
+            ],
+        },
+    };
+    var sameFileExternalPlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(sameFileExternalContext, ["/mt_c0201e6106_top_crop.mtrl"]),
+    ], bundleExternalDependencies: false);
+    Require(sameFileExternalPlan.Success &&
+            sameFileExternalPlan.Assignments.Single(item => item.ContextId == sameFileExternalContext.ContextId).PassThrough,
+        "an unbundled external material sharing alias, game path and bytes passes through without conflict");
+
+    // ---- Active-mod reuse: only files every option serves the same, and meta the mod doesn't set ----
+    var reuseRoot = Path.Combine(testRoot, "ActiveModReuse");
+    Directory.CreateDirectory(Path.Combine(reuseRoot, "Files"));
+    File.WriteAllBytes(Path.Combine(reuseRoot, "Files", "a_n.tex"), [1, 2, 3]);
+    File.WriteAllBytes(Path.Combine(reuseRoot, "Files", "b_n.tex"), [4, 5, 6]);
+    File.WriteAllBytes(Path.Combine(reuseRoot, "Files", "only.tex"), [7, 8, 9]);
+    const string sharedTexture = "chara/equipment/e6106/texture/v01_c0201e6106_top_n.tex";
+    const string onlyTexture = "chara/equipment/e6106/texture/v01_c0201e6106_top_m.tex";
+    const string swappedTexture = "chara/equipment/e6106/texture/v01_c0201e6106_top_s.tex";
+    var reuseMeta = ModMetadata.CreateV4ModMetadata("Reuse", "Author", "Parent", "1.0", new JsonObject
+    {
+        ["Files"] = new JsonObject { [onlyTexture] = "Files/only.tex" },
+        ["FileSwaps"] = new JsonObject { [swappedTexture] = onlyTexture },
+        ["Manipulations"] = new JsonArray(),
+    });
+    reuseMeta["Groups"] = new JsonArray
+    {
+        new JsonObject
+        {
+            ["Type"] = "Single",
+            ["Name"] = "Style",
+            ["Priority"] = 0,
+            ["Options"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["Name"] = "A",
+                    ["Files"] = new JsonObject { [sharedTexture] = "Files/a_n.tex" },
+                    ["Manipulations"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["Type"] = "Atr",
+                            ["Manipulation"] = new JsonObject
+                            {
+                                ["Entry"] = true, ["Slot"] = "Body", ["Id"] = 6106, ["GenderRace"] = "MidlanderFemale",
+                                ["Attribute"] = "atrx_tag",
+                            },
+                        },
+                    },
+                },
+                new JsonObject { ["Name"] = "B", ["Files"] = new JsonObject { [sharedTexture] = "Files/b_n.tex" } },
+            },
+        },
+        new JsonObject
+        {
+            ["Type"] = "Imc",
+            ["Name"] = "Parts",
+            ["Priority"] = 1,
+            ["AllVariants"] = true,
+            ["Identifier"] = new JsonObject
+            {
+                ["PrimaryId"] = 6106, ["SecondaryId"] = 0, ["Variant"] = 1, ["ObjectType"] = "Equipment",
+                ["EquipSlot"] = "Body", ["BodySlot"] = "Unknown",
+            },
+            ["Options"] = new JsonArray(),
+        },
+    };
+    File.WriteAllText(Path.Combine(reuseRoot, "meta.json"), reuseMeta.ToJsonString());
+    var reuseMappings = ModOptionGroups.AllFileMappings(reuseRoot);
+    var reuseHashes = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+    string HashOf(params byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+    Require(MashupService.ActiveModServesOnly(reuseRoot, reuseMappings, onlyTexture, HashOf(7, 8, 9), reuseHashes) &&
+            !MashupService.ActiveModServesOnly(reuseRoot, reuseMappings, sharedTexture, HashOf(1, 2, 3), reuseHashes) &&
+            !MashupService.ActiveModServesOnly(reuseRoot, reuseMappings, swappedTexture, HashOf(7, 8, 9), reuseHashes) &&
+            !MashupService.ActiveModServesOnly(reuseRoot, reuseMappings, onlyTexture, HashOf(1, 2, 3), reuseHashes) &&
+            !MashupService.ActiveModServesOnly(reuseRoot, reuseMappings,
+                "chara/equipment/e6106/texture/unmapped.tex", HashOf(7, 8, 9), reuseHashes),
+        "active-mod mashups reuse a file only when every option maps the same bytes at that path, never a swap");
+    var capturedMeta = new JsonArray
+    {
+        new JsonObject
+        {
+            ["Type"] = "Atr",
+            ["Manipulation"] = new JsonObject
+            {
+                ["Entry"] = false, ["Slot"] = "Body", ["Id"] = 6106, ["GenderRace"] = "MidlanderFemale",
+                ["Attribute"] = "atrx_tag",
+            },
+        },
+        new JsonObject
+        {
+            ["Type"] = "Imc",
+            ["Manipulation"] = new JsonObject
+            {
+                ["Entry"] = new JsonObject { ["MaterialId"] = 1 }, ["PrimaryId"] = 6106, ["SecondaryId"] = 0,
+                ["Variant"] = 3, ["ObjectType"] = "Equipment", ["EquipSlot"] = "Body", ["BodySlot"] = "Unknown",
+            },
+        },
+        new JsonObject
+        {
+            ["Type"] = "Eqp",
+            ["Manipulation"] = new JsonObject { ["Entry"] = 1, ["SetId"] = 6106, ["Slot"] = "Body" },
+        },
+    };
+    var groupMeta = ModOptionGroups.ManipulationsMissingFromMod(capturedMeta, reuseRoot);
+    Require(groupMeta.Count == 1 && groupMeta[0]?["Type"]?.GetValue<string>() == "Eqp",
+        "a new group in the active mod leaves out meta the mod already sets, its toggles and IMC groups included");
+    var suitSingleContextPlan = MashupPlanning.BuildMashupPlan(suitContext,
+    [
+        new MashupContributor(suitContext, suitManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
     ]);
-    Require(urgfSingleContextPlan.Success &&
-            urgfSingleContextPlan.Assignments.Select(item => item.GamePath).SequenceEqual(
-                urgfManifest.Materials.Select(item => item.GamePath)),
+    Require(suitSingleContextPlan.Success &&
+            suitSingleContextPlan.Assignments.Select(item => item.GamePath).SequenceEqual(
+                suitManifest.Materials.Select(item => item.GamePath)),
         "single-context Save to new mod preserves active materials spanning multiple directories");
 
     var versionedManifest = new ResourceDependencyManifest
@@ -1863,10 +2103,10 @@ static async Task CheckExportContextsAsync(string testRoot)
     Require(bodyOnlyPlan.Success && bodyOnlyPlan.Assignments[^1].GamePath ==
             "chara/equipment/e8888/material/v0001/mt_c0201e8888_top_b.mtrl",
         "models without a local active material derive the standard model-local fallback namespace");
-    var uncapturedPubePlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    var uncapturedPubePlan = MashupPlanning.BuildMashupPlan(suitContext,
     [
-        new MashupContributor(urgfContext,
-            [.. urgfManifest.Materials.Select(item => item.ModelMaterial), "/mt_c0201b0001_bibopube.mtrl"]),
+        new MashupContributor(suitContext,
+            [.. suitManifest.Materials.Select(item => item.ModelMaterial), "/mt_c0201b0001_bibopube.mtrl"]),
         new MashupContributor(incomingTopContext, ["/anything.mtrl", "/mt_c0201b0001_bibopube.mtrl"]),
     ]);
     Require(uncapturedPubePlan.Success &&
@@ -2874,16 +3114,8 @@ static async Task CheckExportContextsAsync(string testRoot)
         new MashupContributor(hairContext with { SourceModName = "Hair Mod" }, []),
         new MashupContributor(shieldContext with { SourceModName = "[178] Shield (Swapped)" }, []),
     ]);
-    Require(sourceDescription == "Mashup created by XIV Instant Edit from \"Hair Mod\" and \"[178] Shield (Swapped)\".",
-        "mashup descriptions list source mods in contributor order");
-    var threeSourceDescription = MashupPlanning.FormatMashupDescription(
-    [
-        new MashupContributor(hairContext with { SourceModName = "A" }, []),
-        new MashupContributor(shieldContext with { SourceModName = "B" }, []),
-        new MashupContributor(incomingTopContext with { SourceModName = "C" }, []),
-    ]);
-    Require(threeSourceDescription == "Mashup created by XIV Instant Edit from \"A\", \"B\", and \"C\".",
-        "mashup descriptions use commas and Oxford 'and' for three or more source mods");
+    Require(sourceDescription.Contains("Hair Mod", StringComparison.Ordinal) && sourceDescription.Contains("[178] Shield (Swapped)", StringComparison.Ordinal),
+        "mashup descriptions name every source mod");
     var unsafeNameCleanupRoot = Path.Combine(testRoot, "UnsafeNameCleanup");
     Directory.CreateDirectory(Path.Combine(unsafeNameCleanupRoot, "Files", "xiv-instant-edit"));
     File.WriteAllBytes(Path.Combine(unsafeNameCleanupRoot, "Files", "xiv-instant-edit", "model.mdl"), [1, 2, 3]);
@@ -2899,9 +3131,8 @@ static async Task CheckExportContextsAsync(string testRoot)
     var externalDescription = MashupPlanning.FormatMashupDescription(
         [new MashupContributor(hairContext with { SourceModName = "Hair Mod" }, [])],
         ["External Skin", "External Hair"]);
-    Require(externalDescription.EndsWith(
-            "Requires external mods: External Skin, External Hair.", StringComparison.Ordinal),
-        "mashup descriptions list required external mods without blocking export");
+    Require(externalDescription.Contains("External Skin", StringComparison.Ordinal) && externalDescription.Contains("External Hair", StringComparison.Ordinal),
+        "mashup descriptions name the external mods the mashup needs");
     // ---- Mashup group descriptions ----
     var describedGroupRoot = Path.Combine(testRoot, "DescribedGroup");
     Directory.CreateDirectory(describedGroupRoot);

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -323,9 +324,16 @@ public sealed partial class ExportServer : IDisposable
         public string? Remedy { get; set; }
         [JsonPropertyName("diagnosticId")]
         public string? DiagnosticId { get; set; }
+        [JsonPropertyName("skippedParts")]
+        public List<string?>? SkippedParts { get; set; }
+        [JsonPropertyName("skippedPartCount")]
+        public int SkippedPartCount { get; set; }
+
+        /// <summary>What an import that went through reports; null when its fields are out of bounds.</summary>
+        public ImportReport? Report() => ImportReport.Read(ImportId!, Status!, SkippedParts, SkippedPartCount);
     }
 
-    private sealed record HttpRequest(string Method, string Path, byte[] Body);
+    internal sealed record HttpRequest(string Method, string Path, byte[] Body);
     internal sealed record StagedExport(string FilePath, string DirectoryPath);
 
     private readonly Configuration    _config;
@@ -340,6 +348,10 @@ public sealed partial class ExportServer : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private const int MaxRequestBytes = 256 * 1024;
     private const int MaxHeaderBytes = 64 * 1024;
+    // The time a client has to send its whole request, and how long each read of it may wait: one that
+    // trickles bytes would otherwise hold one of the few client slots for days.
+    private static readonly TimeSpan RequestReadTime = TimeSpan.FromSeconds(15);
+    private const int ReadTimeoutMs = 10_000;
     private const long MaxExportBytes = 512L * 1024 * 1024;
 
     private readonly object _listenerLock = new();
@@ -351,7 +363,16 @@ public sealed partial class ExportServer : IDisposable
     private Task? _runTask;
     private bool _disposed;
 
+    /// <summary> Why nothing can be received, or null while the listener runs. </summary>
+    public string? Problem { get; private set; }
+
     public event Action<BridgeFailure>? ImportFailureReceived;
+
+    /// <summary> Blender ran an import: whether it failed, and what it left out. Raised on the request's worker, after <see cref="ImportFailureReceived"/>. </summary>
+    public event Action<ImportReport>? ImportReported;
+
+    /// <summary> A model export from Blender ended: whether it succeeded, and its result code. Raised on the request's worker. </summary>
+    public event Action<bool, ResultCode>? ExportLanded;
 
     /// <summary> Serves the /painter/* requests from the Substance Painter plugin. </summary>
     private Painter.PainterJobService? _painter;
@@ -396,10 +417,13 @@ public sealed partial class ExportServer : IDisposable
                 var runCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
                 _runCts = runCts;
                 _runTask = Task.Run(() => RunAsync(listener, runCts.Token));
+                Problem = null;
             }
             catch (Exception e)
             {
                 _log.Error(e, $"Could not start export receiver on port {_config.ListenPort}.");
+                Problem = e is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse }
+                    ? $"Port {_config.ListenPort} is already in use." : $"Port {_config.ListenPort} can't be opened.";
                 _listener = null;
                 _runCts?.Dispose();
                 _runCts = null;
@@ -502,16 +526,15 @@ public sealed partial class ExportServer : IDisposable
         using (client)
         using (var stream = client.GetStream())
         {
-            stream.ReadTimeout = 10_000;
             stream.WriteTimeout = 10_000;
             try
             {
-                var (request, error) = ReadRequest(stream);
+                var (request, error) = ReadRequest(stream, RequestReadTime);
                 if (error is not null || request is null)
                 {
                     var browser = error == BrowserRequestRefused;
                     var failure = StructuredError(
-                        browser ? 403 : 400,
+                        browser ? 403 : error?.Code == ResultCode.RequestTimedOut ? 408 : 400,
                         "http_request",
                         "request_receipt",
                         error?.Code ?? ResultCode.MalformedHttpRequest,
@@ -652,6 +675,15 @@ public sealed partial class ExportServer : IDisposable
         if (!string.Equals(context.ImportId, status.ImportId, StringComparison.Ordinal))
             return Error(401, ResultCode.ImportIdMismatch, "import status identifier was rejected");
 
+        if (status.Status != ImportReport.FailedStatus)
+        {
+            var report = status.Report()!;
+            if (report.Note.Length > 0)
+                _log.Warning($"Import {report.ImportId}: {report.Note}");
+            RaiseImportReported(report);
+            return (200, Json(new { ok = true, code = ResultCode.ImportReportRecorded }));
+        }
+
         var failure = BridgeFailure.Create(
             "blender_addon",
             "import",
@@ -671,7 +703,20 @@ public sealed partial class ExportServer : IDisposable
         {
             _log.Error(e, $"Import failure notification handler failed for {failure.DiagnosticId}.");
         }
+        RaiseImportReported(ImportReport.FailedImport(context.ImportId));
         return (200, Json(new { ok = true, code = ResultCode.ImportFailureRecorded }));
+    }
+
+    private void RaiseImportReported(ImportReport report)
+    {
+        try
+        {
+            ImportReported?.Invoke(report);
+        }
+        catch (Exception e)
+        {
+            _log.Error(e, $"Import report handler failed for {report.ImportId}.");
+        }
     }
 
     private (int Status, string Body) HandleContextReattach(HttpRequest request)
@@ -978,8 +1023,8 @@ public sealed partial class ExportServer : IDisposable
         StagedExport? staged = null;
         try
         {
-            var stageResult = await StageExportFileAsync(
-                mashup.FilePath!, mashup.Size, mashup.Sha256!).ConfigureAwait(false);
+            var stageResult = await StageModelAsync(
+                activeContext, mashup.FilePath!, mashup.Size, mashup.Sha256!).ConfigureAwait(false);
             staged = stageResult.Export;
             if (stageResult.Error is not null)
                 receipt = new ExportReceipt(false, stageResult.Error.Value.Code, stageResult.Error.Value.Message);
@@ -1107,7 +1152,8 @@ public sealed partial class ExportServer : IDisposable
             StagedExport? staged = null;
             try
             {
-                var stageResult = await StageExportFileAsync(
+                var stageResult = await StageModelAsync(
+                    reservation.Context,
                     export.FilePath!,
                     export.Size,
                     export.Sha256!).ConfigureAwait(false);
@@ -1155,6 +1201,9 @@ public sealed partial class ExportServer : IDisposable
 
             _contexts.CompleteExport(export.ContextId!, export.ExportId!, receipt);
             _log.Information($"Export {receipt.Code.Wire()}: {receipt.Message}");
+            // A listener that throws never fails the export.
+            try { ExportLanded?.Invoke(receipt.Success, receipt.Code); }
+            catch (Exception e) { _log.Warning(e, "A listener of a landed export failed."); }
             return ResultResponse(receipt);
 
         async Task<ExportReceipt> ApplyExport(
@@ -1411,7 +1460,7 @@ public sealed partial class ExportServer : IDisposable
     {
         if (ValidateSchemaVersion(request.Schema, "instant-edit.import-status", request.Version, 1) is { } schemaError)
             return schemaError;
-        if (!string.Equals(request.Status, "failed", StringComparison.Ordinal))
+        if (!ImportReport.IsStatus(request.Status))
             return ResultCode.InvalidStatus;
         if (!string.Equals(request.Component, "blender_addon", StringComparison.Ordinal))
             return ResultCode.InvalidComponent;
@@ -1420,6 +1469,8 @@ public sealed partial class ExportServer : IDisposable
         if (string.IsNullOrWhiteSpace(request.PluginInstanceId) || !IsSafeId(request.ContextId) ||
             !IsSafeId(request.ImportId) || string.IsNullOrWhiteSpace(request.Capability))
             return ResultCode.MissingField;
+        if (request.Status != ImportReport.FailedStatus)
+            return request.Report() is null ? ResultCode.InvalidImportReport : null;
         if (!IsSafeDiagnosticValue(request.Stage, 64))
             return ResultCode.InvalidStage;
         if (!IsSafeDiagnosticValue(request.Code, 128))
@@ -1602,9 +1653,39 @@ public sealed partial class ExportServer : IDisposable
     private static bool IsSafeVariantName(string value)
         => PathRules.IsSafeVariantName(value);
 
-    private static bool IsSafeId(string? value)
-        => !string.IsNullOrWhiteSpace(value) && value.Length <= 128 &&
-           value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+    private static bool IsSafeId(string? value) => ExportContextRegistry.IsSafeId(value);
+
+    /// <summary>
+    /// Stages an export made from <paramref name="context"/>'s model, for every destination. A face model gets back the neck table
+    /// Blender's export leaves out (<see cref="NeckSeam.NeckMorphKeeper"/>); whatever goes wrong with that, the export goes on without it.
+    /// </summary>
+    private async Task<(StagedExport? Export, (ResultCode Code, string Message)? Error)> StageModelAsync(
+        InstantEditImportContext context, string filePath, long expectedSize, string expectedSha256)
+    {
+        var result = await StageExportFileAsync(filePath, expectedSize, expectedSha256).ConfigureAwait(false);
+        if (result.Export is not { } staged || !NeckSeam.NeckSeamAnalyzer.IsFaceModel(context.GamePath))
+            return result;
+        try
+        {
+            if (await ReadSentModelAsync(context).ConfigureAwait(false) is { } original && NeckSeam.NeckMorphKeeper.RestoreFile(staged.FilePath, original))
+                _log.Information($"Kept the neck connection data of {context.GamePath}.");
+        }
+        catch (Exception e)
+        {
+            _log.Warning(e, $"Could not keep the neck connection data of {context.GamePath}.");
+        }
+        return result;
+    }
+
+    /// <summary>The model a context was sent to Blender from as it is now: its mod file, which an export in place replaces, or the game's file. Null when it is gone.</summary>
+    private async Task<byte[]?> ReadSentModelAsync(InstantEditImportContext context)
+    {
+        if (context.DestinationState == InstantEditImportContext.NewModRequiredDestination)
+            return await _mashups.ReadGameFileAsync(context.ResolvedGamePath).ConfigureAwait(false);
+        return context.TargetFilePath is { Length: > 0 } file && new FileInfo(file) is { Exists: true, Length: <= MaxExportBytes }
+            ? await File.ReadAllBytesAsync(file).ConfigureAwait(false)
+            : null;
+    }
 
     internal static async Task<(StagedExport? Export, (ResultCode Code, string Message)? Error)> StageExportFileAsync(
         string filePath,
@@ -1901,7 +1982,8 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.InvalidModName or ResultCode.InvalidVariantName or ResultCode.InvalidVariantTarget or
             ResultCode.InvalidStatus or ResultCode.InvalidComponent or ResultCode.InvalidOperation or
             ResultCode.InvalidStage or ResultCode.InvalidErrorCode or ResultCode.InvalidCause or
-            ResultCode.InvalidRemedy or ResultCode.InvalidDiagnosticId or ResultCode.InvalidExportFile or
+            ResultCode.InvalidRemedy or ResultCode.InvalidDiagnosticId or ResultCode.InvalidImportReport or
+            ResultCode.InvalidExportFile or
             ResultCode.InvalidContributors or ResultCode.InvalidAttributeGroups or ResultCode.InvalidEstEntries or
             ResultCode.InvalidHairSkeleton or ResultCode.InvalidBackupName or ResultCode.InvalidBackupClear or
             ResultCode.InvalidRace or ResultCode.InvalidSizes or ResultCode.InvalidSizeName or
@@ -1922,12 +2004,14 @@ public sealed partial class ExportServer : IDisposable
         ResultCode.InternalError => "processing",
         ResultCode.RequestHeadersInvalid or ResultCode.RequestLineInvalid or ResultCode.ContentLengthInvalid or
             ResultCode.RequestBodyTooLarge or ResultCode.RequestTooLarge or ResultCode.RequestBodyIncomplete or
+            ResultCode.RequestTimedOut or
             ResultCode.RequestForbidden or ResultCode.RequestRejected or ResultCode.MissingVariantTarget or
             ResultCode.PenumbraSetupRequiresVariant or ResultCode.PenumbraSetupRequiresGroupName or
             ResultCode.DuplicateContext or ResultCode.Accepted or ResultCode.ServerStopped or
             ResultCode.ContextReattached or ResultCode.ContextRevoked or ResultCode.ContextRemoved or
             ResultCode.DuplicateExport or ResultCode.ExportPending or ResultCode.ExportComplete or
-            ResultCode.ImportFailureRecorded or ResultCode.ExportApplied or ResultCode.ExportAppliedWithWarnings or
+            ResultCode.ImportFailureRecorded or ResultCode.ImportReportRecorded or
+            ResultCode.ExportApplied or ResultCode.ExportAppliedWithWarnings or
             ResultCode.ApplyFailed or ResultCode.DestinationUnsafe or ResultCode.MissingNewModName or
             ResultCode.UnexpectedNewModName or ResultCode.MissingSourceTarget or ResultCode.StaleVariantTarget or
             ResultCode.AmbiguousSourceOption or ResultCode.SourceOptionUnavailable or ResultCode.WriteFailed or
@@ -1949,6 +2033,7 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.MashupMaterialAliasConflict or ResultCode.MashupMaterialPathConflict or
             ResultCode.MashupTargetMaterialDirectoryAmbiguous or ResultCode.MashupTargetMaterialDirectoryInvalid or
             ResultCode.MashupTargetMaterialFamilyAmbiguous or ResultCode.MashupMaterialSlotsExhausted or
+            ResultCode.MashupExternalMaterialUnresolved or
             ResultCode.MashupPlanReady or ResultCode.MashupModelMismatch or ResultCode.MashupTextureConflict or
             ResultCode.MashupSourceChanged or ResultCode.MashupMaterialRewriteFailed or
             ResultCode.MashupMaterialHashConflict or ResultCode.MashupMappingConflict or ResultCode.MashupFailed or
@@ -1991,6 +2076,7 @@ public sealed partial class ExportServer : IDisposable
         ResultCode.InternalError => RemedyInternal,
         ResultCode.RequestHeadersInvalid or ResultCode.RequestLineInvalid or ResultCode.ContentLengthInvalid or
             ResultCode.RequestBodyTooLarge or ResultCode.RequestTooLarge or ResultCode.RequestBodyIncomplete or
+            ResultCode.RequestTimedOut or
             ResultCode.RequestForbidden or ResultCode.RequestRejected or ResultCode.InvalidErrorResponse or
             ResultCode.InvalidUtf8 or ResultCode.InvalidJson or ResultCode.InvalidSize or ResultCode.InvalidSha256 or
             ResultCode.InvalidModName or ResultCode.InvalidVariantName or ResultCode.InvalidVariantTarget or
@@ -1998,6 +2084,7 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.PenumbraSetupRequiresGroupName or ResultCode.InvalidStatus or ResultCode.InvalidComponent or
             ResultCode.InvalidOperation or ResultCode.InvalidStage or ResultCode.InvalidErrorCode or
             ResultCode.InvalidCause or ResultCode.InvalidRemedy or ResultCode.InvalidDiagnosticId or
+            ResultCode.InvalidImportReport or
             ResultCode.InvalidExportFile or ResultCode.InvalidContributors or ResultCode.InvalidAttributeGroups or
             ResultCode.InvalidEstEntries or ResultCode.InvalidHairSkeleton or ResultCode.InvalidBackupName or
             ResultCode.InvalidBackupClear or ResultCode.DuplicateContext or ResultCode.InvalidRace or
@@ -2007,7 +2094,8 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.ServerStopped or ResultCode.ContextReattached or ResultCode.ContextRevoked or
             ResultCode.ContextRemoved or ResultCode.InvalidExportId or ResultCode.DuplicateExport or
             ResultCode.DuplicateExportId or ResultCode.ExportNotFound or ResultCode.ExportPending or
-            ResultCode.ExportComplete or ResultCode.ImportFailureRecorded or ResultCode.ExportApplied or
+            ResultCode.ExportComplete or ResultCode.ImportFailureRecorded or ResultCode.ImportReportRecorded or
+            ResultCode.ExportApplied or
             ResultCode.ExportAppliedWithWarnings or ResultCode.ApplyFailed or ResultCode.DestinationUnsafe or
             ResultCode.MissingNewModName or ResultCode.UnexpectedNewModName or ResultCode.InvalidPendingExport or
             ResultCode.InvalidDestinationState or ResultCode.MissingSourceTarget or ResultCode.InvalidVariant or
@@ -2032,6 +2120,7 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.MashupMaterialAliasConflict or ResultCode.MashupMaterialPathConflict or
             ResultCode.MashupTargetMaterialDirectoryAmbiguous or ResultCode.MashupTargetMaterialDirectoryInvalid or
             ResultCode.MashupTargetMaterialFamilyAmbiguous or ResultCode.MashupMaterialSlotsExhausted or
+            ResultCode.MashupExternalMaterialUnresolved or
             ResultCode.MashupPlanReady or ResultCode.MashupModelMismatch or ResultCode.MashupTextureConflict or
             ResultCode.MashupSourceChanged or ResultCode.MashupMaterialRewriteFailed or
             ResultCode.MashupMaterialHashConflict or ResultCode.MashupMappingConflict or ResultCode.MashupFailed or
@@ -2085,9 +2174,30 @@ public sealed partial class ExportServer : IDisposable
         };
 
     /// <summary>Why the request reader gave up: the code clients match on, and the message shown to people.</summary>
-    private sealed record RequestReadError(ResultCode Code, string Message);
+    internal sealed record RequestReadError(ResultCode Code, string Message);
 
-    private static (HttpRequest? Request, RequestReadError? Error) ReadRequest(NetworkStream stream)
+    /// <summary>Reads one request, which has to arrive whole within <paramref name="time"/>.</summary>
+    internal static (HttpRequest? Request, RequestReadError? Error) ReadRequest(NetworkStream stream, TimeSpan time)
+    {
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            return ReadRequest((buffer, count) =>
+            {
+                var left = time - clock.Elapsed;
+                if (left <= TimeSpan.Zero)
+                    throw new TimeoutException();
+                stream.ReadTimeout = Math.Clamp((int)left.TotalMilliseconds, 1, ReadTimeoutMs);
+                return stream.Read(buffer, 0, count);
+            });
+        }
+        catch (Exception e) when (e is TimeoutException or IOException { InnerException: SocketException { SocketErrorCode: SocketError.TimedOut } })
+        {
+            return (null, new(ResultCode.RequestTimedOut, "The request took too long to arrive."));
+        }
+    }
+
+    private static (HttpRequest? Request, RequestReadError? Error) ReadRequest(Func<byte[], int, int> readInto)
     {
         var bytes = new List<byte>(4096);
         var buffer = new byte[4096];
@@ -2095,7 +2205,7 @@ public sealed partial class ExportServer : IDisposable
 
         while (headerEnd < 0 && bytes.Count <= MaxHeaderBytes)
         {
-            var read = stream.Read(buffer, 0, buffer.Length);
+            var read = readInto(buffer, buffer.Length);
             if (read == 0)
                 break;
 
@@ -2136,7 +2246,7 @@ public sealed partial class ExportServer : IDisposable
 
         while (bytes.Count < requiredBytes)
         {
-            var read = stream.Read(buffer, 0, Math.Min(buffer.Length, requiredBytes - bytes.Count));
+            var read = readInto(buffer, Math.Min(buffer.Length, requiredBytes - bytes.Count));
             if (read == 0)
                 return (null, new(ResultCode.RequestBodyIncomplete, "Request body ended early."));
             bytes.AddRange(buffer.AsSpan(0, read).ToArray());
@@ -2205,6 +2315,7 @@ public sealed partial class ExportServer : IDisposable
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         409 => "Conflict",
         410 => "Gone",
         413 => "Content Too Large",
@@ -2229,8 +2340,9 @@ public sealed partial class ExportServer : IDisposable
                 return;
             _disposed = true;
         }
-        _cts.Cancel();
-        StopListener();
+        // The port closes even when a request's own cancellation throws.
+        try { _cts.Cancel(); }
+        finally { StopListener(); }
         _cts.Dispose();
     }
 

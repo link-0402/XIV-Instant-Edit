@@ -11,7 +11,8 @@ using Newtonsoft.Json.Linq;
 
 namespace InstantEdit.Studio.Services.Check;
 
-internal sealed record ApplyResult(bool Ok, string Message, int Applied, int Deleted, int Pending);
+/// <summary>What an apply did. <paramref name="Unrecorded"/>: the backup list couldn't be saved (<see cref="ModBackupStore.NotSaved"/>, which the message says too).</summary>
+internal sealed record ApplyResult(bool Ok, string Message, int Applied, int Deleted, int Pending, bool Unrecorded = false);
 
 /// <summary>
 /// Applies a check's ticked repairs: meta.json edits in one go, through <see cref="ModProject.EditStructure"/>,
@@ -37,8 +38,15 @@ internal static class RepairApplier
         if (replacing) return ModEditor.ReplacingReason;
         if (!penumbraAvailable) return "Penumbra is not available.";
         if (stale || Moved(project, report) || report.Fingerprint is null) return ChangedReason;
-        return null;
+        return Unreadable(project.Meta);
     }
+
+    /// <summary>
+    /// Why nothing is applied while an option file can't be read or isn't in meta.json: a file a fix or a clean-up deletes may
+    /// be used by it, and saving would leave it behind. Null when there is none.
+    /// </summary>
+    internal static string? Unreadable(PenumbraModMeta meta)
+        => meta.UnreadableFiles.Count == 0 ? null : $"Fix the problem with {string.Join(", ", meta.UnreadableFiles.Select(file => file.Name))} first.";
 
     private static bool Moved(ModProject project, ModCheckReport report)
         => !string.Equals(Path.GetFullPath(project.FolderPath).TrimEnd('\\', '/'), Path.GetFullPath(report.Folder).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
@@ -62,6 +70,8 @@ internal static class RepairApplier
             return new ApplyResult(false, "Cancelled. Nothing was changed.", 0, 0, 0);
         if (Changed(project, report))
             return new ApplyResult(false, ChangedReason, 0, 0, 0);
+        if (Unreadable(project.Meta) is { } unreadable)
+            return new ApplyResult(false, $"{unreadable} Nothing was changed.", 0, 0, 0);
         var repairs = selection.Effective();
         if (repairs.Count == 0)
             return new ApplyResult(true, "No repairs were ticked.", 0, 0, 0);
@@ -113,15 +123,17 @@ internal static class RepairApplier
         // meta.json is written: from here on the operation goes to the end (a cancel would leave it half done),
         // and whatever happens, what changed is in the backups.
         var keep = true;
+        ApplyResult? result = null;
         try
         {
-            return await Finish().ConfigureAwait(false);
+            result = await Finish().ConfigureAwait(false);
         }
         finally
         {
-            if (keep)
-                operation.Commit();
+            if (keep && operation.CommitDone() is not null && result is not null)
+                result = result with { Message = $"{result.Message} {ModBackupStore.NotSaved}", Unrecorded = true };
         }
+        return result;
 
         async Task<ApplyResult> Finish()
         {
@@ -138,7 +150,8 @@ internal static class RepairApplier
             }
 
             // Only now that Penumbra has the new mappings, and only files nothing points at any more.
-            var model = CheckModel.Build(PenumbraModMeta.Load(project.FolderPath), project.FolderPath);
+            var saved = PenumbraModMeta.Load(project.FolderPath);
+            var model = CheckModel.Build(saved, project.FolderPath);
             var referenced = model.ReferencedFiles();
             var delete = new List<string>();
             foreach (var deletion in deletions)
@@ -159,6 +172,8 @@ internal static class RepairApplier
                     continue;   // written since the check: not the file it saw
                 delete.Add(relPath);
             }
+            if (saved.UnreadableFiles.Count > 0)
+                delete.Clear();   // an option file became unreadable since: it may use them
 
             int deleted = 0, pending = 0;
             foreach (var relPath in delete.Distinct(StringComparer.OrdinalIgnoreCase))

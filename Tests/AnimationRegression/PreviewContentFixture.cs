@@ -165,6 +165,10 @@ internal static class PreviewContentFixture
         content.CheckStale(live, liveOver: false);
         check(underLive && content.PreviewStale,
             "effect place: a move shown under Live over the preview keeps the build's rest, so bones left out still need a build [review L3]");
+
+        var marked = content.BuiltOnce(source);
+        content.WindowClosed();
+        check(marked && !content.BuiltOnce(source), "preview content: the window's close forgets the clip a preview was built for");
     }
 
     /// <summary>The gizmo moves a VFX event placed from the character's root only, and writes its Position within the field's range.</summary>
@@ -295,5 +299,17 @@ internal static class PreviewContentFixture
         content.CheckStale(excluded, liveOver: false);
         check(underLive && back && content.PreviewStale,
             "preview content: back to the built document, the document Live showed is checked anew and needs a build [Task 15; review L3]");
+
+        // A face's speed is written into the timeline; which copy follows which is the editor's own, so the built files stay the same.
+        TimelineEvent Event(string key, string magic, TimelineLane lane, string path, string? follows = null) =>
+            new(key, magic, lane, 0, 30, true, path, TimelineAccess.Editable, null, false, ImmutableDictionary<string, double>.Empty) { Follows = follows };
+        var timed = new TimelineDocument(30, 30, null, [Event("t1", "C010", TimelineLane.Expression, "cfxf_smile"),
+            Event("t2", "C063", TimelineLane.Sound, "sound/a.scd"), Event("t3", "C063", TimelineLane.Sound, "sound/a.scd", "t2")], 4);
+        var shown = Content(() => (true, AnimationDestination.NewMod));
+        shown.StartBuild(timed, source, null, TimelineEffectLooks.Redirectable(timed).Document);
+        shown.CheckStale(TimelineCopies.Unlink(timed, "t3"), liveOver: false);
+        var unlinked = !shown.PreviewStale;
+        shown.CheckStale(timed with { Events = timed.Events.SetItem(0, TimelineEdits.WithSpeed(timed.Events[0], 50)) }, liveOver: false);
+        check(unlinked && shown.PreviewStale, "preview content: a face's speed changed makes the preview stale, a copy unlinked doesn't");
     }
 }

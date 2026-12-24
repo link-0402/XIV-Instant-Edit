@@ -793,7 +793,7 @@ public sealed class ExportContextRegistry : IDisposable
         return relative;
     }
 
-    private static bool IsSafeId(string? value)
+    internal static bool IsSafeId(string? value)
         => !string.IsNullOrWhiteSpace(value) && value.Length <= 128 &&
            value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 

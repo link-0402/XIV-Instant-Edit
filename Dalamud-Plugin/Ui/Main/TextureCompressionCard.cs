@@ -130,7 +130,7 @@ internal sealed class TextureCompressionCard
         var enabled = service.Enabled;
         using (ImRaii.Disabled(service.Phase == CompressionPhase.Restoring))
         {
-            if (ImGui.Checkbox("Optimise textures automatically##quick-compression", ref enabled))
+            if (Lu.Checkbox("Optimise textures automatically##quick-compression", ref enabled))
             {
                 _compressionMessage = string.Empty;
                 _compressionDetails = [];
@@ -146,7 +146,7 @@ internal sealed class TextureCompressionCard
         using (ImRaii.Disabled(service.Phase == CompressionPhase.Restoring))
         {
             var refit = service.RefitHair;
-            if (ImGui.Checkbox("Also refit hair and gear that use only part of their textures##quick-compression-refit", ref refit))
+            if (Lu.Checkbox("Also refit hair and gear that use only part of their textures##quick-compression-refit", ref refit))
                 service.SetRefitHair(refit);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Hair ported from other games often uses only a corner of a large texture.\nThis crops the textures to that area " +
@@ -204,6 +204,12 @@ internal sealed class TextureCompressionCard
             Lu.HintWrapped(restored);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(string.Join("\n", run.Restored));
+        }
+        if (TextureCompressionViews.InSession(run) is { Length: > 0 } inSession)
+        {
+            Lu.HintWrapped(inSession);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(string.Join("\n", run.InSession));
         }
         foreach (var problem in run.Failed.Concat(run.Warnings))
         {

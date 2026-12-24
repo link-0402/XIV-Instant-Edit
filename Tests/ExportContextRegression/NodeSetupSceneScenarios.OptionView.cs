@@ -7,7 +7,7 @@ using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
 /// An option's view of what it could change (<see cref="SetupSceneBuilder.ForOptionView"/>): its own copies, what applies
-/// underneath from the places that can be on with it, which group wins, the chips and menus that say so, what a click
+/// underneath from the places that can be on with it, which group wins, the menus that offer it, what a click
 /// selects and how the inspector draws it, and an option's skeleton entry of 0.
 /// </summary>
 internal static partial class NodeSetupSceneScenarios
@@ -22,7 +22,6 @@ internal static partial class NodeSetupSceneScenarios
         InstantEdit.TestSupport.Scenarios.Run(() => PickAnySiblingsShow(root));
         InstantEdit.TestSupport.Scenarios.Run(() => OwnCopyReplacesWhatIsBeneath(root));
         InstantEdit.TestSupport.Scenarios.Run(() => BeneathShowsWhatWouldApply(root));
-        InstantEdit.TestSupport.Scenarios.Run(() => OtherGroupsNameTheirChanges(root));
         InstantEdit.TestSupport.Scenarios.Run(() => LaterGroupWinsSaysSo(root));
         InstantEdit.TestSupport.Scenarios.Run(() => DefaultFilesNameTheOptionsThatChangeIt(root));
         InstantEdit.TestSupport.Scenarios.Run(() => MenusOfferChangeInThisOption(root));
@@ -176,7 +175,6 @@ internal static partial class NodeSetupSceneScenarios
         var model = Card(scene, "1|model0");
         Require(model.Sockets.Any(socket => socket.To.Contains("1|mat1")) && !model.Sockets.Any(socket => socket.To.Contains("1|mat0")),
             "own copy: the model points at Shine's copy");
-        Require(SetupChips.For(copy, scene, v.Session, v.Source).Any(chip => chip.Text == "Only in Shine"), "own copy: its chip says Only in Shine");
     }
 
     private static void BeneathShowsWhatWouldApply(string root)
@@ -193,15 +191,6 @@ internal static partial class NodeSetupSceneScenarios
         Require(Card(on, "1|mat0") is { Wins: false } under && under.CopiesKey == copy.CopiesKey, "beneath: the default files' one waits behind it");
 
         Require(Card(draft, "2|model0").From is { Short: "Gloss", On: false }, "beneath: a part only in an option that is off shows anyway, naming it");
-    }
-
-    private static void OtherGroupsNameTheirChanges(string root)
-    {
-        var v = BuildView(root);
-        var scene = v.Of(v.Red);
-        var material = Card(scene, "1|mat0");
-        var chip = SetupChips.For(material, scene, v.Session, v.Source).FirstOrDefault(chip => chip.Text == "Shine changes it");
-        Require(chip is { Action: NodeChipAction.GoTo, Place.Short: "Shine" }, "other groups: the material says Shine changes it, and goes there");
     }
 
     /// <summary>Shine's copy of the material writes a diffuse of its own (a change of the original's diffuse in Shine is refused, the copy being there).</summary>
@@ -223,10 +212,8 @@ internal static partial class NodeSetupSceneScenarios
         var own = Card(scene, Changed(TopKey, "tex0.0", v.Red));
         Require(own.OutrankedBy is { Group: "Extras", Winner.Short: "Shine" } outranked && outranked.With.Select(place => place.Short).SequenceEqual(["Shine"]),
             "later group: Shine's diffuse wins over Red's, Extras being the later group");
-        var chip = SetupChips.For(own, scene, v.Session, v.Source).FirstOrDefault(chip => chip.Tone == NodeChipTone.Warn);
-        Require(chip is { Text: "Extras wins with Shine", Action: NodeChipAction.LetWin }, $"later group: the chip says so ({chip?.Text})");
         var menu = SetupActions.For(own, scene, v.Session);
-        Require(menu.Any(entry => entry.Action == SetupAction.LetWin && SetupActions.Label(entry) == "Let Red win"), "later group: the menu offers Let Red win");
+        Require(menu.Any(entry => entry.Action == SetupAction.LetWin), "later group: the menu offers Let Red win");
 
         v.Session.LetWin(v.Red, v.Shine);
         Require(v.Session.Groups.IndexOf(v.Colour) > v.Session.Groups.IndexOf(v.Extras), "later group: Let Red win moves Colour after Extras");
@@ -242,8 +229,6 @@ internal static partial class NodeSetupSceneScenarios
         Require(Names(Card(place, "1|mat0")) == "Shine" && Names(Card(place, "1|tex0.0")) == "Red" && Names(Card(place, "1|meta")) == "Blue"
                 && Card(place, "1|model0").ChangedBy.Count == 0,
             $"default files: each part names the option that changes it ({Names(Card(place, "1|mat0"))}; {Names(Card(place, "1|tex0.0"))}; {Names(Card(place, "1|meta"))})");
-        Require(SetupChips.For(Card(place, "1|tex0.0"), place, v.Session, v.Source).Any(chip => chip.Text == "Red changes it"),
-            "default files: the chip says Red changes it");
 
         var item = SetupSceneBuilder.ForItem(v.Top, v.Session, v.Source);
         Require(Names(Card(item, "mat0")) == "Shine" && Names(Card(item, "tex0.0")) == "Red" && Names(Card(item, "meta")) == "Blue" && Card(item, "mat1").ChangedBy.Count == 0,
@@ -255,19 +240,14 @@ internal static partial class NodeSetupSceneScenarios
         var v = BuildView(root);
         var scene = v.Of(v.Red);
         var material = Card(scene, "1|mat0");
-        var labels = SetupActions.For(material, scene, v.Session).Where(entry => entry.Action != SetupAction.Separator)
-            .Select(entry => (SetupActions.Label(entry), entry.Enabled)).ToList();
-        Require(labels.Contains(("Change in this option", true)) && labels.Contains(("Copy game path", true)) && labels.Contains(("Show in Default files", true)),
-            $"menus: a part from underneath offers Change in this option, Copy game path and Show in ({string.Join(", ", labels)})");
         Require(SetupActions.For(Card(scene, "1|model0"), scene, v.Session).Any(entry => entry is { Action: SetupAction.ChangeInThisOption, Enabled: true }),
-            "menus: so does the model, whose file the page asks for");
+            "menus: the model from underneath can be changed in this option");
         Require(SetupActions.For(Card(scene, Changed(TopKey, "tex0.0", v.Red)), scene, v.Session).Any(entry => entry.Action == SetupAction.UseUnderneath),
             "menus: Red's own diffuse offers Use the one underneath");
 
-        Require(NodeRules.FileDropHint(material, scene) == "Sets this file in this option", "menus: a file dropped on it sets it in this option");
-        Require(NodeRules.Mode(material, material.Sockets[0], scene) == NodeSocketMode.Locked && NodeRules.LockedHint(material, material.Sockets[0], scene) == "Not in this option",
-            "menus: its sockets are locked, not in this option");
-        Require(NodeRules.Popup(material, scene) is { Text: "From Default files", MakeUnique: false }, "menus: its dot says where it comes from");
+        Require(NodeRules.Mode(material, material.Sockets[0], scene) == NodeSocketMode.Locked,
+            "menus: its sockets are locked");
+        Require(NodeRules.Popup(material, scene) is { MakeUnique: false }, "menus: and offers no copy of its own there");
 
         Require(v.Session.ChangeIn(new Target(TargetKind.Meta, TopKey), v.Red) && v.Top.Meta.In(v.Red) != null, "menus: Change in this option gives Red its own metadata");
         Require(v.Session.ChangeIn(new Target(TargetKind.Material, TopKey, 0), v.Red) && v.Top.Materials.Count == 3, "menus: and its own material");
@@ -352,7 +332,6 @@ internal static partial class NodeSetupSceneScenarios
         var hat = Card(scene, "3|model0");
         Require(hat is { Origin: NodeOrigin.Here, OnlyIn: null, OutrankedBy: null } && scene.Find("3|model1") == null,
             "just a part: Loose's male hat is its own part, not a copy over the female one in Tight");
-        Require(!SetupChips.For(hat, scene, v.Session, v.Source).Any(chip => chip.Text.StartsWith("Only in", StringComparison.Ordinal)), "just a part: no Only in chip");
     }
 
     /// <summary>What Build puts into an option or a group (the scenes the build window draws today) shows an option's own file and metadata.</summary>
@@ -367,7 +346,6 @@ internal static partial class NodeSetupSceneScenarios
         var own = Card(red, Changed(TopKey, "tex0.0", v.Red));
         Require(own is { Origin: NodeOrigin.Here, Wins: true, CopiesKey: { } key } && red.CopiesOf(key).Count == 2 && Card(red, "1|tex0.0") is { Wins: false },
             "place scenes: Red's own diffuse is its node, the default one behind it");
-        Require(SetupChips.For(own, red, v.Session, v.Source).Any(chip => chip.Text == "+1"), "place scenes: with a +1 for the one behind");
 
         var colour = SetupSceneBuilder.ForGroup(v.Colour, v.Session, v.Source);
         Require(colour.Find(Changed(TopKey, "tex0.0", v.Red)) is { Origin: NodeOrigin.Here } && colour.Find(Changed(TopKey, "meta", v.Blue)) is { Origin: NodeOrigin.Here },

@@ -11,7 +11,7 @@ import uuid
 import bpy
 from bpy.app.handlers import persistent
 
-from .io.model.exp.validators import clean_material_path, USHORT_LIMIT
+from .io.model.exp.validators import clean_material_path
 from .instant_edit.context import (
     MASHUP_SOURCE_MATERIAL_PROPERTY,
     _LOD_SUFFIX,
@@ -19,8 +19,11 @@ from .instant_edit.context import (
     ContextValidationError,
     active_mesh_id_plan,
     context_id_for_object,
+    free_mesh_object_name,
+    mesh_ids_at_end,
     mesh_ids_from_name,
     mesh_name_info,
+    mesh_object_name,
     try_mesh_ids_from_name,
 )
 from .mesh.heels import is_heels_offset_attribute, normalize_heels_offset
@@ -329,15 +332,9 @@ def mesh_display_name(obj) -> str:
     return label or "Unnamed Part"
 
 
-def _front_mesh_name(info) -> str:
-    label = " ".join(info.label.split())
-    identifier = f"{info.mesh_group}.{info.mesh_part}"
-    lod_suffix = f" LOD{info.lod}" if info.lod else ""
-    return f"{identifier}{f' {label}' if label else ''}{lod_suffix}"
-
-
-def convert_suffix_mesh_names(objects) -> int:
-    """Move suffix-form mesh IDs to the front without allowing name collisions."""
+def convert_mesh_names(objects) -> int:
+    """Move mesh IDs to the side of the name the preferences put them, without allowing name collisions."""
+    at_end = mesh_ids_at_end()
     candidates = []
     for obj in objects:
         if obj.type != "MESH":
@@ -346,21 +343,25 @@ def convert_suffix_mesh_names(objects) -> int:
             info = mesh_name_info(obj)
         except Exception:
             continue
-        if info.prefix:
+        if info.prefix != at_end:
             continue
-        candidates.append((obj, _front_mesh_name(info)))
+        ids = (info.mesh_group, info.mesh_part, " ".join(info.label.split()), info.lod)
+        target = mesh_object_name(*ids, at_end=at_end)
+        # A name without a label, or whose label reads as an ID, keeps its IDs at the front.
+        if target != obj.name:
+            candidates.append((obj, target, ids))
 
     if not candidates:
         return 0
 
-    candidate_ids = {obj.as_pointer() for obj, _target in candidates}
+    candidate_ids = {obj.as_pointer() for obj, _target, _ids in candidates}
     existing_names = {
         obj.name
         for obj in objects
         if obj.as_pointer() not in candidate_ids
     }
     targets = defaultdict(list)
-    for obj, target in candidates:
+    for obj, target, _ids in candidates:
         targets[target].append(obj.name)
     conflicts = {
         target: names
@@ -376,18 +377,18 @@ def convert_suffix_mesh_names(objects) -> int:
 
     all_names = {obj.name for obj in objects}
     temporary_names = []
-    for index, (obj, _target) in enumerate(candidates):
+    for index, (obj, _target, _ids) in enumerate(candidates):
         temporary = f"__xiv_ie_mesh_name_convert_{obj.as_pointer()}_{index}"
         while temporary in all_names or temporary in temporary_names:
             temporary += "_"
         temporary_names.append(temporary)
 
-    originals = [(obj, obj.name) for obj, _target in candidates]
+    originals = [(obj, obj.name) for obj, _target, _ids in candidates]
     try:
-        for (obj, _target), temporary in zip(candidates, temporary_names):
+        for (obj, _target, _ids), temporary in zip(candidates, temporary_names):
             obj.name = temporary
-        for (obj, target), _temporary in zip(candidates, temporary_names):
-            obj.name = target
+        for obj, _target, ids in candidates:
+            obj.name = free_mesh_object_name(*ids, at_end=at_end)
     except Exception:
         for (obj, _old_name), temporary in zip(originals, temporary_names):
             obj.name = temporary
@@ -589,11 +590,6 @@ def set_mesh_part_attribute(
     return attribute
 
 
-def _mesh_object_name(mesh_index: int, part_index: int, label: str, lod: int | None) -> str:
-    lod_suffix = f" LOD{lod}" if lod else ""
-    return f"{mesh_index}.{part_index} {label}{lod_suffix}"
-
-
 def backface_copies(objects) -> list:
     """Copy one part's objects (every LOD) as a new part named "<name> Backfaces".
 
@@ -610,7 +606,7 @@ def backface_copies(objects) -> list:
         copy["instant_edit_import_instance_id"] = instance_id
         for collection in obj.users_collection:
             collection.objects.link(copy)
-        copy.name = _mesh_object_name(group, part, f"{mesh_display_name(obj)} Backfaces", lod)
+        copy.name = free_mesh_object_name(group, part, f"{mesh_display_name(obj)} Backfaces", lod)
         copies.append(copy)
     return copies
 
@@ -621,7 +617,7 @@ def _planned_object_name(obj) -> str:
     if not plan or obj.as_pointer() not in plan:
         return obj.name
     info = mesh_name_info(obj)
-    return _mesh_object_name(info.mesh_group, info.mesh_part, mesh_display_name(obj), info.lod)
+    return mesh_object_name(info.mesh_group, info.mesh_part, mesh_display_name(obj), info.lod)
 
 
 def commit_mesh_id_plan(plan: dict[int, tuple[int, int]], objects, group_move: tuple[int, int] | None = None) -> int:
@@ -718,7 +714,7 @@ def _rename_mesh_targets(targets, objects=None) -> int:
         return 0
 
     desired = [
-        (obj, _mesh_object_name(group, part, label, lod))
+        (obj, mesh_object_name(group, part, label, lod))
         for obj, group, part, lod, label in targets
     ]
     desired_names = [name for _obj, name in desired]
@@ -756,8 +752,8 @@ def _rename_mesh_targets(targets, objects=None) -> int:
     try:
         for (obj, _name), temporary in zip(desired, temporary_names):
             obj.name = temporary
-        for obj, name in desired:
-            obj.name = name
+        for obj, group, part, lod, label in targets:
+            obj.name = free_mesh_object_name(group, part, label, lod)
     except Exception:
         for (obj, _old_name), temporary in zip(originals, temporary_names):
             obj.name = temporary

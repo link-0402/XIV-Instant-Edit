@@ -120,16 +120,32 @@ public static class TexturePurposes
         }
     }
 
-    /// <summary>A guess from the file name alone: its words (split on anything not a letter or digit), a few telling fragments, and the folders it sits in.</summary>
+    /// <summary>
+    /// A guess from the file name alone: its words (split on anything not a letter or digit), a few telling fragments, and the
+    /// folders it sits in. A name ending in a colour map's word is one, whatever stands before it ("FaceMask_BaseColor").
+    /// </summary>
     public static TexturePurpose FromFileName(string fileName)
     {
         if (IsPreview(fileName))
             return TexturePurpose.Other;
         var stem = Path.GetFileNameWithoutExtension(fileName).ToLowerInvariant();
-        var guess = FromWords(stem, Words(stem).ToHashSet(StringComparer.Ordinal));
+        var guess = EndsAsDiffuse(fileName) ? TexturePurpose.Diffuse : FromWords(stem, Words(stem).ToHashSet(StringComparer.Ordinal));
+        if (guess == TexturePurpose.Other)
+            guess = MapNames.EndsAs(fileName) switch
+            {
+                MapKind.Occlusion => TexturePurpose.Occlusion,
+                MapKind.Roughness or MapKind.Metallic or MapKind.Packed => TexturePurpose.Mask,
+                _ => guess,
+            };
         if (guess != TexturePurpose.Normal && ParentFolders(fileName).Any(f => f.Contains("matcap", StringComparison.Ordinal)))
             return TexturePurpose.Matcap;
         return guess;
+    }
+
+    private static bool EndsAsDiffuse(string fileName)
+    {
+        var words = Words(MapNames.Spaced(Path.GetFileNameWithoutExtension(fileName)));
+        return words.Count > 0 && (words[^1] is "diffuse" or "albedo" or "basecolor" || words.Count > 1 && words[^2] == "base" && words[^1] is "color" or "colour");
     }
 
     private static TexturePurpose FromWords(string stem, HashSet<string> tokens)
@@ -229,23 +245,52 @@ public static class TexturePurposes
     private static readonly HashSet<string> SuffixWords = new(
         NormalTokens.Concat(OcclusionTokens).Concat(EmissionTokens).Concat(MaskTokens).Concat(DiffuseTokens)
                     .Concat(new[] { "id", "index", "alpha", "opacity", "transparency", "height", "disp", "displacement" })
-                    .Concat(new[] { "opengl", "directx", "mixed" }),
+                    .Concat(new[] { "opengl", "directx", "mixed" })
+                    .Concat(new[] { "metalness", "glossiness", "smooth", "ambient", "ambientocclusion", "metallicsmoothness", "metallicroughness" })
+                    .Concat(new[] { "orm", "rma", "mra", "mrao" }),
         StringComparer.Ordinal);
 
-    /// <summary><paramref name="stem"/> without the role words it ends in ("Body_Normal" → "Body", "top_m" → "top"); itself when it has none.</summary>
-    private static string WithoutRoleSuffix(string stem)
+    private static bool IsSuffix(string word) => SuffixWords.Contains(word.ToLowerInvariant().TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9'));
+
+    /// <summary>How long the role word is that <paramref name="word"/> ends in after a capital ("BodyRoughness"), 0 for none. Not one letter ("DressM").</summary>
+    private static int RoleTail(string word)
+    {
+        var spaced = MapNames.Spaced(word);
+        var last = spaced[(spaced.LastIndexOf('_') + 1)..];
+        return last.Length < word.Length && last.Count(char.IsLetter) > 1 && IsSuffix(last) ? last.Length : 0;
+    }
+
+    /// <summary>Whether the last word of a stem, after a break, is a role's ("Body_Normal").</summary>
+    private static bool EndsInRole(string stem)
+    {
+        int cut = stem.Length - 1;
+        while (cut >= 0 && char.IsLetterOrDigit(stem[cut]))
+            cut--;
+        return cut > 0 && IsSuffix(stem[(cut + 1)..]);
+    }
+
+    /// <summary>
+    /// <paramref name="stem"/> without the role words it ends in ("Body_Normal", "BodyNormal" → "Body", "top_m" → "top"); itself
+    /// when it has none. Once one stood behind a break, a role after a capital is the item's own name ("BeltMetal_Normal" →
+    /// "BeltMetal"), as it is in every name with <paramref name="capitals"/> off.
+    /// </summary>
+    private static string WithoutRoleSuffix(string stem, bool capitals)
     {
         while (true)
         {
             int cut = stem.Length - 1;
-            while (cut > 0 && char.IsLetterOrDigit(stem[cut]))
+            while (cut >= 0 && char.IsLetterOrDigit(stem[cut]))
                 cut--;
-            if (cut <= 0)
+            var word = stem[(cut + 1)..];
+            bool whole = IsSuffix(word);
+            if (whole && cut <= 0)
                 return stem;
-            var word = stem[(cut + 1)..].ToLowerInvariant().TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
-            if (!SuffixWords.Contains(word))
+            int role = whole ? word.Length : capitals ? RoleTail(word) : 0;
+            if (role == 0)
                 return stem;
-            var shorter = stem[..cut].TrimEnd(' ', '_', '-', '.');
+            if (whole && word.ToLowerInvariant() is not ("opengl" or "directx" or "mixed"))
+                capitals = false;
+            var shorter = stem[..^role].TrimEnd(' ', '_', '-', '.');
             if (shorter.Length == 0)
                 return stem;
             stem = shorter;
@@ -277,13 +322,15 @@ public static class TexturePurposes
                 return stem;
             }
 
+            // The names others extend with a role: "BeltMetal" beside "BeltMetal_Normal" is an item, not a belt's metal map.
+            var items = byStem.Keys.Where(EndsInRole).Select(Root).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var file in folder)
             {
                 var stem = Path.GetFileNameWithoutExtension(file);
                 var root = Root(stem);
                 if (root == stem)
                 {
-                    var bare = WithoutRoleSuffix(stem);
+                    var bare = WithoutRoleSuffix(stem, capitals: EndsInRole(stem) || !items.Contains(stem));
                     root = byStem.ContainsKey(bare) ? Root(Path.GetFileNameWithoutExtension(byStem[bare])) : bare;
                 }
                 result[file] = root;

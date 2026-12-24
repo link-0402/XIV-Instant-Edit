@@ -332,7 +332,7 @@ internal static class AnimationOptionMeta
     {
         if (picks?.FirstOrDefault(pair => SameName(group["Name"], pair.Key)) is { Value: { } names })
             return Enumerable.Range(0, options.Length).Where(i => names.Any(name => SameName(options[i]["Name"], name)));
-        var defaults = (uint)JsonInt(group["DefaultSettings"]);
+        var defaults = (uint)ModOptionGroups.DefaultSetting(group["DefaultSettings"]);
         if (IsType(group, "Single"))
             return defaults < options.Length ? [(int)defaults] : [];
         return Enumerable.Range(0, Math.Min(options.Length, 32)).Where(i => (defaults >> i & 1) != 0);

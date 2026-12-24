@@ -51,6 +51,7 @@ internal sealed partial class PhysicsWindow
         ImGui.SameLine();
         if (MotionButton("##physics-walk", FontAwesomeIcon.Walking, playing == PhysicsMotions.Walk, reason == null, reason ?? "Walk in place"))
             Move(PhysicsMotions.Walk, actor!.Value);
+        Tours.TourTargets.Mark(Tours.TourTargetIds.PhysicsWalk);
         ImGui.SameLine();
         if (MotionButton("##physics-run", FontAwesomeIcon.Running, playing == PhysicsMotions.Run, reason == null, reason ?? "Run in place"))
             Move(PhysicsMotions.Run, actor!.Value);

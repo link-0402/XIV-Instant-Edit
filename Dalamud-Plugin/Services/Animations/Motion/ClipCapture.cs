@@ -8,10 +8,10 @@ namespace InstantEdit.Services.Animations.Motion;
 /// <summary>Captures a measured body into a Fix clipping layer's <see cref="ClipBody"/>: its points by part, thinned, and the bones they ride.</summary>
 internal static class ClipCapture
 {
-    /// <summary>The spacing the body's points are thinned to, in metres.</summary>
+    /// <summary>The spacing the points of a body without triangles are thinned to, in metres.</summary>
     public const float BodyVoxel = .015f;
 
-    /// <summary>The spacing a palm's, forearm's or upper arm's points are thinned to, in metres.</summary>
+    /// <summary>The spacing a forearm's or upper arm's points are thinned to, and a palm's without triangles, in metres.</summary>
     public const float ArmVoxel = .01f;
 
     // The arm's named bones, side by the last letter; fingers aren't stored.
@@ -85,14 +85,16 @@ internal static class ClipCapture
     }
 
     /// <summary>
-    /// <paramref name="body"/>'s points as a measured body: each on the part of its heaviest bone (<see cref="PartOf"/>), fingers
-    /// and points whose heaviest bone is in <paramref name="physicsDriven"/> (the bones <see cref="LeftOut"/> names) left out, the first point per voxel per part kept
-    /// (<see cref="BodyVoxel"/> for the body, <see cref="ArmVoxel"/> for the arms), weights in 1/255 adding up to 255. Influences
+    /// <paramref name="body"/> as a measured body (a partner's with <paramref name="arms"/>, its arms spread as the trunk is): the trunk and the palms as points spread evenly over what is seen of its triangles
+    /// (<see cref="ClipSpread"/>), the forearms and upper arms (everything, for a body without triangles) as its own points, the first
+    /// per voxel per part (<see cref="BodyVoxel"/> for the body, <see cref="ArmVoxel"/> for the arms). Each is on the part of its
+    /// heaviest bone (<see cref="PartOf"/>), fingers and points whose heaviest bone is in <paramref name="physicsDriven"/> (the bones
+    /// <see cref="LeftOut"/> names) left out, weights in 1/255 adding up to 255. Influences
     /// on a bone the pose lacks are left out, and a point with none left. Its bones are the ones the kept points ride and their
     /// ancestors, at their <see cref="PhysicsBody.Pose"/> places.
     /// </summary>
     public static ClipBody From(PhysicsBody body, PhysicsSkeleton skeleton, IReadOnlyDictionary<string, PhysicsPlusBone>? plus, Vector3 bust,
-        IReadOnlySet<string> physicsDriven)
+        IReadOnlySet<string> physicsDriven, bool arms = false)
     {
         var bones = new List<ClipBone>();
         var index = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -101,9 +103,14 @@ internal static class ClipCapture
         var slots = new int[PhysicsBody.Influences];
         var weights = new float[PhysicsBody.Influences];
         var parts = body.Bones.Select(bone => PartOf(bone, skeleton.ParentOf)).ToArray();
+        var spread = body.Triangles.Length > 0;
+        if (spread)
+            foreach (var point in ClipSpread.Over(body, parts, [.. body.Bones.Select(physicsDriven.Contains)], arms))
+                Store(point.Position, point.Normal, point.Part, point.Bones, point.Weights, point.Weights.Sum());
         for (var p = 0; p < body.Points.Length; p++)
         {
-            if (body.Owner(p) is not (>= 0 and var owner) || physicsDriven.Contains(body.Bones[owner]) || parts[owner] is not { } part)
+            if (body.Owner(p) is not (>= 0 and var owner) || physicsDriven.Contains(body.Bones[owner]) || parts[owner] is not { } part ||
+                spread && ClipSpread.Covers(part, arms))
                 continue;
             // The influences on posed bones, moved up so they stay heaviest first.
             var total = 0f;
@@ -126,14 +133,18 @@ internal static class ClipCapture
             var position = body.Points[p];
             if (!voxels.Add((part, (int)MathF.Floor(position.X / voxel), (int)MathF.Floor(position.Y / voxel), (int)MathF.Floor(position.Z / voxel))))
                 continue;
-
-            var bytes = Quantised(weights, total);
-            var ids = new ushort[slots.Length];
-            for (var i = 0; i < slots.Length; i++)
-                ids[i] = slots[i] >= 0 ? (ushort)Add(body.Bones[slots[i]]) : (ushort)0;
-            points.Add(new ClipPoint(position, body.Normals[p], part, ids[0], ids[1], ids[2], ids[3], bytes[0], bytes[1], bytes[2], bytes[3]));
+            Store(position, body.Normals[p], part, slots, weights, total);
         }
         return new ClipBody(ClipBody.CurrentVersion, [.. bones], plus?.ToImmutableDictionary(StringComparer.Ordinal), bust, ClipBody.Pack(points.ToArray()));
+
+        void Store(Vector3 position, Vector3 normal, ClipPart part, int[] on, float[] shares, float total)
+        {
+            var bytes = Quantised(shares, total);
+            var ids = new ushort[on.Length];
+            for (var i = 0; i < on.Length; i++)
+                ids[i] = on[i] >= 0 ? (ushort)Add(body.Bones[on[i]]) : (ushort)0;
+            points.Add(new ClipPoint(position, normal, part, ids[0], ids[1], ids[2], ids[3], bytes[0], bytes[1], bytes[2], bytes[3]));
+        }
 
         // A bone's index, added with its ancestors first, so a parent always comes before its children.
         int Add(string bone)

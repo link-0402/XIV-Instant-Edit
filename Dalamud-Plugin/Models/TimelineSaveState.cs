@@ -14,4 +14,8 @@ internal sealed record SaveStateActor(Guid? Preset, string Name, Vector3 Offset,
 internal sealed record TimelineSaveState(int Format, DateTime SavedUtc, float PlayheadSeconds, ImmutableArray<SaveStateActor> Actors)
 {
     public const int CurrentFormat = 1;
+    /// <summary>The format of a file with a clip whose layers go through keys as Flow: older builds refuse it rather than play it another way.</summary>
+    public const int FlowFormat = 2;
+    /// <summary>The format of a file with a clip that has a natural blend, Flow or not: older builds would blend it directly.</summary>
+    public const int NaturalFormat = 3;
 }

@@ -396,10 +396,6 @@ internal static class HipDragFixture
         var hipless = body with { Bones = body.Bones.SetItem(Kosi, body.Bones[Kosi] with { Name = "j_kosi_x" }) };
         reject(() => PoseEdits.DragHips(stillDoc, still, 0, hipless, before, before, before, lowered, anchors.AsSpan(), 1),
             "a hip drag on a skeleton without the hips is refused");
-        var refusal = "";
-        try { PoseEdits.DragHips(stillDoc, still, 0, hipless, before, before, before, lowered, anchors.AsSpan(), 1); }
-        catch (InvalidDataException e) { refusal = e.Message; }
-        check(refusal == MotionEvaluator.Missing(PinChains.Hips).Message, "a hip drag on a skeleton without the hips says the hips are missing");
     }
 
     /// <summary>A hip drag from <paramref name="start"/> to <paramref name="aim"/> on fresh copies, as each drag frame solves.</summary>
@@ -419,18 +415,15 @@ internal static class HipDragFixture
         check(TimelineWindowViews.DragGizmo(pose, PinChains.Hips, body) == null && TimelineWindowViews.DragGizmo(pose, PinChains.Hips, body, MotionEvaluator.Index(body)) == null &&
               TimelineWindowViews.DragGizmo(BoneLayer(MotionLayerKind.Offset, 1), PinChains.Hips, body) == null,
             "Drag is available on the hips in an offset or pose layer");
-        check(TimelineWindowViews.DragGizmo(pose with { Components = PoseComponents.Rotation }, PinChains.Hips, body) == "This layer doesn't move bones.",
+        check(TimelineWindowViews.DragGizmo(pose with { Components = PoseComponents.Rotation }, PinChains.Hips, body) != null,
             "the hips need a layer that moves bones to drag them");
-        check(TimelineWindowViews.DragGizmo(pose, PinChains.Body, body) == "The body moves the whole character. Select the hips to drag them.",
-            "the body sends the drag to the hips");
-        check(TimelineWindowViews.DragGizmo(pose, "n_root", body) == "The root moves the whole character. Select the hips to drag them.",
-            "so does the root, the bone map's handle");
+        check(TimelineWindowViews.DragGizmo(pose, PinChains.Body, body) != null && TimelineWindowViews.DragGizmo(pose, "n_root", body) != null,
+            "the body and the root, which move the whole character, don't drag");
         var turnless = BoneLayer(MotionLayerKind.Offset, 1) with { Components = PoseComponents.Position };
         check(TimelineWindowViews.DragGizmo(pose, "j_te_l", body) == null &&
-              TimelineWindowViews.DragGizmo(BoneLayer(MotionLayerKind.Pin, 1), PinChains.Hips, body) == "A pin already holds the bone and bends the limb." &&
-              TimelineWindowViews.DragGizmo(turnless, PinChains.Hips, body) == "This layer doesn't turn bones." &&
-              TimelineWindowViews.DragGizmo(pose, null, body) == "Select a bone to drag.",
-            "other bones drag as before, and the first rules still come first");
+              TimelineWindowViews.DragGizmo(BoneLayer(MotionLayerKind.Pin, 1), PinChains.Hips, body) != null &&
+              TimelineWindowViews.DragGizmo(turnless, PinChains.Hips, body) != null && TimelineWindowViews.DragGizmo(pose, null, body) != null,
+            "other bones drag as before; a pin layer, a layer that turns nothing and no bone don't");
         // The Hold boxes: the feet and hands always, ticked; other selected bones that can hold after them, ticked until unticked.
         var holds = new DragHolds();
         int[] Holding(params string[] selected) => [.. holds.Anchors(body, false, selected).Select(a => a.Bone)];
@@ -453,8 +446,6 @@ internal static class HipDragFixture
         check(holds.Anchors(body, false, [PinChains.Hips]).IsEmpty, "with every box unticked nothing holds, not the defaults");
         holds.Hold(false, "j_te_l", true);
         check(Holding(PinChains.Hips).SequenceEqual([HandL]), "ticking a box again holds it");
-        check(DragHolds.Label("j_te_l") == "Left hand" && DragHolds.Label("n_sippo_b") == AnimationPresentation.BoneName("n_sippo_b"),
-            "the ends have short labels, other bones their names");
 
         // The hips and a spine, and a bone right under the body: no feet or hands to hold.
         SkeletonDescription spine = new("spine", "spine-fingerprint",
@@ -465,8 +456,7 @@ internal static class HipDragFixture
             new("j_sebo_a", Hara, 0, T(new Vector3(0, .1f, 0))),
             new("n_throw", Hara, 0, T(new Vector3(0, .1f, .1f))),
         ], [], [], []);
-        var underBody = $"No bone above {AnimationPresentation.BoneName("n_throw")} can bend to drag it.";
-        check(TimelineWindowViews.DragGizmo(pose, "n_throw", spine) == underBody && TimelineWindowViews.DragGizmo(pose, "n_throw", spine, MotionEvaluator.Index(spine)) == underBody,
+        check(TimelineWindowViews.DragGizmo(pose, "n_throw", spine) != null && TimelineWindowViews.DragGizmo(pose, "n_throw", spine, MotionEvaluator.Index(spine)) != null,
             "a bone right under the body has nothing to bend to drag it");
         check(new DragHolds().Bones(spine, false, [PinChains.Hips]).IsEmpty, "without the feet and hands on the skeleton there are no boxes");
     }

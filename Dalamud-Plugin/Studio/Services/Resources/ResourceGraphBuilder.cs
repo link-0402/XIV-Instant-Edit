@@ -91,10 +91,13 @@ internal static class ResourceGraphBuilder
         return new ResourceGraph(context.Roots, context.OptionRoots, context.Nodes, input.Revision, clock.Elapsed) { BuiltAt = input.StartedAt, Unused = unused };
     }
 
-    /// <summary>The files of the folder no option uses, by the check's rule; none when they are not looked for or the folder can't be listed.</summary>
+    /// <summary>
+    /// The files of the folder no option uses, by the check's rule; none when they are not looked for, the folder can't be
+    /// listed or an option file can't be read (it may use them).
+    /// </summary>
     private static IReadOnlyList<UnusedFile> FindUnused(GraphInput input, CancellationToken ct)
     {
-        if (input.Meta is not { } meta)
+        if (input.Meta is not { UnreadableFiles.Count: 0 } meta)
             return Array.Empty<UnusedFile>();
         try
         {

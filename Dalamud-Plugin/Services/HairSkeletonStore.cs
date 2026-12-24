@@ -10,7 +10,9 @@ namespace InstantEdit.Services;
 /// gone. <paramref name="ChainKinds"/> maps each physics chain's first bone to its kind, as the last
 /// export wrote them. <paramref name="Folder"/> is the mod folder's name, which tells a copied folder
 /// (same identifier, so the same EST key) from the mod it was copied from. <paramref name="PhysicsVersion"/> is
-/// the hair physics presets' version the last export wrote its physics with. Records from before these
+/// the hair physics presets' version the last export wrote its physics with. <paramref name="NodeRadii"/> holds the
+/// sizes the last export gave each physics chain's nodes, by race and first bone (<c>c0801/j_ex_hair_01_a</c>), so a size
+/// the user changed since is told apart from one it may measure again. Records from before these
 /// fields load without them; an old single <c>movingFrom</c> number loads as a list of one.
 /// </summary>
 public sealed record ManagedHairSkeleton(
@@ -25,7 +27,9 @@ public sealed record ManagedHairSkeleton(
     [property: JsonPropertyName("folder"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     string? Folder = null,
     [property: JsonPropertyName("physicsVersion"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    int? PhysicsVersion = null);
+    int? PhysicsVersion = null,
+    [property: JsonPropertyName("nodeRadii"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyDictionary<string, float[]>? NodeRadii = null);
 
 /// <summary>A list of skeleton IDs, read from a list or from the one number older records wrote.</summary>
 internal sealed class SkeletonIdListConverter : JsonConverter<IReadOnlyList<int>?>

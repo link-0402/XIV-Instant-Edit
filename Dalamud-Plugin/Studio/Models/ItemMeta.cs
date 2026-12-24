@@ -41,6 +41,19 @@ public class ItemMeta
     public ulong? EqpToBuild(ulong vanilla, bool hasWork) => EqpToBuild(EqpEntry, EqpIsDefault, vanilla, hasWork);
 
     /// <summary>
+    /// Whether a build writes metadata the user set here, for an item with <paramref name="models"/>: an EQP entry other than the
+    /// starting Show-all, a race's own model switched off, or a skeleton for a race it has. An effect isn't counted.
+    /// </summary>
+    public bool WritesRows(IReadOnlyCollection<RaceModelEntry> models)
+    {
+        bool Has(string race) => models.Any(m => m.RaceGender.RaceCode == race);
+        return EqpEntry != null && !EqpIsDefault
+               || VanillaModelsOff.Any(race => !Has(race))
+               || EstByRace.Any(row => row.Value != 0 && Has(row.Key))
+               || InPlaces.Exists(p => p.OwnEqp && !p.EqpIsDefault || p.EstByRace.Keys.Any(Has));
+    }
+
+    /// <summary>
     /// Extra skeleton ids for hair, by race code ("0101"). A race listed here gets an Est
     /// manipulation; races not listed keep whatever the game has.
     /// </summary>

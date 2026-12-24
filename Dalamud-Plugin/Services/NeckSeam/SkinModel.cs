@@ -463,33 +463,16 @@ internal sealed partial class SkinModel
             result[at + 29] = morph.BoneB;
         }
 
-        // Runtime size, then the absolute vertex and index buffer offsets of all three LODs in the file header:
-        // a model with fewer LODs can still hold non-zero ones for the rest (the end of LOD 0's index data).
+        // Runtime size, then the offsets to the geometry.
         BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(8), checked(U32(result, 8) + (uint)inserted));
-        for (var lod = 0; lod < 3; lod++)
-        {
-            Shift(result, 16 + lod * 4, inserted);
-            Shift(result, 28 + lod * 4, inserted);
-        }
-        // LOD layout (lod.py): edge geometry offset at 32, neck morph offset and count at 40 and 41,
-        // vertex and index data offsets at 52 and 56.
+        MdlOffsets.Move(result, _lodTable, offset => checked(offset + (uint)inserted));
+        // LOD layout (lod.py): neck morph offset and count at 40 and 41.
         result[_meshHeader + 43] = (byte)morphs.Count;
         for (var lod = 0; lod < _lodCount; lod++)
         {
             var at = _lodTable + lod * LodSize;
             result[at + 40] = (byte)(lod == 0 ? 0 : morphs.Count);
             result[at + 41] = (byte)(lod == 0 ? morphs.Count : 0);
-            Shift(result, at + 32, inserted);
-            Shift(result, at + 52, inserted);
-            Shift(result, at + 56, inserted);
-        }
-        // The LOD table always holds three: an unused one's non-zero offsets move with the data, as the header's do.
-        for (var lod = _lodCount; lod < 3; lod++)
-        {
-            var at = _lodTable + lod * LodSize;
-            Shift(result, at + 32, inserted);
-            Shift(result, at + 52, inserted);
-            Shift(result, at + 56, inserted);
         }
         return result;
     }
@@ -551,15 +534,38 @@ internal sealed partial class SkinModel
         return result;
     }
 
+    /// <summary>
+    /// A copy of this model whose meshes on <paramref name="material"/> have no muscle tone (vertex colour red 0) where their
+    /// colour is plain white, which is what a model that lost its vertex colours holds; in every LOD. Null when none is white.
+    /// </summary>
+    public byte[]? WithoutLostMuscleTone(string material)
+    {
+        var result = (byte[])_bytes.Clone();
+        var changed = false;
+        for (var lod = 0; lod < _lodCount; lod++)
+        {
+            int first = U16(result, _lodTable + lod * LodSize), count = U16(result, _lodTable + lod * LodSize + 2);
+            for (var m = first; m < Math.Min(first + count, _declarations.Length); m++)
+            {
+                var mesh = _meshTable + m * MeshSize;
+                int materialIndex = U16(result, mesh + 8);
+                if (materialIndex >= Materials.Count || Materials[materialIndex] != material)
+                    continue;
+                foreach (var element in _declarations[m].Where(e => e.Usage == UsageColor && e.UsageIndex == 0 && e.Type == TypeNByte4))
+                    Decode(result, U32(result, 16 + lod * 4), mesh, element, U16(result, mesh), (_, at) =>
+                    {
+                        if (U32(result, at) != uint.MaxValue)
+                            return;
+                        result[at] = 0;
+                        changed = true;
+                    });
+            }
+        }
+        return changed ? result : null;
+    }
+
     /// <summary> A −1..1 component as the byte <see cref="ReadVector3"/> reads back (b / 127.5 − 1). </summary>
     private static byte UNorm(float value) => (byte)Math.Clamp((int)MathF.Round((value + 1f) * 127.5f), 0, 255);
-
-    private static void Shift(byte[] bytes, int at, int delta)
-    {
-        var value = U32(bytes, at);
-        if (value != 0)
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(at), checked(value + (uint)delta));
-    }
 
     private static void Decode(byte[] bytes, uint vertexOffset, int mesh, Element element, int count, Action<int, int> read)
     {

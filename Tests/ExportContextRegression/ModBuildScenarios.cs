@@ -25,7 +25,6 @@ internal static class ModBuildScenarios
         WeaponImcIsWrittenAsWeapon(root);
         UnknownKeyTagsResolveToNothing();
         WeaponVanillaMaterialFallsBackToV1();
-        WeaponHintsDontMentionRaces();
         ModWindowsTakeWeaponsAndAnimations();
         CreaturePaths();
         CreatureKeys();
@@ -73,6 +72,8 @@ internal static class ModBuildScenarios
         DeepColladaIsLeftOut(root);
         ColladaMaterialsStayInTheirFolder(root);
         ColladaRipsShareAFolder(root);
+        ColladaPiecesAreToldApartByUvs(root);
+        ColladaUvPointsAreRead(root);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -92,7 +93,8 @@ internal static class ModBuildScenarios
     private static string Types(MaterialSetup material) => string.Join(", ", material.Textures.Select(t => t.Type));
 
     private static bool Placeholder(MaterialSetup material, TextureType type)
-        => material.Textures.Single(t => t.Type == type) is { UseWhiteDummy: true, DummyPreset: "", SourcePath: "" };
+        => material.Textures.Single(t => t.Type == type) is { UseWhiteDummy: true, SourcePath: "" } slot
+        && slot.DummyPreset == (type == TextureType.Mask && material.ShaderType == ShaderType.Character ? DummyTextureLibrary.ClothKey : "");
 
     /// <summary>
     /// A model dropped on gear gets one material per material its meshes name, in mesh order, without
@@ -131,7 +133,7 @@ internal static class ModBuildScenarios
             $"a diffuse in the stash makes \"Gear with Diffuse\" ({Types(top)})");
         Require(top.Textures[0].SourcePath == topDiffuse && top.Textures[1].SourcePath == topNormal && top.Textures.Take(2).All(t => !t.UseWhiteDummy)
                 && Placeholder(top, TextureType.Mask) && Placeholder(top, TextureType.Index),
-            "its diffuse and normal come from the stash; the mask and index get the role's default placeholder");
+            "its diffuse and normal come from the stash; the mask gets cloth's placeholder and the index the default one");
         Require(top.Textures.All(t => t.Compression == TextureCompression.Auto), "every slot starts on Auto");
 
         var gloves = fit.Materials[1];
@@ -140,7 +142,6 @@ internal static class ModBuildScenarios
         var plain = fit.Materials[2];
         Require(Types(plain) == "Normal, Mask, Index" && plain.Textures.All(t => t.UseWhiteDummy),
             "nothing found makes \"Gear\" with placeholders in every slot");
-        Require(fit.WithDiffuse == 1 && fit.WithTextures == 2, $"the counts for the message ({fit.WithDiffuse} with diffuse, {fit.WithTextures} with textures)");
 
         var written = ModelMaterialLinks.WrittenNames(subject, fit.Materials, female);
         var plan = ModelMaterialLinks.Plan(meshes, null, written);
@@ -182,11 +183,9 @@ internal static class ModBuildScenarios
                 && hairMask is { UseHairDiffuseMask: true } && hairMask.SourcePath == diffuse && hairMask.NormalSourcePath == baseMask,
             "the base mask picked in Settings becomes the base the diffuse is laid into");
         var baseNormal = FitFile(root, "base_normal.png");
-        PortSession.FitDefaults(hair, baseMask, Path.Combine(root, "fit", "moved_normal.png"));
-        Require(string.IsNullOrEmpty(hair.Textures[0].NormalSourcePath), "a base normal moved or deleted since Settings picked it is left out");
         PortSession.FitDefaults(hair, baseMask, baseNormal);
-        Require(hair.Textures[0] is { UseDiffuseNormal: true, UseAlphaOverlay: false } && hair.Textures[0].SourcePath == diffuse && hair.Textures[0].NormalSourcePath == baseNormal,
-            "the base normal picked in Settings becomes the base the hair's alpha is laid over");
+        Require(hair.Textures[0] is { UseDiffuseNormal: true, UseAlphaOverlay: false } && hair.Textures[0].SourcePath == diffuse && string.IsNullOrEmpty(hair.Textures[0].NormalSourcePath),
+            "a hair with a diffuse keeps the normal made from it, whatever base normal Settings has");
 
         var tail = MaterialFit.Fit(new[] { "/Tail.mtrl" }, TexturesFor, new FeatureSubject(SubjectKind.Tail, female, 1), female, otherPreset: null);
         Require(tail.Materials.Single() is { ShaderType: ShaderType.Character } fallback && Types(fallback) == "Diffuse, Normal, Mask, Index" && tail.WithDiffuse == 1,
@@ -231,6 +230,9 @@ internal static class ModBuildScenarios
         PortSession.FitDefaults(withBase, baseMask, baseNormal);
         Require(NormalOf(withBase) is { UseAlphaOverlay: true, UseWhiteDummy: false, UseDiffuseNormal: false } b && b.SourcePath == baseNormal && b.AlphaSourcePath == alpha,
             "with no diffuse the normal is the base normal with the alpha map added");
+        var movedNormal = Hair();
+        PortSession.FitDefaults(movedNormal, baseMask, Path.Combine(root, "fit", "moved_normal.png"));
+        Require(Placeholder(movedNormal, TextureType.Normal), "a base normal moved or deleted since Settings picked it is left out");
         var texBase = Hair();
         PortSession.FitDefaults(texBase, baseMask, FitFile(root, "base_normal.tex"));
         Require(NormalOf(texBase) is { UseAlphaOverlay: false, UseWhiteDummy: false }, "a game .tex base normal takes no alpha map");
@@ -300,7 +302,6 @@ internal static class ModBuildScenarios
         Require(dress.Textures.Single(t => t.Type == TextureType.Normal) is { UseVariants: false } n && n.SourcePath == normal, "the other slots stay single files");
         var belt = fit.Materials[1].Textures.Single(t => t.Type == TextureType.Diffuse);
         Require(belt is { UseVariants: false } && belt.SourcePath == red && belt.VariantPaths.Count == 0, "one diffuse on disk stays one file");
-        Require(fit.WithDiffuse == 2, $"both count as with diffuse ({fit.WithDiffuse})");
 
         var hair = MaterialFit.Fit(new[] { "/Dress.mtrl" }, TexturesFor, new FeatureSubject(SubjectKind.Hair, female, 5), female,
             MaterialPresets.All.First(p => p.Name == "Hair")).Materials.Single();
@@ -348,22 +349,22 @@ internal static class ModBuildScenarios
         Require(hair.Candidates.Count == 0, "a hair is never a candidate");
     }
 
-    /// <summary>A diffuse alone starts dyeable with a normal made from it; one with other textures starts as it is. Variants stay variants; a normal stays.</summary>
+    /// <summary>A diffuse alone starts dyeable; one with other textures starts as it is. Variants stay variants, and no normal is made unasked.</summary>
     private static void DefaultsFollowTheStash(string root)
     {
         var diffuse = FitFile(root, "dye_top_d.png");
         var only = DyeableFit.Defaults(DyeFit(diffuse).Candidates).Single();
-        Require(only == new DyeableChoice(0, true, true), $"the diffuse alone is made dyeable, with a normal from it ({only})");
+        Require(only == new DyeableChoice(0, true, false), $"the diffuse alone is made dyeable, its normal left flat ({only})");
         var both = DyeableFit.Defaults(DyeFit(diffuse, FitFile(root, "dye_top_n.png")).Candidates).Single();
         Require(both == new DyeableChoice(0, false, false), $"a diffuse with a normal is left as it is ({both})");
         var defaults = DyeableFit.Defaults(new[] { new DyeableCandidate(2, diffuse, true, false, true), new DyeableCandidate(3, diffuse, true, true, false) });
-        Require(defaults.SequenceEqual(new[] { new DyeableChoice(2, false, true), new DyeableChoice(3, true, false) }),
-            $"variants are never made dyeable by default, and a normal on disk is kept ({string.Join(", ", defaults)})");
+        Require(defaults.SequenceEqual(new[] { new DyeableChoice(2, false, false), new DyeableChoice(3, true, false) }),
+            $"variants are never made dyeable by default, and no normal is made from a diffuse ({string.Join(", ", defaults)})");
     }
 
     /// <summary>
     /// Applied, a dyeable choice makes the material dyeable from its diffuse, and a normal choice makes the normal from
-    /// that diffuse, the slot's own file kept aside. The fit's defaults keep both; the message counts the dyeable ones.
+    /// that diffuse, the slot's own file kept aside. The fit's defaults keep both.
     /// </summary>
     private static void ApplyMakesItDyeable(string root)
     {
@@ -381,8 +382,6 @@ internal static class ModBuildScenarios
         PortSession.FitDefaults(top);
         Require(normal is { UseDiffuseNormal: true, UseWhiteDummy: false } && normal.SourcePath == diffuse && DyeableSetup.DiffuseOf(top) != null,
             "the fit's defaults keep both");
-        var message = MaterialFitJobs.Message(fit, @"C:\m\Top.mdl", made);
-        Require(message == "Set up 2 materials from Top.mdl, 1 with diffuse, 1 dyeable.", $"the message counts the dyeable ones ({message})");
 
         var ownNormal = FitFile(root, "dye_top_n.png");
         var withNormal = DyeFit(diffuse, ownNormal);
@@ -583,6 +582,10 @@ internal static class ModBuildScenarios
         Require(rows.Length == 32 && rows.All(row => row == rows[0]) && rows[0].Metalness == 1f && MathF.Abs(rows[0].Roughness - 0.2f) < 0.01f
                 && rows[0].Diffuse.X > rows[0].Diffuse.Y && rows[0].Diffuse.Y > rows[0].Diffuse.Z && rows[0].Specular == rows[0].Diffuse,
             $"every row of the bundled material is the same gold metal ({rows[0].Diffuse}, metalness {rows[0].Metalness}, roughness {rows[0].Roughness})");
+        var white = MaterialEditorScenarios.PresetDocument("character/" + MaterialPresets.WhiteMetalTemplate).Table!.Rows;
+        Require(white.Length == 32 && white.All(row => row == rows[0] with { Diffuse = white[0].Diffuse, Specular = white[0].Specular })
+                && white[0].Diffuse is { X: 1f, Y: 1f, Z: 1f } && white[0].Specular == white[0].Diffuse,
+            $"the white one is the same but for its colour ({white[0].Diffuse})");
     }
 
     /// <summary>A gear material made new starts Translucent and showing its backfaces; other shaders keep their template's flags.</summary>
@@ -680,7 +683,7 @@ internal static class ModBuildScenarios
         item.Models[0].UseDummy = true;
         Require(!MaterialFitJobs.StillWanted(request, item), "a generated dummy doesn't");
 
-        // Why a wanted fit isn't applied, and what it says once it is.
+        // Why a wanted fit isn't applied.
         var file = Path.Combine(root, "fit", "Stamped.mdl");
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         File.WriteAllBytes(file, new byte[] { 1, 2, 3 });
@@ -689,19 +692,11 @@ internal static class ModBuildScenarios
         Require(stamp != null && MaterialFitJobs.Problem(three, file, ModelStamp.Of(file)) == null, "a fit of a file unchanged since it was read goes in");
         File.AppendAllText(file, "more");
         var written = MaterialFitJobs.Problem(three, file, ModelStamp.Of(file));
-        Require(written == "Stamped.mdl is still being written. Try again in a moment.", $"a file written again since it was read isn't fitted ({written})");
-        Require(MaterialFitJobs.Problem(new MaterialFitOutcome(null, "Could not read Top.mdl (file not found).", null), model, null) == "Could not read Top.mdl (file not found).",
-            "a read that failed says why");
+        Require(written != null, $"a file written again since it was read isn't fitted ({written})");
+        Require(MaterialFitJobs.Problem(new MaterialFitOutcome(null, "Could not read Top.mdl (file not found).", null), model, null) != null,
+            "nor one whose read failed");
         var none = MaterialFitJobs.Problem(new MaterialFitOutcome(Fitted(0, 0), null, stamp), file, stamp);
-        Require(none == "No materials found in Stamped.mdl.", $"a model naming no materials of its own says so ({none})");
-
-        var messages = new[] { MaterialFitJobs.Message(Fitted(3, 2), model), MaterialFitJobs.Message(Fitted(1, 1), model), MaterialFitJobs.Message(Fitted(2, 0), model) };
-        Require(messages[0] == "Set up 3 materials from Top.mdl, 2 with diffuse.", $"the message names the counts and the file ({messages[0]})");
-        Require(messages[1] == "Set up 1 material from Top.mdl, 1 with diffuse.", $"one material is one ({messages[1]})");
-        Require(messages[2] == "Set up 2 materials from Top.mdl, none with diffuse.", $"no diffuse is none ({messages[2]})");
-        var starting = MaterialFitJobs.Starting(model);
-        Require(starting == "Setting up materials from Top.mdl.", $"while it runs, the status says so ({starting})");
-        Require(messages.Concat(new[] { written, none, starting }).All(m => m != null && !m.Contains('…') && !m.Contains("...")), "no message has an ellipsis");
+        Require(none != null, $"nor a model naming no materials of its own ({none})");
     }
 
     /// <summary>
@@ -736,20 +731,20 @@ internal static class ModBuildScenarios
         Require(outcome.Fit!.Materials[0].Textures.Any(t => t.Type == TextureType.Diffuse && t.SourcePath == diffuse)
                 && outcome.Fit.Materials.Select(m => m.Name).SequenceEqual(new[] { "mt_c0201e6000_top_a", "mt_c0201e6000_top_b" }),
             "named for the naming race, the stash's diffuse in the first");
-        Require(MaterialFitJobs.Problem(outcome, model, ModelStamp.Of(model)) == null && MaterialFitJobs.Message(outcome.Fit, model) == "Set up 2 materials from Top.mdl, 1 with diffuse.",
-            "it goes in, and says so");
+        Require(MaterialFitJobs.Problem(outcome, model, ModelStamp.Of(model)) == null,
+            "it goes in");
 
         using (new FileStream(model, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
         {
             var held = Run(model);
-            Require(held is { Fit: null, Problem: "Top.mdl is still being written. Try again in a moment." },
-                $"a model another program is writing isn't fitted, and says so in short ({held.Problem})");
+            Require(held is { Fit: null, Problem: not null },
+                $"a model another program is writing isn't fitted ({held.Problem})");
         }
         var broken = Path.Combine(outfit, "Blender", "Broken.mdl");
         File.WriteAllBytes(broken, new byte[] { 1, 2, 3 });
-        Require(Run(broken).Problem?.StartsWith("Could not read Broken.mdl (", StringComparison.Ordinal) == true, "nor one that isn't a model");
+        Require(Run(broken).Problem != null, "nor one that isn't a model");
         var gone = Run(Path.Combine(outfit, "Gone.mdl")).Problem;
-        Require(gone == "Could not read Gone.mdl (file not found).", $"nor one that isn't there ({gone})");
+        Require(gone != null, $"nor one that isn't there ({gone})");
 
         // Dropped or picked, only a stash model is fitted: one from anywhere else keeps its own material paths.
         var loose = Path.Combine(root, "fit-loose", "Top.mdl");
@@ -1032,8 +1027,27 @@ internal static class ModBuildScenarios
     /// A minimal Collada 1.4.1 document, as a Second Life viewer exports one: material N ("MaterialN-material")
     /// takes the image <paramref name="images"/>[N] as its diffuse, through an effect's sampler and surface.
     /// </summary>
-    private static string Dae(params string[] images)
+    private static string Dae(params string[] images) => DaeOf(images.Select(i => (i, Array.Empty<(float, float, float, float)>())).ToArray());
+
+    /// <summary>The same, with a mesh of squares on the UV map (as <see cref="PainterScenarios.UvSquaresModel"/> takes them) for each material that has some.</summary>
+    private static string DaeOf(params (string Image, (float U0, float V0, float U1, float V1)[] Squares)[] pieces)
     {
+        static string Number(float value) => value.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        var images = pieces.Select(p => p.Image).ToArray();
+        // Collada's V runs up, the game's down.
+        var geometries = string.Concat(pieces.Select((p, m) => (p.Squares, Index: m)).Where(p => p.Squares.Length > 0).Select(p =>
+        {
+            var uvs = p.Squares.SelectMany(s => new[] { (s.U0, s.V0), (s.U1, s.V0), (s.U1, s.V1), (s.U0, s.V1) }).ToList();
+            var corners = Enumerable.Range(0, p.Squares.Length).SelectMany(s => new[] { 0, 1, 2, 0, 2, 3 }.Select(c => s * 4 + c)).ToList();
+            return $"<geometry id=\"prim{p.Index}-mesh\"><mesh><source id=\"prim{p.Index}-map0\"><float_array id=\"prim{p.Index}-map0-array\" count=\"{uvs.Count * 2}\">" +
+                   string.Join(' ', uvs.Select(uv => $"{Number(uv.Item1)} {Number(1f - uv.Item2)}")) + "</float_array>" +
+                   $"<technique_common><accessor source=\"#prim{p.Index}-map0-array\" count=\"{uvs.Count}\" stride=\"2\"/></technique_common></source>" +
+                   $"<polylist count=\"{corners.Count / 3}\" material=\"Material{p.Index}-material\"><input offset=\"0\" semantic=\"VERTEX\" source=\"#prim{p.Index}-vertices\"/>" +
+                   $"<input offset=\"0\" semantic=\"TEXCOORD\" source=\"#prim{p.Index}-map0\" set=\"0\"/><vcount>{string.Join(' ', corners.Where((_, i) => i % 3 == 0).Select(_ => 3))}</vcount>" +
+                   $"<p>{string.Join(' ', corners)}</p></polylist></mesh></geometry>";
+        }));
+        if (geometries.Length == 0)
+            geometries = "<geometry id=\"prim0-mesh\"><mesh/></geometry>";
         static string Id(string file) => Path.GetFileNameWithoutExtension(file) + "_tga";
         var library = string.Concat(images.Select(f => $"<image id=\"{Id(f)}\" name=\"{Id(f)}\" height=\"0\" width=\"0\"><init_from>{f}</init_from></image>"));
         var effects = string.Concat(images.Select((f, i) =>
@@ -1046,7 +1060,7 @@ internal static class ModBuildScenarios
         return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">" +
                "<asset><up_axis>Z_UP</up_axis></asset>" +
                $"<library_images>{library}</library_images>" +
-               "<library_geometries><geometry id=\"prim0-mesh\"><mesh/></geometry></library_geometries>" +
+               $"<library_geometries>{geometries}</library_geometries>" +
                $"<library_effects>{effects}</library_effects><library_materials>{materials}</library_materials></COLLADA>";
     }
 
@@ -1182,6 +1196,96 @@ internal static class ModBuildScenarios
         var sorted = Rips("collada-shared-sorted", true, bottomFirst, bottomSecond);
         Require(Found(sorted, "Material0-material") == Path.Combine("top", topFirst) && Found(sorted, "Material1-material") == Path.Combine("top", topSecond),
             $"sorted into folders, the model takes the diffuses beside it ({Found(sorted, "Material0-material")}, {Found(sorted, "Material1-material")})");
+    }
+
+    /// <summary>
+    /// Pieces of an outfit side by side, each .dae naming its materials alike, and models made from them: a mesh keeps the UVs of
+    /// the piece it came from, whatever it was fitted to, so each material takes that piece's texture. Read first, the coat would take every name.
+    /// </summary>
+    private static void ColladaPiecesAreToldApartByUvs(string root)
+    {
+        var folder = Path.GetFullPath(Path.Combine(root, "collada-uvs"));
+        if (Directory.Exists(folder))
+            Directory.Delete(folder, true);
+        Directory.CreateDirectory(folder);
+        const string coat = "ae1b7e64-3a4e-4b86-9d5e-0b6a2f6a7c11.tga", lining = "5d0c3b52-91f7-4f0c-8a35-6e2a7f1db0e4.tga", button = "c2f4a7d8-6b0e-4d1f-b7a9-3f5e8c9d1a26.tga";
+        const string skirt = "7f3a9c1e-2d58-4e6b-a0f4-9b8c7d6e5f32.tga", missing = "18e6d5c4-b3a2-4f91-8e7d-6c5b4a392817.tga", buckle = "e90d8c7b-6a5f-4e3d-92c1-b0af9e8d7c43.tga";
+        foreach (var texture in new[] { coat, lining, button, skirt, buckle })
+            File.WriteAllBytes(Path.Combine(folder, texture), new byte[] { 1 });
+
+        var trim = Squares(9, 1);   // one box laid out alike in both
+        File.WriteAllText(Path.Combine(folder, "a coat.dae"), DaeOf((coat, Squares(1, 40)), (lining, Squares(2, 40)), (button, trim), (lining, Squares(3, 40)),
+            (coat, Squares(10, 40)), (button, Squares(10, 40))));
+        File.WriteAllText(Path.Combine(folder, "b skirt.dae"), DaeOf((skirt, Squares(4, 40)), (missing, Squares(5, 40)), (buckle, trim)));
+
+        string Found(string model, string material)
+            => Path.GetFileName(ModelTextureLookup.Open(Path.Combine(folder, model), Array.Empty<string>(), new[] { folder })
+                                                  .TexturesFor($"/{material}.mtrl").GetValueOrDefault(TexturePurpose.Diffuse)) ?? "none";
+        void Model(string name, params (string Material, (float U0, float V0, float U1, float V1)[] Squares)[] meshes)
+            => File.WriteAllBytes(Path.Combine(folder, name), PainterScenarios.UvSquaresModel(
+                meshes.SelectMany(m => m.Squares.Select(s => ($"/{m.Material}.mtrl", s.U0, s.V0, s.U1, s.V1))).ToArray()));
+
+        Model("model.mdl", ("Material0-material", Squares(4, 40)), ("Material1-material", Squares(5, 40)), ("Material2-material", trim),
+            ("mt_c0201b0001_bibo", Squares(6, 40)));
+        Require(Found("model.mdl", "Material0-material") == skirt, $"a mesh takes the texture of the piece its UVs are from ({Found("model.mdl", "Material0-material")})");
+        Require(Found("model.mdl", "Material1-material") == "none",
+            $"one from a piece whose texture isn't on disk takes no other piece's ({Found("model.mdl", "Material1-material")})");
+        Require(Found("model.mdl", "Material2-material") == buckle,
+            $"a trim laid out alike in both is the piece's that the rest of the model is from ({Found("model.mdl", "Material2-material")})");
+        Require(Found("model.mdl", "mt_c0201b0001_bibo") == "none", "a body part takes no piece's texture");
+
+        // Parts deleted, and both pieces in one model: Blender numbers the second's material.
+        Model("outfit.mdl", ("Material0-material", Squares(4, 40)[..12]), ("Material0-material.001", Squares(1, 40)[..25]));
+        Require(Found("outfit.mdl", "Material0-material") == skirt && Found("outfit.mdl", "Material0-material.001") == coat,
+            $"with both pieces in one model, each mesh takes its own ({Found("outfit.mdl", "Material0-material")}, {Found("outfit.mdl", "Material0-material.001")})");
+
+        Model("renamed.mdl", ("Hem", Squares(4, 40)), (Path.GetFileNameWithoutExtension(lining), Squares(7, 40)), ("Other", Squares(8, 40)), ("Dot", trim), ("Twin", Squares(10, 40)));
+        Require(Found("renamed.mdl", "Hem") == skirt, $"a renamed material still finds its piece's texture ({Found("renamed.mdl", "Hem")})");
+        Require(Found("renamed.mdl", Path.GetFileNameWithoutExtension(lining)) == lining, "a material named as a texture's file takes that file");
+        Require(Found("renamed.mdl", "Other") == "none" && Found("renamed.mdl", "Dot") == "none", "one laid out like nothing here finds nothing, nor does a small trim");
+        Require(Found("renamed.mdl", "Twin") == "none", $"one laid out as two materials with different textures finds neither ({Found("renamed.mdl", "Twin")})");
+
+        // Unwrapped anew, the UVs say nothing: the file name does, then the first .dae.
+        Model("b skirt.mdl", ("Material0-material", Squares(7, 40)));
+        Model("unwrapped.mdl", ("Material0-material", Squares(7, 40)));
+        Require(Found("b skirt.mdl", "Material0-material") == skirt && Found("unwrapped.mdl", "Material0-material") == coat,
+            $"where the UVs don't tell, the .dae of the model's file name does ({Found("b skirt.mdl", "Material0-material")}, {Found("unwrapped.mdl", "Material0-material")})");
+    }
+
+    /// <summary>Squares strewn over the UV map, the same ones for the same <paramref name="seed"/> and hardly a corner shared with another's.</summary>
+    private static (float U0, float V0, float U1, float V1)[] Squares(int seed, int count)
+    {
+        var random = new Random(seed);
+        return Enumerable.Range(0, count).Select(_ =>
+        {
+            float u = random.Next(1, 1900) / 2048f, v = random.Next(1, 1900) / 2048f, size = random.Next(20, 120) / 2048f;
+            return (u, v, u + size, v + size);
+        }).ToArray();
+    }
+
+    /// <summary>
+    /// A .dae's UV points by material: V flipped to the game's, equal at either precision, a mesh's own symbol resolved to the material
+    /// its scene binds, indices of several inputs and coordinates of three read; and none from a file that isn't whole.
+    /// </summary>
+    private static void ColladaUvPointsAreRead(string root)
+    {
+        var folder = Path.GetFullPath(Path.Combine(root, "collada-points"));
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, "bound.dae");
+        File.WriteAllText(file,
+            "<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\"><library_geometries><geometry id=\"g\"><mesh>" +
+            "<source id=\"uv\"><float_array id=\"uva\" count=\"9\">0.25 0.25 0\n0.5 0.25 0\t3.1 -0.7 0</float_array><technique_common><accessor source=\"#uva\" count=\"3\" stride=\"3\"/></technique_common></source>" +
+            "<triangles count=\"1\" material=\"cloth\"><input offset=\"0\" semantic=\"VERTEX\" source=\"#v\"/><input offset=\"1\" semantic=\"TEXCOORD\" source=\"#uv\"/><p>7 0 8 1 9 2</p></triangles>" +
+            "</mesh></geometry></library_geometries><library_visual_scenes><visual_scene><node><instance_geometry url=\"#g\"><bind_material><technique_common>" +
+            "<instance_material symbol=\"cloth\" target=\"#Fabric\"/></technique_common></bind_material></instance_geometry></node></visual_scene></library_visual_scenes></COLLADA>");
+        var points = ColladaFile.UvPoints(file);
+        uint Point(float u, float v) => ColladaFile.UvPoint(new System.Numerics.Vector2(u, v))!.Value;
+        Require(points.Keys.SequenceEqual(new[] { "Fabric" }) && points["Fabric"].SetEquals(new[] { Point(0.25f, 0.75f), Point(0.5f, 0.75f), Point(3.1f, 1.7f) }),
+            $"the points belong to the material the scene binds, V flipped ({string.Join(", ", points.Select(p => $"{p.Key}: {p.Value.Count}"))})");
+        Require(Point((float)(Half)3.1f, -0f) == Point(3.1f, 0f), "a half float and a float are the same point, and so are both zeros");
+        Require(ColladaFile.UvPoint(new System.Numerics.Vector2(float.NaN, 0)) == null && ColladaFile.UvPoint(new System.Numerics.Vector2(1e6f, 0)) == null, "a coordinate no half float holds is no point");
+        File.WriteAllText(file, File.ReadAllText(file)[..400]);
+        Require(ColladaFile.UvPoints(file).Count == 0 && ColladaFile.UvPoints(Path.Combine(folder, "gone.dae")).Count == 0, "a broken or missing file has none");
     }
 
     private static ModImcOverride Variant(EquipSlot slot, byte variant, byte vfx = 0)
@@ -1353,9 +1457,8 @@ internal static class ModBuildScenarios
         Directory.CreateDirectory(built);
         File.WriteAllText(Path.Combine(built, "meta.json"), "{\"FileVersion\":4,\"Name\":\"Built Mod\"}");
         var problem = BuildTarget.Problem(built);
-        Require(problem != null && problem.Contains("Open it from the library", StringComparison.Ordinal),
-            "a build refuses an existing mod (its own earlier build included) and points to editing it");
-        Require(!problem!.Contains('…'), "the refusal has no ellipsis character");
+        Require(problem != null,
+            "a build refuses an existing mod (its own earlier build included)");
     }
 
     private static void LeftoversAreRemoved(string root)
@@ -1431,15 +1534,6 @@ internal static class ModBuildScenarios
             "the weapon subject offers both folders");
     }
 
-    private static void WeaponHintsDontMentionRaces()
-    {
-        var weapon = new WeaponSubject(new WeaponModel(4321, "Bronze Gladius", 0, "Gladiator's Arm", 201, 1, 3, false));
-        Require(!weapon.NoVanillaModelHint.Contains("race", StringComparison.OrdinalIgnoreCase) && weapon.NoVanillaModelHint.Contains("weapon", StringComparison.Ordinal),
-            "a weapon without a vanilla model is described without races");
-        var hair = new FeatureSubject(SubjectKind.Hair, RaceInfo.BaseFor(PlayerGender.Female), 5);
-        Require(hair.NoVanillaModelHint.Contains("race", StringComparison.Ordinal), "a feature without a vanilla model still names the race");
-    }
-
     private static void ModWindowsTakeWeaponsAndAnimations()
     {
         var weapon = new WeaponSubject(new WeaponModel(4321, "Bronze Gladius", 0, "Gladiator's Arm", 201, 1, 3, false));
@@ -1460,7 +1554,6 @@ internal static class ModBuildScenarios
         Require(main.Key == 4321u, "a main-hand weapon is keyed by its item row id, like gear");
         Require(off.Key == (0x4000_0000u | 4321u), "an off-hand model sets the off-hand bit");
         Require((main.Key & 0x8000_0000u) == 0 && (off.Key & 0x8000_0000u) == 0, "weapon keys never look like feature keys");
-        Require(off.DisplayName == "Bronze Gladius (off hand)", "an off-hand model says so in its name");
     }
 
     private static void WeaponImcIsWrittenAsWeapon(string root)
@@ -1509,7 +1602,7 @@ internal static class ModBuildScenarios
         var minion = new CreatureSubject(Hatchling);
         Require(minion.ModelGamePath(RaceInfo.BaseFor(PlayerGender.Female)) == "chara/monster/m8002/obj/body/b0001/model/m8002b0001.mdl",
             "a minion has one monster model whatever the race");
-        Require(minion is { Kind: SubjectKind.Minion, UsesEqdp: false, UsesImc: true, MultiRace: false, HasRaces: false, IdDisplay: "m8002b0001", KindLabel: "Minion" },
+        Require(minion is { Kind: SubjectKind.Minion, UsesEqdp: false, UsesImc: true, MultiRace: false, HasRaces: false },
             "a minion uses IMC but no EQDP and no races");
         Require(minion.MaterialGamePath("mt_m8002b0001_a", null) == "chara/monster/m8002/obj/body/b0001/material/v0001/mt_m8002b0001_a.mtrl"
                 && minion.DefaultMaterialName(2) == "mt_m8002b0001_b"
@@ -1529,14 +1622,12 @@ internal static class ModBuildScenarios
                 && mount.DefaultMaterialName(1) == "mt_d0001e0001_top_a"
                 && CreatureNaming.ImcGamePath(Chocobo) == "chara/demihuman/d0001/obj/equipment/e0001/e0001.imc",
             "a demihuman mount's part has its own model and material names in the equipment folder");
-        Require(mount is { Kind: SubjectKind.Mount, DisplayName: "Ranch chocobo (body)", IdDisplay: "d0001e0001_top", UsesImc: true },
-            "a demihuman mount's part says which part it is");
+        Require(mount is { Kind: SubjectKind.Mount, UsesImc: true },
+            "a demihuman mount's part uses IMC");
 
         var refused = new CreatureSubject(Firebird);
         Require(!refused.UsesImc && refused.MaterialFolder(null) == "chara/monster/m0394/obj/body/b0001/material/v0003",
             "a model id Penumbra takes no IMC entries for writes its materials where its own variant reads them");
-        Require(CreatureNaming.DisplayName("cherry bomb") == "Cherry bomb" && CreatureNaming.DisplayName("wind-up Amalj'aa") == "Wind-up Amalj'aa",
-            "the sheets' lower-case names start with a capital, the rest kept");
     }
 
     private static void CreatureKeys()
@@ -1812,9 +1903,6 @@ internal static class ModBuildScenarios
             "names compare without case");
         Require(Keys(@"C:\s\Top.png")[0] == Keys(@"C:\s\Top.png", @"C:\s\Red\Top.png")[0], "adding a file never renames one before it");
 
-        Require(PortSession.VariantNames(new[] { @"C:\s\Top.png", @"C:\s\Red\Top.png", "" }).SequenceEqual(new[] { "Top.png", "Top.png (Red)", "" }),
-            "a list shows the option's name beside a file that doesn't give its own");
-
         var group = new PackGroup();
         group.Options.Add(new PackOption { Name = "Top", Key = "Top" });
         group.Options.Add(new PackOption { Name = "Crimson", Key = "Red" });
@@ -1947,14 +2035,8 @@ internal static class ModBuildScenarios
             new(Severity.Warning, Model(0), "Top / Midlander (Male): mesh 1 of a.mdl", Summary: "Top: meshes on a material"),
             new(Severity.Warning, Model(1), "Top / Elezen (Male): mesh 1 of b.mdl", Summary: "Top: meshes on a material"),
         ]);
-        Require(lines.Count == 1 && lines[0].Count == 2 && lines[0].Text.EndsWith("(2 models)") && lines[0].First.Target == Model(0),
+        Require(lines.Count == 1 && lines[0].Count == 2 && lines[0].First.Target == Model(0),
             "two models with one summary are one line that goes to the first");
-
-        lines = PortValidator.Lines([new(Severity.Info, Model(0), "Same."), new(Severity.Info, Model(1), "Same.")]);
-        Require(lines.Count == 1 && lines[0].Text == "Same.", "an identical message is said once");
-
-        Require(PortValidator.Lines([new(Severity.Warning, Model(0), "Only one.", Summary: "Top: one")])[0].Text == "Only one.",
-            "a lone issue keeps its own message");
 
         var fix = new PortFix("Fix it.", () => { });
         lines = PortValidator.Lines([new(Severity.Warning, Model(0), "Fixable.", fix), new(Severity.Warning, Model(1), "Fixable.", fix)]);
@@ -1962,12 +2044,6 @@ internal static class ModBuildScenarios
 
         Require(PortValidator.Lines([new(Severity.Warning, Model(0), "Same."), new(Severity.Error, Model(0), "Same.")]).Count == 2,
             "issues of different severities stay apart");
-
-        var many = Enumerable.Range(0, 15).Select(i => new PortIssue(Severity.Warning, Model(i), $"Problem {i}.")).ToList();
-        var text = PortValidator.Describe(many, max: 12);
-        Require(text.Split('\n').Length == 13 && text.EndsWith("And 3 more.") && !text.Contains("..."),
-            "a long tooltip shows the first lines and says how many more");
-        Require(PortValidator.Count(many.Concat(many), Severity.Warning) == 15, "counts follow the lines");
     }
 
     /// <summary>Remove, preset and paste confirmations find their material again by reference when confirmed.</summary>

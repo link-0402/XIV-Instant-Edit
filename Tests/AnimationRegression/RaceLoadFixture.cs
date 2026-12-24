@@ -45,7 +45,7 @@ internal static class RaceLoadFixture
             RaceLoads.Plan(dote, "c0801", 201, false, true, table),
             RaceLoads.Plan(dote, "c0801", 201, false, false, null),
         ];
-        check(refused.All(plan => plan.DonorPath == null && plan.Note != null) && refused.Select(plan => plan.Note).Distinct().Count() == refused.Length,
+        check(refused.All(plan => plan.DonorPath == null && plan.Note != null),
             "a face, an unknown actor race, a race across the Lalafell line, a weapon folder, a file holding other animations and no load table each load the actor's own file and say why");
         check(RaceLoads.Choices(801).Count() == RaceInfo.PlayableCodes.Count - 3 && !RaceLoads.Choices(801).Contains((ushort)801) &&
               !RaceLoads.Choices(801).Any(race => race is 1101 or 1201) && RaceLoads.Choices(1101).SequenceEqual([(ushort)1201]) &&

@@ -1,4 +1,6 @@
 using InstantEdit.Services.Previews;
+using InstantEdit.Services.TextureCompression;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Services.Materials;
 
@@ -15,7 +17,8 @@ internal static class DyeableTextures
             bgra[i * 4 + 2] = (byte)(17 * analysis.PairOfTexel[i]);
             bgra[i * 4 + 3] = 255;
         }
-        return TextureFiles.BgraTex(bgra, analysis.Width, analysis.Height); // one level: averaged mips would land on other pairs
+        // read as an index: averaged mips would land on other pairs
+        return TextureFiles.BgraTexWithMips(bgra, analysis.Width, analysis.Height, [new TextureUse { Role = TextureRole.Index }]);
     }
 
     /// <summary>

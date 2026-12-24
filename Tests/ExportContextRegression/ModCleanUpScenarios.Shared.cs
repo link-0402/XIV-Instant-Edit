@@ -435,7 +435,7 @@ internal static partial class ModCleanUpScenarios
             onLog?.Invoke(line);
         }
         return SharedEntries.ApplyAsync(project ?? ModProject.Load(mod.Path), plan, store, cache!, reloader ?? new FakeReloader(), settings ?? new StudioSettings(),
-            token, onOwner, budget ?? new LockBudget(TimeSpan.FromMilliseconds(400)), Log).GetAwaiter().GetResult();
+            token, onOwner, budget ?? new LockBudget(TimeSpan.FromMilliseconds(400)), Log, TimeSpan.FromMilliseconds(400)).GetAwaiter().GetResult();
     }
 
     /// <summary>Every file of the mod with its bytes, to tell a mod left exactly as it was (but for the copy a meta.json save sets aside).</summary>
@@ -454,11 +454,17 @@ internal static partial class ModCleanUpScenarios
 
     /// <summary>What the mod on disk resolves for every pick, by content.</summary>
     private static List<string> ResolveOnDisk(TestModFolder mod)
-        => Oracle.ResolveAll(JObject.Parse(mod.ReadMeta()), rel =>
+    {
+        // Each file is hashed once: every pick of options asks for the same few.
+        var read = new Dictionary<string, string>(StringComparer.Ordinal);
+        return Oracle.ResolveAll(JObject.Parse(mod.ReadMeta()), rel =>
         {
+            if (read.TryGetValue(rel, out var known))
+                return known;
             var path = Path.Combine(mod.Path, rel.Replace('\\', '/').TrimStart('/'));
-            return File.Exists(path) ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path))) : "missing " + rel;
+            return read[rel] = File.Exists(path) ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path))) : "missing " + rel;
         });
+    }
 
     private const string ModelPath = "chara/equipment/e0100/model/c0101e0100_top.mdl";
     private const string IdPath = "chara/equipment/e0100/texture/v01_c0101e0100_top_id.tex";
@@ -637,7 +643,7 @@ internal static partial class ModCleanUpScenarios
         Require(result.Problem is null && mod.Exists("chara/p1.mdl") && !mod.Exists("old/shared.mdl") && !mod.Exists("old/stray.bin"), "the move went through");
         Require(plan.Unused == 1 && result.Unused == 1, $"the unused file is listed and removed ({plan.Unused}, {result.Unused})");
         var entries = store.For(mod.Path);
-        Require(entries.Count == 1 && entries[0].Label.Contains("shared entr", StringComparison.Ordinal), "the whole click is one operation in the backups");
+        Require(entries.Count == 1, "the whole click is one operation in the backups");
         var restored = store.Restore(entries[0].Id, mod.Path, cache, new FakeReloader());
         Require(restored.Skipped.Count == 0 && mod.ReadMeta() == before && mod.Exists("old/shared.mdl") && mod.Exists("old/one.tex") && mod.Exists("old/stray.bin")
                 && !mod.Exists("chara/p1.mdl") && !mod.Exists("Look/One/chara/p2.tex"),

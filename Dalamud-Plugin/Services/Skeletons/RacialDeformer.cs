@@ -160,7 +160,7 @@ internal sealed class RacialDeformer
         var result = new Dictionary<string, Affine>(StringComparer.Ordinal);
         if (offset == 0)
             return result;
-        if (offset < 0 || offset + 4 > pbd.Length)
+        if (offset < 0 || offset > pbd.Length - 4)
             throw new InvalidDataException("A racial deformer entry is outside the file.");
         var bones = BinaryPrimitives.ReadInt32LittleEndian(pbd.AsSpan(offset));
         var matrices = offset + 4 + bones * 2 + ((bones & 1) != 0 ? 2 : 0);
@@ -169,8 +169,8 @@ internal sealed class RacialDeformer
         for (var i = 0; i < bones; i++)
         {
             var nameOffset = offset + BinaryPrimitives.ReadUInt16LittleEndian(pbd.AsSpan(offset + 4 + i * 2));
-            var end = Array.IndexOf(pbd, (byte)0, nameOffset);
-            if (nameOffset >= pbd.Length || end < 0)
+            var end = nameOffset < pbd.Length ? Array.IndexOf(pbd, (byte)0, nameOffset) : -1;
+            if (end < 0)
                 throw new InvalidDataException("A racial deformer bone name is invalid.");
             var name = Encoding.UTF8.GetString(pbd, nameOffset, end - nameOffset);
             var at = matrices + i * 48;

@@ -91,6 +91,9 @@ internal sealed record CharacterSendOutcome(CharacterPose Pose, IReadOnlyList<Ch
 
     /// <summary> Whether the character's draw state was read; without it every model and part was sent. </summary>
     public bool DrawStateKnown { get; init; } = true;
+
+    /// <summary> Whether Blender has imported the sent models by now. </summary>
+    public bool Imported { get; init; }
 }
 
 /// <summary> A send's status line, and whether anything in it deserves a warning. </summary>
@@ -216,7 +219,8 @@ internal static class CharacterSendPlan
         var count = outcome.Sent.Count;
         var parts = new List<string>
         {
-            $"Sent {count} model{(count == 1 ? "" : "s")} of your character to Blender on one armature" +
+            (outcome.Imported ? "Imported " : "Sent ") + $"{count} model{(count == 1 ? "" : "s")} of your character " +
+            (outcome.Imported ? "into" : "to") + " Blender on one armature" +
             (outcome.Pose == CharacterPose.Rest ? ", in its rest pose." : "."),
         };
         var warned = false;

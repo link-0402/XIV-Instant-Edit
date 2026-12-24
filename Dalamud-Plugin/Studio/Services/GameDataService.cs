@@ -499,6 +499,52 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
     public ushort? VanillaHairSkeleton(RaceGender race, ushort hairId)
         => Est(EstReader.HairPath)?.Entry(race.RaceCode, hairId);
 
+    /// <summary>The extra skeleton the game gives a race for a hair, face, hat ("Head") or top ("Body"), or null when it has no entry.</summary>
+    public ushort? VanillaSkeleton(string estSlot, RaceGender race, ushort setId)
+        => EstReader.PathOf(estSlot) is { } path ? Est(path)?.Entry(race.RaceCode, setId) : null;
+
+    private EqpReader? _gmp;
+    private bool _gmpLoaded;
+
+    /// <summary>The game's visor entry for a head piece's set id; 0 when it has none.</summary>
+    public ulong VanillaGmp(ushort setId)
+    {
+        lock (_est)
+        {
+            if (!_gmpLoaded)
+            {
+                _gmp = EqpReader.Load(this, GameMetaValues.GmpPath);   // laid out as the equipment parameters are
+                _gmpLoaded = true;
+            }
+        }
+        return _gmp?.Entry(setId) ?? 0;
+    }
+
+    /// <summary>A variant's own entry (from 1) in a variant table, as meta.json holds one; null when the table doesn't have it.</summary>
+    public Newtonsoft.Json.Linq.JObject? VanillaImc(string imcPath, int part, int variant)
+    {
+        try
+        {
+            if (!_data.FileExists(imcPath) || _data.GetFile<ImcFile>(imcPath) is not { } imc || variant < 1 || variant > imc.Count)
+                return null;
+            var parts = imc.GetParts();
+            if (part >= parts.Length)
+                return null;
+            var entry = parts[part].Variants[variant - 1];
+            return new Newtonsoft.Json.Linq.JObject
+            {
+                ["MaterialId"] = (long)entry.MaterialId, ["DecalId"] = (long)entry.DecalId, ["VfxId"] = (long)entry.VfxId,
+                ["MaterialAnimationId"] = (long)entry.MaterialAnimationId, ["AttributeMask"] = (long)entry.AttributeMask,
+                ["SoundId"] = (long)(entry.SoundId >> 10),   // see GetImcOverridesForcingV1
+            };
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "[Studio] Failed to read IMC file {0}", imcPath);
+            return null;
+        }
+    }
+
     private EstReader? Est(string gamePath)
     {
         lock (_est)

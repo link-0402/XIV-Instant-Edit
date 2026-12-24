@@ -35,6 +35,15 @@ internal sealed partial class MaterialWindow
     private static bool ShowsRows(MaterialDocument doc)
         => doc.Editable && doc.Table != null && (ShaderPackages.Get(doc.ShaderPackage)?.SamplesColorTable ?? true);
 
+    /// <summary>A row's Base colour shows on the character: rows the window edits, not an old 16-row table on character.shpk, which ignores it.</summary>
+    private static bool RowsShowEdits(MaterialDocument doc)
+        => ShowsRows(doc) && doc.Table!.Kind switch
+        {
+            ColorTableKind.Dawntrail => true,
+            ColorTableKind.Legacy => !doc.ShaderPackage.Equals("character.shpk", StringComparison.OrdinalIgnoreCase),
+            _ => false,
+        };
+
     private void DrawRows(MaterialSession current, MaterialDocument doc)
     {
         var table = doc.Table!;
@@ -125,6 +134,9 @@ internal sealed partial class MaterialWindow
 
     private bool RowUsed(int row) => usage is not { RowUsed.Length: ColorTable.DtRowCount } read || read.RowUsed[row];
 
+    /// <summary>The pair's row whose Base colour the tour points at: the top one, unless only the bottom one is used.</summary>
+    private int TourRow(int pair) => RowUsed(pair * 2) || !RowUsed(pair * 2 + 1) ? pair * 2 : pair * 2 + 1;
+
     private string RowUsageText(int pair, int row)
     {
         if (usage is not { RowShare.Length: ColorTable.DtRowCount } read || !read.PairUsed(pair))
@@ -196,6 +208,8 @@ internal sealed partial class MaterialWindow
 
         Section("Colour");
         RowColour(current, row, "Base colour", values.Diffuse, colour => values with { Diffuse = colour }, name);
+        if (row == TourRow(row / 2))
+            TourMark(Tours.TourTargetIds.MatRowBaseColour);
         RowColour(current, row, "Shine colour", values.Specular, colour => values with { Specular = colour }, name);
         RowColour(current, row, "Glow colour", values.Emissive, colour => values with { Emissive = colour }, name);
         var brightness = values.Exposure;
@@ -265,6 +279,8 @@ internal sealed partial class MaterialWindow
     {
         Section("Colour");
         RowColour(current, row, "Base colour", values.Diffuse, colour => values with { Diffuse = colour }, name);
+        if (row == TourRow(row / 2))
+            TourMark(Tours.TourTargetIds.MatRowBaseColour);
         RowColour(current, row, "Shine colour", values.Specular, colour => values with { Specular = colour }, name);
         RowSlider(current, row, "Shine strength", "How strong the shine is.", values.Scalar7, 0f, 4f, v => values with { Scalar7 = v }, name);
         RowColour(current, row, "Glow colour", values.Emissive, colour => values with { Emissive = colour }, name);
@@ -599,6 +615,8 @@ internal sealed partial class MaterialWindow
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(usage == null ? usageNote : unused ? "Not used by the index texture." : $"Used by {usage.RowShare[row] * 100:0.#}% of the index texture.");
             LegacyColour(current, row, "base", values.Diffuse, colour => values with { Diffuse = colour }, name);
+            if (!unused)
+                TourMark(Tours.TourTargetIds.MatRowBaseColour);
             LegacyColour(current, row, "shine", values.Specular, colour => values with { Specular = colour }, name);
             LegacyFloat(current, row, "strength", values.SpecularMask, v => values with { SpecularMask = v }, name);
             LegacyFloat(current, row, "gloss", values.Gloss, v => values with { Gloss = v }, name);

@@ -22,6 +22,9 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
     private static unsafe hkQsTransformf Encode(hkQsTransformf pose, hkQsTransformf reference, sbyte hint)
         => AnimationSkeleton.Transform(AnimationRetarget.Encode(AnimationSkeleton.Transform(pose),
             AnimationSkeleton.Transform(reference), hint));
+    /// <summary>The game's transitions for a clip's race on the skeleton its motion is written on, which natural blends follow; without it they blend directly between postures.</summary>
+    public Func<AnimationBakeRequest, AnimationClip, SkeletonDescription, CancellationToken, Task<TransitionGuides?>>? Guides { get; init; }
+
     public void Dispose() => framework.RunOnFrameworkThread(() =>
     {
         disposed = true;
@@ -65,9 +68,10 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
             {
                 // Managed work over every sample: off the framework thread, so the game keeps its frame rate.
                 status(session.Cuts ? $"Cutting {clip.Name}" : $"Applying bone layers to {clip.Name}");
+                var guides = session.BlendsNaturally && Guides != null ? await Guides(request, clip, session.Skeleton, token) : null;
                 await Task.Run(() =>
                 {
-                    session.ApplyCuts(token);
+                    session.ApplyCuts(guides, token);
                     session.ApplyMotion(token);
                 }, token);
             }
@@ -361,7 +365,8 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     clip.GamePath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase));
                 retarget = sourceDescription.Fingerprint == targetDescription.Fingerprint ? null :
                     new AnimationRetarget(sourceDescription, targetDescription, AnimationSkeleton.Channels(originalBinding),
-                        dropMissing: repairing, convertsRace: AnimationBakeRules.ConvertsRace(request, clip));
+                        dropMissing: repairing, convertsRace: AnimationBakeRules.ConvertsRace(request, clip),
+                        blendHint: originalBinding->BlendHint.Storage);
                 skeleton = retarget == null ? sourceSkeleton : AnimationSkeleton.Materialize(targetDescription, arena);
                 sampler = new AnimationNative.Sampler(sourceSkeleton, originalBinding);
                 brokenTracks = new AnimationBrokenTracks(sampler.BoneCount);
@@ -526,12 +531,18 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         /// <summary>Whether the edit cuts the motion, so <see cref="ApplyCuts"/> must run before the layers and the build.</summary>
         public bool Cuts => cuts != null;
 
+        /// <summary>Whether a cut blends as a person would move, which may follow the game's transitions (see <see cref="NaturalFill"/>).</summary>
+        public bool BlendsNaturally => cuts?.BlendsNaturally == true;
+
+        /// <summary>The skeleton the motion is sampled and written on.</summary>
+        public SkeletonDescription Skeleton => targetDescription;
+
         /// <summary>
         /// Cuts the motion sampled on the source's grid into the output's (see <see cref="MotionCutter"/>),
         /// float tracks included, before the bone layers apply. From then on the samples are the
         /// output's. Touches managed state only, so it may run off the framework thread.
         /// </summary>
-        public void ApplyCuts(CancellationToken token)
+        public void ApplyCuts(TransitionGuides? guides, CancellationToken token)
         {
             if (cuts == null) return;
             if (expected.Count != frames) throw new InvalidOperationException("Sample the animation before cutting it.");
@@ -549,11 +560,11 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     expectedFloats[f].CopyTo(floats, f * slots + sourceSlots);
                 }
             }
-            var source = new MotionClip(targetDescription, sourceDuration, frames, floats, slots) { Loops = clip.IsLoop };
+            var source = new MotionClip(targetDescription, sourceDuration, frames, floats, slots) { BlendHint = blendHint, Loops = clip.IsLoop };
             for (var f = 0; f < frames; f++)
                 for (var b = 0; b < expected[f].Length; b++)
                     source.Set(f, b, FromHavok(expected[f][b]));
-            var cut = MotionCutter.Apply(source, cuts, (int)Math.Round(duration * TimelineDocument.Fps), token);
+            var cut = MotionCutter.Apply(source, cuts, (int)Math.Round(duration * TimelineDocument.Fps), token, guides);
             expected.Clear();
             rawFloats.Clear();
             expectedFloats.Clear();

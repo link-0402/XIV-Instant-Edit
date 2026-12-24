@@ -63,7 +63,9 @@ internal static class BuildFilePlan
     private const string NoTexture = "no texture made: Build skips this file";
 
     /// <param name="presetPath">The bundled preset a material is made from (MaterialPresetLibrary.FindPresetPath), null for none.</param>
-    public static List<PlannedFile> Plan(IReadOnlyList<ItemBuildRequest> items, IReadOnlyList<PackGroup> groups, Func<MaterialSetup, string?> presetPath)
+    /// <param name="extras">What the default files carry beside items; an option's is on it.</param>
+    public static List<PlannedFile> Plan(IReadOnlyList<ItemBuildRequest> items, IReadOnlyList<PackGroup> groups, Func<MaterialSetup, string?> presetPath,
+        PackExtras? extras = null)
     {
         var paths = new BuildPaths(groups);
         var inputs = new LiveCompileInputs
@@ -118,8 +120,22 @@ internal static class BuildFilePlan
                 }
             }
         }
+
+        // Loose files come after the items', which keep their paths.
+        foreach (var (place, own) in groups.SelectMany(g => g.Options.Select(o => (PackPlace.Of(g.Id, o.Id), o.Extras))).Prepend((PackPlace.Default, extras ?? new PackExtras())))
+            foreach (var loose in own.Files)
+                if (taken.TryAdd(WriteConflict.KeyFor(OptionRef.Parse(place), loose.GamePath), files.Count))
+                    files.Add(Copied(new PlannedFile
+                    {
+                        Place = place, GamePath = loose.GamePath, Rel = paths.RelFor(place, loose.GamePath), Item = 0, ItemName = LooseFile,
+                        Recipe = new ResourceReplacement { Option = place, GamePath = loose.GamePath, SourcePath = loose.Source },
+                        Part = Target.ForPackOption(place),
+                    }));
         return files;
     }
+
+    /// <summary>What a file of no item is said to be set up in: the option's own list.</summary>
+    public const string LooseFile = "added files";
 
     /// <summary>A model copied from its file, one of a slot of variants (its own name under modelvariants), or made from the game's.</summary>
     private static PlannedFile Model(PlannedFile file, ItemBuildRequest item, BuildPaths paths)
@@ -329,7 +345,7 @@ internal static class BuildFilePlan
 }
 
 /// <summary>What the build window's Files view lists, taken on the render thread: each item's request and the pack's groups.</summary>
-internal sealed record BuildFilesInput(IReadOnlyList<ItemBuildRequest> Items, IReadOnlyList<PackGroup> Groups);
+internal sealed record BuildFilesInput(IReadOnlyList<ItemBuildRequest> Items, IReadOnlyList<PackGroup> Groups, PackExtras? Extras = null);
 
 /// <summary>
 /// The build window's Files view: the plan of the pack's files, worked out on a worker while the view is shown, and
@@ -419,7 +435,7 @@ internal sealed class BuildFilesState
 
         var input = _input;
         _started = _now();
-        _task = _run(() => BuildFilePlan.Plan(input.Items, input.Groups, MaterialPresetLibrary.FindPresetPath));
+        _task = _run(() => BuildFilePlan.Plan(input.Items, input.Groups, MaterialPresetLibrary.FindPresetPath, input.Extras));
         TakeIn();   // one that finished at once is shown at once
     }
 

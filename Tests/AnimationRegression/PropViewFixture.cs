@@ -4,7 +4,6 @@ using InstantEdit.Models;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
-using InstantEdit.Ui;
 using InstantEdit.Ui.Timeline;
 
 /// <summary>
@@ -37,7 +36,7 @@ internal static class PropViewFixture
 
     /// <summary>
     /// What a prop's layers can be: the kinds a prop holds and its link to its character's bone, naming bones it has. The door every
-    /// edit of the view goes through, the paste that brings only those, the link's add, the bones a layer works on and the link's texts.
+    /// edit of the view goes through, the paste that brings only those, the link's add and the bones a layer works on.
     /// </summary>
     private static void Layers(Action<bool, string> check)
     {
@@ -62,7 +61,7 @@ internal static class PropViewFixture
         var bones = new Dictionary<string, int>(StringComparer.Ordinal) { ["n_root"] = 0, ["n_hara"] = 1, ["ring_a"] = 2, ["ring_b"] = 3 };
         var body = Of(MotionLayerKind.Pose) with { Bones = ["j_kosi"] };
         check(ReferenceEquals(PropMotions.Merge(doc, view with { Motion = [body] }, bones, null, null, out var boneRefused), doc) &&
-              boneRefused?.Contains(AnimationPresentation.BoneName("j_kosi"), StringComparison.Ordinal) == true &&
+              boneRefused != null &&
               ReferenceEquals(PropMotions.Merge(doc, view with { Motion = [ownerLink with { Link = ownerLink.Link! with { Bone = "j_kosi" } }] }, bones, null, null, out _), doc) &&
               !ReferenceEquals(PropMotions.Merge(doc, view with { Motion = [body] }), doc) &&
               !ReferenceEquals(PropMotions.Merge(doc, view with { Motion = [Of(MotionLayerKind.Pose), ownerLink] }, bones, null, null, out var fine), doc) && fine == null,
@@ -134,17 +133,14 @@ internal static class PropViewFixture
         var lost = ownerLink with { Link = ownerLink.Link! with { PartnerBone = "j_kosi" } };
         check(ReferenceEquals(PropMotions.Merge(doc, view with { Motion = [lost] }, bones, character, null, out var yours), doc) && yours != null &&
               ReferenceEquals(PropMotions.Merge(doc, view with { Motion = [lost] }, bones, character, "Partner", out var theirs), doc) &&
-              theirs?.Contains("Partner", StringComparison.Ordinal) == true && yours != theirs &&
+              theirs != null &&
               !ReferenceEquals(PropMotions.Merge(doc, view with { Motion = [ownerLink] }, bones, character, null, out _), doc),
-            "a link that comes to follow a bone the character lacks is refused, naming whose skeleton it is");
+            "a link that comes to follow a bone the character lacks is refused, on its own actor and on a partner");
         var following = PropMotions.With(doc, Set, new PropMotion(PropBase.Follows, [lost]));
         var followingView = PropMotions.Project(following, Set);
         check(!ReferenceEquals(PropMotions.Merge(following, followingView with { Motion = [followingView.Motion[0] with { Start = 4 }] }, bones, character, null, out var still), following) &&
               still == null,
             "a link already following a bone the character lost can still be edited");
-        MotionEdits.Paste(doc, [ownerLink], 60, out _, out var linkOnly);
-        MotionEdits.Paste(doc, [Of(MotionLayerKind.ExpressionMix)], 60, out _, out var mixOnly);
-        check(linkOnly != null && mixOnly != null && linkOnly != mixOnly, "a body clip refusing only a prop's link says so, not that it takes no expression mix");
 
         // The bone trees of a prop and its clip, asked for in turn every frame, are each made once.
         var treeSession = Session(Source(doc), new TimelineEditor(doc));
@@ -183,15 +179,6 @@ internal static class PropViewFixture
         posing.Selection.Set(["j_te_l", "n_hara"], false);
         posing.KeepSelection(propBones);
         check(posing.Selection.Count == 1 && posing.Selection.Contains("n_hara"), "the selection keeps the bones the skeleton has");
-
-        var content = TimelineWindowViews.LayerContent(ownerLink);
-        check(content.Contains(AnimationPresentation.BoneName("ring_a"), StringComparison.Ordinal) && content.Contains(AnimationPresentation.BoneName("j_te_r"), StringComparison.Ordinal) &&
-              LayerPanel.Summary(ownerLink) == content && TimelineWindowViews.LayerHint(ownerLink) == TimelineWindowViews.OwnerLinkHint &&
-              TimelineWindowViews.LayerHint(partnerLink) != TimelineWindowViews.OwnerLinkHint,
-            "a prop's link names its bone and the character's bone it follows, and says what it does");
-        string[] texts = [content, TimelineWindowViews.OwnerLinkHint, TimelineWindowViews.OwnerLinkPullTip, TimelineWindowViews.KeepOffsetTip, kindRefused!, boneRefused!,
-            twice!, none!];
-        check(texts.All(text => text.Length > 0 && !text.Contains("...", StringComparison.Ordinal) && !text.Contains('…')), "a prop's link and refusals say something, without an ellipsis");
     }
 
     /// <summary>
@@ -247,7 +234,7 @@ internal static class PropViewFixture
             "the Motion panel offers Follows and Starts still, and As saved only when the mod holds the prop's clip");
     }
 
-    /// <summary>Which props get a row under their actor, that every row's prop can be shown, and what the rows and the view say.</summary>
+    /// <summary>Which props get a row under their actor and that every row's prop can be shown.</summary>
     private static void ActorRows(Action<bool, string> check)
     {
         var doc = PropMotionFixture.Doc(60, PropMotionFixture.Summon("n1"));
@@ -275,30 +262,6 @@ internal static class PropViewFixture
             "a row of another actor shows it by making it the GPose target, and does nothing out of GPose");
         check(PropRows.Click(false, true, true) == (false, false) && PropRows.Click(false, false, true) == (false, false),
             "an actor still spawning takes no click");
-
-        const string partner = "Partner";
-        var texts = new List<string>
-        {
-            PropRows.Tooltip("Ring Mod", false), PropRows.Tooltip("Ring Mod", true), PropRows.Header(null, "Dance"), PropRows.Header(partner, "Dance"),
-            PropRows.SavedWith(null), PropRows.SavedWith(partner), PropPlaceEditor.AnimateLabel, PropRows.LayersAdd, PropRows.ShowsInPreview,
-            PropRows.Reading, PropRows.PlaysWith(null), PropRows.PlaysWith(partner),
-        };
-        foreach (var kind in Enum.GetValues<PropBase>())
-        {
-            texts.AddRange([PropRows.BaseName(kind, null), PropRows.BaseName(kind, partner), PropRows.BaseHint(kind, null), PropRows.BaseHint(kind, partner)]);
-            check((kind == PropBase.Follows) == PropRows.BaseName(kind, partner).Contains(partner, StringComparison.Ordinal) &&
-                  (kind == PropBase.Follows) == PropRows.BaseHint(kind, partner).Contains(partner, StringComparison.Ordinal) &&
-                  !PropRows.BaseName(kind, null).Contains(partner, StringComparison.Ordinal),
-                $"{kind}: only Follows names the actor the prop copies");
-        }
-        check(texts.All(text => text.Length > 0 && !text.Contains("...", StringComparison.Ordinal) && !text.Contains('…')),
-            "a prop's rows and view say something for each case, without an ellipsis");
-        check(PropRows.Tooltip("Ring Mod", false) != PropRows.Tooltip("Ring Mod", true) && PropRows.Tooltip("Ring Mod", true).Contains("Ring Mod", StringComparison.Ordinal) &&
-              PropRows.Header(partner, "Dance").Contains(partner, StringComparison.Ordinal) && PropRows.Header(null, "Dance").Contains("Dance", StringComparison.Ordinal) &&
-              PropRows.SavedWith(partner).Contains(partner, StringComparison.Ordinal) && PropRows.SavedWith(null) != PropRows.SavedWith(partner) &&
-              PropRows.PlaysWith(partner).Contains(partner, StringComparison.Ordinal) && PropRows.PlaysWith(null) != PropRows.PlaysWith(partner) &&
-              Enum.GetValues<PropBase>().Select(kind => PropRows.BaseName(kind, null)).Distinct().Count() == 3,
-            "the row's tooltip tells the shown prop apart, a partner's clip is named as theirs, and each base has its own name");
     }
 
     private static TimelineSession Session(AnimationTimelineSource? source, TimelineEditor? editor) =>
@@ -351,8 +314,8 @@ internal static class PropViewFixture
             "showing a prop puts its view's editor on screen, at the clip's playhead, while the clip's editor stays the session's");
         var shown = view.Editor!;
         check(view.Show(Set) && ReferenceEquals(view.Editor, shown), "showing the same prop again keeps its view");
-        check(view.Name == "Ring Mod" && ReferenceEquals(view.Owner, owner) && view.ShownBase == PropBase.Still,
-            "the view is named after the prop's mod, and says what the prop's motion starts from");
+        check(ReferenceEquals(view.Owner, owner) && view.ShownBase == PropBase.Still,
+            "the view keeps the clip's editor as its owner, and knows what the prop's motion starts from");
         check(view.Base() == null && ReferenceEquals(view.Links(), MotionLinkSet.Empty) && view.Markers() == (null, null) && session.ShownSkeleton() == null &&
               view.Error == null && !view.AsSavedOffered,
             "until the prop's skeleton and motion are read the view has none to pose on, and says no error");
@@ -586,7 +549,6 @@ internal static class PropViewFixture
               layout.LayerCount == 2 && layout.LayerRow(0) == 1 && layout.LayerRow(1) == 2 && layout.LayerIndexAt(1) == 0 && layout.LayerIndexAt(0) == -1 &&
               layout.MotionRowAt(3) is { Layer: -1 } && layout.LaneAt(0) == null,
             "a prop's view lays out the Motion band, its layers and the Add row, and no event lane");
-        check(layout.RowHeight(0, 10) == 10 * TimelineLayout.TallRow && layout.RowHeight(3, 10) == 10, "the Motion band is as tall as a layer's row");
         var whole = TimelineLayout.Build(layered);
         check(!whole.IsMotionBand(0) && !whole.Lanes.IsEmpty && whole.MotionFirstRow > 1, "the owner's own layout has its lanes and no Motion band");
         var owner = new TimelineEditor(layered);

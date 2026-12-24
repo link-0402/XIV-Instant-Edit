@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using InstantEdit.Studio.Models;
@@ -12,9 +13,9 @@ namespace InstantEdit.Studio.Services;
 /// the result is kept for the Build stage to show.
 ///
 /// A build writes the whole pack into "&lt;mod directory&gt;/&lt;mod name&gt;" as a plain Penumbra mod —
-/// nothing of the pack is kept in the mod. A build only ever makes a new mod: it writes into a folder
-/// that does not exist yet, and never into one that does, its own earlier build included. A built mod
-/// is changed by opening it in Edit mode.
+/// nothing of the pack is kept in the mod. A build makes a new mod: it writes into a folder that does not
+/// exist yet, never into one that does. Only <see cref="BuildAgain"/> replaces a mod, the one the last build
+/// of this session made, while nothing changed it since. A built mod is changed by opening it in Edit mode.
 /// </summary>
 internal sealed class BuildController
 {
@@ -40,6 +41,11 @@ internal sealed class BuildController
     /// <summary>Whether the modpack changed since the last build took its copy of it: those changes are not in the built mod.</summary>
     public bool DraftChangedSinceStart => _session.Revision != _startRevision;
 
+    private Dictionary<uint, string> _layouts = new();
+
+    /// <summary>Where a click on a row of <see cref="LastReport"/> goes (<see cref="BuildAdvice.TargetOf"/>); null for nowhere.</summary>
+    public Target? TargetOf(BuildEntry entry) => BuildAdvice.TargetOf(entry, _session, _layouts);
+
     /// <summary>Raised on the render thread once per finished build, after <see cref="LastReport"/> is set.</summary>
     public event Action<BuildReport>? Finished;
 
@@ -47,46 +53,92 @@ internal sealed class BuildController
     public string FolderName
         => PortSession.SanitizeFolderName(string.IsNullOrWhiteSpace(_session.ModName) ? _session.DefaultModName() : _session.ModName.Trim());
 
-    /// <summary>Whether a build can start now, and if not, why.</summary>
-    public bool CanBuild(out string reason)
+    /// <summary>The folder the pack builds into, or null while Penumbra's mod folder isn't known.</summary>
+    private string? Folder
+        => _host.PenumbraIpc.GetModDirectory() is { Length: > 0 } root ? Path.Combine(root, FolderName) : null;
+
+    /// <summary>The mod the last build of this session made, and how it was then; no state when it couldn't be read.</summary>
+    private (string Folder, BuiltModFolder? State)? _built;
+
+    private static readonly TimeSpan ReadEvery = TimeSpan.FromSeconds(2);
+    private readonly Stopwatch _sinceRead = new();
+    private bool _unchanged;
+
+    /// <summary>Whether the mod the last build made is as that build left it, so <see cref="BuildAgain"/> may replace it. Read from disk every couple of seconds.</summary>
+    public bool BuiltUnchanged
     {
-        var items = _session.Items;
-        if (Running != null)                     { reason = "A build is already running.";                             return false; }
-        if (items.Count == 0)                    { reason = "Add at least one item to the modpack first.";              return false; }
-        if (!items.Any(i => i.HasWork))          { reason = "Add a race model or a material to at least one item.";     return false; }
-        if (!_host.PenumbraIpc.IsAvailable)    { reason = "Penumbra isn't available, so the mod folder can't be found."; return false; }
-        if (_host.AnySyncRunning)              { reason = "Wait for the current edit to finish saving to the mod.";     return false; }
-
-        var root = _host.PenumbraIpc.GetModDirectory();
-        if (!string.IsNullOrEmpty(root))
+        get
         {
-            var folder = Path.Combine(root, FolderName);
-            if (LastReport is { FatalError: null, Cancelled: false } last
-                && string.Equals(last.ModPath, folder, StringComparison.OrdinalIgnoreCase)
-                && Directory.Exists(folder))
-            {
-                reason = "This mod is already built. Use \"Edit the built mod\", or rename the modpack to build a new one.";
+            if (_built?.State is not { } state)
                 return false;
-            }
-            if (BuildTarget.Problem(folder) is { } problem)
+            if (!_sinceRead.IsRunning || _sinceRead.Elapsed >= ReadEvery)
             {
-                reason = problem;
-                return false;
+                _unchanged = state.Unchanged;
+                _sinceRead.Restart();
             }
+            return _unchanged;
         }
+    }
 
-        reason = string.Empty;
-        return true;
+    /// <summary>Whether a build can start now, and if not, why.</summary>
+    public bool CanBuild(out string reason) => Blocked(out reason) == BuildBlock.None;
+
+    /// <summary>What keeps a build from starting now, and the reason to show.</summary>
+    public BuildBlock Blocked(out string reason)
+    {
+        var lacks = BuildAdvice.Lacks(_session);
+        (var block, reason) = this switch
+        {
+            _ when Running != null                 => (BuildBlock.Running,      "A build is already running."),
+            _ when lacks == BuildBlock.NoItems     => (BuildBlock.NoItems,      "Add an item, or name the mod to build it empty."),
+            _ when lacks != BuildBlock.None        => (BuildBlock.NothingSetUp, BuildAdvice.NothingSetUp(_session.Items)),
+            _ when !_host.PenumbraIpc.IsAvailable  => (BuildBlock.NoPenumbra,   "Penumbra isn't available, so the mod folder can't be found."),
+            _ when _host.AnySyncRunning            => (BuildBlock.Saving,       "Wait for the current edit to finish saving to the mod."),
+            _                                      => (BuildBlock.None,         string.Empty),
+        };
+        if (block != BuildBlock.None || Folder is not { } folder)
+            return block;
+
+        if (string.Equals(_built?.Folder, folder, StringComparison.OrdinalIgnoreCase) && Directory.Exists(folder))
+        {
+            reason = "This mod is already built. Press \"Edit built mod\", or rename it to build a new one.";
+            return BuildBlock.BuiltHere;
+        }
+        if (BuildTarget.Problem(folder) is { } problem)
+        {
+            reason = problem;
+            return BuildBlock.NameTaken;
+        }
+        return BuildBlock.None;
     }
 
     public void Start()
     {
-        if (!CanBuild(out var reason))
-        {
+        if (CanBuild(out var reason))
+            Run(null);
+        else
             _session.Notify(reason, Severity.Warning);
-            return;
-        }
+    }
 
+    /// <summary>
+    /// Builds in place of the mod the last build made: after files failed, or once the set-up changed. Refused once
+    /// that mod was changed since, or while its window is open. The mod stays as it is until the new one is finished.
+    /// </summary>
+    public void BuildAgain()
+    {
+        var block = Blocked(out var reason);
+        if (block == BuildBlock.BuiltHere)
+            reason = _built?.State is not { Unchanged: true } built ? "The built mod was changed since. Use another name to build a new one."
+                   : _host.WhyNotReplace(built.Folder) ?? string.Empty;
+
+        if (reason.Length > 0)
+            _session.Notify(reason, Severity.Warning);
+        else
+            Run(block == BuildBlock.BuiltHere ? _built?.State : null);
+    }
+
+    private void Run(BuiltModFolder? replaces)
+    {
         var modRoot = _host.PenumbraIpc.GetModDirectory();
         if (string.IsNullOrEmpty(modRoot))
         {
@@ -96,16 +148,39 @@ internal sealed class BuildController
 
         // Save first, so a crash mid-build cannot lose the edits being built.
         _session.Flush();
-        var request = _session.CreateBuildRequest(modRoot);
+        var request = _session.CreateBuildRequest(modRoot, replaces);
         _startRevision = _session.Revision;
+        _layouts = _session.Items.ToDictionary(i => i.Key, BuildAdvice.Layout);
         Running = new BuildJob(request);
         _session.GoToStage(StageId.Build);
+    }
+
+    /// <summary>Opens the mod in the folder the pack would build into, in its own window.</summary>
+    public void OpenFolderMod()
+    {
+        if (Folder is { } folder && !_host.OpenMod(folder, out var error))
+            _session.Notify($"Could not open the mod: {error}", Severity.Error);
+    }
+
+    /// <summary>Gives the mod the next name no mod folder has: a step Undo takes back.</summary>
+    public void UseFreeName()
+    {
+        if (_host.PenumbraIpc.GetModDirectory() is not { Length: > 0 } root)
+            return;
+        var name = string.IsNullOrWhiteSpace(_session.ModName) ? _session.DefaultModName() : _session.ModName;
+        _session.ModName = BuildAdvice.FreeName(name, candidate => BuildTarget.Problem(Path.Combine(root, PortSession.SanitizeFolderName(candidate))) != null);
+        _session.MarkDirty();
+        _session.Notify($"Renamed the mod to {_session.ModName}.", Severity.Info);
     }
 
     public void Cancel() => Running?.Cancel();
 
     /// <summary>Drops the last build's report: the modpack it was built from is gone.</summary>
-    public void ForgetReport() => LastReport = null;
+    public void ForgetReport()
+    {
+        LastReport = null;
+        _built     = null;
+    }
 
     /// <summary>Called once per frame from the render thread.</summary>
     public void Update()
@@ -142,8 +217,12 @@ internal sealed class BuildController
                 result = ipc.AddMod(report.ModName);
             report.AddModResult = result;
 
+            // Read once Penumbra is done with it: it may save meta.json as it adds the mod.
+            _built = (report.ModPath, BuiltModFolder.Of(report.ModPath));
+            _sinceRead.Reset();
+
             // That folder is a mod of its own now, changed in Edit mode. The next build (under
-            // another name) makes another mod, with an id of its own.
+            // another name, or in its place) makes another mod, with an id of its own.
             _session.ForgetModId();
         }
 
@@ -173,7 +252,7 @@ internal sealed class BuildController
     }
 }
 
-/// <summary>Where a build may write: only into a mod folder that does not exist yet.</summary>
+/// <summary>Where a new mod may be written: only into a mod folder that does not exist yet.</summary>
 internal static class BuildTarget
 {
     /// <summary>

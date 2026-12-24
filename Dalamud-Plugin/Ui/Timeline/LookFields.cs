@@ -53,6 +53,8 @@ internal static class LookFields
                     picks[id] = new LookPick(target, followed);
                 shown = target;
             }
+            if (target.Actor == self)
+                Tours.TourTargets.Mark(Tours.TourTargetIds.LayerPanelLookYou);
             if (target.Spot && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip("Move the target with the gizmo.");
         }
@@ -87,7 +89,10 @@ internal static class LookFields
         }
         string? picked = null;
         TimelineUi.Fact("Bone");
-        ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(140), ImGui.GetContentRegionAvail().X));
+        var width = Math.Max(Theme.Scaled(140), ImGui.GetContentRegionAvail().X);
+        // Marked for the guided tours from where it starts: while open, its list is the window drawing.
+        var at = ImGui.GetCursorScreenPos();
+        ImGui.SetNextItemWidth(width);
         using (var combo = ImRaii.Combo("##look-follow", followed is { } shown ? AnimationPresentation.BoneName(shown) : "Choose a bone", ImGuiComboFlags.HeightLarge))
         {
             if (combo.Success)
@@ -117,6 +122,7 @@ internal static class LookFields
                      LinkUi.ComboWheel.Pick(names, followed ?? string.Empty, steps) is var next && next != followed)
                 picked = next;
         }
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.LayerPanelLookBone, at, at + new System.Numerics.Vector2(width, ImGui.GetFrameHeight()));
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(look.Follow == null ? "Picking a bone removes the keyed spots." : "Pick Spot to key spots again.");
         if (picked == null || !own && partner == null)
@@ -147,7 +153,7 @@ internal static class LookFields
             {
                 ImGui.SameLine(0, Theme.Scaled(10));
                 var on = layer.Bones.Contains(bone);
-                if (ImGui.Checkbox(Label(bone) + "##look-bone-" + bone, ref on))
+                if (Lu.Checkbox(Label(bone) + "##look-bone-" + bone, ref on))
                     current.Commit(MotionEdits.SetBones(current.Document, layer.Key, MotionLooks.Chain.Where(b => b == bone ? on : layer.Bones.Contains(b))));
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                     ImGui.SetTooltip($"Takes {MotionLooks.Share(bone) * 100:0}% of the turn, split across the ticked bones.");

@@ -9,8 +9,13 @@ internal static class TimelineSaveStateFile
     public const string Extension = ".iestate";
     private static readonly JsonSerializerOptions Json = new() { IncludeFields = true };
 
-    public static void Write(string path, TimelineSaveState state) =>
-        AnimationJournalStore.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(state, Json));
+    public static void Write(string path, TimelineSaveState state)
+    {
+        var flows = state.Actors.Any(actor => actor.Clip?.Document is { } doc && Motion.MotionFlow.Used(doc.Motion.Concat(doc.PropMotion.Values.SelectMany(prop => prop.Layers))));
+        var natural = state.Actors.Any(actor => actor.Clip?.Document?.Cuts?.BlendsNaturally == true);
+        AnimationJournalStore.WriteAtomic(path, JsonSerializer.SerializeToUtf8Bytes(
+            state with { Format = natural ? TimelineSaveState.NaturalFormat : flows ? TimelineSaveState.FlowFormat : TimelineSaveState.CurrentFormat }, Json));
+    }
 
     /// <summary>The save state in <paramref name="path"/>; throws <see cref="InvalidDataException"/> for any other file.</summary>
     public static TimelineSaveState Read(string path)
@@ -24,7 +29,7 @@ internal static class TimelineSaveStateFile
         if (state == null || state.Format <= 0 || state.Actors.IsDefault || state.Actors.Any(a => a == null || a.Name == null ||
                 a.Clip is { } clip && (clip.Capture == null || clip.Document == null || clip.Imports.IsDefault || clip.SoundEdits.IsDefault)))
             throw new InvalidDataException("Not a save state");
-        if (state.Format > TimelineSaveState.CurrentFormat)
+        if (state.Format > TimelineSaveState.NaturalFormat)
             throw new InvalidDataException("Made by a newer version");
         return state;
     }

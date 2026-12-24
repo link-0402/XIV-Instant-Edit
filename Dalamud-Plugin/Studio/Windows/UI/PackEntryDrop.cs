@@ -42,6 +42,13 @@ internal static class PackEntryDrop
     /// null when it can; <paramref name="hint"/> is the tooltip then. Returns the entry on the frame it lands.
     /// </summary>
     public static PackEntry? Target(Func<PackEntry, string?> reject, Func<PackEntry, string>? hint = null)
+        => ReadOnlyUi.Active || !IsDragging ? null : Target((e, _) => reject(e), hint == null ? null : (e, _) => hint(e), null)?.Entry;
+
+    /// <summary>
+    /// <see cref="Target(Func{PackEntry, string?}, Func{PackEntry, string}?)"/> on a row of a list: for an entry <paramref name="edges"/>
+    /// takes, its upper and lower edge mean the place before and after it, shown as a line.
+    /// </summary>
+    public static (PackEntry Entry, DropAt At)? Target(Func<PackEntry, DropAt, string?> reject, Func<PackEntry, DropAt, string>? hint, Func<PackEntry, bool>? edges)
     {
         if (ReadOnlyUi.Active || !IsDragging || _dragging is not { } hovering)
             return null;
@@ -51,20 +58,20 @@ internal static class PackEntryDrop
         if (!ImGui.BeginDragDropTarget())
             return null;
 
-        var reason = reject(hovering);
-        ImGui.GetWindowDrawList().AddRect(min, max, ImGui.GetColorU32(reason == null ? Theme.Accent : Theme.Bad),
-            ImGui.GetStyle().FrameRounding, ImDrawFlags.None, 2f);
+        var at = edges?.Invoke(hovering) == true ? DropPlaces.At(min.Y, max.Y, ImGui.GetMousePos().Y) : DropAt.Into;
+        var reason = reject(hovering, at);
+        DropMark.Draw(min, max, at, reason == null);
 
-        PackEntry? landed = null;
+        (PackEntry, DropAt)? landed = null;
         if (reason == null && !ImGui.AcceptDragDropPayload(Label, ImGuiDragDropFlags.AcceptNoDrawDefaultRect).IsNull)
         {
-            landed = hovering;
+            landed = (hovering, at);
             _dragging = null;
         }
         ImGui.EndDragDropTarget();
 
         // Last: a tooltip opens a window of its own, which would change what "the last item" is.
-        if ((reason ?? hint?.Invoke(hovering)) is { Length: > 0 } text)
+        if ((reason ?? hint?.Invoke(hovering, at)) is { Length: > 0 } text)
             ImGui.SetTooltip(text);
         return landed;
     }

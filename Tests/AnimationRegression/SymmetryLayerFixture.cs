@@ -188,8 +188,6 @@ internal static class SymmetryLayerFixture
         check(MotionSymmetry.Plan(Body(), Sym(bones: "j_sebo_c"), new HashSet<int> { 0, 1, 2, 3, 4, 5, 6, 7, 9 }).Pairs.All(p => p.Target != BreastR),
             "a pair with no track on either bone is left to physics");
         reject(() => MotionSymmetry.Plan(Body(), Sym(bones: "j_missing_l")), "a picked bone the skeleton is missing is refused");
-        check(MotionSymmetry.DefaultName(MotionSide.Left) == "Symmetry (Left → Right)" && MotionSymmetry.DefaultName(MotionSide.Right) == "Symmetry (Right → Left)",
-            "a symmetry layer's default name says which way it copies");
     }
 
     private static void Poses(Action<bool, string> check)

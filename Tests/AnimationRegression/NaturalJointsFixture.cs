@@ -12,6 +12,7 @@ internal static class NaturalJointsFixture
 {
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
+        Limits(check);
         Survey(check);
         Twist(check);
         Stretch(check);
@@ -24,6 +25,20 @@ internal static class NaturalJointsFixture
         Facing(check);
         Helpers(check);
         SideElbow(check);
+    }
+
+    /// <summary>The elbow straightens as far as its own skeleton's rest bend, whichever skeleton was asked about first.</summary>
+    private static void Limits(Action<bool, string> check)
+    {
+        var body = Body();
+        // Another body with the same name and fingerprint, its left forearm bent 30 degrees at rest instead of 12.6.
+        var bent = body with { Bones = body.Bones.SetItem(ForearmL, body.Bones[ForearmL] with { Reference = body.Bones[ForearmL].Reference with { Rotation = Q(-Vector3.UnitZ, 30) } }) };
+        float Straight(SkeletonDescription skeleton, int forearm) => JointLimits.For(skeleton, forearm)!.Value.SwingZ.Hi;
+        var first = (Straight(body, ForearmL), Straight(bent, ForearmL), Straight(bent, ForearmR));
+        check(Math.Abs(first.Item1 - 12.6f) < .05f && Math.Abs(first.Item2 - 30) < .05f && Math.Abs(first.Item3 - 12.6f) < .05f,
+            $"each skeleton's forearm, and each side's, straightens to its own rest bend ({first.Item1:0.0}, {first.Item2:0.0} and {first.Item3:0.0} degrees)");
+        check(first == (Straight(body, ForearmL), Straight(bent, ForearmL), Straight(bent, ForearmR)) && JointLimits.For(body, ForearmL) == JointLimits.For(Body(), ForearmL),
+            "asked again, the limits are the same");
     }
 
     /// <summary>
@@ -281,6 +296,25 @@ internal static class NaturalJointsFixture
         check(Math.Abs(AgainstChest(far, 15) - 63) < .1f && (Math.Abs(against - 60.1f) < .2f || Math.Abs(against - 53.8f) < .2f) &&
               headNod > .5f && Math.Abs(neckNod - 2 * headNod) < .1f,
             $"a head nodded 63° against the chest, each joint inside its own range, comes back to vanilla's edge, a third of it at the head ({against:0.0}°; neck {neckNod:0.00}°, head {headNod:0.00}°)");
+        // A loop's last sample is its first again: a pull just before the end or just after the start eases across the seam.
+        MotionClip NodLoop(int farAt, float last) => Clip(30, (i, pose) =>
+        {
+            pose[Neck] = Turned(Neck, new(0, i == farAt ? 36 : 30, 0));
+            pose[Head] = Turned(Head, new(0, i == farAt ? 27 : i == 29 ? last : 25, 0));
+        }, loops: true);
+        // The ends exactly alike, then a little apart, as a compressed clip's are.
+        foreach (var (farAt, last) in new[] { (26, 25f), (3, 25f), (26, 25.1f) })
+        {
+            var nodLoop = NodLoop(farAt, last);
+            var eased0 = Applied(nodLoop, Layer(NaturalChecks.All));
+            float Pulled(int i) => AgainstChest(nodLoop, i) - AgainstChest(eased0, i);
+            check(Pulled(0) > .2f && Math.Abs(Pulled(0) - Pulled(29)) < .05f,
+                $"a loop's head pulled back at frame {farAt} eases the same at both ends ({Pulled(0):0.00}°, {Pulled(29):0.00}°)");
+        }
+        var openNod = NodLoop(3, 15);
+        var openBack = Applied(openNod, Layer(NaturalChecks.All));
+        check(Enumerable.Range(20, 10).All(i => openBack.Get(i, Head) == openNod.Get(i, Head) && openBack.Get(i, Neck) == openNod.Get(i, Neck)),
+            "a loop whose head ends elsewhere than it starts doesn't ease across the seam");
         float Z(MotionClip clip, int bone) => JointLimits.Angles(body.Bones[bone].Reference.Rotation, clip.Get(15, bone).Rotation).Z;
         var leaned = Clip(30, (_, pose) =>
         {
@@ -354,8 +388,6 @@ internal static class NaturalJointsFixture
         NaturalJoints.Apply(faded, Layer(NaturalChecks.All) with { FadeIn = 20 }, all, 29, default);
         var slide = Enumerable.Range(0, 30).Max(i => Vector3.Distance(At(faded, i, FootL).Position, At(kneeBack, i, FootL).Position));
         check(slide < .001f, $"a held foot doesn't slide while the layer fades in ({slide * 1000:0.0} mm)");
-
-        check(!TimelineWindowViews.NaturalSpanTip(new NaturalSpan(6, 9, false, "j_ude_b_l", 0, 0)).Contains("0%"), "a mark of eased frames doesn't say 0% off");
 
         var open = Clip(30, (i, pose) => pose[ForearmL] = Turned(ForearmL, new(0, 0, i <= 2 ? ElbowStraight + 20 : -20)), loops: true);
         var seamless = Applied(open, Layer(NaturalChecks.All) with { Bones = ["j_ude_b_l"] });
@@ -550,7 +582,7 @@ internal static class NaturalJointsFixture
         var entry = MathF.Acos(Math.Clamp(Vector3.Dot(Side(footHeld, first - 1), Side(footHeld, first)), -1, 1)) * 180 / MathF.PI;
         check(first > 0 && entry < 2, $"the knee keeps its side where the hold starts ({entry:0.00}° at sample {first})");
 
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l", Top: "j_ude_a_l"));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l", Top: "j_ude_a_l"));
         var (local, model) = (Rest(), MotionEvaluator.ModelSpace(body, Rest()));
         local[ForearmL] = Turned(ForearmL, new(0, 0, -60));
         model = MotionEvaluator.ModelSpace(body, local);

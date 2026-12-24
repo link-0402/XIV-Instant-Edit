@@ -12,7 +12,7 @@ internal enum DockTab : byte
 
 /// <summary>
 /// The Timeline window's layout, shared by every actor's workspace so switching actors keeps it: the dock's tab, width
-/// and fold, the side panel's width, the curve strip and its height, and the loader's search and group. Kept for the
+/// and fold, the side panel's width, the curve strip and its height, and the loader's search, group and Append. Kept for the
 /// session only.
 /// </summary>
 internal sealed class WindowLayout
@@ -46,6 +46,12 @@ internal sealed class WindowLayout
 
     /// <summary>The loader's group while nothing is searched.</summary>
     public AnimationLibraryGroup LoaderGroup { get; set; } = AnimationLibraryGroup.Emotes;
+
+    /// <summary>A click in the loader's list adds the animation to the end of the open timeline instead of playing it; a field so the box can write it.</summary>
+    public bool LoaderAppend;
+
+    /// <summary>An append puts a natural blend before the animation it adds; a field so the box can write it.</summary>
+    public bool LoaderTransition;
 
     /// <summary>
     /// The dock's width in a window <paramref name="window"/> wide at <paramref name="scale"/>: the width set (the default

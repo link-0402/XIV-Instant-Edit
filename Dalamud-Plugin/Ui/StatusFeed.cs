@@ -45,7 +45,8 @@ internal sealed class StatusFeed
 
     public int Capacity => _ring.Length;
 
-    public void Report(StatusChannel channel, FeedbackSeverity severity, string text, string? detail = null)
+    /// <returns> The recorded entry, or null for an empty text. </returns>
+    public StatusEntry? Report(StatusChannel channel, FeedbackSeverity severity, string text, string? detail = null)
     {
         StatusEntry? entry = null;
         lock (_lock)
@@ -66,9 +67,27 @@ internal sealed class StatusFeed
 
         if (entry is not null)
             Reported?.Invoke(entry);
+        return entry;
     }
 
-    public void Clear(StatusChannel channel) => Report(channel, FeedbackSeverity.Success, string.Empty);
+    /// <summary>
+    /// Gives an entry another text without reporting it as news, unless its channel has a newer message; the history
+    /// has the new text then.
+    /// </summary>
+    public bool Replace(StatusEntry entry, string text)
+    {
+        lock (_lock)
+        {
+            if (!_latest.TryGetValue(entry.Channel, out var latest) || !ReferenceEquals(latest, entry))
+                return false;
+            var replaced = entry with { Text = text };
+            _latest[entry.Channel] = replaced;
+            var index = Array.FindIndex(_ring, item => ReferenceEquals(item, entry));
+            if (index >= 0)
+                _ring[index] = replaced;
+            return true;
+        }
+    }
 
     public StatusEntry? Latest(StatusChannel channel)
     {

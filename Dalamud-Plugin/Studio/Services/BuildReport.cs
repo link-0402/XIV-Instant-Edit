@@ -8,7 +8,7 @@ namespace InstantEdit.Studio.Services;
 
 internal enum BuildOutcome { Ok, Skipped, Failed }
 
-internal enum BuildCategory { Model, Texture, Variant, Material, Meta, Animation, Effect }
+internal enum BuildCategory { Model, Texture, Variant, Material, Meta, Animation, Effect, File }
 
 /// <summary>
 /// The effect an item's set-up gives it, as it is written: the file under the set's effect number, the
@@ -195,8 +195,11 @@ internal sealed class BuildRequest
     /// <summary>The mod's name as the user typed it, for meta.json. Empty means <see cref="ModName"/>.</summary>
     public string DisplayName { get; init; } = string.Empty;
 
-    /// <summary>The mod folder the build makes: one that does not exist yet.</summary>
+    /// <summary>The mod folder the build makes: one that does not exist yet, or <see cref="Replaces"/>'s.</summary>
     public string ModPath => System.IO.Path.Combine(ModRoot, ModName);
+
+    /// <summary>The mod this modpack's last build made at <see cref="ModPath"/>, for "Build again"; null for a new mod.</summary>
+    public BuiltModFolder? Replaces { get; init; }
 
     /// <summary>
     /// Where converted textures are kept between builds, so the same images are not compressed
@@ -217,6 +220,9 @@ internal sealed class BuildRequest
 
     /// <summary>The mod's groups of options. Every model, material and texture of <see cref="Items"/> says which option it goes into (resolved).</summary>
     public List<PackGroup> Groups { get; init; } = new();
+
+    /// <summary>The default files' loose files, swaps and metadata entries; an option's are on it.</summary>
+    public PackExtras Extras { get; init; } = new();
 
     /// <summary>
     /// Builds a hair model's custom skeleton into the written mod (see <see cref="ModBuilder"/>); null leaves every
@@ -258,6 +264,9 @@ internal sealed class BuildReport
     /// Filled in on the render thread after the worker finishes: Penumbra's answer to adding the new mod.
     /// </summary>
     public PenumbraApiEc? AddModResult { get; set; }
+
+    /// <summary>The build took the place of the mod built before (<see cref="BuildRequest.Replaces"/>).</summary>
+    public bool Replaced { get; set; }
 
     /// <summary>
     /// Which item <see cref="Add"/> should tag new entries with — set by the builder before

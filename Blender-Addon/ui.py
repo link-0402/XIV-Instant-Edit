@@ -10,12 +10,14 @@ import bpy
 from bpy.app.handlers import persistent
 from bpy.types import Context, Menu, Panel
 
+from . import preferences
 from .instant_edit.cache import cache_base_directory
 from .instant_edit.character import is_game_hidden
 from .instant_edit.context import (
     ContextValidationError,
     _value,
     context_collections,
+    mesh_ids_at_end,
     planned_mesh_ids,
     validate_context,
 )
@@ -1432,6 +1434,7 @@ class XIVIE_PT_options_import(Panel):
         column = self.layout.column(align=True)
         column.prop(settings, "resolve_mesh_group_conflicts")
         column.prop(settings, "simple_import_set_export_directory")
+        column.prop(preferences.get_prefs(), "mesh_ids_at_end")
 
 
 class XIVIE_PT_options_export(Panel):
@@ -1494,7 +1497,9 @@ class XIVIE_PT_backups(Panel):
             return
         entries = list_backups(folder)
         if not entries:
-            layout.label(text="No backups yet.", icon="INFO")
+            gltf = (source == "Simple Export folder" and settings.export_destination != "STASH"
+                    and settings.model_format == "GLTF")
+            layout.label(text="glTF exports aren't backed up." if gltf else "No backups yet.", icon="INFO")
             return
         for original_name, group in _grouped_backups(entries):
             layout.label(text=original_name, icon="FILE_3D")
@@ -1521,7 +1526,11 @@ class XIVIE_PT_tools(Panel):
         layout.operator("xiv_ie.remove_hidden_vertices", text="Remove Hidden Vertices", icon="HIDE_ON")
         layout.operator("xiv_ie.apply_racial_scaling", text="Apply Racial Scaling...", icon="COMMUNITY")
         layout.operator("xiv_ie.combine_armatures", text="Combine Armatures...", icon="ARMATURE_DATA")
-        layout.operator("xiv_ie.convert_mesh_names", text="Move Mesh IDs to Front", icon="SORTALPHA")
+        layout.operator(
+            "xiv_ie.convert_mesh_names",
+            text="Move Mesh IDs to End" if mesh_ids_at_end() else "Move Mesh IDs to Front",
+            icon="SORTALPHA",
+        )
         layout.operator("xiv_ie.clear_contexts", text="Clear All Contexts...", icon="TRASH")
         row = layout.row(align=True)
         row.operator("xiv_ie.open_cache_folder", text="Cache", icon="FILE_FOLDER")

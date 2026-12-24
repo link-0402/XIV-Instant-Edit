@@ -173,6 +173,25 @@ internal sealed class SeamImage
 
     public SeamImage Clone() => new(Width, Height, (byte[])Rgba.Clone()) { AddressU = AddressU, AddressV = AddressV };
 
+    /// <summary>
+    /// The image, or when its longer side is under 1024, itself stretched by a power of two to reach it, sampled as
+    /// the game samples it. A seam blend is 2 cm wide, and one texel of a one-colour texture shrunk to 16 × 16 is about as wide.
+    /// </summary>
+    public SeamImage EnlargedForBlend()
+    {
+        var factor = 1;
+        while (Math.Max(Width, Height) * factor < 1024)
+            factor *= 2;
+        if (factor == 1)
+            return this;
+        int width = Width * factor, height = Height * factor;
+        var result = new SeamImage(width, height, new byte[width * height * 4]) { AddressU = AddressU, AddressV = AddressV };
+        for (var y = 0; y < height; y++)
+            for (var x = 0; x < width; x++)
+                result.SetTexel(x, y, Sample(new Vector2((x + 0.5f) / width, (y + 0.5f) / height)));
+        return result;
+    }
+
     public static SeamImage FromBgra(byte[] bgra, int width, int height, uint samplerFlags = 0)
     {
         var rgba = new byte[bgra.Length];

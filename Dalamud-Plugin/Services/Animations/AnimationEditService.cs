@@ -34,6 +34,8 @@ internal sealed partial class AnimationEditService : IDisposable
     private volatile JobEnding? jobEnded;
     private bool disposed;
     private ImmutableArray<AnimationEditJournal> recovery;
+    // Reads the records past "Keep for" that stay for their layers and puts them behind the others in recovery: off the start-up path.
+    private readonly Task keptLayers;
     // What the saves of the latest Save every actor batch read and wrote (see BatchSources): one batch runs at a time.
     private (Guid Id, BatchSources Sources)? latestBatch;
     // The instant startup jobs of this session, by id: their journals read as timeline saves, so the save history is told.
@@ -49,6 +51,8 @@ internal sealed partial class AnimationEditService : IDisposable
     public LayerPresetLibrary LayerPresets { get; }
     /// <summary>Which attach point each prop model is held with, learned from props seen held.</summary>
     internal PropAttachTypes PropTypes { get; }
+    /// <summary>Why this game version can't bake animations; null when it can.</summary>
+    internal string? BakingProblem => native.UnavailableReason;
     public bool Busy => !work.IsCompleted;
     public bool CanCancel { get; private set; }
     public string Status { get; private set; } = "Select an animation.";
@@ -97,6 +101,7 @@ internal sealed partial class AnimationEditService : IDisposable
         journals = new AnimationJournalStore(recoveryRoot ?? configDirectory, message => log.Warning("{Message}", message), () => configuration.CacheRetention,
             autosaveDirectory: configDirectory);
         recovery = journals.Load().ToImmutableArray();
+        keptLayers = LoadKeptLayers(lifetime.Token);
         // Each save and undo goes into the save history once its journal says so; this only touches the history log.
         // The saving thread can be the game's: what the save changes is read from its journal here, and written on the thread pool, one
         // save at a time in the order they came.
@@ -120,7 +125,11 @@ internal sealed partial class AnimationEditService : IDisposable
         }
         RecoveryBackups = recoveryRoot is null ? ModelBackupStore.Unavailable(CacheFolderRules.UnavailableMessage) : new ModelBackupStore(recoveryRoot, () => configuration.CacheRetention);
         commits = new AnimationCommitService(animationMods, resources, RecoveryBackups, journals, backups, () => configuration.Studio.ModAuthor);
-        baker = new AnimationBakeService(native, framework);
+        baker = new AnimationBakeService(native, framework)
+        {
+            Guides = (request, clip, skeleton, token) =>
+                TransitionGuidesOrNoneAsync(request.RepairModel ?? AnimationBakeRules.SourceModel(clip), skeleton, request.Capture, token),
+        };
         skeletons = new AnimationSkeletonIndex(animationMods, resources, framework, log, () => TextureFiles.EnsureCacheRoot(configuration.TextureCacheDirectory),
             () => configuration.ReadInstalledMods);
         FaceLibraries = new FaceLibraryIndex(animationMods.FaceLibraryRootsAsync, path =>
@@ -136,6 +145,20 @@ internal sealed partial class AnimationEditService : IDisposable
         LayerPresets = new LayerPresetLibrary(Path.Combine(configDirectory, "LayerPresets"), message => log.Warning("{Message}", message));
         PropTypes = new PropAttachTypes(configDirectory, message => log.Warning("{Message}", message));
     }
+
+    private Task LoadKeptLayers(CancellationToken token) => Task.Run(() =>
+    {
+        try
+        {
+            var kept = journals.LoadKept(() => recovery, token);
+            if (kept.Count > 0) ImmutableInterlocked.Update(ref recovery, now => [.. now.Concat(kept).OrderByDescending(journal => journal.CreatedUtc)]);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception error) { log.Warning(error, "Could not read the edit records kept for their layers."); }
+    });
+
+    /// <summary>Lists a save's record as the newest: the kept records may join (<see cref="LoadKeptLayers"/>) at the same moment.</summary>
+    private void AddRecovery(AnimationEditJournal journal) => ImmutableInterlocked.Update(ref recovery, now => now.Insert(0, journal));
 
     // The confirmed cache folder didn't open: nothing may be saved or undone without its backups.
     private readonly bool recoveryUnavailable;
@@ -295,92 +318,6 @@ internal sealed partial class AnimationEditService : IDisposable
         return work;
     }
 
-    public void Edit(AnimationBakeRequest request) => Launch(async token =>
-    {
-        RequireRecovery();
-        native.EnsureAvailable();
-        if (request.Destination == AnimationDestination.NewMod && !ModPaths.IsSafeNewModName(request.ModName))
-            throw new InvalidDataException("Choose a valid mod name before saving.");
-        if (request.Operation is not (AnimationOperation.ExcludeBones or AnimationOperation.RepairSkeleton))
-            throw new InvalidOperationException("This kind of edit is no longer supported.");
-        if (request.Operation == AnimationOperation.ExcludeBones && request.ExcludedBones.IsEmpty)
-            throw new InvalidDataException("Untick at least one animated bone first.");
-        if (AnimationBones.Problem(request.Capture.Clip, request.ExcludedBones) is { } exclusion)
-            throw new InvalidDataException(exclusion);
-        if (request.Capture.UnavailableReason != null) throw new InvalidOperationException(request.Capture.UnavailableReason);
-        if (request.IncludeStartup && request.Capture.Startup == null) throw new InvalidOperationException("No unique startup animation was found.");
-        // Rebakes use only the selected source skeleton and, on repair, a standard
-        // skeleton; none of them touches the current rig.
-        await CheckActorAsync(request.Capture, false);
-        await resources.CheckAsync(request.Capture.CollectionId, request.Capture.Sources, token);
-        Status = "Reading animation files";
-        var clips = request.IncludeStartup ? new[] { request.Capture.Clip, request.Capture.Startup! } : [request.Capture.Clip];
-        foreach (var clip in clips)
-            if (clip.Resolution is { } resolution &&
-                (resolution.Selected == null || resolution.State != SkeletonResolutionState.Matched))
-                throw new InvalidOperationException(resolution.Reason ?? "Choose a compatible skeleton first.");
-        if (request.Operation == AnimationOperation.RepairSkeleton &&
-            clips.FirstOrDefault(clip => request.RepairTarget is not { } target || AnimationBones.Standard(clip, target) == null) is { } unrepairable)
-            throw new InvalidOperationException(request.RepairTarget is { } missing
-                ? $"No {AnimationBones.StandardName(missing)} skeleton was found for {unrepairable.GamePath}."
-                : "Choose the skeleton to repair onto first.");
-        await resources.CheckSkeletonsAsync(request.Capture, clips, token);
-        var manifest = await resources.ManifestAsync(request.Capture, clips.Select(clip => clip.GamePath), request.Destination, token);
-        // Sounds and effects Off: the collection plays a clip's twin, and rebaking it would drop the clip's sounds and effects.
-        if (SilentTwinMeta.SilentTwinProblem(manifest.Resources) is { } off)
-            throw new InvalidOperationException(off);
-        var outputs = ImmutableDictionary.CreateBuilder<string, byte[]>();
-        var dir = journals.DirectoryFor(request.Id); Directory.CreateDirectory(dir);
-        var races = await RaceRestsAsync(request.Capture, token);
-        string? note = null;
-        foreach (var clip in clips.Distinct())
-        {
-            await CheckActorAsync(request.Capture, false);
-            var source = outputs.TryGetValue(clip.GamePath, out var prior) ? prior : manifest.Files[clip.GamePath];
-            var skeletonBytes = clip.Resolution?.Selected is { } selected
-                ? (await resources.ReadSkeletonAsync(request.Capture.CollectionId, selected.Source, token)).Bytes
-                : manifest.Files[clip.SkeletonPath];
-            var baked = await baker.BakeAsync(source, skeletonBytes, clip, request, dir, message => Status = message, token,
-                () => CheckIdentityOnFramework(request.Capture, true), races);
-            outputs[clip.GamePath] = baked.Bytes;
-            note ??= baked.Note;
-        }
-        var journal = await commits.PrepareAsync(request, manifest, outputs.ToImmutable(), token);
-        recovery = recovery.Insert(0, journal);
-        await commits.CommitAsync(journal, manifest, async () =>
-        {
-            await CheckActorAsync(request.Capture, false);
-            await resources.CheckSkeletonsAsync(request.Capture, clips, token);
-            await framework.RunOnFrameworkThread(() => CheckIdentityOnFramework(request.Capture, true));
-        }, message =>
-        {
-            Status = message;
-            if (message.StartsWith("Committing", StringComparison.Ordinal)) CanCancel = false;
-        }, token);
-        // An in-place commit just changed the hash of its own captured sources -
-        // and, for a rebake that had to land at a fresh path, their resolved
-        // location too. The game may not reload the file, so the observer will
-        // never revisit this clip to notice on its own; update it now so a retry
-        // (or Refresh) does not immediately fail CheckAsync against this same edit.
-        if (request.Destination == AnimationDestination.InPlace)
-        {
-            var updatedSources = request.Capture.Sources.Select(s =>
-                journal.Files.FirstOrDefault(f => f.GamePath == s.GamePath) is { } file
-                    ? s with
-                    {
-                        Hash = file.AfterHash, ResolvedPath = file.Target,
-                        ModDirectory = file.ModDirectory, ModRoot = file.ModRoot, RelativePath = file.RelativePath,
-                    }
-                    : s).ToImmutableArray();
-            await framework.RunOnFrameworkThread(() => Observer.UpdateSources(request.Capture.Id, updatedSources));
-        }
-        journal.State = "Completed";
-        journal.Message = (request.Operation == AnimationOperation.ExcludeBones
-            ? "Animation activated without the unticked bones."
-            : "Repaired animation activated.") + (note == null ? "" : " " + note);
-        journals.Save(journal); Status = journal.Message;
-    }, request.Id, request.Capture.Clip);
-
     /// <summary>
     /// Samples the clip's animation file on the skeleton it was made for and hands the take to
     /// <paramref name="deliver"/>, whose message becomes the status. Nothing in game changes.
@@ -446,11 +383,17 @@ internal sealed partial class AnimationEditService : IDisposable
     public Task? Undo(AnimationEditJournal journal) => Launch(async _ =>
     {
         RequireRecovery();
+        if (journal.LayersOnly)
+            throw new IOException(AnimationCommitService.ExpiredMessage);
         if (LaterEditUsesAdded(journal, recovery))
             throw new IOException("A later timeline edit uses a file this edit added. Undo that edit first.");
+        if (LaterEditTookPlace(journal, recovery))
+            throw new IOException(TookPlaceMessage);
         // Files undo by their hashes alone, so no character is needed.
         CanCancel = false;
+        var lips = ModLipRecords.ToUndo(journal);
         await commits.UndoFilesAsync(journal, LibraryInUse(journal, recovery));
+        await UndoLipRecordsAsync(lips);
         // The expression set list follows the library files the undo put back.
         if (journal.Library is { } library)
             await FaceLibraries.UpdateAsync(library.ModDirectory, library.Name, library.ModRoot, LibraryPaths(journal));
@@ -470,19 +413,40 @@ internal sealed partial class AnimationEditService : IDisposable
         if (saves.Count == 0) throw new InvalidOperationException("These saves have already been undone.");
         var others = recovery.Where(journal => journal.Request.Batch != batch).ToArray();
         CanCancel = false;
-        await UndoInTurnAsync(saves, async all =>
+        // Files are back whose redraw is still to come.
+        var owed = false;
+        try
         {
-            if (all.Any(journal => LaterEditUsesAdded(journal, others)))
-                throw new IOException("A later timeline edit uses a file this edit added. Undo that edit first.");
-            await commits.PreflightBatchUndoAsync(all, journal => LibraryInUse(journal, others));
-        }, async journal =>
+            await UndoInTurnAsync(saves, async all =>
+            {
+                if (all.Any(journal => LaterEditUsesAdded(journal, others)))
+                    throw new IOException("A later timeline edit uses a file this edit added. Undo that edit first.");
+                if (all.Any(journal => LaterEditTookPlace(journal, others)))
+                    throw new IOException(TookPlaceMessage);
+                await commits.PreflightBatchUndoAsync(all, journal => LibraryInUse(journal, others));
+            }, async journal =>
+            {
+                // Many files of a mod undone in a row (Apply preset to a mod) redraw once, with the last.
+                var quiet = journal.Files.Any(file => file.EveryMapping) && !ReferenceEquals(journal, saves[^1]);
+                var lips = ModLipRecords.ToUndo(journal);
+                await commits.UndoFilesAsync(journal, LibraryInUse(journal, others), !quiet);
+                owed = quiet;
+                await UndoLipRecordsAsync(lips);
+                if (journal.Library is { } library)
+                    await FaceLibraries.UpdateAsync(library.ModDirectory, library.Name, library.ModRoot, LibraryPaths(journal));
+                journal.State = "Undone"; journal.Message = UndoneMessage(journal.Message); journals.Save(journal); Status = journal.Message;
+            });
+        }
+        catch when (owed)
         {
-            await commits.UndoFilesAsync(journal, LibraryInUse(journal, others));
-            if (journal.Library is { } library)
-                await FaceLibraries.UpdateAsync(library.ModDirectory, library.Name, library.ModRoot, LibraryPaths(journal));
-            journal.State = "Undone"; journal.Message = UndoneMessage(journal.Message); journals.Save(journal); Status = journal.Message;
-        });
+            // Stopped part-way: the character plays the files that are back. The reason it stopped is what counts.
+            try { await animationMods.RedrawAnimationAsync(saves[0].Request.Capture.ActorIndex); }
+            catch (IOException e) { log.Warning(e, "Could not redraw the character after a stopped undo."); }
+            throw;
+        }
     });
+
+    private const string TookPlaceMessage = "A later edit replaced one of these animations. Undo that edit first.";
 
     /// <summary>The game paths of the library files a save wrote, its race files' too: all in one library mod.</summary>
     private static string[] LibraryPaths(AnimationEditJournal journal) => [.. AnimationCommitService.Libraries(journal).Select(library => library.File.GamePath)];
@@ -498,9 +462,12 @@ internal sealed partial class AnimationEditService : IDisposable
         }
     }
 
-    /// <summary>The saves of <paramref name="batch"/> an undo puts back, newest first: not those undone already or never written (Not saved).</summary>
+    /// <summary>
+    /// The saves of <paramref name="batch"/> an undo puts back, newest first: not those undone already, never written (Not saved) or past
+    /// "Keep for" (<see cref="AnimationEditJournal.LayersOnly"/>).
+    /// </summary>
     internal static List<AnimationEditJournal> BatchJournals(IEnumerable<AnimationEditJournal> journals, Guid batch) =>
-        [.. journals.Where(journal => journal.Request.Batch == batch && journal.State is not ("Undone" or "FilesUndone")).OrderByDescending(journal => journal.CreatedUtc)];
+        [.. journals.Where(journal => journal.Request.Batch == batch && !journal.LayersOnly && journal.State is not ("Undone" or "FilesUndone")).OrderByDescending(journal => journal.CreatedUtc)];
 
     /// <summary><paramref name="check"/> on every save of <paramref name="newestFirst"/>, then each undone in turn: a refusal undoes none.</summary>
     internal static async Task UndoInTurnAsync(IReadOnlyList<AnimationEditJournal> newestFirst, Func<IReadOnlyList<AnimationEditJournal>, Task> check,
@@ -536,6 +503,20 @@ internal sealed partial class AnimationEditService : IDisposable
         }
         return files.Count > 0 && journals.Any(other => other.Id != journal.Id && other.State is not ("Undone" or "FilesUndone") &&
             other.CreatedUtc > journal.CreatedUtc && (other.ReusedFiles.Any(path => Reuses(other, path)) || other.Files.Any(SavedOver)));
+    }
+
+    /// <summary>
+    /// Whether a later edit of <paramref name="journals"/> that isn't undone renamed a file <paramref name="journal"/> saved everywhere the mod
+    /// maps it (<see cref="AnimationFileChange.EveryMapping"/>). It may have taken only one of the file's places, leaving the file for the others,
+    /// so the file being there doesn't tell: an undo would leave that place on the later edit, and that edit's undo would bring this one's file back.
+    /// </summary>
+    internal static bool LaterEditTookPlace(AnimationEditJournal journal, IEnumerable<AnimationEditJournal> journals)
+    {
+        var wide = journal.Files.Where(file => file.EveryMapping).ToList();
+        return wide.Count > 0 && journals.Any(other => other.Id != journal.Id && other.State is not ("Undone" or "FilesUndone") && other.CreatedUtc > journal.CreatedUtc &&
+            other.Files.Any(change => change.RenamedFromRelativePath is { } from && wide.Any(file =>
+                string.Equals(file.ModRoot, change.ModRoot, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(file.RelativePath.Replace('\\', '/'), from.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))));
     }
 
     /// <summary>

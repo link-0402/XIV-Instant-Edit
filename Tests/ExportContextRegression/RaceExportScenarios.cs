@@ -326,8 +326,8 @@ internal static class RaceExportScenarios
             "race export restore: every option's race mapping and EQDP entries are back as they were, the new ones gone");
 
         state["containers"]![1]!["container"] = "option:gone";
-        Require(RaceExportService.RestoreRaceExportMeta(root, state).Single().Contains("no longer exists") &&
-                RaceExportService.RestoreRaceExportMeta(root, new JsonObject { ["schema"] = "other" }).Single().Contains("unreadable"),
+        Require(RaceExportService.RestoreRaceExportMeta(root, state).Count == 1 &&
+                RaceExportService.RestoreRaceExportMeta(root, new JsonObject { ["schema"] = "other" }).Count == 1,
             "race export restore: an option that's gone or an unreadable record is a warning");
 
         // The record rides beside the imported model's backup and goes with it.

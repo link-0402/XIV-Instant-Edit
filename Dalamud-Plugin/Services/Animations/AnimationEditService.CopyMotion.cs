@@ -1,3 +1,4 @@
+using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
 
@@ -59,5 +60,34 @@ internal sealed partial class AnimationEditService
         var clip = await DecodePapAsync(pap, path, entry, source.Capture, async skeleton => (await resources.ReadAsync(collection, skeleton, token)).Bytes,
             status, token).ConfigureAwait(false);
         return (clip, PapRace(new AnimationPap(pap), path));
+    }
+
+    /// <summary>
+    /// The loader's <paramref name="item"/> after the timeline: <paramref name="output"/> (the clip's motion, cut or stretched) with
+    /// <paramref name="layers"/> baked in, then the item as <see cref="DecodeLibraryClipAsync"/> reads it (<see cref="MotionAppend.Append"/>), as
+    /// the clip's motion. <paramref name="action"/> names the parts; <paramref name="playing"/> is the clip's own motion, which the body is
+    /// measured against as a save's is. With <paramref name="blend"/>, where a natural blend goes between them and how long it looks best with.
+    /// <paramref name="links"/> holds the layers' partner tracks. Nothing is saved and nothing in game changes.
+    /// </summary>
+    public async Task<(MotionReplacement Motion, AppendedBlend? Blend)> AppendLibraryClipAsync(AnimationTimelineSource source, MotionClip playing, MotionClip output,
+        IReadOnlyList<MotionLayer> layers, MotionLinkSet links, AnimationLibraryItem item, string action, bool blend, Action<string> status, CancellationToken token)
+    {
+        source = source.MotionTarget;
+        if (source.Standalone) throw new InvalidOperationException("An expression's face has no motion to replace.");
+        if (source.Rebuild != null) throw new InvalidOperationException("Nothing can be appended to a rebuilt or repaired clip yet. Choose Keep its own first.");
+        if (source.Clip.Resolution is not { State: SkeletonResolutionState.Matched, Selected: { } selected })
+            throw new InvalidOperationException(source.Clip.Resolution?.Reason ?? "Choose the skeleton this animation was made for first.");
+        // The donor's own decode says "Checking" and "Verifying" of a clip the user didn't open: one line for all of it.
+        var (donor, race) = await DecodeLibraryClipAsync(source, item, _ => { }, token);
+        var convertsRace = !string.Equals(AnimationBakeRules.SourceModel(source.Clip), race, StringComparison.OrdinalIgnoreCase);
+        var motion = await Task.Run(() => MotionAppend.Append(MotionAppend.Played(output, layers, token, links), donor, convertsRace, token), token);
+        AppendedBlend? between = null;
+        if (blend)
+        {
+            var guides = await TransitionGuidesOrNoneAsync(AnimationBakeRules.SourceModel(source.MotionClip), motion.Skeleton, source.Capture, token);
+            var at = MotionAppend.Length(output);
+            between = new AppendedBlend(at, await Task.Run(() => NaturalFill.Suggested(motion, at, at + 1, guides), token));
+        }
+        return (await ReplaceMotionAsync(source, selected, motion, action, "", null, ReplacementKind.Appended, status, token, playing: playing), between);
     }
 }

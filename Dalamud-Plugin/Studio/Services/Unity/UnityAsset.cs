@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Numerics;
 
 namespace InstantEdit.Studio.Services.Unity;
 
@@ -56,7 +57,17 @@ internal sealed class UnityAsset
 }
 
 /// <summary>A Unity material: its name, shader reference and the texture each property uses (property → texture GUID).</summary>
-internal sealed record UnityMaterial(string Guid, string Name, string Shader, IReadOnlyDictionary<string, string> Textures);
+internal sealed record UnityMaterial(string Guid, string Name, string Shader, IReadOnlyDictionary<string, string> Textures)
+{
+    /// <summary>Whether it is a variant of another material, so its file holds only what it changes.</summary>
+    public bool IsVariant { get; init; }
+
+    /// <summary>Its numbers, by property: only those <see cref="UnityYaml.ReadMaterial"/> keeps.</summary>
+    public IReadOnlyDictionary<string, float> Floats { get; init; } = new Dictionary<string, float>();
+
+    /// <summary>Its colours as Unity's colour picker shows them (red, green, blue), by property: only the main ones.</summary>
+    public IReadOnlyDictionary<string, Vector3> Colors { get; init; } = new Dictionary<string, Vector3>();
+}
 
 /// <summary>A prefab and the materials it references, in order. Packages often ship one prefab per colour variant.</summary>
 internal sealed record UnityPrefab(string Guid, string Name, IReadOnlyList<string> MaterialGuids);

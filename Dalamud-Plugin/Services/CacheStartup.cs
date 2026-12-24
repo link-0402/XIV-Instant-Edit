@@ -88,8 +88,8 @@ internal static class CacheStartup
 
     /// <summary>
     /// Moves the cache into <paramref name="pending"/>, and with it what earlier moves left in the old caches still
-    /// remembered (<paramref name="previous"/>). A target that is refused (a temp folder, an invalid path, a folder another
-    /// program uses) clears the waiting move and changes nothing else; a move that fails after that keeps it, so the next
+    /// remembered (<paramref name="previous"/>). A target that is refused (a temp folder, an invalid path, one inside
+    /// the current cache's own folders, a folder another program uses) clears the waiting move and changes nothing else; a move that fails after that keeps it, so the next
     /// start runs it again (a move can run twice). A finished move remembers the folder it moved from, and keeps the old
     /// folders that still hold a file a later run may move, or whose own run failed (that doesn't fail the move). A current
     /// folder that can't be named is left as it is, said so, and not remembered.
@@ -101,7 +101,7 @@ internal static class CacheStartup
         IReadOnlyList<string> tempRoots, Func<string, string> ensureCacheRoot, Func<string, bool> exists,
         Func<string, string, IReadOnlyList<string>, CacheMoveResult> run)
     {
-        if (CacheFolderRules.Problem(pending, tempRoots, null) is { } problem)
+        if (CacheFolderRules.Problem(pending, tempRoots, null, current) is { } problem)
             return new PendingOutcome(current, "", confirmed, previous, $"Couldn't move the cache: {problem}");
         string to;
         try { to = ensureCacheRoot(pending); }

@@ -17,6 +17,7 @@ internal sealed class BlenderConnection
     private readonly object _stateLock = new();
     private BlenderConnectionState _blenderState = BlenderConnectionState.Offline;
     private string? _addonVersion;
+    private bool _waitingForAnswer;
     private bool _blenderChecking;
     private DateTime _lastBlenderCheck = DateTime.MinValue;
 
@@ -47,6 +48,16 @@ internal sealed class BlenderConnection
         {
             lock (_stateLock)
                 return _blenderState;
+        }
+    }
+
+    /// <summary> Whether Blender was asking the user about a send at the last background check. </summary>
+    public bool WaitingForAnswer
+    {
+        get
+        {
+            lock (_stateLock)
+                return _waitingForAnswer;
         }
     }
 
@@ -105,11 +116,13 @@ internal sealed class BlenderConnection
         {
             var found = BlenderConnectionState.Offline;
             string? addonVersion = null;
+            var waitingForAnswer = false;
             try
             {
                 var status = await CheckStatusAsync(_config.BlenderPort).ConfigureAwait(false);
                 found = status.Classify(ComponentVersions.BlenderAddonMinimum);
                 addonVersion = status.AddonVersion;
+                waitingForAnswer = status.WaitingForAnswer;
                 if (found == BlenderConnectionState.Online)
                     await SynchronizeCacheAsync(status, _config.BlenderPort).ConfigureAwait(false);
             }
@@ -123,6 +136,7 @@ internal sealed class BlenderConnection
                 {
                     _blenderState = found;
                     _addonVersion = addonVersion;
+                    _waitingForAnswer = waitingForAnswer;
                     _blenderChecking = false;
                     _lastBlenderCheck = DateTime.UtcNow;
                 }

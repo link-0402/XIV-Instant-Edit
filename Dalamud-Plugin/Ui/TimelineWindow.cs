@@ -33,6 +33,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     private readonly BonesWindow bonesWindow;
     private readonly BonesOverlay overlayWindow;
     private readonly PoseBrowserWindow poseBrowserWindow;
+    private readonly ModPresetWindow modPresetWindow;
     private readonly PoseThumbnails poseThumbnails;
     private readonly ShortcutKeys keys;
     private readonly FreeCamera freeCamera;
@@ -60,6 +61,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     private Func<ushort?, CancellationToken, Task<HandTipFacts>>? handTips;
     private Func<ushort?, CancellationToken, Task<System.Collections.Immutable.ImmutableHashSet<string>?>>? physicsBones;
     private Func<CancellationToken, Task<ClipBodyMeasure>>? measureClipBody;
+    private Func<ushort, Guid?, CancellationToken, Task<ClipBodyMeasure>>? measureClipPartner;
     private Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<BodyOpenings>>? readOpenings;
     private Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<ImpactBody>>? readImpactBody;
     // The save history Undo last save goes through: the log it finds its save in and the shared undo; null until the plugin attaches them.
@@ -86,6 +88,8 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     private readonly PartnerLinks links;
     // Keeps synced layers the same across the actors' clips.
     private readonly LayerSync layerSync = new();
+    // Puts partners on your other side while your clip and theirs are mirrored.
+    private readonly MirrorPlaces mirrorPlaces;
     private readonly TimingLinks timingLinks = new();
     // The actors Live was on for after the last update: one of them whose Live ended with an error since ends it for every actor.
     private HashSet<WorkspaceKey> wasLive = [];
@@ -118,10 +122,12 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         this.clientState = clientState;
         this.targets = targets;
         selfServices = services.For(WorkspaceKey.Self);
+        mirrorPlaces = new MirrorPlaces(preset => partners?.Placement(preset), PlaceMirrored);
         links = new PartnerLinks((error, message) => selfServices.Log.Warning(error, message));
         bonesWindow = new BonesWindow(this);
         overlayWindow = new BonesOverlay(this);
         poseBrowserWindow = new PoseBrowserWindow(this);
+        modPresetWindow = new ModPresetWindow(this, () => Animations);
         poseThumbnails = new PoseThumbnails(textures);
         keys = new ShortcutKeys(keyState, framework);
         // After the shortcut keys' update and before the free camera's, which asks SpacePlays.
@@ -335,6 +341,14 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
 
     void ITimelineTransport.FromStart()
     {
+        // While a section loops, its start is the start.
+        if (selfServices.Group.Section.Start is > 0 and var section && Transported().Any(workspace => workspace.PreviewShown))
+        {
+            selfServices.Group.ToSection(section / (float)TimelineDocument.Fps);
+            foreach (var workspace in Transported().Where(workspace => workspace.PreviewShown && !workspace.InGroup))
+                workspace.PlayheadTo(section);
+            return;
+        }
         // The play group plays all its clips again at once: one of them asks it.
         var grouped = false;
         foreach (var workspace in Transported().Where(workspace => workspace.PreviewShown))
@@ -461,7 +475,8 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         slappy = new SlappyPairs(ipc, () => clientState.IsGPosing, SlappyActors,
             index => index >= 0 && index < objects.Length && objects[index] is { Address: not 0 } actor
                 ? ActorLabels.Label(actor.Name.TextValue, objects.LocalPlayer?.Name.TextValue)
-                : null);
+                : null,
+            index => SlappyBodies.At(objects, index));
 
     /// <summary>
     /// The actors the Slappy popup offers: You, the actor your workspace plays on in GPose (<see cref="WorkspaceChoice.SelfIndex"/>),
@@ -470,9 +485,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     private IReadOnlyList<SlappyActor> SlappyActors()
     {
         var offered = new List<SlappyActor>();
-        var target = targets.GPoseTarget is ICharacter { Address: not 0 } character ? character.ObjectIndex : (ushort?)null;
-        var posed = objects[AnimationPlayback.GPosePlayerIndex] is ICharacter { Address: not 0 };
-        if (WorkspaceChoice.SelfIndex(clientState.IsGPosing, target, index => partners?.PresetAt(index), posed) is { } self)
+        if (SelfIndex() is { } self)
             offered.Add(new SlappyActor(self, TimelineWindowViews.PinYou, true));
         if (partners == null)
             return offered;
@@ -482,8 +495,21 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         return offered;
     }
 
+    /// <summary>The actor your workspace plays on in GPose (<see cref="WorkspaceChoice.SelfIndex"/>); null for none.</summary>
+    private ushort? SelfIndex()
+    {
+        var target = targets.GPoseTarget is ICharacter { Address: not 0 } character ? character.ObjectIndex : (ushort?)null;
+        return WorkspaceChoice.SelfIndex(clientState.IsGPosing, target, index => partners?.PresetAt(index), WorkspaceActors.Posed(objects));
+    }
+
     /// <summary>The preset's partner was moved to you: its playback stops holding the draw offset it found.</summary>
     private void PartnerMoved(Guid preset)
+    {
+        mirrorPlaces.Forget(preset);
+        OffsetCleared(preset);
+    }
+
+    private void OffsetCleared(Guid preset)
     {
         if (workspaces.TryGetValue(new WorkspaceKey(preset), out var workspace))
             workspace.Session.Playback.OffsetCleared();
@@ -514,6 +540,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         made.HandTips = handTips;
         made.PhysicsBones = physicsBones;
         made.MeasureClipBody = measureClipBody;
+        made.MeasureClipPartner = measureClipPartner;
         made.ReadOpenings = readOpenings;
         made.ReadImpactBody = readImpactBody;
         if (history is { } attached)
@@ -529,6 +556,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         // After the free camera's own update, which asked SpacePlays: Space is taken for it again only by the next draw.
         gameSpace = false;
         DropDeleted();
+        slappy?.DropUnfit();
         if (!IsOpen || Animations is not { } animations)
             return;
         // The listener runs while this window is open: the loader and the clip's skeleton choice read it.
@@ -543,6 +571,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         saveBatch.Poll();
         JoinLive();
         PickPlaying(animations);
+        mirrorPlaces.Update(MirrorStateOf(WorkspaceKey.Self), [.. tied.Keys.Select(key => (key.Preset!.Value, MirrorStateOf(key)))]);
         // The links read each clip as this frame's update left it.
         AddLinkBacks();
         AddPenetrationBacks();
@@ -605,7 +634,36 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
 
     bool ITimelineHost.HasLinkPartner(WorkspaceKey self) => links.Candidates.Any(candidate => candidate.Key != self && Present(candidate.Key));
 
+    IReadOnlyList<MirrorSide> ITimelineHost.MirrorWith(WorkspaceKey self) =>
+        [.. workspaces.Values.Where(workspace => workspace.Key != self && Present(workspace.Key) && workspace.Mirror.Open)
+            .Select(workspace => new MirrorSide(workspace.Key, NameOf(workspace.Key), workspace.Mirror))];
+
+    void ITimelineHost.Mirror(IReadOnlyList<WorkspaceKey> keys, bool mirrored)
+    {
+        foreach (var key in keys)
+            if (workspaces.TryGetValue(key, out var workspace))
+                workspace.Mirror.Set(mirrored);
+    }
+
+    /// <summary>Whether the actor's clip plays mirrored, for its place; null without a clip, or while that changes or a scene is restored.</summary>
+    private bool? MirrorStateOf(WorkspaceKey key) =>
+        workspaces.TryGetValue(key, out var workspace) && workspace is { Restoring: false, Mirror: { Open: true, Busy: false } mirror } ? mirror.State : null;
+
+    private bool PlaceMirrored(Guid preset, Vector3 offset, float yaw)
+    {
+        if (partners?.Place(preset, offset, yaw) is { } refusal)
+        {
+            selfServices.Log.Warning($"Could not move a partner to the mirrored spot: {refusal}");
+            return false;
+        }
+        OffsetCleared(preset);
+        return true;
+    }
+
     Guid? ITimelineHost.PartnerProfile(WorkspaceKey key) => key.Preset is { } preset ? partners?.ProfileOn(preset) : null;
+
+    bool? ITimelineHost.OnYourSpot(WorkspaceKey key) =>
+        key.Preset is { } preset && partners?.Placement(preset) is var (offset, yaw) ? Services.Actors.PartnerPlacement.OnYourSpot(offset, yaw) : null;
 
     // From the presets, not the workspaces' services, which a preset without a workspace would build.
     string? ITimelineHost.ActorName(Guid? preset) =>
@@ -777,8 +835,121 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
 
     internal PoseBrowserWindow Poses => poseBrowserWindow;
 
+    internal ModPresetWindow ModPresets => modPresetWindow;
+
+    // ---- What Apply preset to a mod asks of the open clips ----
+
+    void ITimelineHost.ApplyPresetToMod(string? modDirectory) => modPresetWindow.Open(modDirectory);
+
+    /// <summary>The object index of the actor your workspace plays on, else of your character.</summary>
+    internal ushort CharacterIndex => SelfIndex() ?? objects.LocalPlayer?.ObjectIndex ?? 0;
+
+    /// <summary>The files of the mod <paramref name="directory"/>, by their path in it, that a clip with unsaved edits is open from.</summary>
+    internal HashSet<string> UnsavedModFiles(string directory) => workspaces.Values.SelectMany(workspace => workspace.UnsavedFiles)
+        .Where(file => string.Equals(file.ModDirectory, directory, StringComparison.OrdinalIgnoreCase))
+        .Select(file => file.RelativePath?.Replace('\\', '/')).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Ends every actor's Preview and Live; a save's Live doesn't come back.</summary>
+    internal void StopEveryPlayback()
+    {
+        foreach (var workspace in workspaces.Values)
+            workspace.StopPlayback();
+        ForgetSaveLive();
+    }
+
     /// <summary>The shown clip's title, for the Bones window's title; null with no editable clip open.</summary>
     internal string? ClipTitle => Shown.ClipTitle;
+
+    // ---- What the guided tours read and do (Ui/Tours/TourSeams), on the shown workspace. None of it loads, closes or clears a clip ----
+
+    /// <summary>The dock unfolded on its Animations tab, where the loader is.</summary>
+    internal void ShowLoader()
+    {
+        layout.DockFolded = false;
+        layout.Tab = DockTab.Animations;
+    }
+
+    /// <summary>Edits an earlier run kept are read or asked about: they open their own clips.</summary>
+    internal bool KeptHolds => kept?.Holds == true;
+
+    /// <summary>How many clips the user picked, over every actor; what <see cref="PickPlaying"/> opens doesn't count.</summary>
+    internal int ClipPicks => workspaces.Values.Sum(workspace => workspace.ClipPicks);
+
+    /// <summary>Which clip the shown workspace has open (the same through its edits); null with no editable clip open.</summary>
+    internal string? ClipKey => ClipTitle != null && Shown.Session.Source is { } source ? TimelineSession.ClipKey(source) : null;
+
+    /// <summary>The shown clip's parts, each cut adding one; none with no clip open.</summary>
+    internal int CutParts => Shown.Session.Editor?.Document is { } doc ? CutEdits.CutsOf(doc).Parts.Length : 0;
+
+    /// <summary>The shown clip's length in frames, as its cuts play it; none with no clip open.</summary>
+    internal int ClipLength => Shown.Session.Editor?.Document.Length ?? 0;
+
+    /// <summary>The shown clip's motion repeats, so its seam shows.</summary>
+    internal bool ClipLoops => Shown.Session.ShownEditor?.Loops == true;
+
+    /// <summary>What is selected in the clip band; null for nothing.</summary>
+    internal TimelineCutTarget? CutSelected => Shown.Session.ShownEditor?.SelectedCut?.Target;
+
+    /// <summary>The popup that spawns a partner is open.</summary>
+    internal bool SpawnPopupShown => actors?.SpawnShown == true;
+
+    /// <summary>How many partners are spawned.</summary>
+    internal int PartnersHere => partners?.Store.Presets.Count(preset => partners.Find(preset.Id) != null) ?? 0;
+
+    /// <summary>The frame of the playhead the lanes show.</summary>
+    internal int ShownPlayhead => Shown.Session.ShownEditor?.Playhead ?? 0;
+
+    /// <summary>Live is on for any actor the play bar acts on.</summary>
+    internal bool LiveOnAny => ((ITimelineTransport)this).AnyLive;
+
+    /// <summary>Why Live can't come on now, as the greyed switch says; null while it is on or can come on.</summary>
+    internal string? LiveBlockedNow => ((ITimelineTransport)this).LiveBlocked;
+
+    /// <summary>A clip plays now, for any actor the play bar acts on.</summary>
+    internal bool PlayingAny => ((ITimelineTransport)this).Playing;
+
+    /// <summary>The shown clip's sound events.</summary>
+    internal int SoundEvents => Shown.Session.Editor?.Document is { Events.IsDefault: false } doc ? doc.Events.Count(ev => ev.Lane == TimelineLane.Sound) : 0;
+
+    /// <summary>The offset layers of what the lanes show.</summary>
+    internal int OffsetLayers => LayersOf(MotionLayerKind.Offset);
+
+    /// <summary>The layers of <paramref name="kind"/> on what the lanes show.</summary>
+    internal int LayersOf(MotionLayerKind kind) => Shown.Session.ShownEditor?.Document.Motion.Count(layer => layer.Kind == kind) ?? 0;
+
+    /// <summary>The fix layers that smooth jitter on what the lanes show.</summary>
+    internal int JitterFixes => Shown.Session.ShownEditor?.Document.Motion.Count(layer => layer.Fix?.Kind == MotionFixKind.SmoothJitter) ?? 0;
+
+    /// <summary>The selected layer of what the lanes show; null for none.</summary>
+    internal MotionLayer? SelectedLayer => Shown.Session.ShownEditor?.SelectedLayerValue;
+
+    /// <summary>The document the lanes show: every edit makes another.</summary>
+    internal object? ShownDocument => Shown.Session.ShownEditor?.Document;
+
+    /// <summary>The bone picked first has a key at the playhead in the selected layer.</summary>
+    internal bool BoneKeyed => Shown.Session.ShownEditor is { SelectedLayerValue: { } layer } current && Shown.PrimaryBone is { } bone &&
+                               PoseEdits.Keyed(layer, bone, current.Playhead);
+
+    internal bool SavePopupOpen => saveBatch.IsOpen;
+
+    /// <summary>A save or an undo runs, the shown clip's or Save every actor's.</summary>
+    internal bool SaveWorking => Shown.Footer.Working || saveBatch.Running;
+
+    internal bool SavesToNewMod => saveSettings.Destination == AnimationDestination.NewMod;
+
+    internal string SaveModName => saveSettings.ModName;
+
+    /// <summary>The mod name a save of the shown clip starts with.</summary>
+    internal string OfferedModName => Shown.Session.Source is { } loaded
+        ? TimelineWindowViews.DefaultModName(AnimationPresentation.DefaultModName(loaded.Capture)) : string.Empty;
+
+    /// <summary>A guided tour's save: Save to New mod named <paramref name="modName"/>, and what the save copies goes into that mod.</summary>
+    internal void KeepSaveInNewMod(string modName)
+    {
+        saveSettings.Destination = AnimationDestination.NewMod;
+        saveSettings.ModName = modName;
+        saveBatch.KeepInNewMod();
+    }
 
     /// <summary>The Bones window's whole content; called from its draw.</summary>
     internal void DrawBones() => Shown.DrawBones();
@@ -871,6 +1042,18 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         }
     }
 
+    /// <summary>Measures a GPose actor's body for a Fix clipping layer's partner; the plugin sets it.</summary>
+    internal Func<ushort, Guid?, CancellationToken, Task<ClipBodyMeasure>>? MeasureClipPartner
+    {
+        get => measureClipPartner;
+        set
+        {
+            measureClipPartner = value;
+            foreach (var workspace in workspaces.Values)
+                workspace.MeasureClipPartner = value;
+        }
+    }
+
     /// <summary>Reads a GPose actor's skin openings from its drawn body for penetration layers; the plugin sets it.</summary>
     internal Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<BodyOpenings>>? ReadOpenings
     {
@@ -916,7 +1099,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     void ITimelineHost.Show() => Show();
 
     /// <summary>Shows the timeline of <paramref name="capture"/>'s clip in the GPose target's workspace.</summary>
-    internal void Open(AnimationCapture capture, bool startup) => SyncShown().Open(capture, startup);
+    internal void Open(AnimationCapture capture, bool startup) => SyncShown().Pick(capture, startup);
 
     /// <summary>Opens the clip <paramref name="journal"/>'s edit saved in the GPose target's workspace (Edit again).</summary>
     internal void EditAgain(AnimationEditJournal journal) => SyncShown().EditAgain(journal);
@@ -1011,6 +1194,8 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         // Every Preview and Live ends, and every workspace's clip closes.
         foreach (var workspace in workspaces.Values)
             workspace.Close();
+        // A save state still loading, or waiting for its answer, doesn't go on at the next open, over another scene.
+        saveStates?.Closed();
         // So does this run's kept scene; an earlier run's edits not asked about yet are asked about at the next open.
         kept?.Closed();
         // So does every link, with its builds.
@@ -1042,6 +1227,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         }
         foreach (var workspace in workspaces.Values)
             workspace.Dispose();
+        modPresetWindow.Dispose();
         keys.Dispose();
         freeCamera.Dispose();
         poseThumbnails.Dispose();

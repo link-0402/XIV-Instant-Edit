@@ -47,6 +47,8 @@ internal interface IScreenPage
     string PenumbraOffHint { get; }
     IReadOnlyList<PortIssue> Issues { get; }
     string IssueSummary(int errors, int warnings);
+    /// <summary>With no problems, <see cref="IssueSummary"/> still says something is missing: shown without the green tick.</summary>
+    bool NotReady => false;
     /// <summary>Small indicators after the issues button; may draw nothing.</summary>
     void DrawStatusIndicators();
     /// <summary>The last action's result, cut to the room left before <see cref="StatusRightWidth"/>.</summary>
@@ -59,4 +61,7 @@ internal interface IScreenPage
 
     /// <summary>Saves the page's pending edits now (the window is closing).</summary>
     void Flush();
+
+    /// <summary>Lets go of what the page listens to: its window is gone for good.</summary>
+    void Release() { }
 }

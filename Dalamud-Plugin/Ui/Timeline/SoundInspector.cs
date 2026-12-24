@@ -43,7 +43,9 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
         var loop = values.GetValueOrDefault(LoopField, 1);
         using (ImRaii.Disabled(!editable))
         {
-            ImGui.SetNextItemWidth(Math.Min(Theme.Scaled(170), ImGui.GetContentRegionAvail().X));
+            var width = Math.Min(Theme.Scaled(170), ImGui.GetContentRegionAvail().X);
+            Tours.TourTargets.MarkNext(Tours.TourTargetIds.EventSoundPlays, width);
+            ImGui.SetNextItemWidth(width);
             using var combo = ImRaii.Combo("##sound-plays", TimelineWindowViews.PlaysText(loop));
             if (combo.Success)
             {
@@ -174,7 +176,7 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
         var set = (flags & bit) != 0;
         using (ImRaii.Disabled(!editable))
         {
-            var changed = ImGui.Checkbox(label, ref set);
+            var changed = Lu.Checkbox(label, ref set);
             TimelineUi.TrackField(current, changed, changed ? TimelineUi.With(ev, PositionField, set ? flags | bit : flags & ~bit) : null);
         }
         TimelineUi.Tip(tooltip);

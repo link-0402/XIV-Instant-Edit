@@ -39,8 +39,8 @@ internal static class AnimationHistory
         }
         if (journal.State is not ("Undone" or "FilesUndone"))
             return null;
-        // A save that never completed finds no entry; a batch's row waits for the last of its saves.
-        if (batch is { } of && journals.Any(other => other.Id != journal.Id && other.Request?.Batch == of && other.State is not ("Undone" or "FilesUndone")))
+        // A save that never completed finds no entry; a batch's row waits for the last of its saves, not for one past "Keep for".
+        if (batch is { } of && journals.Any(other => other.Id != journal.Id && !other.LayersOnly && other.Request?.Batch == of && other.State is not ("Undone" or "FilesUndone")))
             return null;
         return history =>
         {

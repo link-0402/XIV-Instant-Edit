@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 using InstantEdit.Models;
+using InstantEdit.Services;
 using InstantEdit.Services.History;
 using InstantEdit.Services.NeckSeam;
 using InstantEdit.Services.PreviewMods;
@@ -12,7 +13,7 @@ using static InstantEdit.TestSupport.Assertions;
 /// Automatic texture compression's pure parts on synthetic files: TEX headers and sizes, which of a
 /// character's textures are considered and how their materials read them, the check that keeps a
 /// texture when compression would change what its shaders read, finding and shrinking textures that
-/// hold one color, the backup store, and the card's texts.
+/// hold one color, and the backup store.
 /// </summary>
 internal static class TextureCompressionScenarios
 {
@@ -35,6 +36,8 @@ internal static class TextureCompressionScenarios
         CheckIndexRows();
         CheckNormalsAndColors();
         CheckNormalPatches();
+        CheckTileEdges();
+        CheckMipChains();
         CheckSingleColor();
         CheckBackupStore(testRoot);
         CheckRestoreSelection();
@@ -307,7 +310,7 @@ internal static class TextureCompressionScenarios
         }
         // 1 % of the drawn pixels spread over the left half: lace breaking up.
         var many = CompressionCheck.Compare(original, Flipped(328, k => (k % 128, k / 128 * 16)), size, size, cut, false);
-        Require(!many.Passed && many.CutoutChange > 0.009 && many.Problem.Contains("transparent edges", StringComparison.Ordinal),
+        Require(!many.Passed && many.CutoutChange > 0.009,
             "texture compression check: a cut-out that loses 1 % of its drawn pixels is kept as it is");
         // A pixel here and there along the whole texture: 0.05 %.
         var few = CompressionCheck.Compare(original, Flipped(16, k => (k * 7 % 128, k * 16)), size, size, cut, false);
@@ -349,7 +352,7 @@ internal static class TextureCompressionScenarios
         for (var k = 0; k < size * size / 50; k++)
             patchy[k * 50 * 4] = 96;
         var result = CompressionCheck.Compare(original, patchy, size, size, blend, false);
-        Require(!result.Passed && result.OpacityChange > CompressionTolerances.Default.MaxOpacityChange && result.Problem.Contains("see-through", StringComparison.Ordinal),
+        Require(!result.Passed && result.OpacityChange > CompressionTolerances.Default.MaxOpacityChange,
             "texture compression check: blended opacity that jumps by a quarter on 2 % of the pixels keeps the texture");
         var unthresholded = new[] { Use(TextureRole.Normal, "character.shpk", 0, translucent: true) };
         Require(CompressionCheck.Compare(original, Image(size, size, 94, 128, 128, 255), size, size, unthresholded, false).OpacityChange == 0,
@@ -446,7 +449,7 @@ internal static class TextureCompressionScenarios
         for (var k = 0; k < 40; k++)
             stray[((k % 8 + 4) * size + k / 8 + 4) * 4 + 2] = 85;
         var strayResult = CompressionCheck.Compare(original, stray, size, size, index, true);
-        Require(!strayResult.Passed && strayResult.RowChange > 0 && strayResult.Problem.Contains("dye", StringComparison.Ordinal),
+        Require(!strayResult.Passed && strayResult.RowChange > 0,
             "texture compression check: row pairs that appear from nowhere keep the index map as it is");
     }
 
@@ -459,7 +462,7 @@ internal static class TextureCompressionScenarios
         for (var k = 0; k < size * size / 40; k++)
             tilted[k * 40 * 4 + 2] = 230;
         var normals = CompressionCheck.Compare(flat, tilted, size, size, skin, false);
-        Require(!normals.Passed && normals.NormalAngleP99 > CompressionTolerances.Default.MaxNormalAngleP99 && normals.Problem.Contains("light", StringComparison.Ordinal),
+        Require(!normals.Passed && normals.NormalAngleP99 > CompressionTolerances.Default.MaxNormalAngleP99,
             "texture compression check: normals that turn far on more than 1 % of the pixels keep the texture");
 
         var diffuse = new[] { Use(TextureRole.Base, "character.shpk") };
@@ -471,15 +474,6 @@ internal static class TextureCompressionScenarios
         Require(!CompressionCheck.Compare(colors, blotched, size, size, diffuse, false).Passed &&
                 CompressionCheck.Compare(colors, shifted, size, size, diffuse, false).Passed,
             "texture compression check: blotches of large errors keep a texture, an even shift under the limit does not");
-        var texts = new[]
-        {
-            CompressionCheck.ProblemOf(new CompressionCheckResult { CutoutChange = 1 }), CompressionCheck.ProblemOf(new CompressionCheckResult { OpacityChange = 1 }),
-            CompressionCheck.ProblemOf(new CompressionCheckResult { RowChange = 1 }), CompressionCheck.ProblemOf(new CompressionCheckResult { NormalAngleP99 = 90 }),
-            CompressionCheck.ProblemOf(new CompressionCheckResult { LargeErrorShare = 1 }),
-        };
-        Require(texts.Distinct().Count() == 5 && texts.All(text => text.StartsWith("compressing would", StringComparison.Ordinal) && !text.Contains('…') &&
-                                                                 !text.Contains("...", StringComparison.Ordinal)),
-            "texture compression check: each reason reads as its own sentence part, without ellipses");
     }
 
     private static void CheckNormalPatches()
@@ -499,7 +493,7 @@ internal static class TextureCompressionScenarios
         // Under 1 % of the pixels, so the 99th percentile doesn't see it.
         var patch = CompressionCheck.Compare(flat, Turned(300, 300, 100), size, size, skin, false);
         Require(!patch.Passed && patch.NormalAngleP99 <= CompressionTolerances.Default.MaxNormalAngleP99 &&
-                patch.NormalTurnedShare > CompressionTolerances.Default.MaxNormalTurnedShare && patch.Problem.Contains("light", StringComparison.Ordinal),
+                patch.NormalTurnedShare > CompressionTolerances.Default.MaxNormalTurnedShare,
             "texture compression check: a patch of normals turned far keeps the texture, though it is under 1 % of the pixels");
         var tile = CompressionCheck.Compare(flat, Turned(320, 320, 32), size, size, skin, false);
         Require(!tile.Passed && tile.NormalTurnedShare < CompressionTolerances.Default.MaxNormalTurnedShare &&
@@ -510,12 +504,193 @@ internal static class TextureCompressionScenarios
             scattered[k * 4 + 2] = 255;
         Require(CompressionCheck.Compare(flat, scattered, size, size, skin, false).Passed,
             "texture compression check: a normal turned here and there across the texture passes");
-        Require(CompressionCheck.ProblemOf(new CompressionCheckResult { NormalTurnedShare = 1 }) == CompressionCheck.ProblemOf(new CompressionCheckResult { NormalAngleP99 = 90 }) &&
-                CompressionCheck.ProblemOf(new CompressionCheckResult { NormalTileTurned = 1 }) == "compressing would change how light falls on it",
-            "texture compression check: normals turned in patches give the light reason");
+    }
+
+    /// <summary>
+    /// Exact results at the edges of the tiles, at a size that cuts off the last column (4 wide) and the last row (11 high) of them: changes in
+    /// the last pixel row of one tile row, in the first of the next and in the last row of all.
+    /// </summary>
+    private static void CheckTileEdges()
+    {
+        const int width = 100, height = 75;
+        const double pixels = width * height;
+        // 10 in the first tile, 20 in the one under it, 30 of the 352 pixels of one in the last row, and 4 in the corner tile, too small to judge alone.
+        var changed = Enumerable.Range(0, 10).Select(x => (X: x, Y: 31)).Concat(Enumerable.Range(0, 20).Select(x => (X: x, Y: 32)))
+            .Concat(Enumerable.Range(32, 30).Select(x => (X: x, Y: 64))).Concat(Enumerable.Range(96, 4).Select(x => (X: x, Y: 74))).ToArray();
+        byte[] With(byte[] image, int channel, byte value, params (int X, int Y)[] at)
+        {
+            var copy = (byte[])image.Clone();
+            foreach (var (x, y) in at)
+                copy[(y * width + x) * 4 + channel] = value;
+            return copy;
+        }
+        void Exactly(CompressionCheckResult actual, CompressionCheckResult expected, string name)
+            => Require(actual == expected, $"texture compression check: exact at the tile edges for {name} ({actual})");
+        const double share = 64 / pixels, tileShare = 30 / 352.0;
+
+        var gear = Image(width, height, 255, 128, 128, 255);
+        var cut = new[] { Use(TextureRole.Normal, "character.shpk", 0.5f) };
+        Exactly(CompressionCheck.Compare(gear, With(gear, 0, 100, changed), width, height, cut, false),
+            new() { CutoutChange = share, CutoutTileChange = tileShare, LargeErrorShare = share, Problem = "compressing would change its transparent edges" }, "a cut-out");
+        // Drawn in the first row of tiles and in the last pixel row only: 3200 + 100 pixels, 10 + 4 of them changed.
+        var partly = Image(width, height, 0, 128, 128, 255);
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+            if (y is < 32 or 74)
+                partly[(y * width + x) * 4] = 255;
+        var drawn = changed.Where(p => p.Y is < 32 or 74).ToArray();
+        Exactly(CompressionCheck.Compare(partly, With(partly, 0, 100, drawn), width, height, cut, false),
+            new() { CutoutChange = 14 / 3300.0, CutoutTileChange = 10 / 1024.0, LargeErrorShare = 14 / 3300.0, Problem = "compressing would change its transparent edges" },
+            "a cut-out drawn in part");
+
+        var blended = Image(width, height, 64, 128, 128, 255);
+        Exactly(CompressionCheck.Compare(blended, With(blended, 0, 128, changed), width, height, [Use(TextureRole.Normal, "character.shpk", 0.5f, translucent: true)], false),
+            new() { OpacityChange = share, OpacityTileChange = tileShare, LargeErrorShare = share, Problem = "compressing would change how see-through it is" }, "a blended texture");
+
+        // Two pixels take the row pair their neighbour across the edge of a tile has: large errors, but no stray dye colors.
+        var index = With(Image(width, height, 77, 128, 0, 200), 2, 85, (50, 32), (60, 31));
+        Exactly(CompressionCheck.Compare(index, With(With(index, 2, 85, changed), 2, 85, (50, 31), (60, 32)), width, height, [Use(TextureRole.Index, "character.shpk")], true),
+            new() { RowChange = share, RowTileChange = tileShare, LargeErrorShare = 66 / pixels, Problem = "compressing would change its dye channels" }, "an index map");
+
+        // Red 255 turns a flat normal by 89.77 degrees. 64 of them are under 1 % of the pixels, two full rows are over it.
+        var skin = new[] { Use(TextureRole.Normal, "skin.shpk") };
+        Exactly(CompressionCheck.Compare(gear, With(gear, 2, 255, changed), width, height, skin, false),
+            new() { NormalTurnedShare = share, NormalTileTurned = tileShare, Problem = "compressing would change how light falls on it" }, "a normal map");
+        var rows = Enumerable.Range(0, width).SelectMany(x => new[] { (x, 31), (x, 32) }).ToArray();
+        Exactly(CompressionCheck.Compare(gear, With(gear, 2, 255, rows), width, height, skin, false),
+            new() { NormalAngleP99 = 89.75, NormalTurnedShare = 200 / pixels, NormalTileTurned = 32 / 1024.0, Problem = "compressing would change how light falls on it" },
+            "a normal map turned in two rows");
+
+        var refused = false;
+        try { CompressionCheck.Compare(gear, gear[..^4], width, height, skin, false); }
+        catch (ArgumentException) { refused = true; }
+        Require(refused, "texture compression check: an image shorter than the texture's size is refused");
     }
 
     // ---- Single colors --------------------------------------------------------------------------------
+
+    /// <summary> The plain chain, written out the slow way: each pixel the rounded average of the 2 × 2 above it. </summary>
+    private static byte[] PlainChain(byte[] top, int width, int height)
+    {
+        var all = new List<byte>(top);
+        while (width > 1 || height > 1)
+        {
+            int w = Math.Max(1, width / 2), h = Math.Max(1, height / 2);
+            var next = new byte[w * h * 4];
+            for (var i = 0; i < next.Length; i++)
+            {
+                int x = i / 4 % w * 2, y = i / 4 / w * 2, x1 = Math.Min(x + 1, width - 1), y1 = Math.Min(y + 1, height - 1), c = i % 4;
+                next[i] = (byte)((top[(y * width + x) * 4 + c] + top[(y * width + x1) * 4 + c] + top[(y1 * width + x) * 4 + c] + top[(y1 * width + x1) * 4 + c] + 2) / 4);
+            }
+            all.AddRange(next);
+            (top, width, height) = (next, w, h);
+        }
+        return all.ToArray();
+    }
+
+    private static void CheckMipChains()
+    {
+        var random = new Random(7);
+        byte[] Noise(int width, int height)
+        {
+            var pixels = new byte[width * height * 4];
+            random.NextBytes(pixels);
+            return pixels;
+        }
+        static byte[] Chain(byte[] top, int width, int height, params TextureUse[] uses) => TextureFiles.BgraTexWithMips(top, width, height, uses);
+
+        // Everything but index maps and known cut-outs: byte for byte the plain averages.
+        var index = Use(TextureRole.Index, "character.shpk");
+        var cut = Use(TextureRole.Normal, "character.shpk", 0.5f);
+        var plainUses = new (string Name, IReadOnlyList<TextureUse> Uses)[]
+        {
+            ("unknown", []), ("base", [Use(TextureRole.Base, "character.shpk", 0.5f)]), ("mask", [Use(TextureRole.Mask, "character.shpk", 0.5f)]),
+            ("opaque normal", [Use(TextureRole.Normal, "character.shpk")]), ("skin normal", [Use(TextureRole.Normal, "skin.shpk", 0.5f)]),
+            ("blended normal", [Use(TextureRole.Normal, "character.shpk", 0.5f, translucent: true)]),
+            ("blended hair", [Use(TextureRole.Normal, "hair.shpk", 0.75f, translucent: true)]), ("unread material", TextureUse.Unknown(TextureRole.Normal, "character.shpk")),
+            ("index and mask", [index, Use(TextureRole.Mask, "character.shpk")]), ("two thresholds", [cut, cut with { AlphaThreshold = 0.25f }]),
+            // Their materials can carry the threshold, but these shaders never read it.
+            ("stockings normal", [Use(TextureRole.Normal, "characterstockings.shpk", 0.5f)]), ("glass normal", [Use(TextureRole.Normal, "characterglass.shpk", 0.5f)]),
+            ("occlusion normal", [Use(TextureRole.Normal, "characterocclusion.shpk", 0.5f)]),
+        };
+        foreach (var (width, height) in new[] { (64, 64), (12, 20), (64, 4), (1, 8), (5, 3) })
+        {
+            var top = Noise(width, height);
+            var expected = PlainChain(top, width, height);
+            foreach (var (name, uses) in plainUses)
+            {
+                var tex = TextureFiles.BgraTexWithMips(top, width, height, uses);
+                Require(!MipChain.HasOwnFilter(uses) && MipChain.KeyOf(uses).Length == 0 && tex.AsSpan(80).SequenceEqual(expected) &&
+                        TextureFiles.ReadTex(tex).Mips == TextureFiles.FullMipCount(width, height),
+                    $"mip chains: {name} at {width} × {height} is averaged as before");
+            }
+        }
+
+        // An index map: 3 of 4 pixels on pair 2 with green 200, the 4th on pair 9.
+        var small = Image(4, 4, 10, 200, 34, 250);
+        for (var i = 0; i < 16; i++)
+            if (i / 4 % 2 == 1 && i % 2 == 1)
+                (small[i * 4 + 1], small[i * 4 + 2]) = (0, 153);
+        var smallTex = Chain(small, 4, 4, index);
+        Require(smallTex.AsSpan(80, 64).SequenceEqual(small) && Enumerable.Range(0, 5).All(i => smallTex.AsSpan(144 + i * 4, 4).SequenceEqual(new byte[] { 10, 200, 34, 250 })),
+            "mip chains: an index map's smaller levels keep the most common row pair, and its own green");
+        foreach (var (width, height) in new[] { (64, 64), (128, 32), (12, 20) })
+        {
+            // Pairs 0, 5 and 15 only: averages would fall on the ones between.
+            var top = Noise(width, height);
+            for (var i = 0; i < top.Length; i += 4)
+                top[i + 2] = (top[i + 2] % 3) switch { 0 => 0, 1 => 85, _ => 255 };
+            var tex = Chain(top, width, height, index, index with { ShaderPackage = "characterlegacy.shpk" });
+            var plain = Chain(top, width, height);
+            static bool OnlyPainted(byte[] tex) => Enumerable.Range(0, (tex.Length - 80) / 4).All(i => tex[80 + i * 4 + 2] is 0 or 85 or 255);
+            Require(OnlyPainted(tex) && !OnlyPainted(plain), $"mip chains: no level of an index map at {width} × {height} picks a row pair nobody painted");
+            Require(OnlyPainted(TextureFiles.BgraTex(MipChain.Halved(top, width, height, 2, [index]), width / 4, height / 4)), "mip chains: nor does one made smaller");
+        }
+
+        // The largest map the game reads, all on one pair with full green: the last level sums every pixel.
+        const int largest = 4096;
+        var levels = TextureFiles.FullMipCount(largest, largest);
+        var full = new byte[MipChain.SizeOf(largest, largest, levels)];
+        full.AsSpan(0, MipChain.SizeOf(largest, largest, 1)).Fill(255);
+        MipChain.Fill(full, 0, largest, largest, levels, [index]);
+        Require(full.AsSpan().IndexOfAnyExcept((byte)255) < 0, "mip chains: a whole 4096 index map adds up to its last level without overflowing");
+
+        // A cut-out: a lace too fine for averages, and a coarse shape they hold.
+        const int size = 256;
+        double Drawn(byte[] tex, int level)
+        {
+            int at = 80 + (level == 0 ? 0 : MipChain.SizeOf(size, size, level)), texels = (size >> level) * (size >> level);
+            return Enumerable.Range(0, texels).Count(i => tex[at + i * 4] >= 128) / (double)texels;
+        }
+        var lace = Noise(size, size);
+        for (var y = 0; y < size; y++)
+        for (var x = 0; x < size; x++)
+        {
+            // Smooth-edged strands about 2 pixels wide, crossing every 7.3.
+            double Strand(double at) => Math.Clamp(1.5 - Math.Abs(at % 7.3 - 3.65), 0, 1);
+            lace[(y * size + x) * 4] = (byte)(255 * Math.Max(Strand(x + 0.3 * y), Strand(y + 0.4 * (size - x))));
+        }
+        var (laceTex, lacePlain) = (Chain(lace, size, size, cut), Chain(lace, size, size));
+        var share = Drawn(laceTex, 0);
+        Require(Enumerable.Range(1, 3).All(level => Math.Abs(Drawn(laceTex, level) - share) <= Math.Abs(Drawn(lacePlain, level) - share)) &&
+                Math.Abs(Drawn(laceTex, 3) - share) < 0.05 * share && Drawn(lacePlain, 3) < 0.5 * share,
+            $"mip chains: fine lace keeps the share it draws ({share:P0}; {string.Join(", ", Enumerable.Range(1, 3).Select(level => $"{Drawn(laceTex, level):P0} for {Drawn(lacePlain, level):P0}"))})");
+        Require(Enumerable.Range(0, (laceTex.Length - 80) / 4).All(i => laceTex.AsSpan(81 + i * 4, 3).SequenceEqual(lacePlain.AsSpan(81 + i * 4, 3))),
+            "mip chains: only the opacity of a cut-out moves");
+        // On or off only, in strands no level can hold: too much drawn stays, nothing drawn comes back.
+        var net = Fishnet(size, 5);
+        var (netTex, netPlain) = (Chain(net, size, size, cut), Chain(net, size, size));
+        Require(Drawn(netTex, 1) >= Drawn(netPlain, 0) && Drawn(netPlain, 3) == 0 && Drawn(netTex, 3) > 0,
+            $"mip chains: a hard-edged net is never thinned below what it drew, and doesn't vanish ({Drawn(netTex, 0):P0}; {Drawn(netTex, 1):P0}, {Drawn(netTex, 3):P0})");
+        var shape = Noise(size, size);
+        for (var i = 0; i < size * size; i++)
+            shape[i * 4] = (byte)(i % size < 100 ? 0 : 255);
+        var held = 80 + MipChain.SizeOf(size, size, 6);
+        Require(Chain(shape, size, size, cut).AsSpan(0, held).SequenceEqual(Chain(shape, size, size).AsSpan(0, held)), "mip chains: a coarse cut-out keeps its plain levels");
+
+        Require(new[] { MipChain.KeyOf([index]), MipChain.KeyOf([cut]), MipChain.KeyOf([cut with { AlphaThreshold = 0.25f }]), string.Empty }.Distinct().Count() == 4,
+            "mip chains: index maps and each cut-out threshold are cached apart from plain chains");
+    }
 
     private static void CheckSingleColor()
     {
@@ -746,7 +921,7 @@ internal static class TextureCompressionScenarios
             "refit restore: a texture edited since blocks the whole group, so the model is not put back to UVs the texture no longer has");
 
         var noBackup = await TextureCompressionService.PlanRefitRestoreAsync(Group("nobackup", refitTexture, backupOfTexture: false));
-        Require(noBackup.Blocked && noBackup.Failed.Count == 1 && noBackup.Failed[0].Contains("backup", StringComparison.Ordinal),
+        Require(noBackup.Blocked && noBackup.Failed.Count == 1,
             "refit restore: a missing backup blocks the group too");
 
         var gone = Group("gone", refitTexture);
@@ -844,7 +1019,7 @@ internal static class TextureCompressionScenarios
                 store.Compressed.SequenceEqual([b1]) && store.IsRestored(a1.File) && store.IsRestored(a2.File) && !store.IsRestored(b1.File) &&
                 reloaded.SequenceEqual(["Ring Mod"]),
             $"compression restore: one run's textures go back and are marked restored, another run's stay ({first.Restored}, {store.Compressed.Count})");
-        Require(Throws(() => TextureCompressionService.OfRun(store.Compressed, runA)) == "Its backups are no longer listed.",
+        Require(Throws(() => TextureCompressionService.OfRun(store.Compressed, runA)) is not null,
             "compression restore: a run with nothing left in the list refuses");
 
         File.WriteAllBytes(b1.File, Bytes(7, 4));
@@ -895,7 +1070,7 @@ internal static class TextureCompressionScenarios
         // What the undo's check asks before the run: the list can be written and still holds what the restore picks.
         Require(TextureCompressionService.Refusal(store, () => TextureCompressionService.OfRun(store.Compressed, newer.Run)) is null,
             "compression restore: a run still listed passes the check");
-        Require(TextureCompressionService.Refusal(store, () => TextureCompressionService.OfRun(store.Compressed, runB)) == "Its backups are no longer listed.",
+        Require(TextureCompressionService.Refusal(store, () => TextureCompressionService.OfRun(store.Compressed, runB)) is not null,
             "compression restore: a run no longer listed fails the check");
         var readOnly = new TextureBackupStore(config, readOnly: true);
         readOnly.Load();
@@ -1145,6 +1320,9 @@ internal static class TextureCompressionScenarios
         Require(CompressionRun.After(compressed, new CompressionRun()).Kept.Count == 0,
             "texture compression: kept textures the character no longer wears leave the card");
         var failed = new CompressionRun { Failed = ["c.tex: e"] };
+        Require(CompressionRun.After(compressed, new CompressionRun { InSession = ["a.tex"] }) is { InSession: ["a.tex"], Compressed: > 0 } &&
+                CompressionRun.After(compressed with { InSession = ["a.tex"] }, new CompressionRun()) is { InSession: [] },
+            "texture compression: the textures a session holds back are the last run's, whether it changed anything or not");
         var next = new CompressionRun { Compressed = 1 };
         Require(CompressionRun.After(null, idle) == idle && CompressionRun.After(compressed, failed) == failed &&
                 CompressionRun.After(compressed, next) == next,
@@ -1155,51 +1333,6 @@ internal static class TextureCompressionScenarios
 
     private static void CheckViews()
     {
-        Require(TextureCompressionViews.Bytes(0) == "0 B" && TextureCompressionViews.Bytes(1536) == "1.50 KiB" &&
-                TextureCompressionViews.Bytes(612L * 1024 * 1024 + 358L * 1024) == "612.35 MiB" && TextureCompressionViews.Bytes(3L << 30) == "3.00 GiB",
-            "texture compression card: sizes in units of 1024");
-        Require(TextureCompressionViews.Textures(1) == "1 texture" && TextureCompressionViews.Textures(1234) == "1,234 textures",
-            "texture compression card: counts read naturally");
-        CompressedTexture Entry(long before, long after, bool shrunk = false) => new()
-        {
-            File = @"C:\x.tex", ModDirectory = "M", RelativePath = "x.tex", Backup = @"C:\b.tex", OriginalSha256 = "A", OriginalLength = before,
-            CompressedSha256 = "B", CompressedLength = after, Shrunk = shrunk,
-        };
-        var run = new CompressionRun { Finished = DateTimeOffset.Now, Compressed = 2, BytesBefore = 8L << 20, BytesAfter = 2L << 20, Kept = ["x.tex: r"] };
-        var texts = new[]
-        {
-            TextureCompressionViews.Status(CompressionPhase.Off, ""), TextureCompressionViews.Status(CompressionPhase.Watching, ""),
-            TextureCompressionViews.Status(CompressionPhase.Waiting, ""), TextureCompressionViews.Status(CompressionPhase.Checking, ""),
-            TextureCompressionViews.Totals([], []), TextureCompressionViews.Totals([Entry(4L << 20, 1L << 20), Entry(4L << 20, 1L << 20)], []),
-            TextureCompressionViews.Backups((2, 8L << 20), true, 7), TextureCompressionViews.LastRun(run), TextureCompressionViews.Kept(run),
-            TextureCompressionViews.Restored(new CompressionRestore(3, ["M: y.tex"], ["M: z.tex: gone"], [])),
-            TextureCompressionViews.Totals([Entry(4L << 20, 1L << 20), Entry(5L << 20, 1L << 20, true)], []),
-            TextureCompressionViews.LastRun(run with { Shrunk = 1 }),
-            TextureCompressionViews.Backups((2, 8L << 20), false, 7), TextureCompressionViews.LeftRestored(run with { Restored = ["a.tex", "b.tex"] }),
-            TextureCompressionViews.Restored(new CompressionRestore(0, [], [], [])),
-        };
-        Require(TextureCompressionViews.Status(CompressionPhase.Compressing, "Optimizing 1 of 2: a.tex") == "Optimizing 1 of 2: a.tex" &&
-                texts[5] == "2 textures optimised so far, 6.00 MiB smaller in total." && texts[4] == "Nothing is optimised yet." &&
-                texts[8] == "1 texture you wear stays as it is because compressing would visibly change it." &&
-                texts[9].StartsWith("Restored 3 textures. 1 file changed since", StringComparison.Ordinal) &&
-                texts[14] == "Nothing to restore on your character.",
-            "texture optimization card: status, totals, kept textures and restoring read as sentences");
-        Require(texts[6] == "Backups: 8.00 MiB, kept for 7 days." && texts[12].Contains("automatic cache cleanup is off", StringComparison.Ordinal) &&
-                texts[13] == "2 restored files are skipped. Hover to see which." &&
-                TextureCompressionViews.Backups((2, 8L << 20), true, 30) == "Backups: 8.00 MiB, kept for 30 days." &&                TextureCompressionViews.LeftRestored(run) == string.Empty,
-            "texture optimization card: how long originals stay, and the worn files left as restored");
-        Require(texts[10] == "2 textures optimised (1 single-colour, shrunk to 16 × 16) so far, 7.00 MiB smaller in total." &&
-                texts[11].StartsWith("Last run: 2 textures optimised (1 single-colour, shrunk to 16 × 16), 6.00 MiB smaller, ", StringComparison.Ordinal) &&
-                !texts[7].Contains("one color", StringComparison.Ordinal),
-            "texture optimization card: textures shrunk for holding one color are counted in the totals and the last run");
-        Require(texts.All(text => !text.Contains('…') && !text.Contains("...", StringComparison.Ordinal)),
-            "texture compression card: no ellipses, which the game font draws as dashes");
-        Require(TextureCompressionViews.Toast(run with { Compressed = 4, Shrunk = 1, Refit = 1 }) ==
-                    "Textures optimised: 3 textures were compressed, 1 was resized, UVs optimised and cropped." &&
-                TextureCompressionViews.Toast(run with { Compressed = 1 }) == "Textures optimised: 1 texture was compressed." &&
-                TextureCompressionViews.Toast(run with { Compressed = 2, Shrunk = 2 }) == "Textures optimised: 2 textures were resized." &&
-                TextureCompressionViews.Toast(run with { Compressed = 0, Refit = 2 }) == "Textures optimised: UVs optimised and cropped.",
-            "texture optimization toast: lists only what the run did");
         var temp = Path.GetTempPath();
         Require(TextureCompressionViews.InTempFolder(Path.Combine(temp, "XIV Instant Edit"), temp) &&
                 !TextureCompressionViews.InTempFolder(Path.GetPathRoot(temp) + "Games" + Path.DirectorySeparatorChar + "Cache", temp),

@@ -56,6 +56,7 @@ internal sealed partial class BridgeTools : IDisposable
             ["physics"] = Physics,
             ["material"] = Material,
             ["build"] = Build,
+            ["tour_targets"] = TourMarks,
         };
 
         invoke = pi.GetIpcProvider<string, string, string>($"{Owner}.XivBridge.Invoke");
@@ -88,7 +89,13 @@ internal sealed partial class BridgeTools : IDisposable
           { "name": "material",
             "description": "The last opened Material window (with how many windows exist and are open): the open material's source and document, the temporary-mod preview, and the live binding (where the material sits on the character, snapshot size, last write, whether the loaded material still holds its bind-time values).",
             "inputSchema": { "type": "object", "properties": {
-              "constant": { "type": "string", "description": "A constant id in hex (such as 0x29AC0223): also read its value from the loaded material and from the document." } } } }
+              "constant": { "type": "string", "description": "A constant id in hex (such as 0x29AC0223): also read its value from the loaded material and from the document." } } } },
+          { "name": "tour_targets",
+            "description": "The guided tours' targets: every control id the windows marked in the last frames, with its screen rect, viewport id and age in frames, plus the running tour (key, step index, n of N, the step's target), the paused tour, the hint shown and the finished tours. Windows mark only while a tour or hint shows, or while record is on: record true takes marks without a tour for record_seconds (it ends by itself; call again to extend it), record false stops. Changes nothing else.",
+            "inputSchema": { "type": "object", "properties": {
+              "record": { "type": "boolean", "description": "true: take marks without a tour for record_seconds; false: stop. Left out: as it is." },
+              "record_seconds": { "type": "integer", "description": "With record true: how long, at most 600. Default 60." },
+              "max_age": { "type": "integer", "description": "List marks at most this many frames old. Default 5." } } } }
         ]
         """;
 

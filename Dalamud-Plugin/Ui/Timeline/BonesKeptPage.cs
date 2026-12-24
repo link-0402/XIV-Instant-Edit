@@ -140,7 +140,7 @@ internal sealed class BonesKeptPage(TimelineSession session, TimelinePreview tim
                     {
                         using var id = ImRaii.PushId(name);
                         var kept = !left.Contains(name);
-                        if (ImGui.Checkbox(AnimationPresentation.BoneName(name), ref kept))
+                        if (Lu.Checkbox(AnimationPresentation.BoneName(name), ref kept))
                             current.Change(MotionEdits.SetExcluded(doc, [name], !kept));
                     }
             }

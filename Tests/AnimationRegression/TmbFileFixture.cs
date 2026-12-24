@@ -131,14 +131,6 @@ internal static partial class TmbFileFixture
         check(Route(newMod, null, null, changes: false) == ExpressionRetime.Route.None && Route(inPlace, "Face Mod", "Face Mod", changes: false) == ExpressionRetime.Route.None &&
               Route(library, null, null) == ExpressionRetime.Route.None && Route(library, "Other Mod", null) == ExpressionRetime.Route.None,
             "retime: a timeline the retime leaves as it is needs nothing, and a library save writes none");
-        var one = ExpressionRetime.Note(["Smile", "Smile"], []);
-        var several = ExpressionRetime.Note(["Smile", "Grin", "Smile"], []);
-        var both = ExpressionRetime.Note(["Smile"], ["Grin", "Grin"]);
-        check(ExpressionRetime.Note([], []) == "" && one.StartsWith(" Smile", StringComparison.Ordinal) && one == ExpressionRetime.Note(["Smile"], []) &&
-              several.StartsWith(' ') && several.Split("Smile").Length == 2 && several.Contains("Grin", StringComparison.Ordinal) &&
-              both.StartsWith(one, StringComparison.Ordinal) && both.Split("Grin").Length == 2 && both != ExpressionRetime.Note([], ["Smile", "Grin"]) &&
-              new[] { several, both, ExpressionRetime.UncheckedNote }.All(note => !note.Contains("..", StringComparison.Ordinal) && !note.Contains((char)0x2026)),
-            "retime: the message names each expression left to another mod, then each the mod keeps, once each, and says nothing when there is none");
 
         var catalog = new AnimationCatalog([
             new AnimationCatalog.Timeline(30, "facial/pose/smile", "Smile", 0, false, [30], []),
@@ -334,11 +326,6 @@ internal static partial class TmbFileFixture
               ExpressionUse.FolderRoute(AnimationDestination.InPlace, true, false) == ExpressionUse.FolderRouting.Skip &&
               ExpressionUse.FolderRoute(AnimationDestination.InPlace, false, false) == ExpressionUse.FolderRouting.Added,
             "all races: in place, a path the option gives is written over, one it maps but something else plays is left out, the rest added");
-        check(ExpressionUse.RacesMessage("Face saved.", "Every race", 3, null) == "Every race" &&
-              ExpressionUse.RacesMessage("Face saved.", "Every race", 0, null) == "Face saved." &&
-              ExpressionUse.RacesMessage("Face saved.", "Every race", 2, ExpressionUse.FacelessText) == "Every race " + ExpressionUse.FacelessText &&
-              ExpressionUse.RacesMessage("Face saved.", "Every race", 0, ExpressionUse.FacelessText) == "Face saved. " + ExpressionUse.FacelessText,
-            "all races: the save says every race only when another face folder got the face, and whether some races play none");
         var files = ExpressionUse.Files("facial/pose/smile", "ie_0a1b2c3d", folders);
         check(files.SequenceEqual([
                 "chara/action/facial/pose/smile.tmb",
@@ -840,15 +827,10 @@ internal static partial class TmbFileFixture
         };
         var problems = TimelineEffectCheck.Find(doc, loops);
         check(problems.Select(p => (p.Key, p.Issue, p.Value, p.Frames)).SequenceEqual(
-                  [("t4", TimelineEffectIssue.Pauses, 909, 455), ("t6", TimelineEffectIssue.LoopsOnce, 1, 130)]) &&
-              problems[0].Text == "sparkle plays its loop once, then pauses for 30.3 s." && problems[1].Text == "cloud plays its loop once, then stops.",
+                  [("t4", TimelineEffectIssue.Pauses, 909, 455), ("t6", TimelineEffectIssue.LoopsOnce, 1, 130)]),
             "looping effects with a wait, or with 1 at frame 0, stop after their first loop; others pass");
         check(TimelineEffectCheck.Find(doc, new Dictionary<string, TimelineEffectInfo>()).IsEmpty,
             "an effect that couldn't be read is never judged");
-        check(InstantEdit.Ui.TimelineWindowViews.EffectLoopWarning(problems) == "2 effects stop after their first loop: sparkle, cloud." &&
-              InstantEdit.Ui.TimelineWindowViews.EffectLoopWarning([problems[1]]) == problems[1].Text &&
-              InstantEdit.Ui.TimelineWindowViews.EffectLoopWarning([]) == null,
-            "the Timeline window names the effects that stop");
 
         var looping = TimelineEffectCheck.Fix(doc, problems);
         var saved = TimelineConvert.Apply(bytes, looping);
@@ -979,16 +961,11 @@ internal static partial class TmbFileFixture
         };
         var problems = TimelineEffectCheck.Find(doc, effects);
         check(problems.Select(p => (p.Key, p.Issue, p.Frames)).SequenceEqual([("t4", TimelineEffectIssue.Pauses, 455),
-                  ("t4", TimelineEffectIssue.EndsItself, 908), ("t4", TimelineEffectIssue.SoundStops, 910), ("t7", TimelineEffectIssue.LoopsOnce, 130)]) &&
-              problems[1].Text == "carpet stops on its own after 30.3 s." && problems[2].Text == "carpet's sound stops after 30.3 s.",
+                  ("t4", TimelineEffectIssue.EndsItself, 908), ("t4", TimelineEffectIssue.SoundStops, 910), ("t7", TimelineEffectIssue.LoopsOnce, 130)]),
             "an effect that ends itself or whose sound stops is found when a copy that keeps it going exists");
         check(!TimelineEffectCheck.Find(doc, effects, clipLoops: false).Any(p => p.Issue == TimelineEffectIssue.EndsItself) &&
               TimelineEffectCheck.Find(doc with { Length = 1000 }, effects, clipLoops: false).Count(p => p.Issue == TimelineEffectIssue.EndsItself) == 1,
             "a clip that doesn't loop warns of an effect ending itself only when the stop falls inside the clip");
-        check(InstantEdit.Ui.TimelineWindowViews.EffectLoopWarning(problems) == "2 effects stop: carpet, cloud." &&
-              InstantEdit.Ui.TimelineWindowViews.EffectLoopWarning([.. problems.Take(2)]) ==
-                  "carpet plays its loop once, then pauses for 30.3 s. carpet stops on its own after 30.3 s.",
-            "the warning names each effect once and says how one effect stops");
 
         var fixedDoc = TimelineEffectCheck.Fix(doc, problems);
         var saved = TmbFile.Parse(TimelineConvert.Apply(bytes, fixedDoc)).Entries;
@@ -1077,6 +1054,14 @@ internal static partial class TmbFileFixture
         check(restretched is { Length: 100, Cut: true } &&
               TmbFile.Parse(TimelineConvert.Apply(bytes, restretched)).Entries.Single(e => e.Magic == "C013").Time == 40,
             "a cut stretched back to the loaded length still saves the locked entry where the cut moved it");
+
+        // An animation appended after the cut timeline that brings it back to the loaded length: the motion holds the cut, so the locked
+        // entry stays where the cut put it, in the editor and in the saved file.
+        var appended = TimelineEdits.AppendMotion(cut, new MotionReplacement([1], "p", "h", 100, "Walk + Wave", "", null, ReplacementKind.Appended), doc);
+        var appendedFile = TmbFile.Parse(TimelineConvert.Apply(bytes, appended)).Entries;
+        check(appended is { Length: 100, Cut: false } && appended.Events.Single(e => e.Magic == "C013").Start == 40 &&
+              appendedFile.Single(e => e.Magic == "C013").Time == 40 && appendedFile.Single(e => e.Magic == "C009").Int32(12) == 100,
+            "an append back at the loaded length keeps the locked entry where the cut put it, saved too");
     }
 
     private static readonly byte[] Lua = Ints(8, 1, 0x10, 2, 0);

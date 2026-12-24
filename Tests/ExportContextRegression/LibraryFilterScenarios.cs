@@ -10,10 +10,13 @@ internal static class LibraryFilterScenarios
     {
         ClassifierRecognizesFacesIdlesAndGear();
         ChangedItemsJoinThePathTags();
+        PenumbrasFacesAndHairJoinThePaths();
+        OutdatedResultsArentGivenOut();
         FilterCombinesUnusedDuplicateAndReplacementCriteria();
         UsageCountsEveryCollectionAndSkipsDisabledMods();
         DuplicateFinderMatchesIdenticalInstallsDespiteDifferentGuids();
         OnlyModsSharingANameAreRead();
+        RenamedCopiesAreFoundByTheirId();
         InvalidateRescansOnlyThatMod();
         SameNamedModsWithOtherFilesAreNotHashed();
         CaseTwinRedirectionsDontBreakTheFingerprint();
@@ -29,6 +32,157 @@ internal static class LibraryFilterScenarios
         TagsWithoutPenumbrasItemsArentKept(testRoot);
         ForgetAllWinsOverASaveInFlight(testRoot);
         ActiveIsDroppedWhenPenumbraDoesntAnswer();
+        MaleDoesntFindFemale();
+        NpcFacesAreNamedAfterTheirRace();
+        UsageIsDroppedWhenPenumbraDoesntAnswer();
+        OneSearchCoversTheWholeListing();
+        APickedChoiceIsMatchedExactly();
+        EverySortRunsBothWays();
+        CopiesAreGroupedByIdenticalSet();
+        AKeptListFollowsTheLibrary();
+        ConfiguredFollowsPenumbra();
+    }
+
+    private static InstalledMod Listed(string folder, string name, DateTime added = default, DateTime lastWrite = default, DateTime configured = default, string author = "")
+        => new(folder, $@"C:\mods\{folder}", name, author, Array.Empty<string>(), string.Empty, lastWrite, added, Configured: configured);
+
+    private static string Folders(IEnumerable<InstalledMod> mods) => string.Join(" ", mods.Select(m => m.FolderName));
+
+    private static void NpcFacesAreNamedAfterTheirRace()
+    {
+        var npc = Single("chara/human/c0204/obj/face/f0201/model/c0204f0201_fac.mdl");
+        Require(npc.Label == "Midlander (Female) (NPC) c0204 face 201 (f0201)", $"an NPC face names its race and code (got '{npc.Label}')");
+        Require(ChangesIndex.Matches(new[] { npc }, SearchIn.Face, "midlander npc") && ChangesIndex.Matches(new[] { npc }, SearchIn.Face, "c0204"),
+            "and is found by either");
+        Require(Single("chara/human/c9104/obj/face/f0001/model/c9104f0001_fac.mdl").Label == "c9104 face 1 (f0001)", "a code of no race stays a code");
+    }
+
+    private static void UsageIsDroppedWhenPenumbraDoesntAnswer()
+    {
+        var collections = new Dictionary<Guid, string> { [Guid.NewGuid()] = "Default" };
+        var answers = true;
+        var scans = new LibraryScans(() => answers ? collections : null, _ => new Dictionary<string, bool> { ["A"] = true }, _ => Array.Empty<(string, ChangeKind)>());
+
+        void Settle()
+        {
+            scans.Need(usage: true, duplicates: false, changes: false, Array.Empty<InstalledMod>());
+            scans.Idle.Wait(TimeSpan.FromSeconds(30));
+        }
+
+        Settle();
+        Require(scans.Usage is { Complete: true } usage && usage.IsUnused("B") && !usage.IsUnused("a"), "with every collection read, a mod in none of them is unused");
+        answers = false;
+        scans.InvalidateUsage();
+        Settle();
+        Require(scans.Usage is null, "when Penumbra stops answering, the last answer isn't kept");
+    }
+
+    private static void OneSearchCoversTheWholeListing()
+    {
+        var mod = new InstalledMod("disk_folder", @"C:\mods\disk_folder", "Bunny Ears", "Kitsune", new[] { "Accessory" }, string.Empty,
+            new DateTime(2026, 9, 1), Folder: "Gear/Head");
+        foreach (var query in new[] { "bunny", "KITSUNE", "access", "gear/head", "disk_f" })
+            Require(ChangesIndex.MatchesListing(mod, SearchIn.Listing, query), $"the listing search finds '{query}'");
+        Require(!ChangesIndex.MatchesListing(mod, SearchIn.Listing, "boots") && !ChangesIndex.MatchesListing(mod, SearchIn.Listing, "mods"),
+            "and nothing else, the path to the mod folder included");
+        Require(default(SearchIn) == SearchIn.Listing && !ChangesIndex.IsChangesSearch(SearchIn.Listing), "it is the first entry and needs no scan");
+    }
+
+    private static void APickedChoiceIsMatchedExactly()
+    {
+        var one = ChangesIndex.Classify(new[]
+        {
+            "chara/human/c0101/obj/face/f0001/model/c0101f0001_fac.mdl", "chara/human/c0101/obj/face/f0001/material/mt_c0101f0001_fac_a.mtrl",
+            "chara/human/c0101/obj/hair/h0005/model/c0101h0005_hir.mdl",
+        }, Array.Empty<(string, ChangeKind)>());
+        var two = ChangesIndex.Classify(new[]
+        {
+            "chara/human/c0101/obj/face/f0001/model/c0101f0001_fac.mdl", "chara/human/c0101/obj/face/f0101/model/c0101f0101_fac.mdl",
+        }, Array.Empty<(string, ChangeKind)>());
+
+        var faces = ChangesIndex.Choices(new[] { one, two }, SearchIn.Face);
+        Require(faces.SequenceEqual([new("Midlander (Male) face 1 (f0001)", 2), new("Midlander (Male) face 101 (f0101)", 1)]),
+            $"each face is listed once with its number of mods (got {string.Join(", ", faces)})");
+        Require(ChangesIndex.FindChoices(faces, "midlander 101").Single() == faces[1] && ReferenceEquals(ChangesIndex.FindChoices(faces, " "), faces)
+             && ChangesIndex.FindChoices(faces, "female").Count == 0, "the list is searched by words");
+        Require(ChangesIndex.MatchesChoice(two, SearchIn.Face, faces[1].Label) && !ChangesIndex.MatchesChoice(one, SearchIn.Face, faces[1].Label)
+             && !ChangesIndex.MatchesChoice(one, SearchIn.Hair, faces[0].Label), "a picked face matches the mods that change exactly it");
+        Require(ChangesIndex.HasChoices(SearchIn.Hair) && ChangesIndex.HasChoices(SearchIn.Emote) && ChangesIndex.HasChoices(SearchIn.ChairSit)
+             && !ChangesIndex.HasChoices(SearchIn.Item) && !ChangesIndex.HasChoices(SearchIn.Listing), "items and the listing have no list to pick from");
+    }
+
+    private static void EverySortRunsBothWays()
+    {
+        DateTime Day(int day) => new(2026, 9, day);
+        var mods = new[]
+        {
+            Listed("b", "Boots", added: Day(3), lastWrite: Day(1), configured: Day(3), author: "Yuki"),
+            Listed("a", "Armour", added: Day(1), lastWrite: Day(2), configured: Day(9), author: "Aoi"),
+            Listed("d", "Dress", added: Day(1), author: "Yuki"),
+            Listed("c", "Cape", lastWrite: Day(5), configured: Day(4), author: "Aoi"),
+        };
+        var sizes = new Dictionary<string, long> { ["a"] = 5, ["b"] = 50, ["c"] = 0 };
+        (LibraryOrder Order, string Up, string Down)[] cases =
+        [
+            (LibraryOrder.Name, "a b c d", "d c b a"),
+            (LibraryOrder.Author, "a c b d", "b d a c"),
+            (LibraryOrder.Changed, "b a c d", "c a b d"),
+            (LibraryOrder.Added, "a d b c", "b a d c"),
+            (LibraryOrder.Configured, "b c a d", "a c b d"),
+            (LibraryOrder.Size, "c a b d", "b a c d"),
+        ];
+        foreach (var (order, up, down) in cases)
+        {
+            var ascending = Folders(LibraryListing.Sort(mods, order, descending: false, sizes));
+            var descending = Folders(LibraryListing.Sort(mods, order, descending: true, sizes));
+            Require(ascending == up && descending == down,
+                $"{order} sorts both ways, ties by name and unknown values last (got '{ascending}' and '{descending}')");
+        }
+        Require(Folders(LibraryListing.Sort(mods, LibraryOrder.Size, descending: true)) == "a b c d", "with no sizes yet, the names order the list");
+        Require(!LibraryListing.StartsDescending(LibraryOrder.Name) && !LibraryListing.StartsDescending(LibraryOrder.Author)
+             && LibraryListing.StartsDescending(LibraryOrder.Size) && LibraryListing.StartsDescending(LibraryOrder.Configured),
+            "names start from A, sizes and dates from the biggest and newest");
+    }
+
+    private static void CopiesAreGroupedByIdenticalSet()
+    {
+        DateTime Day(int day) => new(2026, 9, day);
+        // Four mods of one name that are two different pairs.
+        var mods = new[]
+        {
+            Listed("Ring", "Ring Mod", added: Day(4)), Listed("Ring (2)", "Ring Mod", added: Day(3)),
+            Listed("Ring (3)", "Ring Mod", added: Day(2)), Listed("Ring (4)", "Ring Mod"), Listed("Hat", "Hat Mod", added: Day(1)),
+        };
+        var copies = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Ring"] = ["Ring (3)"], ["Ring (3)"] = ["Ring"], ["Ring (2)"] = ["Ring (4)"], ["Ring (4)"] = ["Ring (2)"],
+        };
+        var shown = LibraryListing.BySet(LibraryListing.Sort(mods, LibraryOrder.Name, descending: false), copies).Select(m => m.FolderName).ToArray();
+        Require(shown.SequenceEqual(["Ring (3)", "Ring", "Ring (2)", "Ring (4)"]),
+            $"identical mods are side by side, the oldest first and one of unknown date last (got {string.Join(", ", shown)})");
+        Require(LibraryListing.CountSets(mods, copies) == (2, 2) && LibraryListing.CountSets(mods.Take(1), copies) == (1, 1)
+             && LibraryListing.CountSets([], copies) == (0, 0), "sets and extra copies are counted for the mods listed");
+    }
+
+    private static void AKeptListFollowsTheLibrary()
+    {
+        var shown = new[] { Listed("b", "Boots"), Listed("a", "Armour") };
+        var now = new[] { Listed("a", "Armour 2"), Listed("c", "Cape") };
+        Require(LibraryListing.Kept(shown, now).Single() == now[0], "a list kept during a scan drops mods that are gone and shows the others as they are now");
+    }
+
+    private static void ConfiguredFollowsPenumbra()
+    {
+        var added = new DateTime(2026, 9, 1);
+        IReadOnlyList<InstalledMod> was = [Listed("a", "Armour", added, configured: added), Listed("b", "Boots", added, configured: added)];
+        Require(!LibraryListing.ConfiguredSinceImport(was[0]), "a mod dated by its import wasn't configured since");
+        var facts = was.ToDictionary(m => m.FolderName, m => (m.Added, m.Folder, m.Configured));
+        Require(ReferenceEquals(ModLibrary.WithConfigured(was, facts), was), "the listing stays the same one while no mod was configured");
+        facts["b"] = (added, string.Empty, added.AddDays(2));
+        facts.Remove("a");
+        var now = ModLibrary.WithConfigured(was, facts);
+        Require(ReferenceEquals(now[0], was[0]) && now[1].Configured == added.AddDays(2) && LibraryListing.ConfiguredSinceImport(now[1]),
+            "only the mod configured since is replaced, and one Penumbra doesn't list keeps what it had");
     }
 
     private static void FilesRewrittenInSubfoldersAreReadAgain(string testRoot)
@@ -339,6 +493,17 @@ internal static class LibraryFilterScenarios
         Require(calls == 2, "and the finished scan isn't started again");
     }
 
+    private static void MaleDoesntFindFemale()
+    {
+        var male = Single("chara/human/c0101/obj/face/f0002/model/c0101f0002_fac.mdl");
+        var female = Single("chara/human/c0201/obj/face/f0002/model/c0201f0002_fac.mdl");
+        Require(ChangesIndex.Matches(new[] { male }, SearchIn.Face, "midlander male") && !ChangesIndex.Matches(new[] { female }, SearchIn.Face, "midlander male"),
+            "male finds the male face and not the female one");
+        Require(ChangesIndex.Matches(new[] { female }, SearchIn.Face, "Female 2") && !ChangesIndex.Matches(new[] { male }, SearchIn.Face, "female"),
+            "female finds the female face only");
+        Require(ChangesIndex.Matches(new[] { male }, SearchIn.Face, "c0101 (male)"), "and brackets around it don't matter");
+    }
+
     private static ChangeTag Single(string gamePath)
     {
         var tags = ChangesIndex.Classify(new[] { gamePath }, Array.Empty<(string, ChangeKind)>());
@@ -384,6 +549,48 @@ internal static class LibraryFilterScenarios
             "Anything searches every tag");
     }
 
+    /// <summary>Penumbra names the same face the paths do; both are one label, so a list of faces has no twins.</summary>
+    private static void PenumbrasFacesAndHairJoinThePaths()
+    {
+        string Labels(string path, params string[] items)
+            => string.Join(" | ", ChangesIndex.Classify([path], items.Select(item => (item, item.Contains("Hair", StringComparison.Ordinal) ? ChangeKind.Hair : ChangeKind.Face))).Select(tag => tag.Label));
+
+        var face = Labels("chara/human/c0201/obj/face/f0005/model/c0201f0005_fac.mdl", "Customization: Midlander Female Face 5", "Customization: Midlander Female Face (Iris) 5");
+        Require(face == "Midlander (Female) face 5 (f0005)", $"a face and Penumbra's names for it are one label (got '{face}')");
+        var hair = Labels("chara/human/c0801/obj/hair/h0101/model/c0801h0101_hir.mdl", "Customization: Miqo'te Female Hair 101", "Customization: Au Ra Male Hair 101");
+        Require(hair.Split(" | ").Length == 2 && hair.Contains("Miqo'te (Female) hair 101 (h0101)", StringComparison.Ordinal) && hair.Contains("Au Ra (Male) hair 101 (h0101)", StringComparison.Ordinal),
+            $"hairstyles too, each race its own (got '{hair}')");
+        var child = Labels("chara/human/c0204/obj/face/f0201/model/c0204f0201_fac.mdl", "Customization: Midlander Female (Child) Face 201");
+        Require(child == "Midlander (Female) (NPC) c0204 face 201 (f0201)", $"and the faces Penumbra calls a child's (got '{child}')");
+        var other = Labels("chara/human/c0201/obj/face/f0005/model/c0201f0005_fac.mdl", "Customization: Unknown Female Face 5");
+        Require(other.Contains("Customization: Unknown Female Face 5", StringComparison.Ordinal), "any other name stays as it is");
+    }
+
+    private static void OutdatedResultsArentGivenOut()
+    {
+        using var copyA = CurrentMod("Copy", Guid.NewGuid().ToString(), "A");
+        using var copyB = CurrentMod("Copy", Guid.NewGuid().ToString(), "A");
+        InstalledMod[] mods = [Installed(copyA, "Copy"), Installed(copyB, "Copy")];
+        var scans = new LibraryScans(() => new Dictionary<Guid, string> { [Guid.NewGuid()] = "Default" }, _ => new Dictionary<string, bool>(), _ => Array.Empty<(string, ChangeKind)>());
+
+        void Settle(bool filters, IReadOnlyList<InstalledMod> list)
+        {
+            scans.Need(usage: filters, duplicates: filters, changes: false, list);
+            scans.Idle.Wait(TimeSpan.FromSeconds(30));
+        }
+
+        Settle(true, mods);
+        Require(scans.Usage is { } && scans.DuplicatesOf is { Count: 2 }, "a finished scan gives out both results");
+        scans.InvalidateUsage();
+        Require(scans.Usage is null && scans.DuplicatesOf is { }, "a changed setting takes the unused mods back");
+        scans.Invalidate(mods[1].FolderName);
+        Require(scans.DuplicatesOf is null, "a changed mod takes the copies back");
+        Settle(true, mods);
+        Require(scans.Usage is { } && scans.DuplicatesOf is { Count: 2 }, "the next scan gives out both again");
+        Settle(false, mods[..1]);
+        Require(scans.DuplicatesOf is null, "so does a mod that left the list, also while no filter asks for a scan");
+    }
+
     private static void FilterCombinesUnusedDuplicateAndReplacementCriteria()
     {
         var used = new ModUsage(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "a" }, 1);
@@ -411,8 +618,9 @@ internal static class LibraryFilterScenarios
             id == first ? new Dictionary<string, bool> { ["A"] = true, ["B"] = false }
           : id == second ? new Dictionary<string, bool> { ["C"] = true }
           : null);
-        Require(usage.Collections == 3 && usage.Used.SetEquals(["A", "C"]) && usage.Used.Contains("a"),
+        Require(usage.Collections == 2 && usage.Used.SetEquals(["A", "C"]) && usage.Used.Contains("a"),
             "a mod enabled in any collection is used; a disabled one is not; folder names ignore case");
+        Require(usage is { Unread: 1, Complete: false } && !usage.IsUnused("B"), "while a collection couldn't be read, no mod is called unused");
     }
 
     private static TestModFolder CurrentMod(string name, string groupId, string aContent)
@@ -471,6 +679,28 @@ internal static class LibraryFilterScenarios
         var read = new List<string>();
         DuplicateModScan.Find(mods, folder => { read.Add(folder); return DuplicateModScan.Fingerprint(folder); });
         Require(read.Order().SequenceEqual(new[] { copyA.Path, copyB.Path }.Order()), "only mods that share a name are read");
+    }
+
+    private static void RenamedCopiesAreFoundByTheirId()
+    {
+        var id = Guid.NewGuid();
+        using var original = CurrentMod("Ring Mod", Guid.NewGuid().ToString(), "A");
+        using var renamed = CurrentMod("Gold Ring", Guid.NewGuid().ToString(), "A");
+        using var variant = CurrentMod("Silver Ring", Guid.NewGuid().ToString(), "A!");
+        using var otherId = CurrentMod("Copper Ring", Guid.NewGuid().ToString(), "A");
+        using var noId = CurrentMod("Iron Ring", Guid.NewGuid().ToString(), "A");
+        using var noIdEither = CurrentMod("Tin Ring", Guid.NewGuid().ToString(), "A");
+        var mods = new[]
+        {
+            Installed(original, "Ring Mod") with { Id = id }, Installed(renamed, "Gold Ring") with { Id = id }, Installed(variant, "Silver Ring") with { Id = id },
+            Installed(otherId, "Copper Ring") with { Id = Guid.NewGuid() }, Installed(noId, "Iron Ring"), Installed(noIdEither, "Tin Ring"),
+        };
+
+        var read = new List<string>();
+        var sets = DuplicateModScan.Find(mods, folder => { read.Add(folder); return DuplicateModScan.Fingerprint(folder); });
+        Require(sets.Count == 1 && sets[0].Order().SequenceEqual(new[] { mods[0].FolderName, mods[1].FolderName }.Order()),
+            "a renamed copy is found by its id; a mod made from it with other files is no copy");
+        Require(read.Order().SequenceEqual(new[] { original.Path, renamed.Path }.Order()), "and mods with another id, or none, aren't read");
     }
 
     private static void InvalidateRescansOnlyThatMod()

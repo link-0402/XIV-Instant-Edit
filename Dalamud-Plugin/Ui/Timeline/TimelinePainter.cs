@@ -324,7 +324,7 @@ internal static class TimelinePainter
             // The weight line over the bar, full while its weight is edited (its keys then pause and fade), faint otherwise.
             var weighing = current.WeightLayer == layer.Key && MotionEdits.TakesWeights(layer);
             if (weighing || !layer.Weights.IsEmpty)
-                DrawWeight(drawList, layer, geometry, view, layout.LayerRow(index), min.Y, trackLeft, max.X, weighing, hit, alpha);
+                DrawWeight(drawList, layer, geometry, view, layout.LayerRow(index), min.Y, trackLeft, max.X, weighing, current.SelectedWeightPoint, hit, alpha);
             var keyAlpha = weighing ? alpha * .35f : alpha;
             var middle = (y0 + y1) / 2;
             var half = Math.Min((y1 - y0) / 2, Theme.Scaled(5));
@@ -437,30 +437,31 @@ internal static class TimelinePainter
 
     /// <summary>
     /// A layer's weight over its bar on <paramref name="row"/>: a line from 0 at the row's bottom to 100% at its top, sampled
-    /// every two pixels in view, and while it is edited a diamond per point, the one under the pointer lit.
+    /// every two pixels in view, and while it is edited a diamond per point, the one under the pointer lit and the one at
+    /// <paramref name="picked"/> filled.
     /// </summary>
     private static void DrawWeight(ImDrawListPtr drawList, MotionLayer layer, TimelineGeometry geometry, TimelineView view, int row, float minY,
-        float trackLeft, float maxX, bool editing, TimelineHit hit, float alpha) =>
+        float trackLeft, float maxX, bool editing, int? picked, TimelineHit hit, float alpha) =>
         DrawWeightLine(drawList, layer.Weights, 0, layer.Start, layer.End, frame => MotionEvaluator.WeightAt(layer, frame), geometry, view, row, minY,
-            trackLeft, maxX, editing, frame => hit.Part == TimelinePart.WeightPoint && hit.Layer == layer.Key && hit.KeyFrame == frame, alpha);
+            trackLeft, maxX, editing, picked, frame => hit.Part == TimelinePart.WeightPoint && hit.Layer == layer.Key && hit.KeyFrame == frame, alpha);
 
     /// <summary>
     /// The weight of lips made from a sound over their bar on <paramref name="row"/>, as a layer's is drawn: full while it is edited, faint
     /// otherwise.
     /// </summary>
     public static void DrawLipWeight(ImDrawListPtr drawList, TimelineEvent lips, TimelineGeometry geometry, TimelineView view, int row, float minY,
-        float trackLeft, float maxX, bool editing, TimelineHit hit) =>
+        float trackLeft, float maxX, bool editing, int? picked, TimelineHit hit) =>
         DrawWeightLine(drawList, LipWeights.OnLips(lips), lips.Start, lips.Start, lips.Start + lips.Duration, frame => LipWeights.At(lips, frame - lips.Start),
-            geometry, view, row, minY, trackLeft, maxX, editing,
+            geometry, view, row, minY, trackLeft, maxX, editing, picked,
             frame => hit.Part == TimelinePart.WeightPoint && hit.Layer == null && hit.Key == lips.Key && hit.KeyFrame == frame, 1);
 
     /// <summary>
     /// A weight line from <paramref name="start"/> to <paramref name="end"/> (timeline frames) on <paramref name="row"/>: <paramref name="weightAt"/>
     /// sampled every two pixels in view, and while it is edited a diamond per point (its frame plus <paramref name="offset"/>), the one
-    /// <paramref name="hot"/> names lit.
+    /// <paramref name="hot"/> names lit and the one at <paramref name="picked"/> filled.
     /// </summary>
     private static void DrawWeightLine(ImDrawListPtr drawList, ImmutableArray<MotionWeight> points, int offset, float start, float end, Func<float, float> weightAt,
-        TimelineGeometry geometry, TimelineView view, int row, float minY, float trackLeft, float maxX, bool editing, Func<int, bool> hot, float alpha)
+        TimelineGeometry geometry, TimelineView view, int row, float minY, float trackLeft, float maxX, bool editing, int? picked, Func<int, bool> hot, float alpha)
     {
         var from = Math.Max(trackLeft + view.X(start), trackLeft);
         var to = Math.Min(trackLeft + view.X(end), maxX);
@@ -491,7 +492,7 @@ internal static class TimelinePainter
             var y = minY + geometry.WeightY(row, weight.Value);
             if (hot(weight.Frame))
                 DrawKeyMark(drawList, KeyShape.Diamond, x, y, half + Theme.Scaled(1.5f), TimelineUi.U32(Theme.Accent));
-            DrawKeyMark(drawList, KeyShape.Diamond, x, y, half, TimelineUi.U32(Theme.WithAlpha(Theme.Text, alpha)));
+            DrawKeyMark(drawList, KeyShape.Diamond, x, y, half, TimelineUi.U32(Theme.WithAlpha(weight.Frame == picked ? Theme.Accent : Theme.Text, alpha)));
         }
     }
 

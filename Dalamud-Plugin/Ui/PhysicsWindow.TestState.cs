@@ -63,6 +63,7 @@ internal sealed partial class PhysicsWindow
                 ["shape"] = focus.Shape,
             },
             ["mirrorSides"] = bothSides,
+            ["simple"] = SimpleState(),
         };
         if (target is { } found)
         {

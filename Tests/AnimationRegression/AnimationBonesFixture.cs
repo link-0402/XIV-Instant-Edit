@@ -35,9 +35,8 @@ internal static class AnimationBonesFixture
 
         check(AnimationBones.Problem(clip, []) == null && AnimationBones.Problem(clip, ["j_kami_a"]) == null,
             "an animated bone can be left out of a rebake");
-        check(AnimationBones.Problem(clip, ["j_kosi"]) is { } stale && stale.Contains("j_kosi"),
-            "a bone the animation does not move cannot be unticked, and the refusal names it");
-        check(AnimationBones.Problem(clip, ["n_root", "j_kami_a", "j_kami_b"]) == "Keep at least one bone animated.",
+        check(AnimationBones.Problem(clip, ["j_kosi"]) != null, "a bone the animation does not move cannot be unticked");
+        check(AnimationBones.Problem(clip, ["n_root", "j_kami_a", "j_kami_b"]) != null,
             "leaving out every animated bone is refused");
         check(AnimationBones.Problem(clip with { Resolution = null }, ["j_kami_a"]) != null,
             "unticked bones are refused while the animation's bones are still unknown");

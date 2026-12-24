@@ -87,8 +87,11 @@ internal sealed partial class TimelineWorkspace
     /// <summary>Ends an effect drag the overlay no longer draws; called every frame by the overlay.</summary>
     internal void CheckEffectGizmo()
     {
-        if (effectDrag != null && !EffectGizmoWanted)
-            EndEffectGizmo();
+        if (EffectGizmoWanted)
+            return;
+        // The overlay may stay up for the bones: a gizmo gone from under the mouse would keep taking its clicks.
+        effectGizmoOver = false;
+        EndEffectGizmo();
     }
 
     /// <summary>Ends an effect drag: its move so far is kept, on its event, while its editor is still the open one.</summary>

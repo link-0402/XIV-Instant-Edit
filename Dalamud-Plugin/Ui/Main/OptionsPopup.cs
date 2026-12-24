@@ -36,7 +36,7 @@ internal sealed class OptionsPopup
     private void DrawModelOptions()
     {
         var useExistingSkeleton = _config.UseExistingSkeleton;
-        if (ImGui.Checkbox("Remove imported armature and use existing skeleton", ref useExistingSkeleton))
+        if (Lu.Checkbox("Remove imported armature and use existing skeleton", ref useExistingSkeleton))
         {
             _config.UseExistingSkeleton = useExistingSkeleton;
             SaveModelOptions();
@@ -61,7 +61,7 @@ internal sealed class OptionsPopup
         }
 
         var racialScaling = _config.ApplyRacialScaling;
-        if (ImGui.Checkbox("Apply racial scaling for model import", ref racialScaling))
+        if (Lu.Checkbox("Apply racial scaling for model import", ref racialScaling))
         {
             _config.ApplyRacialScaling = racialScaling;
             SaveModelOptions();
@@ -69,7 +69,7 @@ internal sealed class OptionsPopup
         Lu.HintWrapped("Reshapes models made for another race to your character's race. Quick Export saves them only as your race's own model.");
 
         var applyTexturesAndMaterials = _config.ApplyTexturesAndMaterials;
-        if (ImGui.Checkbox("Apply textures and materials", ref applyTexturesAndMaterials))
+        if (Lu.Checkbox("Apply textures and materials", ref applyTexturesAndMaterials))
         {
             _config.ApplyTexturesAndMaterials = applyTexturesAndMaterials;
             SaveModelOptions();
@@ -80,7 +80,7 @@ internal sealed class OptionsPopup
         using (ImRaii.Disabled(!applyTexturesAndMaterials))
         {
             var excludeBodyAndGeneralMaterials = _config.ExcludeBodyAndGeneralMaterials;
-            if (ImGui.Checkbox("Exclude body and general materials", ref excludeBodyAndGeneralMaterials))
+            if (Lu.Checkbox("Exclude body and general materials", ref excludeBodyAndGeneralMaterials))
             {
                 _config.ExcludeBodyAndGeneralMaterials = excludeBodyAndGeneralMaterials;
                 SaveModelOptions();
@@ -110,7 +110,7 @@ internal sealed class OptionsPopup
         }
         Lu.HintWrapped("Animations go onto this armature as a new action, or onto the active armature if it isn't found.");
         var keyScale = _config.AnimationKeyScale;
-        if (ImGui.Checkbox("Key bone scale", ref keyScale))
+        if (Lu.Checkbox("Key bone scale", ref keyScale))
         {
             _config.AnimationKeyScale = keyScale;
             _saveConfig();

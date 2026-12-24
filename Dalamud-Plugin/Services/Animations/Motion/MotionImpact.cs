@@ -190,7 +190,7 @@ internal static class MotionImpacts
             throw new InvalidDataException($"{name} follows a partner clip that can't be read.");
         if (!In(impact.Tilt, 0, MaxTilt) || !In(impact.Push, 0, MaxPush) || !In(impact.Wobble, MinWobble, MaxWobble) || !In(impact.Settle, MinSettle, MaxSettle))
             throw new InvalidDataException($"{name} has an impact setting out of range.");
-        if (impact.Sound is { } sound && (string.IsNullOrEmpty(sound.Path) || sound.Entry < 0 || Math.Abs(sound.Timing) > PenetrationStrokes.MaxTiming))
+        if (impact.Sound is { } sound && (string.IsNullOrEmpty(sound.Path) || sound.Entry < 0 || sound.Timing is < -PenetrationStrokes.MaxTiming or > PenetrationStrokes.MaxTiming))
             throw new InvalidDataException($"{name} has a hit sound that can't be read.");
         if (impact.Body is not { } body)
             return;
@@ -275,17 +275,17 @@ internal static class MotionImpacts
     /// played and with the partner's <paramref name="own"/> edits, positions times <paramref name="ratio"/> (partner size over this
     /// character's). Each slot is two transforms, the capsule's ends, both with the radius times the ratio as their scale; a slot whose
     /// bones the partner lacks has zero for both. Never throws for a missing bone. Leaves <paramref name="played"/> as it was; with
-    /// <paramref name="buffer"/> as <see cref="MotionLinks.Track"/>'s.
+    /// <paramref name="buffer"/> and <paramref name="fixes"/> as <see cref="MotionLinks.Track"/>'s.
     /// </summary>
     public static LinkTrack HitterTrack(MotionClip played, IReadOnlyList<MotionLayer> own, float ratio, CancellationToken token,
-        StrongBox<MotionClip?>? buffer = null)
+        StrongBox<MotionClip?>? buffer = null, MotionLinkSet? fixes = null)
     {
         if (!float.IsFinite(ratio) || ratio <= 0)
             throw new ArgumentOutOfRangeException(nameof(ratio), "The partners' size ratio is invalid.");
         var edited = played.CloneInto(buffer?.Value);
         if (buffer != null)
             buffer.Value = edited;
-        MotionEvaluator.Apply(edited, own, token);
+        MotionEvaluator.Apply(edited, own, token, fixes);
         return new LinkTrack(Hitters(played, ratio, token), Hitters(edited, ratio, token), played.Duration, HitterSlots.Length * 2);
     }
 
@@ -567,7 +567,7 @@ internal static class MotionImpacts
         var local = new MotionTransform[clip.Bones];
         var loop = clip.Frame(clip.Samples - 1);
         // On a loop a hit rings on into the rounds after it, as long as it takes to die down: past twice its settle it swings under 0.3%.
-        var rounds = MotionEvaluator.Wraps(layer, clip.Loops ? end : 0) && loop > Tiny ? (int)MathF.Ceiling(2 * impact.Settle * TimelineDocument.Fps / loop) : 0;
+        var rounds = MotionEvaluator.Wraps(layer, clip.Loops ? end : 0) && loop > Tiny ? (int)MathF.Ceiling(2 * impact.Settle * TimelineDocument.Fps / MathF.Max(loop, 1)) : 0;
         foreach (var hit in hits)
         {
             for (var b = 0; b < local.Length; b++)

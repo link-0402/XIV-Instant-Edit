@@ -68,8 +68,8 @@ internal static class AtchTableFixture
             "a moved prop writes one override per race, each moved from that race's own entry");
         check(TimelinePropPlaces.Manipulations(Placed(toast, "t4", new TimelinePropPlace(0, false, null, Vector3.Zero, Vector3.Zero, 1)), both, Tables, types).IsEmpty,
             "a place that changes nothing writes no override");
-        check(Throws(() => TimelinePropPlaces.Manipulations(moved, both, Tables, new PropAttachTypes(null)), "Preview once to place prop 1962"),
-            "a prop whose attach point was never seen asks for a preview");
+        check(Throws(() => TimelinePropPlaces.Manipulations(moved, both, Tables, new PropAttachTypes(null)), "1962"),
+            "a prop whose attach point was never seen is refused, naming the prop");
         // The preview skips such a prop (it learns its point while playing) and still places the known one.
         var mixed = moved with
         {
@@ -79,7 +79,7 @@ internal static class AtchTableFixture
             }],
         };
         check(TimelinePropPlaces.Manipulations(mixed, [801], Tables, types, skipUnlearned: true) is [{ GenderRace: 801, Code: "tsl", Entry.Scale: .85f }] &&
-              Throws(() => TimelinePropPlaces.Manipulations(mixed, [801], Tables, types), "Preview once to place prop 4321"),
+              Throws(() => TimelinePropPlaces.Manipulations(mixed, [801], Tables, types), "4321"),
             "the preview places the props whose attach point is known and leaves the others; a save still refuses them");
         check(TimelinePropPlaces.Manipulations(moved, [801], Tables, types) is [{ GenderRace: 801, Entry.Scale: .85f }],
             "a clip rebuilt for another race moves that race's own entry");

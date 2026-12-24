@@ -22,6 +22,9 @@ namespace InstantEdit.Studio.Models;
 /// </summary>
 internal sealed class ModStore : IPackStore
 {
+    /// <summary>Always empty: a mod's swaps and metadata are edited in its meta.json (see <see cref="ModSession.Entries"/>).</summary>
+    public PackExtras Extras { get; } = new();
+
     private readonly ModEditor _editor;
     private readonly IItemCatalog _catalog;
     private List<PackGroup> _groups = new();
@@ -68,6 +71,7 @@ internal sealed class ModStore : IPackStore
     {
         _editor  = editor;
         _catalog = catalog;
+        editor.Session.Stepped += Steps.Edited;
         editor.Session.Adopted += ForgetAdopted;
         editor.Session.Readdressed += Readdress;
         editor.Session.GroupsRemoved += ForgetGroups;
@@ -100,6 +104,10 @@ internal sealed class ModStore : IPackStore
     {
         if (gone.Count == 0 && moved.Count == 0)
             return;
+        Steps.Readdress(gone, moved);
+        // Kept by the old addresses; the next read settles them again.
+        _settled.Clear();
+        _unread.Clear();
         // Only the items held as the user has them follow, decided before anything changes: the others take the next read,
         // and one changed here would no longer match what it was shown as, so the hold would keep it over that read.
         var held = Items?.Invoke() is { } items ? HeldOf(items) : [];
@@ -183,10 +191,15 @@ internal sealed class ModStore : IPackStore
                 }
             }
             foreach (var rows in item.Meta.InPlaces) rows.Place = Now(rows, rows.Place)!;
+            foreach (var timeline in item.Animation?.Timelines ?? [])
+                foreach (var change in timeline.Changes) change.Place = Now(change, change.Place)!;
 
             int models = item.Models.Count, materials = item.Materials.Count;
             if (arrived.Count > 0)
+            {
                 Join(item, arrived);
+                JoinAnimations(item, arrived);
+            }
             bool taken = PortSession.ForgetGone(item, place => place == Went, arrived);
             if (taken || item.Models.Count != models || item.Materials.Count != materials)
                 reindexed.Add(item);
@@ -253,6 +266,19 @@ internal sealed class ModStore : IPackStore
                         slot.SourcePath = change.SourcePath;
                         slot.Changes.Remove(change);
                     }
+        }
+
+        // As a texture change above, both files of a timeline.
+        static void JoinAnimations(PortItem item, HashSet<object> arrived)
+        {
+            foreach (var timeline in item.Animation?.Timelines ?? [])
+                foreach (var change in timeline.Changes.Where(arrived.Contains).ToList())
+                {
+                    timeline.Changes.RemoveAll(other => other != change && !arrived.Contains(other) && Same(other.Place, change.Place));
+                    if (!Same(change.Place, item.Meta.Option))
+                        continue;
+                    item.Animation!.TakeIn(timeline, change, replace: true);
+                }
         }
 
         // The own material takes the joined copy's .mtrl: its settings, and the textures the copy writes itself (one it reads from the original stays the own one's).
@@ -355,6 +381,101 @@ internal sealed class ModStore : IPackStore
 
     /// <summary>The game's item and emote lists are not read yet, so the mod's files can't be told apart into items.</summary>
     public bool Reading => !_catalog.Ready;
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Undo
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>What the window undoes and redoes besides the save history's rows.</summary>
+    public ModSteps Steps { get; } = new();
+
+    // Each item as it was last read or saved, where its next step starts.
+    private readonly Dictionary<uint, (string Print, PortItem Item)> _settled = new();
+
+    // Items saved here whose save is not read back yet, and what each saved set-up read back as: the mod says some of them
+    // another way (a file in place of what it was made from), which is no change.
+    private readonly HashSet<uint> _unread = new();
+    private readonly Dictionary<(uint Key, string Print), string> _readAs = new();
+
+    private string AsRead(uint key, string print)
+    {
+        while (_readAs.TryGetValue((key, print), out var read))
+            print = read;
+        return print;
+    }
+
+    /// <summary>The save of <paramref name="saved"/> is read back as <paramref name="read"/>: both prints are one state, unless something else added or took out a part.</summary>
+    private void NoteRead(PortItem saved, string savedPrint, PortItem read, string readPrint)
+    {
+        if (!Parts(saved).SetEquals(Parts(read)))
+            return;
+        var (from, to) = (AsRead(saved.Key, savedPrint), AsRead(saved.Key, readPrint));
+        if (from != to)
+            _readAs[(saved.Key, from)] = to;
+
+        static HashSet<string> Parts(PortItem item)
+            => item.Models.Select(m => $"model {m.RaceGender.RaceCode} {m.Option}")
+                .Concat(item.Materials.SelectMany(m => m.Textures.SelectMany(t => t.Changes.Select(c => $"texture {m.Name} {t.Type} {c.Place}").Append($"texture {m.Name} {t.Type}"))
+                    .Append($"material {m.Name} {m.Option}")))
+                .Concat(item.Meta.InPlaces.Select(p => $"meta {p.Place}"))
+                .Concat((item.Animation?.Timelines ?? []).SelectMany(t => t.Changes.Where(c => c.HasFiles).Select(c => $"animation {t.Key} {c.Place}")))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Undoes or redoes one step of the mod's replacements; the next update writes it into the mod. An undo with nothing left to
+    /// take back drops the step, and a replacement changed since loses its steps.
+    /// </summary>
+    public StepOutcome StepReplacements(ReplacementStep step, bool undo)
+    {
+        var session = _editor.Session;
+        if (undo && session.IsAt(step, before: true))
+        {
+            Steps.Undone(step, dropped: true);
+            return StepOutcome.Nothing;
+        }
+        if (!session.PutBack(step, undo))
+        {
+            Steps.Forget(step.Changes.Select(c => c.Key).ToHashSet(StringComparer.Ordinal));
+            return StepOutcome.Changed;
+        }
+        if (undo) Steps.Undone(step);
+        else      Steps.Redone(step, DateTimeOffset.UtcNow);
+        return StepOutcome.Done;
+    }
+
+    /// <summary>Whether the items of a step are already as undoing it leaves them (a history row undone since took the edit back too).</summary>
+    public bool AlreadyUndone(SetUpStep step, IReadOnlyList<PortItem> items)
+    {
+        var refs = MaterialRefs(items);
+        return step.Changes.All(c => items.FirstOrDefault(i => i.Key == c.Key) is not { } item || AsRead(c.Key, Fingerprint(item, refs)) == AsRead(c.Key, c.BeforePrint));
+    }
+
+    /// <summary>The items of a step that are as neither side of it has them: a tool or Penumbra changed them since.</summary>
+    public IReadOnlySet<uint> ChangedSince(SetUpStep step, IReadOnlyList<PortItem> items)
+    {
+        var refs = MaterialRefs(items);
+        return step.Changes.Where(c => items.FirstOrDefault(i => i.Key == c.Key) is { } item && AsRead(c.Key, Fingerprint(item, refs)) is var now
+                                       && now != AsRead(c.Key, c.BeforePrint) && now != AsRead(c.Key, c.AfterPrint)).Select(c => c.Key).ToHashSet();
+    }
+
+    /// <summary>
+    /// The session's items with those of <paramref name="step"/> as they were before it, or after it (<paramref name="redo"/>). The next
+    /// save writes them, as no step of its own.
+    /// </summary>
+    public List<PortItem> PutBack(SetUpStep step, IReadOnlyList<PortItem> items, bool redo)
+    {
+        var changes = step.Changes.ToDictionary(c => c.Key);
+        var put = items.Select(item => changes.TryGetValue(item.Key, out var c) ? Copy(redo ? c.After : c.Before) : item).ToList();
+        var refs = MaterialRefs(put);
+        foreach (var item in put)
+            if (changes.ContainsKey(item.Key))
+                _settled[item.Key] = (Fingerprint(item, refs), Copy(item));
+        return put;
+    }
+
+    /// <summary>Whether a save sets a file from outside the mod: the update that copies it in makes a history row, which undoes the whole edit.</summary>
+    private static bool SetsOutside(LivePlan plan, string modFolder) => plan.Set.Any(recipe => SourceLinks.LinksOutside(recipe, modFolder));
 
     /// <summary>Reads the mod again when it changed since the last read. True when it did.</summary>
     public bool Refresh()
@@ -490,13 +611,20 @@ internal sealed class ModStore : IPackStore
                 if (keptPrint == readPrint || Hold.Keeps(item.Key, keptPrint, readPrint))
                 {
                     if (keptPrint == readPrint)
+                    {
                         Hold.Accept(item.Key, readPrint);
+                        _settled[item.Key] = (readPrint, Copy(kept));
+                        _unread.Remove(item.Key);
+                    }
                     merged.Add(kept);
                     continue;
                 }
+                if (_unread.Remove(item.Key))
+                    NoteRead(kept, keptPrint, item, readPrint);
             }
             merged.Add(Copy(item));
             Hold.Accept(item.Key, readPrint);
+            _settled[item.Key] = (readPrint, Copy(item));
         }
         foreach (var item in session)
             if (!read.Contains(item.Key) && Hold.Keeps(item.Key, Fingerprint(item, mineRefs), string.Empty))
@@ -557,12 +685,16 @@ internal sealed class ModStore : IPackStore
 
         // The name and description are not saved here: the Overview writes them into meta.json as they
         // are typed, and a save queued before a rename would put the old name back.
-        SaveGroups(session, project, items);
+        session.SavingItems = true;
+        try { SaveGroups(session, project, items); }
+        finally { session.SavingItems = false; }
 
         var problems = Problems();
         var inputs = Inputs(new PackIds(project.Meta.Groups), problems);
         var refs = MaterialRefs(items);
         var sidecar = project.Sidecar;
+        var changes = new List<SetUpChange>();
+        bool outside = false;
         foreach (var item in items)
         {
             var print = Fingerprint(item, refs);
@@ -606,6 +738,13 @@ internal sealed class ModStore : IPackStore
                 Hold.Saved(item.Key, print);
             else
                 Hold.Accept(item.Key, print);
+            // Only an item set to such a file has its edit undone by that row; the others get their step.
+            if (SetsOutside(plan, project.FolderPath))
+                outside = true;
+            else if (_settled.TryGetValue(item.Key, out var settled) && settled.Print != print)
+                changes.Add(new SetUpChange(item.Key, settled.Item, settled.Print, Copy(item), print));
+            _settled[item.Key] = (print, Copy(item));
+            _unread.Add(item.Key);
             // A Parts group asked for and refused is kept as the user has it too, or the next read would untick it.
             Hold.Pending(item.Key, edited.Unplaced.Count > 0 || edited.Held.Count > 0 || edited.PartsRefused, ProblemsOf(problems, item.Key));
             if (edited.Held.Count > 0)
@@ -613,6 +752,11 @@ internal sealed class ModStore : IPackStore
             else
                 _notSaved.Remove(item.Key);
         }
+        if (outside)
+            Steps.Changed();
+        if (changes.Count > 0)
+            Steps.Edited(new SetUpStep(DateTimeOffset.UtcNow, changes.Count == 1
+                ? $"Set-up of {items.First(i => i.Key == changes[0].Key).Subject.DisplayName}" : $"Set-up of {changes.Count} items", changes));
     }
 
     /// <summary>
@@ -647,31 +791,44 @@ internal sealed class ModStore : IPackStore
     /// Takes an item out of the mod: the files only it has (the keys of its compile as read and those
     /// its saves set, but none another item uses), its metadata entries and its part toggle group.
     /// </summary>
-    public bool RemoveItem(PortItem item)
+    public bool RemoveItem(PortItem item) => RemoveItems([item]);
+
+    /// <summary><see cref="RemoveItem"/> for several items, in one write and one backup.</summary>
+    public bool RemoveItems(IReadOnlyList<PortItem> items)
     {
         var session = _editor.Session;
-        if (session.Project is not { } project)
+        if (session.Project is not { } project || items.Count == 0)
             return false;
-        var key = item.Key;
-        _touched.TryGetValue(key, out var touched);
+        var keys = items.Select(i => i.Key).ToHashSet();
+        var others = Read.Items.Where(o => !keys.Contains(o.Key)).Select(o => Baseline(o.Key)).OfType<LiveCompile>().ToList();
 
-        var others = Read.Items.Where(o => o.Key != key).Select(o => Baseline(o.Key)).OfType<LiveCompile>().ToList();
-        var files = ItemRemoval.FilesOf(Baseline(key), touched?.Applied.Values ?? Enumerable.Empty<(OptionRef Option, string GamePath)>(), others);
+        var files = new List<(OptionRef Option, string GamePath)>();
+        var manipulations = new List<(OptionRef Option, string Identity)>();
+        var groups = new List<string>();
+        foreach (var key in keys)
+        {
+            _touched.TryGetValue(key, out var touched);
+            files.AddRange(ItemRemoval.FilesOf(Baseline(key), touched?.Applied.Values ?? Enumerable.Empty<(OptionRef Option, string GamePath)>(), others));
+            manipulations.AddRange((Read.ManipulationsByItem.GetValueOrDefault(key) ?? [])
+                .Concat(touched?.MetaApplied.Values ?? Enumerable.Empty<(OptionRef Option, string Identity)>()));
+            groups.AddRange(touched?.GroupsApplied ?? Enumerable.Empty<string>());
+            if (Read.PartToggles.TryGetValue(key, out var own))
+                groups.Add(own);
+        }
+        var added = project.Sidecar.AddedItems.Where(a => keys.Contains(a.Key)).ToList();
 
-        var manipulations = (Read.ManipulationsByItem.GetValueOrDefault(key) ?? [])
-            .Concat(touched?.MetaApplied.Values ?? Enumerable.Empty<(OptionRef Option, string Identity)>())
-            .Distinct().ToList();
-        var groups = (touched?.GroupsApplied ?? Enumerable.Empty<string>()).ToList();
-        if (Read.PartToggles.TryGetValue(key, out var own))
-            groups.Add(own);
-        var added = project.Sidecar.AddedItems.FirstOrDefault(a => a.Key == key);
-
-        if (!session.RemoveItemFiles(item.Subject.DisplayName, files, manipulations, groups, added))
+        var name = items.Count == 1 ? items[0].Subject.DisplayName : $"{items.Count} items";
+        if (!session.RemoveItemFiles(name, files.Distinct().ToList(), manipulations.Distinct().ToList(), groups, added))
             return false;
-        _touched.Remove(key);
-        _notSaved.Remove(key);
-        Hold.Forget(key);
-        _removed[key] = DateTime.UtcNow;
+        foreach (var key in keys)
+        {
+            _touched.Remove(key);
+            _notSaved.Remove(key);
+            Hold.Forget(key);
+            _settled.Remove(key);
+        _unread.Remove(key);
+            _removed[key] = DateTime.UtcNow;
+        }
         return true;
     }
 
@@ -803,6 +960,7 @@ internal sealed class ModStore : IPackStore
         Held           = held ?? new Dictionary<Target, string>(),
         OptionOf       = ids.OptionOf,
         PresetPath     = MaterialPresetLibrary.FindPresetPath,
+        PresetTemplate = PresetTemplate,
         OpacityScale   = OpacityScale,
         Groups         = _groups,
         VariantOptions = Read.VariantOptions,
@@ -822,9 +980,13 @@ internal sealed class ModStore : IPackStore
 
     /// <summary>As a build scales it: by the alpha cutoff of the material's bundled preset when it is translucent.</summary>
     private float OpacityScale(MaterialSetup mat)
+        => PresetChecks.OpacityScale(mat.Translucent, mat.Translucent ? PresetTemplate(mat) : null);
+
+    /// <summary>The bundled preset a material is made from, read once per preset; null when it has none.</summary>
+    private MtrlInfo? PresetTemplate(MaterialSetup mat)
     {
-        if (!mat.Translucent || MaterialPresetLibrary.FindPresetPath(mat) is not { } preset)
-            return PresetChecks.OpacityScale(mat.Translucent, null);
+        if (MaterialPresetLibrary.FindPresetPath(mat) is not { } preset)
+            return null;
         if (!_presetTemplates.TryGetValue(preset, out var template))
         {
             var full = Path.Combine(_editor.Host.PluginDirectory, preset);
@@ -838,7 +1000,7 @@ internal sealed class ModStore : IPackStore
             }
             _presetTemplates[preset] = template;
         }
-        return PresetChecks.OpacityScale(true, template);
+        return template;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -852,6 +1014,7 @@ internal sealed class ModStore : IPackStore
     /// </summary>
     private void SaveGroups(ModSession session, ModProject project, IReadOnlyList<PortItem> items)
     {
+        using var one = project.OneChange("Changed options");
         var ids = Read.Ids;
         var groups = new Dictionary<Guid, Guid>();
         var places = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -927,6 +1090,9 @@ internal sealed class ModStore : IPackStore
             }
             foreach (var rows in item.Meta.InPlaces)
                 rows.Place = Moved(rows.Place)!;
+            foreach (var timeline in item.Animation?.Timelines ?? [])
+                foreach (var change in timeline.Changes)
+                    change.Place = Moved(change.Place)!;
         }
 
         string? Moved(string? place) => place != null && places.TryGetValue(place, out var to) ? to : place;

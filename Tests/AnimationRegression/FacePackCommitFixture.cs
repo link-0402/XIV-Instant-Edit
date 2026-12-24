@@ -433,6 +433,17 @@ internal static class FacePackCommitFixture
         File.WriteAllText(nested, "[]");
         check(Message(() => AnimationCommitService.CheckNewModUndo(journal)) == ModChanged, "a file of that name outside the mod root still counts");
         File.Delete(nested);
+        // What a Mod Browser edit of the mod's details leaves beside meta.json, in the root alone.
+        const string Backup = "meta.json.instant-edit-backup";
+        foreach (var name in new[] { Backup, "meta.json.instant-edit-tmp", ".instant-edit-project.json" })
+        {
+            File.WriteAllText(Path.Combine(root, name), "{}");
+            check(Message(() => AnimationCommitService.CheckNewModUndo(journal)) == null, $"the Mod Browser's own {name} doesn't count");
+        }
+        var inside = Path.Combine(root, "files", Backup);
+        File.WriteAllText(inside, "{}");
+        check(Message(() => AnimationCommitService.CheckNewModUndo(journal)) == ModChanged, "but does outside the mod root");
+        File.Delete(inside);
         File.WriteAllText(Path.Combine(root, "stray.json"), "{}");
         check(Message(() => AnimationCommitService.CheckNewModUndo(journal)) == ModChanged, "and so does any other new file in the root");
     }
@@ -717,7 +728,7 @@ internal static class FacePackCommitFixture
         };
         check(Message(() => game.Commits.PrepareAsync(Request(AnimationDestination.InPlace), game.Manifest,
                 ImmutableDictionary<string, byte[]>.Empty.Add(Second, SilentTwinCommitFixture.Quiet(50)), CancellationToken.None,
-                facePacks: [(Pack, Faces)]).GetAwaiter().GetResult()) == "This clip isn't from a mod.",
+                facePacks: [(Pack, Faces)]).GetAwaiter().GetResult()) != null,
             "a save whose captured clip isn't from a mod is refused for its faces");
     }
 

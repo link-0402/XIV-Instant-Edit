@@ -52,12 +52,23 @@ function Assert-DalamudPackage {
         'InstantEdit.deps.json',
         'InstantEdit.pdb',
         'Penumbra.Api.dll',
-        'NVorbis.dll'
+        'NVorbis.dll',
+        'LinkUi.dll',
+        'Ape.dll',
+        'BCnEncoder.dll',
+        'CommunityToolkit.HighPerformance.dll',
+        'SharpGLTF.Core.dll',
+        'SharpGLTF.Runtime.dll',
+        'SharpGLTF.Toolkit.dll',
+        'SixLabors.ImageSharp.dll'
     )
     $archive = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
     try {
-        $entryNames = @($archive.Entries | ForEach-Object FullName)
+        $entryNames = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
         $missing = @($requiredEntries | Where-Object { $_ -notin $entryNames })
+        if (-not ($entryNames -like 'Studio/Resources/MaterialPresets/*')) {
+            $missing += 'Studio/Resources/MaterialPresets'
+        }
         if ($missing.Count -gt 0) {
             throw "Dalamud package is missing required entries: $($missing -join ', ')"
         }
@@ -143,17 +154,23 @@ function Test-PathsChanged {
     }
 }
 
+# Refuses a repo.json that names another plugin version than the one being released.
+function Assert-RepoJsonVersion {
+    param([string]$RepoJsonPath, [string]$Version)
+
+    $listed = [regex]::Match([System.IO.File]::ReadAllText($RepoJsonPath), '"AssemblyVersion"\s*:\s*"([^"]+)"')
+    if (-not $listed.Success -or $listed.Groups[1].Value -ne $Version) {
+        throw "Dalamud-Plugin\repo.json lists AssemblyVersion '$($listed.Groups[1].Value)', but the plugin is $Version. Bump repo.json first."
+    }
+}
+
 # Points the in-repo repo.json's download links at this version's release, not "latest": its
 # AssemblyVersion ships with main, so a pinned link always hands out the version it names, even
 # when main is pushed before the release exists.
 function Update-RepoJson {
-    param([string]$RepoJsonPath, [string]$Version, [string]$ReleaseTag)
+    param([string]$RepoJsonPath, [string]$ReleaseTag)
 
     $text = [System.IO.File]::ReadAllText($RepoJsonPath)
-    $listed = [regex]::Match($text, '"AssemblyVersion"\s*:\s*"([^"]+)"')
-    if (-not $listed.Success -or $listed.Groups[1].Value -ne $Version) {
-        throw "Dalamud-Plugin\repo.json lists AssemblyVersion '$($listed.Groups[1].Value)', but the plugin is $Version. Bump repo.json first."
-    }
     $url = "https://github.com/link-0402/XIV-Instant-Edit/releases/download/$ReleaseTag/XIV-Instant-Edit.zip"
     $updated = [regex]::Replace($text, '("DownloadLink(?:Install|Update|Testing)"\s*:\s*")[^"]*(")', "`${1}$url`${2}")
     if ($updated -ne $text) {
@@ -207,7 +224,7 @@ if (-not (Test-Path -LiteralPath $blenderManifest -PathType Leaf)) {
 }
 
 if (-not $AllowDirty) {
-    $dirty = & git -C $repoRoot status --porcelain -- Blender-Addon Dalamud-Plugin LinkUi Tools ':(exclude)Blender-Addon/blender_repo'
+    $dirty = & git -C $repoRoot status --porcelain -- Blender-Addon Dalamud-Plugin LinkUi Ape Tools ':(exclude)Blender-Addon/blender_repo'
     if ($LASTEXITCODE -ne 0) {
         throw 'git status failed.'
     }
@@ -289,12 +306,26 @@ if ([version]$painterMinimum -gt [version]$painterVersion) {
     throw "PainterPluginMinimumVersion $painterMinimum is above the Painter plugin version $painterVersion."
 }
 Write-Host "The plugin needs add-on $addonMinimum or newer and Painter plugin $painterMinimum or newer."
+$repoJson = Join-Path $repoRoot 'Dalamud-Plugin\repo.json'
+if (-not $SkipPlugin) {
+    Assert-RepoJsonVersion $repoJson $pluginVersion
+}
+# The Blender stage runs after the plugin build, so what it needs is looked for before.
+if (-not $SkipBlender) {
+    $blenderFound = if ([string]::IsNullOrWhiteSpace($BlenderPath)) {
+        $null -ne (Get-Command blender -ErrorAction SilentlyContinue)
+    } else {
+        Test-Path -LiteralPath $BlenderPath -PathType Leaf
+    }
+    if (-not $blenderFound) {
+        throw 'Blender not found: put it on PATH or pass -BlenderPath (or -SkipBlender).'
+    }
+}
 if ($CheckOnly) {
     Write-Host "Checks passed. Blender package: $(if ($SkipBlender) { 'skipped' } else { 'built' })."
     exit 0
 }
 
-$repoJson = Join-Path $repoRoot 'Dalamud-Plugin\repo.json'
 if (-not $SkipPlugin -and $Configuration -eq 'Release') {
     Assert-AssetFree $Tag 'XIV-Instant-Edit.zip'
 }
@@ -302,6 +333,10 @@ if (-not $SkipBlender) {
     Assert-AssetFree $Tag 'XIV-Instant-Edit-Blender.zip'
 }
 
+# Emptied first, so an earlier run's package can't be uploaded with this release.
+if (Test-Path -LiteralPath $releaseAssets) {
+    Remove-Item -LiteralPath $releaseAssets -Recurse -Force
+}
 New-Item -ItemType Directory -Path $releaseAssets -Force | Out-Null
 $assets = @()
 $pluginUrl = $null
@@ -317,9 +352,6 @@ if (-not $SkipPlugin) {
         $pluginAsset = Join-Path $releaseAssets 'XIV-Instant-Edit.zip'
         Copy-Item -LiteralPath $pluginPackage -Destination $pluginAsset -Force
         $assets += $pluginAsset
-        $pluginUrl = Update-RepoJson $repoJson $pluginVersion $Tag
-        # The first release lived at the repository root; users who added that URL still read it.
-        Copy-Item -LiteralPath $repoJson -Destination (Join-Path $repoRoot 'repo.json') -Force
     }
 }
 
@@ -344,6 +376,13 @@ if (-not $SkipBlender) {
     $blenderAsset = Join-Path $releaseAssets 'XIV-Instant-Edit-Blender.zip'
     Copy-Item -LiteralPath $blenderPackage -Destination $blenderAsset -Force
     $assets += $blenderAsset
+}
+
+# Last, once nothing can fail any more: a run that stopped before leaves these files as committed, so it can simply run again.
+if (-not $SkipPlugin -and $Configuration -eq 'Release') {
+    $pluginUrl = Update-RepoJson $repoJson $Tag
+    # The first release lived at the repository root; users who added that URL still read it.
+    Copy-Item -LiteralPath $repoJson -Destination (Join-Path $repoRoot 'repo.json') -Force
 }
 
 Write-Host ''

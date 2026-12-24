@@ -56,6 +56,13 @@ internal interface IContentsActions
     void AddFromGame();
     void BeginNewGroup();
 
+    /// <summary>The rows marked with Ctrl or Shift and a click.</summary>
+    ContentsMarks Marks { get; }
+    /// <summary>The window's shortcut keys, or null where there are none.</summary>
+    global::InstantEdit.Ui.Timeline.ShortcutKeys? Keys { get; }
+    /// <summary>What a shortcut does on a row, and on every other marked one when it is marked.</summary>
+    void Run(ContentsRow row, ContentsCommand command);
+
     // ── The Overview (see PackOverview) ──────────────────────────────────────
 
     void DrawOverviewHeader(Vector2 size);
@@ -77,6 +84,7 @@ internal sealed class DraftContentsActions : IContentsActions
     private const string DefaultMenuId = "##packdefaultmenu";
     private const string GroupMenuId   = "##packgroupmenu";
     private const string OptionMenuId  = "##packoptionmenu";
+    private const string ItemMenuId    = "##packitemmenu";
 
     private readonly StudioHost _host;
     private readonly PortSession _session;
@@ -86,7 +94,11 @@ internal sealed class DraftContentsActions : IContentsActions
 
     private PackGroup? _menuGroup;
     private (PackGroup Group, PackOption Option)? _menuOption;
+    private IReadOnlyList<PortItem> _menuItems = [];
     private string? _openMenu;
+
+    public ContentsMarks Marks { get; } = new();
+    public global::InstantEdit.Ui.Timeline.ShortcutKeys? Keys => _host.Keys;
 
     public DraftContentsActions(StudioHost host, PortSession session, PortEditor editor, PackStructureView structure, TextureThumbnailCache thumbs)
     {
@@ -144,7 +156,7 @@ internal sealed class DraftContentsActions : IContentsActions
 
     private static string EmptyHint => SubjectDrop.IsDragging
         ? "Drop here to add to the modpack."
-        : "Nothing here yet. Add gear or a character feature from the game.";
+        : "Nothing here yet. Add gear, a character feature or an animation from the game.";
 
     public void DrawAfterRows()
     {
@@ -208,7 +220,7 @@ internal sealed class DraftContentsActions : IContentsActions
             badges.Add(new Badge(ok ? "built" : "last build failed", ok ? Theme.Good : Theme.Bad, report.Summary()));
         }
         if (_session.Groups.Count > 0)
-            badges.Add(new Badge($"{_session.Groups.Count} group(s)", Theme.Muted, string.Join("\n", _session.Groups.Select(g => $"{g.Name} ({g.Options.Count} options)"))));
+            badges.Add(new Badge($"{_session.Groups.Count} group(s)", Theme.Muted, string.Join("\n", _session.Groups.Select(g => $"{g.Name} ({PortSession.PickNames(g).Count()} options)"))));
 
         int errors   = PortValidator.Count(_session.Issues, Severity.Error);
         int warnings = PortValidator.Count(_session.Issues, Severity.Warning);
@@ -240,7 +252,7 @@ internal sealed class DraftContentsActions : IContentsActions
     {
         switch (row)
         {
-            case { Kind: ContentsRowKind.Item, Item: { } item }:    DrawItem(item, size, indent, picked); break;
+            case { Kind: ContentsRowKind.Item, Item: { } item }:    DrawItem(row, item, size, indent, picked); break;
             case { Kind: ContentsRowKind.Group, Group: { Parts: { } view } group }:
                 PartsGroupTiles.DrawGroup(group, view, size, picked, folding, () => _session.Focus(Target.ForPackGroup(view.Id)));
                 break;
@@ -248,24 +260,112 @@ internal sealed class DraftContentsActions : IContentsActions
                 PartsGroupTiles.DrawPart(view, part, size, indent, picked, () => _session.Focus(PartsGroupViews.PartTarget(view, part)));
                 break;
             case { Kind: ContentsRowKind.Group, Group: { } group }: DrawGroup(group, size, picked, folding); break;
-            case { Kind: ContentsRowKind.Place, Place: { } place }: DrawPlace(place, size, indent, picked); break;
+            case { Kind: ContentsRowKind.Place, Place: { } place }: DrawPlace(row, place, size, indent, picked); break;
         }
     }
 
+    /// <summary>A click on a row: true when Ctrl or Shift was held and it only marked it.</summary>
+    private bool Marking(ContentsRow row) => Marks.Click(row, ImGui.GetIO().KeyCtrl, ImGui.GetIO().KeyShift);
+
+    /// <summary>The items an action on one covers: every marked one when it is marked.</summary>
+    private IReadOnlyList<PortItem> Together(ContentsRow row) => Marks.With(row).Select(r => r.Item).OfType<PortItem>().ToList();
+
+    /// <summary>The options a drag of one carries: every marked one when it is marked.</summary>
+    private IReadOnlyList<PackEntry> Together(PackEntry entry)
+    {
+        var marked = Marks.Marked.Select(r => r.Place).Where(p => p is { Pack: not null, Group.Pack: not null })
+            .Select(p => new PackEntry(p!.Group!.Pack!.Id, p.Pack!.Id, p.Pack.Name)).ToList();
+        return entry.Option != null && marked.Any(e => e.Option == entry.Option) ? marked : [entry];
+    }
+
+    /// <summary>Puts gear, or the dragged item and the ones marked with it, into a place.</summary>
+    private void DropInto(PortSubject subject, string place)
+    {
+        var marked = Marks.Marked.Select(r => r.Item).OfType<PortItem>().ToList();
+        if (marked.All(i => i.Key != subject.Key))
+            _structure.DropItemInto(subject, place);
+        else
+            PutInto(marked, place);
+    }
+
+    private void PutInto(IReadOnlyList<PortItem> items, string place)
+    {
+        var refused = items.Select(i => _session.WhyNotPlace(i, place)).OfType<string>().FirstOrDefault();
+        var moved = items.Where(i => _session.PlaceOf(i) != place && _session.SetPlace(i, place)).ToList();
+        if (refused != null)
+            _session.Notify(refused, Severity.Warning);
+        else if (moved.Count > 0)
+            _session.Notify($"{(moved.Count == 1 ? $"{moved[0].Subject.DisplayName} goes" : $"{moved.Count} items go")} into {_session.Label(place)}.", Severity.Info);
+    }
+
+    private void AskRemove(IReadOnlyList<PortItem> items)
+    {
+        if (items is [var one])
+            _editor.AskRemoveItem(one);
+        else if (items.Count > 0)
+            _structure.AskRemove(items);
+    }
+
+    public void Run(ContentsRow row, ContentsCommand command)
+    {
+        switch (row)
+        {
+            case { Kind: ContentsRowKind.Item } when command == ContentsCommand.Remove:
+                AskRemove(Together(row));
+                break;
+            case { Kind: ContentsRowKind.Group, Group.Pack: { } group }:
+                switch (command)
+                {
+                    case ContentsCommand.Rename:    _structure.BeginRename(group); break;
+                    case ContentsCommand.Remove:    _structure.AskRemove(group); break;
+                    case ContentsCommand.Duplicate: _session.Duplicate(group); break;
+                    case ContentsCommand.Copy:      _session.CopyGroup(group); break;
+                    case ContentsCommand.Paste:     _structure.Paste(PasteOn(group)); break;
+                }
+                break;
+            case { Kind: ContentsRowKind.Place, Place: { Pack: { } option, Group.Pack: { } group } }:
+                switch (command)
+                {
+                    case ContentsCommand.Rename:    _structure.BeginRename(group, option); break;
+                    case ContentsCommand.Remove:
+                        _structure.AskRemove(Marks.With(row).Select(r => r.Place).Where(p => p is { Pack: not null, Group.Pack: not null })
+                            .Select(p => (p!.Group!.Pack!, p.Pack!)).ToList());
+                        break;
+                    case ContentsCommand.Duplicate: _session.Duplicate(group, option); break;
+                    case ContentsCommand.Copy:      _session.CopyOption(group, option); break;
+                    case ContentsCommand.Cut:       _session.CutOption(group, option); break;
+                    // As a list pastes: after the row. A group goes beside the groups.
+                    case ContentsCommand.Paste when !_session.PasteAfter(group, option): _structure.Paste(PackPaste.NewGroup); break;
+                }
+                break;
+            case { Kind: ContentsRowKind.Place, Place.IsDefault: true } when command == ContentsCommand.Paste:
+                _structure.Paste(PackPaste.IntoPlace(PackPlace.Default));
+                break;
+        }
+    }
+
+    /// <summary>A paste on a group: a copied group goes into the modpack beside it, an option into it.</summary>
+    private PackPaste PasteOn(PackGroup group) => _session.CopyIsGroup ? PackPaste.NewGroup : PackPaste.Into(group.Id);
+
     /// <summary>An item's tile. Laid out by option it can be dragged to another option, and gear dropped on it goes into its option.</summary>
-    private void DrawItem(PortItem item, Vector2 size, float indent, bool picked)
+    private void DrawItem(ContentsRow row, PortItem item, Vector2 size, float indent, bool picked)
     {
         var place = ByOption ? _session.PlaceOf(item) : null;
         var result = ItemTile.Draw(_session, item, size, indent, picked, placeBadge: !ByOption,
             new[] { new TileAction(FontAwesomeIcon.Trash, "Remove from the modpack (keeps its set-up)", () => _editor.AskRemoveItem(item), Theme.Bad) },
             place != null ? () => SubjectDrop.Source(item.Subject, true, hint: "Drop onto an option to move it.") : null);
 
-        if (result.Clicked)
+        if (result.Clicked && !Marking(row))
             _session.Focus(new Target(TargetKind.Item, item.Key));
+        if (result.RightClicked)
+        {
+            _menuItems = Together(row);
+            _openMenu = ItemMenuId;
+        }
         if (SubjectDrop.Target() is { } dropped)
         {
             if (place != null)
-                _structure.DropItemInto(dropped, place);
+                DropInto(dropped, place);
             else
                 _session.AddItem(dropped);
         }
@@ -275,12 +375,10 @@ internal sealed class DraftContentsActions : IContentsActions
     {
         var group = row.Pack!;
         bool takes = row.WhyNoOption == null;
-        var badges = new List<Badge> { new(group.Multi ? "pick any" : "pick one", Theme.Muted,
-            group.Multi ? "Players can pick any number of options." : "Players pick one option.") };
+        var badges = new List<Badge> { new(ResourceStyle.GroupTypeLabel(row.Type), Theme.Muted, ResourceStyle.GroupTypeHelp(row.Type)) };
         if (_session.VariantSlotsOf(group) is { Count: > 0 } slots)
             badges.Add(new Badge("variants", Theme.Accent, $"Filled by {string.Join(", ", slots.Select(s => s.Label))}."));
-        var moveTo = new PackDrop(null, group.Id);
-        var subtitle = $"{group.Options.Count} option(s)";
+        var subtitle = group.Combining ? $"{group.Choices.Count} option(s), {group.Options.Count} combination(s)" : $"{PortSession.PickNames(group).Count()} option(s)";
 
         var result = Tile.Draw(new TileSpec
         {
@@ -288,39 +386,43 @@ internal sealed class DraftContentsActions : IContentsActions
             Expanded  = !folding.IsFolded(ContentsFolding.GroupKey(row)),
             Title     = group.Name,
             Subtitle  = subtitle,
-            Icon      = group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
+            Icon      = ResourceStyle.GroupIcon(row.Type),
             IconColor = Theme.Accent,
             Badges    = badges,
             Actions   = new[] { new TileAction(FontAwesomeIcon.Plus, row.WhyNoOption ?? $"Add an option to {group.Name}",
                 () => _structure.BeginNewOption(group), Enabled: takes) },
             Selected  = picked,
-            PackMoveReject = e => _session.WhyNotMove(e, moveTo),
-            PackMoveHint   = e => _session.MoveHint(e, moveTo),
+            PackMoveReject = (e, at) => _session.WhyNotMove(e, new PackDrop(null, group.Id, at)),
+            PackMoveHint   = (e, at) => _session.MoveHint(e, new PackDrop(null, group.Id, at)),
+            PackMoveEdges  = e => e.Option == null,
             AfterButton    = () => PackEntryDrop.Source(new PackEntry(group.Id, null, group.Name), subtitle),
         }, size);
 
         if (result.Toggled)
             folding.Toggle(ContentsFolding.GroupKey(row));
         else if (result.Clicked)
+        {
+            Marks.Clear();
             _session.Focus(Target.ForPackGroup(group.Id));
+        }
         if (result.RightClicked)
         {
             _menuGroup = group;
             _openMenu = GroupMenuId;
         }
         if (result.PackMoved is { } moved)
-            _session.Move(moved, moveTo);
+            _structure.Move(Together(moved.Entry), new PackDrop(null, group.Id, moved.At));
     }
 
     /// <summary>The default files (no group), or one option: what goes into it, as a tile that takes gear dropped from the browser.</summary>
-    private void DrawPlace(ContentsPlace row, Vector2 size, float indent, bool picked)
+    private void DrawPlace(ContentsRow listed, ContentsPlace row, Vector2 size, float indent, bool picked)
     {
         var place  = row.Place;
         var group  = row.Group?.Pack;
         var option = row.Pack;
         var contents = _session.ContentsOf(place);
         int items = contents.Count(c => c.Kind == PlacedKind.Item);
-        int own = contents.Count(c => c.Kind is PlacedKind.Model or PlacedKind.Material or PlacedKind.Texture);
+        int own = contents.Count(c => c.Kind is PlacedKind.Model or PlacedKind.Material or PlacedKind.Texture or PlacedKind.Animation);
         int variants = contents.Count(c => c.Kind == PlacedKind.Variant);
         var parts = new List<string>();
         if (items > 0) parts.Add($"{items} item(s)");
@@ -328,32 +430,34 @@ internal sealed class DraftContentsActions : IContentsActions
         if (variants > 0) parts.Add($"{variants} variant file(s)");
         bool ownMeta = _session.HasOwnMeta(place);
         if (ownMeta) parts.Add("own metadata");
+        int extras = _session.ExtrasOf(place).Count;
+        if (extras > 0) parts.Add($"{extras} added entries");
         if (parts.Count == 0) parts.Add(option == null ? "nothing yet" : "nothing here yet");
 
         var image = contents.FirstOrDefault(c => c.File != null && FileDrop.IsImage(c.File))?.File;
-        var moveTo = new PackDrop(place, null);
         var result = Tile.Draw(new TileSpec
         {
             Id        = $"place{place}",
             Indent    = indent,
             Title     = option?.Name ?? ContentsRows.DefaultName,
             Subtitle  = option == null ? $"Always on · {string.Join(" · ", parts)}" : string.Join(" · ", parts),
-            SubtitleColor = contents.Count == 0 && !ownMeta && option != null ? Theme.Faint : null,
-            Icon      = group == null ? FontAwesomeIcon.CheckCircle : group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
+            SubtitleColor = contents.Count + extras == 0 && !ownMeta && option != null ? Theme.Faint : null,
+            Icon      = ResourceStyle.OptionIcon(row.Group?.Type),
             IconColor = Theme.Muted,
             DrawThumb = image != null && _host.Configuration.ShowThumbnails ? side => _thumbs.DrawFile(image, side) : null,
             Selected  = picked,
             Tooltip   = option == null
                 ? "Default files: always used while the mod is enabled. Drop gear here to add it."
                 : $"{group!.Name} / {option.Name}\nDrop gear here to put it in this option.",
-            PackMoveReject = e => _session.WhyNotMove(e, moveTo),
-            PackMoveHint   = e => _session.MoveHint(e, moveTo),
-            AfterButton    = group != null && option != null
+            PackMoveReject = (e, at) => _session.WhyNotMove(e, new PackDrop(place, null, at)),
+            PackMoveHint   = (e, at) => _session.MoveHint(e, new PackDrop(place, null, at)),
+            PackMoveEdges  = e => e.Option != null && option != null,
+            AfterButton    = group is { Combining: false } && option != null
                 ? () => PackEntryDrop.Source(new PackEntry(group.Id, option.Id, option.Name), string.Join(" · ", parts))
                 : null,
         }, size);
 
-        if (result.Clicked)
+        if (result.Clicked && !Marking(listed))
             _session.Focus(Target.ForPackOption(place));
         if (result.RightClicked && group != null && option != null)
         {
@@ -363,9 +467,9 @@ internal sealed class DraftContentsActions : IContentsActions
         else if (result.RightClicked && group == null)
             _openMenu = DefaultMenuId;
         if (SubjectDrop.Target() is { } dropped)
-            _structure.DropItemInto(dropped, place);
+            DropInto(dropped, place);
         if (result.PackMoved is { } moved)
-            _session.Move(moved, moveTo);
+            _structure.Move(Together(moved.Entry), new PackDrop(place, null, moved.At));
     }
 
     public void DropOnList()
@@ -390,6 +494,26 @@ internal sealed class DraftContentsActions : IContentsActions
             ImGui.EndPopup();
         }
 
+        if (ImGui.BeginPopup(ItemMenuId))
+        {
+            var items = _menuItems.Where(_session.Items.Contains).ToList();
+            if (items.Count > 0)
+            {
+                ImGui.TextColored(Theme.Muted, items is [var one] ? one.Subject.DisplayName : $"{items.Count} items");
+                ImGui.Separator();
+                var place = _session.PlaceOf(items[0]);
+                if (PackPlaceUi.Menu(_session, items.All(i => _session.PlaceOf(i) == place) ? place : null,
+                        to => items.Select(i => _session.WhyNotPlace(i, to)).OfType<string>().FirstOrDefault(), _structure.BeginNewGroup) is { } picked)
+                    PutInto(items, picked);
+                ImGui.Separator();
+                ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
+                if (ImGui.MenuItem("Remove from the modpack", "Del"))
+                    AskRemove(items);
+                ImGui.PopStyleColor();
+            }
+            ImGui.EndPopup();
+        }
+
         if (ImGui.BeginPopup(DefaultMenuId))
         {
             ImGui.TextColored(Theme.Muted, ContentsRows.DefaultName);
@@ -406,22 +530,21 @@ internal sealed class DraftContentsActions : IContentsActions
                 ImGui.Separator();
                 if (ImGui.MenuItem("Add option"))
                     _structure.BeginNewOption(group);
-                if (ImGui.MenuItem("Rename"))
+                if (ImGui.MenuItem("Rename", "F2"))
                     _structure.BeginRename(group);
-                int at = _session.Groups.IndexOf(group);
-                if (ImGui.MenuItem("Move up", string.Empty, false, at > 0))
-                    _session.MoveGroup(group, -1);
-                if (ImGui.MenuItem("Move down", string.Empty, false, at < _session.Groups.Count - 1))
-                    _session.MoveGroup(group, +1);
+                if (ImGui.MenuItem("Duplicate", "Ctrl+D"))
+                    _session.Duplicate(group);
+                Lu.Tooltip(CopyHelp);
                 ImGui.Separator();
-                if (ImGui.MenuItem("Copy the group"))
+                MoveItems(_session.Groups.IndexOf(group), _session.Groups.Count, delta => _session.MoveGroup(group, delta));
+                ImGui.Separator();
+                if (ImGui.MenuItem("Copy the group", "Ctrl+C"))
                     _session.CopyGroup(group);
-                Lu.Tooltip("Its name and its options' names. A paste makes them, empty.");
-                // A copied group goes into the modpack beside this one; an option into this group.
-                PasteItem(_session.Clip is { Option: null } ? PackPaste.NewGroup : PackPaste.Into(group.Id));
+                Lu.Tooltip(CopyHelp);
+                PasteItem(PasteOn(group));
                 ImGui.Separator();
                 ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-                if (ImGui.MenuItem("Remove group"))
+                if (ImGui.MenuItem("Remove group", "Del"))
                     _structure.AskRemove(group);
                 ImGui.PopStyleColor();
             }
@@ -439,25 +562,33 @@ internal sealed class DraftContentsActions : IContentsActions
                 if (ImGui.MenuItem(_session.CopiedMaterial is { } copied ? $"Paste \"{copied.Name}\" here" : "Paste material", "", false, why == null))
                     _session.PasteMaterialInto(place);
                 Lu.Tooltip(why ?? "Pastes a separate copy used only when this option is enabled.");
+                if (m.Group.Combining)
+                {
+                    PasteItem(PackPaste.IntoPlace(place));
+                    ImGui.EndPopup();
+                    return;
+                }
                 ImGui.Separator();
-                if (ImGui.MenuItem("Rename"))
+                if (ImGui.MenuItem("Rename", "F2"))
                     _structure.BeginRename(m.Group, m.Option);
-                int index = m.Group.Options.IndexOf(m.Option);
-                if (ImGui.MenuItem("Move up", string.Empty, false, index > 0))
-                    _session.MoveOption(m.Group, index, -1);
-                if (ImGui.MenuItem("Move down", string.Empty, false, index < m.Group.Options.Count - 1))
-                    _session.MoveOption(m.Group, index, +1);
+                var full = PortSession.WhyNoDuplicate(m.Group);
+                if (ImGui.MenuItem("Duplicate", "Ctrl+D", false, full == null))
+                    _session.Duplicate(m.Group, m.Option);
+                Lu.Tooltip(full ?? CopyHelp);
                 ImGui.Separator();
-                if (ImGui.MenuItem("Copy"))
+                int index = m.Group.Options.IndexOf(m.Option);
+                MoveItems(index, m.Group.Options.Count, delta => _session.MoveOption(m.Group, index, delta));
+                ImGui.Separator();
+                if (ImGui.MenuItem("Copy", "Ctrl+C"))
                     _session.CopyOption(m.Group, m.Option);
-                Lu.Tooltip("Its name. A paste makes an option of that name, empty.");
-                if (ImGui.MenuItem("Cut"))
+                Lu.Tooltip(CopyHelp);
+                if (ImGui.MenuItem("Cut", "Ctrl+X"))
                     _session.CutOption(m.Group, m.Option);
                 Lu.Tooltip("A paste moves it, with what is in it.");
                 PasteItem(PackPaste.IntoPlace(PackPlace.Of(m.Group.Id, m.Option.Id)));
                 ImGui.Separator();
                 ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-                if (ImGui.MenuItem("Remove option"))
+                if (ImGui.MenuItem("Remove option", "Del"))
                     _structure.AskRemove(m.Group, m.Option);
                 ImGui.PopStyleColor();
             }
@@ -465,12 +596,27 @@ internal sealed class DraftContentsActions : IContentsActions
         }
     }
 
+    private const string CopyHelp = "Copies names, settings and changes. Items stay in the original.";
+
+    /// <summary>The entries that move a group or an option at <paramref name="index"/> of <paramref name="count"/>.</summary>
+    private static void MoveItems(int index, int count, Action<int> move)
+    {
+        if (ImGui.MenuItem("Move up", string.Empty, false, index > 0))
+            move(-1);
+        if (ImGui.MenuItem("Move down", string.Empty, false, index >= 0 && index < count - 1))
+            move(+1);
+        if (ImGui.MenuItem("Move to the top", string.Empty, false, index > 0))
+            move(-index);
+        if (ImGui.MenuItem("Move to the bottom", string.Empty, false, index >= 0 && index < count - 1))
+            move(count - 1 - index);
+    }
+
     /// <summary>The Paste entry of a menu, greyed out with the reason when what was copied or cut can't go there.</summary>
     private void PasteItem(PackPaste target)
     {
         var why = _session.WhyNotPaste(target);
         if (ImGui.MenuItem(_session.PasteLabel(target), string.Empty, false, why == null))
-            _session.Paste(target);
+            _structure.Paste(target);
         if (why != null)
             Lu.Tooltip(why);
     }
@@ -516,9 +662,9 @@ internal sealed class DraftContentsActions : IContentsActions
         {
             Id        = $"group{group.Id}",
             Title     = group.Name,
-            Subtitle  = group.Multi ? "Players pick any number" : "Players pick one",
-            Detail    = group.Options.Count == 0 ? "No options yet" : string.Join(", ", group.Options.Select(o => o.Name)),
-            Icon      = group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
+            Subtitle  = group.Imc != null ? "Switches an item's parts" : group.Combining ? "Each combination has its own files" : group.Multi ? "Players pick any number" : "Players pick one",
+            Detail    = !PortSession.PickNames(group).Any() ? "No options yet" : string.Join(", ", PortSession.PickNames(group)),
+            Icon      = ResourceStyle.GroupIcon(row.Type),
             IconColor = Theme.Accent,
             Tooltip   = "Click to view its options and contents.",
         }, size);
@@ -539,7 +685,7 @@ internal sealed class DraftContentsActions : IContentsActions
         PackOverview.Row(FontAwesomeIcon.Boxes,   $"{items.Count} item(s), {items.Count(i => i.HasWork)} set up");
         PackOverview.Row(FontAwesomeIcon.Cube,    $"{modelsSet} of {models} race model(s) set");
         PackOverview.Row(FontAwesomeIcon.Palette, $"{materials} material(s), {textures} texture(s)");
-        PackOverview.Row(FontAwesomeIcon.ListUl,  _session.Groups.Count == 0 ? "No option groups: all in the default files" : $"{_session.Groups.Count} option group(s), {_session.Groups.Sum(g => g.Options.Count)} option(s)");
+        PackOverview.Row(FontAwesomeIcon.ListUl,  _session.Groups.Count == 0 ? "No option groups: all in the default files" : $"{_session.Groups.Count} option group(s), {_session.Groups.Sum(g => PortSession.PickNames(g).Count())} option(s)");
 
         int errors   = PortValidator.Count(_session.Issues, Severity.Error);
         int warnings = PortValidator.Count(_session.Issues, Severity.Warning);

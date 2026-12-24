@@ -153,6 +153,7 @@ internal sealed class ModWriter
 
         public static Content Of(byte[] bytes) => new(bytes, null);
         public static Content FromFile(string path) => new(null, path);
+        public static Content Of(ConvertedTexture texture) => new(texture.Bytes, texture.File);
 
         public string Sha256 => _sha ??= Bytes != null ? Convert.ToHexString(SHA256.HashData(Bytes)) : HashFile(File!);
     }
@@ -199,9 +200,6 @@ internal sealed class ModWriter
     private int _done;
     private int _total;
 
-    /// <summary>The last Auto texture was written uncompressed without being checked; <see cref="Provide"/> takes it.</summary>
-    private bool _autoUnchecked;
-
     /// <summary>The replacement being prepared, and whether it is made from a file outside the mod (see <see cref="SourceLinks"/>).</summary>
     private ResourceReplacement? _current;
     private bool _currentAdopts;
@@ -218,8 +216,8 @@ internal sealed class ModWriter
     /// <summary>Stops the update between steps, before it writes anything.</summary>
     private CancellationToken _cancel;
 
-    /// <summary>Also stops waiting on Penumbra: the plugin is going away.</summary>
-    private CancellationToken _stop;
+    /// <summary>Stops waiting on Penumbra only when the plugin is going away, not with <see cref="_cancel"/>.</summary>
+    private CachedTextureConverter _converter = null!;
 
     public ModWriter(WriteJob job)
     {
@@ -231,7 +229,8 @@ internal sealed class ModWriter
     public WriteReport Run(CancellationToken cancel, CancellationToken stop)
     {
         _cancel = cancel;
-        _stop = stop;
+        _converter = new CachedTextureConverter(_textures, _req.ConvertTexture, _req.CheckTexture, keepInMemory: false, " (reused from cache)",
+            text => _job.Report(new WriteProgress(_done - 1, _total, text)), stop);
         _modPath = _req.ModPath;
         var snapshot = _req.Meta;
         var report = _report = new WriteReport
@@ -392,18 +391,16 @@ internal sealed class ModWriter
     /// Hands a planned file what it is made of. A file last written by a version that kept no intent
     /// is compared by its bytes instead: the same bytes as were written then mean nothing changed.
     /// </summary>
-    private void Provide(Planned plan, Content content, string? detail = null)
+    /// <param name="uncheckedAuto">See <see cref="ConvertedTexture.Unchecked"/>.</param>
+    private void Provide(Planned plan, Content content, string? detail = null, bool uncheckedAuto = false)
     {
         plan.Content = content;
         plan.Detail  = detail;
 
         // Auto wrote it uncompressed without checking (no Penumbra, or it failed): kept under an
         // intent no plan asks for, so the next update tries Auto again.
-        if (_autoUnchecked)
-        {
-            _autoUnchecked = false;
-            plan.Intent    = $"{plan.Intent}#unchecked";
-        }
+        if (uncheckedAuto)
+            plan.Intent = $"{plan.Intent}#unchecked";
 
         if (plan.Previous is { Intent: null } previous && !plan.Missing && previous.Sha256.Length > 0
             && SameHash(previous.Sha256, content.Sha256))
@@ -442,28 +439,15 @@ internal sealed class ModWriter
     private static string Generated(string kind, byte[] bytes)
         => $"{kind}:{Convert.ToHexString(SHA256.HashData(bytes))[..32].ToLowerInvariant()}";
 
-    /// <summary>A texture made from an image (or a .tex taken as it is). Auto's result also depends on how the texture is read.</summary>
+    /// <summary>A texture made from an image (or a .tex taken as it is). Auto's result and the mipmaps also depend on how the texture is read.</summary>
     private static string TextureIntent(string source, TextureCompression compression, IReadOnlyList<TextureUse> uses)
-        => TextureSources.IsTex(source) ? Recompresses(source, compression) ? Intent("retex", source, compression) : Intent("copy", source)
+        => TextureSources.IsTex(source) ? TextureSources.Recompresses(source, compression) ? Intent("retex", source, CompressionSettings(compression, uses)) : Intent("copy", source)
             : compression == TextureCompression.Auto ? Intent("tex", source, compression, AutoCompression.KeyOf(uses))
-            : Intent("tex", source, compression);
+            : Intent("tex", source, CompressionSettings(compression, uses));
 
-    /// <summary>
-    /// Whether a .tex is written at another format than it has: its slot asks for one (not Auto) that
-    /// differs from the file's. Otherwise it is copied as it is.
-    /// </summary>
-    private static bool Recompresses(string texPath, TextureCompression compression)
-        => compression != TextureCompression.Auto && TexHeader.TryRead(texPath, out var head) && CompressionOf(head.Format) != compression;
-
-    /// <summary>The compression a .tex format is, as the slots name them; null for a format no slot writes.</summary>
-    private static TextureCompression? CompressionOf(uint format) => format switch
-    {
-        0x1450 or 0x1451 => TextureCompression.None,
-        0x3431           => TextureCompression.Bc3,
-        0x6230           => TextureCompression.Bc5,
-        0x6432           => TextureCompression.Bc7,
-        _                => null,
-    };
+    /// <summary>A picked format, and how the mipmaps are made when they aren't plain averages. An uncompressed texture gets none.</summary>
+    private static object[] CompressionSettings(TextureCompression compression, IReadOnlyList<TextureUse> uses)
+        => compression != TextureCompression.None && MipChain.KeyOf(uses) is { Length: > 0 } mips ? [compression, mips] : [compression];
 
     /// <summary>A texture slot of a material made here: its placeholder, or its image.</summary>
     private string SlotIntent(TextureSlot tex, IReadOnlyList<TextureUse> uses, ShaderType shader, float opacityScale = 1f)
@@ -580,7 +564,7 @@ internal sealed class ModWriter
                         PrepareDummyModel(meta, generated, option, gamePath, target);
                         break;
                     case GeneratedKind.Texture:
-                        PrepareSlotTexture(meta, generated, option, gamePath, target);
+                        PrepareSlotTexture(meta, generated, replacement.Reading, option, gamePath, target);
                         break;
                 }
                 continue;
@@ -610,7 +594,8 @@ internal sealed class ModWriter
             }
 
             bool texture = ResourceKinds.IsTexturePath(gamePath);
-            var uses = texture && replacement.Compression == TextureCompression.Auto ? AutoCompression.UsesFor(gamePath, source) : Array.Empty<TextureUse>();
+            var uses = !texture ? Array.Empty<TextureUse>()
+                : replacement.Reading is { } reading ? AutoCompression.UsesFor(reading) : AutoCompression.UsesFor(gamePath, source);
             var plan = Plan(gamePath, option, ReplacementRel(meta, gamePath, option),
                 texture ? TextureIntent(source, replacement.Compression, uses) : Intent("copy", source), label, target);
             if (!plan.NeedsContent)
@@ -626,12 +611,12 @@ internal sealed class ModWriter
             var where = option.IsDefault ? string.Empty : $" · {meta.OptionLabel(option)}";
             if (texture)
             {
-                if (!ConvertTexture(source, replacement.Compression, uses, label, out var content, out var error, out var detail))
+                if (_converter.Convert(source, replacement.Compression, uses, label, out var error) is not { } converted)
                 {
                     Fail(plan, error);
                     continue;
                 }
-                Provide(plan, content, $"{how} from {detail} → {plan.RelPath}{where}");
+                Provide(plan, Content.Of(converted), $"{how} from {converted.Detail} → {plan.RelPath}{where}", converted.Unchecked);
             }
             else
             {
@@ -767,7 +752,7 @@ internal sealed class ModWriter
     }
 
     /// <summary>A texture of a material the builder makes, from its slot: placeholder, made mask, alpha overlay or image, as a build makes it.</summary>
-    private void PrepareSlotTexture(PenumbraModMeta meta, GeneratedFile generated, OptionRef option, string gamePath, Target target)
+    private void PrepareSlotTexture(PenumbraModMeta meta, GeneratedFile generated, TextureReading? reading, OptionRef option, string gamePath, Target target)
     {
         var label = Path.GetFileName(gamePath);
         if (generated.Slot is not { } slot)
@@ -786,7 +771,7 @@ internal sealed class ModWriter
             return;
         }
 
-        var uses = slot.Compression == TextureCompression.Auto ? AutoCompression.UsesFor(slot.Type, generated.Shader, null) : Array.Empty<TextureUse>();
+        var uses = reading != null ? AutoCompression.UsesFor(reading) : AutoCompression.UsesFor(slot.Type, generated.Shader, null);
         if (generated.OpacityFrom.Length > 0)
         {
             // A normal of a material made dyeable: the diffuse's alpha in its blue, unless the diffuse is fully opaque.
@@ -801,12 +786,12 @@ internal sealed class ModWriter
                 var made = Plan(gamePath, option, ReplacementRel(meta, gamePath, option), TextureIntent(opacity, slot.Compression, uses), label, target);
                 if (!made.NeedsContent)
                     return;
-                if (!ConvertTexture(opacity, slot.Compression, uses, label, out var content, out var error, out var detail))
+                if (_converter.Convert(opacity, slot.Compression, uses, label, out var error) is not { } converted)
                 {
                     Fail(made, error);
                     return;
                 }
-                Provide(made, content, $"{DyeableBuild.Note(slot, generated.OpacityFrom)}: {detail}");
+                Provide(made, Content.Of(converted), $"{DyeableBuild.Note(slot, generated.OpacityFrom)}: {converted.Detail}", converted.Unchecked);
                 return;
             }
         }
@@ -966,13 +951,18 @@ internal sealed class ModWriter
         return null;
     }
 
-    /// <summary>The file the mod serves at a game path now, in an option or else its default files — whoever wrote it.</summary>
+    /// <summary>
+    /// The file the mod serves at a game path now, in an option or else its default files — whoever wrote it. Where the
+    /// entry was taken out here (a renamed material's old name), the mod's own file it had.
+    /// </summary>
     private string? CurrentFile(PenumbraModMeta meta, OptionRef option, string gamePath)
     {
         foreach (var where in option.IsDefault ? new[] { option } : new[] { option, OptionRef.Default })
         {
             if (meta.TryGetFile(where, gamePath, out var rel) && !string.IsNullOrEmpty(rel) && PathNormalizer.IsSafeRel(rel) && File.Exists(Disk(rel)))
                 return Disk(rel);
+            if (OwnFile(meta, where, gamePath) is { } own)
+                return own;
         }
         return null;
     }
@@ -1097,7 +1087,7 @@ internal sealed class ModWriter
                 continue;
             }
 
-            var uses = tex.Compression == TextureCompression.Auto ? AutoCompression.UsesFor(tex.Type, mat.ShaderType, template) : Array.Empty<TextureUse>();
+            var uses = AutoCompression.UsesFor(tex.Type, mat.ShaderType, template);
             var plan = Plan(texPath, option, ReplacementRel(meta, texPath, option), SlotIntent(tex, uses, mat.ShaderType, opacityScale), texLabel, target);
             if (MakeTexture(plan, tex, uses, mat.ShaderType, $"{TextureTypeInfo.DisplayName(tex.Type)} for {label}, from ", opacityScale))
                 textures[tex.Type] = texPath;
@@ -1179,12 +1169,14 @@ internal sealed class ModWriter
         if (!plan.NeedsContent)
             return true;
 
-        Content content;
+        ConvertedTexture? converted;
         string detail;
         if (tex.UseWhiteDummy)
         {
-            if (!DummyTexture(tex, out content, out var error, out detail))
+            converted = _converter.Placeholder(tex, out var error);
+            if (converted == null)
                 return Fail(plan, error);
+            detail = converted.Detail;
         }
         else
         {
@@ -1192,8 +1184,10 @@ internal sealed class ModWriter
                 return Fail(plan, $"file not found ({tex.SourcePath})");
             if (AlphaNormal.SourceOf(tex, _req.CacheDirectory, out var alphaError, out var note, shader, opacityScale) is not { } sourcePath)
                 return Fail(plan, alphaError);
-            if (!ConvertTexture(sourcePath, tex.Compression, uses, plan.Label, out content, out var error, out detail))
+            converted = _converter.Convert(sourcePath, tex.Compression, uses, plan.Label, out var error);
+            if (converted == null)
                 return Fail(plan, error);
+            detail = converted.Detail;
             if (tex.UseAlphaOverlay)
                 detail = $"{Path.GetFileName(tex.SourcePath)} with {(GameNormal.ReadsBlueAsOpacity(shader) ? "opacity" : "alpha")} from {Path.GetFileName(tex.AlphaSourcePath)}: {detail}";
             else if (tex.UseDiffuseNormal)
@@ -1202,311 +1196,7 @@ internal sealed class ModWriter
                 detail = $"{note}: {detail}";
         }
 
-        Provide(plan, content, prefix + detail);
-        return true;
-    }
-
-    /// <summary>Converts one image as <see cref="ConvertTexture(string, TextureCompression, string, out Content, out string, out bool)"/> does, or picks its format first for Auto; <paramref name="detail"/> is its report line.</summary>
-    private bool ConvertTexture(string sourcePath, TextureCompression compression, IReadOnlyList<TextureUse> uses, string label,
-        out Content content, out string error, out string detail)
-    {
-        if (TextureSources.SizeProblem(ImageFileCache.ReadHeader(sourcePath)) is { Length: > 0 } size)
-        {
-            content = null!;
-            error   = size;
-            detail  = string.Empty;
-            return false;
-        }
-        if (compression == TextureCompression.Auto && !TextureSources.IsTex(sourcePath))
-            return AutoTexture(sourcePath, uses, label, out content, out error, out detail);
-
-        bool ok = ConvertTexture(sourcePath, compression, label, out content, out error, out bool cached);
-        detail = ok ? DescribeTexture(sourcePath, compression, cached) : string.Empty;
-        return ok;
-    }
-
-    /// <summary>
-    /// Auto: Penumbra encodes the image and the check Optimize textures uses decides whether the
-    /// compressed texture is written, or the uncompressed one (see <see cref="AutoCompression"/>).
-    /// Cached like any conversion, under how the texture is read as well. Without Penumbra, or when it
-    /// can't convert the image, the texture is written uncompressed, which loses nothing.
-    /// </summary>
-    private bool AutoTexture(string sourcePath, IReadOnlyList<TextureUse> uses, string label, out Content content, out string error, out string detail)
-    {
-        var name = Path.GetFileName(sourcePath);
-        _autoUnchecked = false;
-        string Uncompressed(string why, out Content plain, out string failure)
-        {
-            if (!ConvertTexture(sourcePath, TextureCompression.None, label, out plain, out failure, out bool reused))
-                return string.Empty;
-            _autoUnchecked = true;
-            return $"{name}, uncompressed (Auto: {why}){(reused ? " (reused from cache)" : string.Empty)}";
-        }
-
-        if (_req.CheckTexture is not { } convert)
-        {
-            detail = Uncompressed("Penumbra isn't available to check compression", out content, out error);
-            return detail.Length > 0;
-        }
-
-        var key = TextureCache.KeyFor(sourcePath, TextureCompression.Auto, AutoCompression.KeyOf(uses));
-        if (_textures.PathOf(key) is { } hit)
-        {
-            content = Content.FromFile(hit);
-            error   = string.Empty;
-            var head = ReadHead(hit);
-            detail  = AutoCompression.Describe(name, AutoCompression.FormatOf(head), AutoCompression.KeptReason(head), " (reused from cache)");
-            return true;
-        }
-
-        string? decoded = null;
-        try
-        {
-            var input = sourcePath;
-            if (TextureSources.NeedsDecoding(sourcePath))
-            {
-                decoded = TextureSources.DecodeToPng(sourcePath, out error);
-                if (decoded == null)
-                {
-                    content = null!;
-                    detail  = string.Empty;
-                    return false;
-                }
-                input = decoded;
-            }
-
-            _job.Report(new WriteProgress(_done - 1, _total, $"{label} — compressing and checking"));
-            var result = AutoCompression.Encode(input, uses, convert, _stop);
-            content = Keep(key, result.Tex);
-            error   = string.Empty;
-            detail  = AutoCompression.Describe(name, result.Format, result.Kept, string.Empty);
-            return true;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            StudioServices.Log.Information("[Studio] Penumbra did not encode {0} for Auto ({1}); writing it uncompressed", sourcePath, ex.Message);
-            detail = Uncompressed($"Penumbra couldn't encode it: {ex.Message}", out content, out error);
-            return detail.Length > 0;
-        }
-        finally
-        {
-            if (decoded != null)
-            {
-                try { File.Delete(decoded); } catch (Exception) { /* harmless */ }
-            }
-        }
-    }
-
-    /// <summary>The first bytes of a .tex, enough for its header.</summary>
-    private static byte[] ReadHead(string path)
-    {
-        try
-        {
-            using var stream = File.OpenRead(path);
-            var head = new byte[TextureCost.HeaderSize];
-            return stream.Read(head, 0, head.Length) == head.Length ? head : Array.Empty<byte>();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return Array.Empty<byte>();
-        }
-    }
-
-    /// <summary>
-    /// Converts one image, reusing an earlier conversion where the file and the settings are
-    /// unchanged. Compressing is the slowest thing an update does — BC7 on a 4096×4096 image runs the
-    /// better part of a minute across every core — so the progress line carries a percentage while it
-    /// works, and the cache means only new or edited images pay for it again. The result is handed
-    /// back as the cache's file, so a large texture is not held in memory until it is written.
-    ///
-    /// A .tex (or .atex) is already in the game's format and is taken as it is. A TGA is decoded to a
-    /// PNG first, since neither converter reads TGA itself.
-    /// </summary>
-    private bool ConvertTexture(string sourcePath, TextureCompression compression, string label,
-        out Content content, out string error, out bool cached, string? keyFrom = null)
-    {
-        cached = false;
-        content = null!;
-        if (keyFrom == null && TextureSources.IsTex(sourcePath))
-        {
-            if (!TexHeader.TryRead(sourcePath, out _))
-            {
-                error = "not a valid .tex file";
-                return false;
-            }
-            if (Recompresses(sourcePath, compression))
-                return RecompressTex(sourcePath, compression, label, out content, out error, out cached);
-            content = Content.FromFile(sourcePath);
-            error = string.Empty;
-            return true;
-        }
-
-        bool native = _req.ConvertTexture != null && compression != TextureCompression.None;
-        var key = ConversionKey(keyFrom ?? sourcePath, compression);
-        if (_textures.PathOf(key) is { } hit)
-        {
-            content = Content.FromFile(hit);
-            error   = string.Empty;
-            cached  = true;
-            return true;
-        }
-
-        string? decoded = null;
-        try
-        {
-            var input = sourcePath;
-            if (TextureSources.NeedsDecoding(sourcePath))
-            {
-                decoded = TextureSources.DecodeToPng(sourcePath, out error);
-                if (decoded == null)
-                    return false;
-                input = decoded;
-            }
-
-            if (native)
-            {
-                _job.Report(new WriteProgress(_done - 1, _total, $"{label} — compressing"));
-                var scratch = Path.Combine(Path.GetTempPath(), $"instant-edit-{Guid.NewGuid():N}.tex");
-                try
-                {
-                    // Not cut short when a newer change comes along: the conversion is kept, and
-                    // the next update most likely needs it too.
-                    var failure = _req.ConvertTexture!(input, compression, scratch, _stop);
-                    if (failure == null)
-                    {
-                        content = Keep(key, scratch);
-                        error   = string.Empty;
-                        return true;
-                    }
-
-                    // Not fatal: the encoder bundled here can do the same job, only slower.
-                    StudioServices.Log.Information("[Studio] Penumbra did not convert {0} ({1}); compressing it here instead", sourcePath, failure);
-                }
-                finally
-                {
-                    try { File.Delete(scratch); } catch (Exception) { /* a temp file that outlives us is harmless */ }
-                }
-            }
-
-            var progress = new Progress<float>(fraction =>
-                _job.Report(new WriteProgress(_done - 1, _total, $"{label} — compressing {fraction:P0}")));
-
-            if (!TextureConverter.Convert(input, compression, out var data, out error, compression == TextureCompression.None ? null : progress))
-                return false;
-
-            content = Keep(key, data);
-            return true;
-        }
-        finally
-        {
-            if (decoded != null)
-            {
-                try { File.Delete(decoded); } catch (Exception) { /* harmless */ }
-            }
-        }
-    }
-
-    /// <summary>
-    /// What a conversion is cached under. Penumbra and this plugin's own encoder do not produce the
-    /// same bytes, so which one made an entry is part of what identifies it.
-    /// </summary>
-    private string ConversionKey(string source, TextureCompression compression)
-    {
-        bool native = _req.ConvertTexture != null && compression != TextureCompression.None;
-        return TextureCache.KeyFor(source, compression, native ? "penumbra" : "managed");
-    }
-
-    /// <summary>
-    /// A .tex written at another format than it has (a compression picked for the mod's own texture):
-    /// decoded to an image and converted like one, cached under the .tex itself.
-    /// </summary>
-    private bool RecompressTex(string texPath, TextureCompression compression, string label, out Content content, out string error, out bool cached)
-    {
-        content = null!;
-        cached  = false;
-        if (_textures.PathOf(ConversionKey(texPath, compression)) is { } hit)
-        {
-            content = Content.FromFile(hit);
-            error   = string.Empty;
-            cached  = true;
-            return true;
-        }
-
-        string? png = null;
-        try
-        {
-            var bytes = File.ReadAllBytes(texPath);
-            if (!TexHeader.TryRead(bytes, out var head))
-            {
-                error = "not a valid .tex file";
-                return false;
-            }
-            var decoded = InstantEdit.Services.Previews.TextureDecoder.Decode(bytes, Math.Max(head.Width, head.Height));
-            png = Path.Combine(Path.GetTempPath(), $"instant-edit-{Guid.NewGuid():N}.png");
-            using (var image = SixLabors.ImageSharp.Image.LoadPixelData<SixLabors.ImageSharp.PixelFormats.Bgra32>(decoded.Bgra, decoded.Width, decoded.Height))
-                SixLabors.ImageSharp.ImageExtensions.SaveAsPng(image, png);
-            return ConvertTexture(png, compression, label, out content, out error, out cached, keyFrom: texPath);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            error = $"could not decode texture to change format ({ex.Message})";
-            return false;
-        }
-        finally
-        {
-            if (png != null)
-            {
-                try { File.Delete(png); } catch (Exception) { /* harmless */ }
-            }
-        }
-    }
-
-    /// <summary>Puts a conversion into the cache, handing back its file there (or the bytes, with no cache to keep them in).</summary>
-    private Content Keep(string key, byte[] data)
-        => _textures.Store(key, data) is { } path ? Content.FromFile(path) : Content.Of(data);
-
-    /// <summary>Moves a converted file into the cache, handing back its file there (or its bytes, when it cannot be moved).</summary>
-    private Content Keep(string key, string file)
-        => _textures.Adopt(key, file) is { } path ? Content.FromFile(path) : Content.Of(File.ReadAllBytes(file));
-
-    /// <summary>The report line for a converted texture: where it came from, how it was written.</summary>
-    private static string DescribeTexture(string sourcePath, TextureCompression compression, bool cached)
-    {
-        var sourceName = Path.GetFileName(sourcePath);
-        if (TextureSources.IsTex(sourcePath) && !Recompresses(sourcePath, compression))
-            return $"{sourceName}, copied unchanged";
-
-        var format = compression switch
-        {
-            TextureCompression.Bc7 => ", BC7",
-            TextureCompression.Bc3 => ", BC3",
-            TextureCompression.Bc5 => ", BC5",
-            _                      => string.Empty,
-        };
-        return $"{sourceName}{format}{(cached ? " (reused from cache)" : string.Empty)}";
-    }
-
-    /// <summary>A slot's placeholder: a generated square of one colour — see <see cref="DummyTextureLibrary"/>.</summary>
-    private bool DummyTexture(TextureSlot tex, out Content content, out string error, out string detail)
-    {
-        var option = DummyTextureLibrary.Resolve(tex.Type, tex.DummyPreset);
-        error = string.Empty;
-        content = null!;
-
-        var compression = TextureCompressionInfo.ForPlaceholder(tex.Compression);
-        var dummyKey = TextureCache.KeyForGenerated(option, DummyTextureLibrary.Size, compression);
-        var cached = _textures.Get(dummyKey);
-        if (cached == null && TextureConverter.CreateDummy(option, compression, out cached, out error))
-            _textures.Store(dummyKey, cached);
-
-        detail = $"{option.Label.ToLowerInvariant()} {DummyTextureLibrary.Size}x{DummyTextureLibrary.Size} dummy";
-        if (cached == null)
-            return false;
-        content = Content.Of(cached);
+        Provide(plan, Content.Of(converted), prefix + detail, converted.Unchecked);
         return true;
     }
 
@@ -1557,7 +1247,7 @@ internal sealed class ModWriter
                     adoption?.KeepMeta();
                     using var backup = edits.NeedsBackup ? BeginMetaBackup() : null;
                     meta.Save(_modPath, backupFirst: !_req.CreatedHere);
-                    backup?.Commit();
+                    LogUnrecorded(backup?.CommitDone());
                     _report.MetaWritten = true;
                 }
             }
@@ -1615,8 +1305,11 @@ internal sealed class ModWriter
             return null;
         var cacheRoot = Backups.BackupFolder.TryResolve(_req.CacheRoot, out var problem) ?? throw new IOException(problem);
         var operation = _req.Backups.Begin(_modPath, Backups.ModBackupStore.IdOf(_modPath), "Metadata", cacheRoot);
-        operation.KeepMeta();
-        return operation;
+        return operation.OrEnd(() =>
+        {
+            operation.KeepMeta();
+            return operation;
+        });
     }
 
     /// <summary>
@@ -1640,15 +1333,14 @@ internal sealed class ModWriter
     /// <summary>Records the backup of the files made from outside the mod, once they are written. A journal that can't be saved leaves the update as it is.</summary>
     private void CommitAdoption(Backups.BackupOperation? adoption)
     {
-        try
-        {
-            if (_adoptedWritten)
-                adoption?.Commit();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            StudioServices.Log.Warning(ex, "[Studio] Could not record the backup of {0}", _req.ModFolderName);
-        }
+        if (_adoptedWritten)
+            LogUnrecorded(adoption?.CommitDone());
+    }
+
+    private void LogUnrecorded(Exception? failure)
+    {
+        if (failure != null)
+            StudioServices.Log.Warning(failure, "[Studio] Could not record the backup of {0}", _req.ModFolderName);
     }
 
     internal static WriteLedger UnmergedLedger(WriteOutput output, WriteLedger previous)

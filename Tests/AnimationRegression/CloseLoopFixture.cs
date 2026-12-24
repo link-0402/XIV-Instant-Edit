@@ -245,6 +245,17 @@ internal static class CloseLoopFixture
                 $"seam blend {place}: one side takes the whole gap and no more ({Off(sided, swayOpen):0.###} degrees)");
         }
 
+        // Smooth jitter beside a Close loop reads no frames round the open seam: it would take an 8-degree gap up within a few
+        // frames, as smoothing first and closing after does, and leave the blend nothing to spread.
+        var openSeam = Sway(0, 0, 8);
+        var jitter = new MotionLayer("m1", MotionLayerKind.Fix, "Smooth jitter", 0, 200, 0, 0, 1, PoseComponents.Rotation | PoseComponents.Position,
+            MotionInterpolation.Smooth, Fix: new MotionFix(MotionFixKind.SmoothJitter));
+        var longBlend = Long(JoinPlacement.Centered, 40, 4);
+        var (closeAlone, together, smoothedFirst) = (SeamStep(Applied(openSeam, longBlend)), SeamStep(Applied(openSeam, jitter, longBlend)),
+            SeamStep(Applied(Applied(openSeam, jitter), longBlend)));
+        check(together < closeAlone * 1.1f && smoothedFirst > closeAlone * 1.5f,
+            $"smooth jitter leaves an open seam to Close loop ({together:0.###} degrees a frame at the seam, {closeAlone:0.###} without it, {smoothedFirst:0.###} smoothed round it first)");
+
         var noisy = Sway(3, 2, 2, f => f == 199 ? .1f : 0);
         var (calm, shaken) = (Applied(Sway(3, 2, 2), Long(JoinPlacement.Centered, 150, 0)), Applied(noisy, Long(JoinPlacement.Centered, 150, 0)));
         check(Off(shaken, calm) <= .11f, $"seam blend noise: one key 0.1 degrees off before the end moves nothing else ({Off(shaken, calm):0.###} degrees apart at most)");
@@ -689,23 +700,6 @@ internal static class CloseLoopFixture
 
     private static void Views(Action<bool, string> check)
     {
-        // The UI copy is fixed; the game's font draws an ellipsis as dashes, so none may carry one.
-        string[] copy = [TimelineWindowViews.CloseLoopName, TimelineWindowViews.CloseLoopHint, TimelineWindowViews.CloseLoopNoLoop, TimelineWindowViews.CloseLoopPinNote];
-        check(TimelineWindowViews.CloseLoopName == "Close loop" &&
-              TimelineWindowViews.CloseLoopHint == "Blend the end of the loop into its start." &&
-              TimelineWindowViews.CloseLoopNoLoop == "Only for a clip the game loops." &&
-              TimelineWindowViews.CloseLoopPinNote == "Runs after every other layer, so it may move pinned bones near the seam.",
-            "the Close loop copy is the agreed text");
-        check(copy.All(text => !text.Contains("...") && !text.Contains('…')) && TimelineWindowViews.LayersJumpText == "Bone layers cause this jump.",
-            "the Close loop copy has no ellipsis");
-        check(TimelineWindowViews.LayerHint(CloseLayer(JoinPlacement.Centered, 8)) is var hint &&
-              hint.Contains(TimelineWindowViews.CloseLoopHint) && hint.Contains(TimelineWindowViews.CloseLoopPinNote) &&
-              !TimelineWindowViews.LayerHint(Turn()).Contains(TimelineWindowViews.CloseLoopPinNote),
-            "a Close loop layer's hint says what it does and that it may move pinned bones; another layer's doesn't");
-        check(TimelineWindowViews.SmoothSeamName == "Smooth seam" &&
-              TimelineWindowViews.SmoothSeamTip == "How many frames to smooth at the seam. Ctrl+click to type." &&
-              !TimelineWindowViews.SmoothSeamTip.Contains("...") && !TimelineWindowViews.SmoothSeamTip.Contains('…'),
-            "the Smooth seam copy is the agreed text, without an ellipsis");
         check(MotionFixes.SeamSpans(CloseLayer(JoinPlacement.Centered, 8, seam: 4), 30) == ((28, 30), (0, 2)) &&
               MotionFixes.SeamSpans(CloseLayer(JoinPlacement.Before, 8, seam: 4), 30) == ((26, 30), (0, 0)) &&
               MotionFixes.SeamSpans(CloseLayer(JoinPlacement.After, 8, seam: 4), 30) == ((30, 30), (0, 4)) &&

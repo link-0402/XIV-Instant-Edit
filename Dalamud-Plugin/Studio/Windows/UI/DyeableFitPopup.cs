@@ -21,8 +21,6 @@ internal sealed class DyeableFitPopup
     // The fit the popup was opened for, and whether it has been on screen.
     private PendingFit? _shown;
     private bool _began;
-    // Whether a dropdown of the popup was open at the end of the last frame.
-    private bool _dropdownOpen;
 
     public DyeableFitPopup(PortSession session, TextureThumbnailCache thumbnails)
     {
@@ -37,7 +35,6 @@ internal sealed class DyeableFitPopup
         {
             _shown = waiting;
             _began = false;
-            _dropdownOpen = false;
             ImGui.OpenPopup(Id);
         }
 
@@ -60,16 +57,14 @@ internal sealed class DyeableFitPopup
                 ImGui.CloseCurrentPopup();   // dropped meanwhile: its item changed
                 return;
             }
-            // Escape that closes a From dropdown closes only that: ImGui may shut the dropdown before this frame's
-            // drawing, so one open at the end of the last frame counts too.
-            if (ImGui.IsKeyPressed(ImGuiKey.Escape) && !_dropdownOpen && ImGui.IsWindowFocused())
+            var key = Confirm.Keys();
+            if (key == DialogKey.Cancel)
             {
                 Dismiss(fit);
                 ImGui.CloseCurrentPopup();
                 return;
             }
-            DrawContent(fit);
-            _dropdownOpen = ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId);
+            DrawContent(fit, key);
         }
         finally
         {
@@ -85,7 +80,7 @@ internal sealed class DyeableFitPopup
             _session.CancelDyeableFit();
     }
 
-    private void DrawContent(PendingFit fit)
+    private void DrawContent(PendingFit fit, DialogKey key)
     {
         var result = fit.Done.Outcome!.Fit!;
         Lu.Hint("These materials have a diffuse and no index.");
@@ -117,7 +112,7 @@ internal sealed class DyeableFitPopup
                 // Of colour variants, the diffuse it is made from.
                 ImGui.TableNextColumn();
                 bool dyeable = choice.Dyeable;
-                if (ImGui.Checkbox("##dyeable", ref dyeable))
+                if (Lu.Checkbox("##dyeable", ref dyeable))
                     fit.Choices[at] = choice = choice with { Dyeable = dyeable };
                 if (choice.Dyeable && diffuses.Count > 1)
                 {
@@ -139,7 +134,7 @@ internal sealed class DyeableFitPopup
                     using (Lu.Disabled(!choice.Dyeable))
                     {
                         bool masks = choice.Masks;
-                        if (ImGui.Checkbox("##masks", ref masks))
+                        if (Lu.Checkbox("##masks", ref masks))
                             fit.Choices[at] = choice = choice with { Masks = masks };
                     }
                     ImGui.SameLine();
@@ -155,7 +150,7 @@ internal sealed class DyeableFitPopup
                 else
                 {
                     bool normal = choice.Normal;
-                    if (ImGui.Checkbox("##normal", ref normal))
+                    if (Lu.Checkbox("##normal", ref normal))
                         fit.Choices[at] = choice with { Normal = normal };
                 }
                 ImGui.PopID();
@@ -167,7 +162,7 @@ internal sealed class DyeableFitPopup
         Lu.Hint("Unticked materials keep their diffuse.");
         ImGui.Spacing();
         var buttonWidth = Theme.S(110);
-        if (ImGui.Button("Fit", new System.Numerics.Vector2(buttonWidth, 0)))
+        if (ImGui.Button("Fit", new System.Numerics.Vector2(buttonWidth, 0)) || key == DialogKey.Confirm)
         {
             _session.ConfirmDyeableFit();
             ImGui.CloseCurrentPopup();

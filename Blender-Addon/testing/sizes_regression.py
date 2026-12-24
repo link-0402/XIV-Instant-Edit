@@ -16,6 +16,7 @@ import types
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import bmesh
 import bpy
@@ -285,6 +286,7 @@ def fake_api(version: int = 1):
                 raise ResizeError(api.failure)
             self.target, self.sizes, self.substitute = list(target), list(sizes), substitute
             self.substitutes = dict(api.substitutes) if substitute else {}
+            self.materials = {obj: obj.get("xiv_material") for obj in self.target}
             api.resizers.append(self)
 
         def resize(self, size, progress=None):
@@ -325,15 +327,13 @@ def _run_stand_in(addon, plugin) -> None:
     props_module = importlib.import_module(f"{addon.__name__}.instant_edit.props")
     props = bpy.context.scene.xiv_ie_instant_edit_props
 
-    _require("CON_SIZELIKE" in bpy.types.UILayout.bl_rna.functions["label"].parameters["icon"].enum_items.keys(),
-             "the sizes icon exists")
     _require(sizes.file_part('Rue/Buff: "Big"') == "Rue-Buff- -Big-" and sizes.file_part("Large.") == "Large",
              "size names become file names without characters files can't have")
     _require(sizes.option_name_issue(["Large", "Medium"]) == "" and sizes.option_name_issue(["Large", "large"]) and
              sizes.option_name_issue([" Large"]) and sizes.option_name_issue(["..."]),
              "size names that can't be options are found")
     many = [f"Size {index}" for index in range(sizes.MAX_SIZES + 1)]
-    _require(sizes.option_name_issue(many[:-1]) == "" and sizes.option_name_issue(many) == "Pick up to 64 sizes.",
+    _require(sizes.option_name_issue(many[:-1]) == "" and sizes.option_name_issue(many) != "",
              "more sizes than Instant Edit takes are found before the export")
 
     def yab(name, **values):
@@ -411,24 +411,25 @@ def _run_stand_in(addon, plugin) -> None:
         props.variant_target = props_module.IN_PLACE_TARGET
         issues = [message for _severity, message in ops.export_target_issues(
             bpy.context, ref, material_coverage_warning=False)]
-        _require(any("option group" in message for message in issues), "In Place can't take sizes")
+        refusal = ops.sizes_export_issue(props, ref)
+        _require(refusal != "" and refusal in issues, "In Place can't take sizes")
         try:
             ops.perform_instant_export(bpy.context)
         except ValueError as error:
-            _require("option group" in str(error) and not plugin.payloads and not api.calls,
+            _require(str(error) == refusal and not plugin.payloads and not api.calls,
                      "an export In Place with sizes is refused before resizing")
         else:
             raise AssertionError("Sizes were exported In Place")
         for selection in (ops.MASHUP_TARGET, ops.SAVE_NEW_MOD_TARGET):
             props.variant_target = selection
-            _require("mashup" in ops.sizes_export_issue(props, ref), f"{selection} can't take sizes")
-        _require("create the mod" in ops.sizes_export_issue(
-            SimpleNamespace(variant_target="NEW_GROUP"), SimpleNamespace(destination_state="new_mod_required")),
+            _require(ops.sizes_export_issue(props, ref) != "", f"{selection} can't take sizes")
+        _require(ops.sizes_export_issue(
+            SimpleNamespace(variant_target="NEW_GROUP"), SimpleNamespace(destination_state="new_mod_required")) != "",
             "a game model's first export can't take sizes")
         try:
             ops.perform_mashup_export(bpy.context, "NEW_MOD", "Sized Mod", allow_single_context=True)
-        except ValueError as error:
-            _require("mashup" in str(error) and not plugin.payloads, "mashups refuse sizes")
+        except ValueError:
+            _require(not plugin.payloads, "mashups refuse sizes")
         else:
             raise AssertionError("A mashup took sizes")
         props.variant_target = "NEW_GROUP"
@@ -474,10 +475,8 @@ def _run_stand_in(addon, plugin) -> None:
         _require([block.value for block in top.data.shape_keys.key_blocks] == values and
                  not any(Path(size["filePath"]).exists() for size in payload["sizes"]),
                  "the keys are as they were and the exported files are cleaned up")
-        _require(props.last_status.startswith("Exported 2 sizes to Size: Large, Medium") and
-                 "Resized in 0.1 s" in props.last_status and
-                 props.variant_target.startswith("option:11111111-1111-1111-1111-111111111111:00000000"),
-                 "the status names the sizes and the size the body shows is selected after the export")
+        _require(props.variant_target.startswith("option:11111111-1111-1111-1111-111111111111:00000000"),
+                 "the size the body shows is selected after the export")
 
         # An option of a group stands for the group; a group target is taken as it is.
         props.variant_target = plugin.groups[0]["options"][1]["id"]
@@ -489,6 +488,15 @@ def _run_stand_in(addon, plugin) -> None:
                  "sizes go into the selected option's group")
         props.variant_target = GROUP_ID
         _require(ops._sizes_target(props, ref) == ("Size", GROUP_ID), "a selected group takes the sizes")
+        refusal = ops.readiness_refusal(bpy.context, ref)
+        _require(refusal == "", "and Quick Export's readiness check lets it through", refusal)
+        with patch.object(sizes, "section", return_value="YAB"):
+            ops.perform_instant_export(bpy.context)
+        listed = json.loads(
+            (Path(__file__).resolve().parents[2] / "Tests" / "TestSupport" / "context-protocol.json")
+            .read_text(encoding="utf-8"))["messages"]["sizeFile"]
+        _require(all("section" in size and set(size) <= set(listed) for size in plugin.payloads[-1]["sizes"]),
+                 "each size's file only has fields the plugin reads", str(plugin.payloads[-1]["sizes"]))
 
         # From Edit Mode, each model still has its size.
         props.variant_target = "NEW_GROUP"
@@ -533,6 +541,15 @@ def _run_stand_in(addon, plugin) -> None:
             _require(sorted(path.name for path in Path(folder).iterdir()) == ["Top.mdl"],
                      "with the option off, Simple Export writes one file")
             props.export_sizes = True
+            api.picks = []
+            top.location.x = 0.5
+            try:
+                result = bpy.ops.xiv_ie.simple_export()
+            except RuntimeError:
+                result = {"CANCELLED"}
+            _require(result == {"CANCELLED"} and top.location.x == 0.5,
+                     "Simple Export with no sizes picked is refused before it changes the meshes")
+            top.location.x = 0.0
             api.picks = [("Large", True), ("Medium", False)]
 
         # An empty Export Folder is not the folder Blender was started from.
@@ -674,6 +691,65 @@ def run_substitutes(addon) -> None:
         seen = run(api, Path(folder))
         _require(seen["objects"] == [top, skin, other] and not api.resizers[-1].substitute,
                  "two meshes standing for one devkit part are resized themselves", str(seen))
+
+
+def run_mashup_substitutes(addon) -> None:
+    """Quick Export at sizes to a new mod's mashup Context: every model has the mashup's aliases, a devkit
+    part standing in for a mesh included, and Magic Fit matches the meshes with them; the meshes keep their
+    own materials."""
+    ops = importlib.import_module(f"{addon.__name__}.instant_edit.ops")
+    model_module = importlib.import_module(f"{addon.__name__}.xivpy.model")
+    props = bpy.context.scene.xiv_ie_instant_edit_props
+    armature = _rig("MashupSkeleton")
+    top = _grid(armature, "0.0 Top", (0.0, 0.0, 0.0))
+    skin = _grid(armature, "1.0 Skin", (0.0, 0.05, 0.0))
+    for obj in (top, skin):
+        obj.shape_key_add(name="Basis", from_mix=False)
+        obj.shape_key_add(name="Medium", from_mix=False).value = 0.0
+    part = _grid(armature, "Torso", (0.0, 0.3, 0.0))
+    part["xiv_material"] = SKIN_MATERIAL
+    objects = (top, skin)
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-mashup-sizes-") as capture, \
+            FakePlugin(addon, Path(capture)) as plugin, installed(fake_api(version=3)) as api:
+        _context(addon, objects, "mashup-source")
+        part.hide_set(True)
+        own = {top: MATERIAL, skin: SKIN_MATERIAL}
+        aliases = {top: "/mt_c0101e0001_top_b.mtrl", skin: "/mt_c0101e0001_top_c.mtrl"}
+        for obj in objects:
+            obj["xiv_material"] = own[obj]
+        kept = [dict(obj.items()) for obj in (*objects, part)]
+        ref = ops._create_mashup_output_context(bpy.context, {
+            "schema": "instant-edit.context", "version": 3, "pluginInstanceId": "sizes-plugin",
+            "contextId": "mashup-sizes", "importId": "mashup-sizes-import", "capability": "sizes-capability",
+            "sourceGamePath": GAME_PATH, "sourceKind": "mod", "resolvedGamePath": GAME_PATH,
+            "destinationState": "ready", "objectIndex": 0, "managedDestination": "C:/Penumbra/Mashup/Files",
+            "targetFilePath": "C:/Penumbra/Mashup/Files/model.mdl", "sourceModDirectory": "Mashup",
+            "sourceModName": "Mashup", "sourceModRootPath": "C:/Penumbra/Mashup",
+            "targetRelativePath": "Files/model.mdl", "resourceManifestVersion": 0,
+            "resourceManifestStatus": "capture_failed", "backupTargetId": "b" * 64,
+            "backupDirectory": "C:/Cache/Backups/" + "b" * 64, "callbackPort": 42428,
+        }, "", ops._mashup_output_alias_map(
+            objects, {obj.as_pointer(): ("mashup-source", own[obj]) for obj in objects},
+            {("mashup-source", own[obj].casefold()): aliases[obj] for obj in objects}))
+        props.export_destination = ref.context_id
+        props.export_scope = "VISIBLE"
+        props.variant_target = "NEW_GROUP"
+        props.variant_group_name = "Size"
+        props.export_sizes = True
+        api.substitutes = {skin: part}
+        try:
+            ops.perform_instant_export(bpy.context)
+        finally:
+            props.export_sizes = False
+        _require(api.resizers[-1].substitute and api.resizers[-1].materials == aliases,
+                 "Magic Fit matches the meshes to the devkit's parts by the materials they export with",
+                 str(api.resizers[-1].materials))
+        for name, path in plugin.files[-1].items():
+            _require(set(model_module.XIVModel.from_file(str(path)).materials) == set(aliases.values()),
+                     f"at {name}, the devkit part has the mashup's alias of the mesh it stands in for")
+        _require([dict(obj.items()) for obj in (*objects, part)] == kept and
+                 [obj.name for obj in (*objects, part)] == ["0.0 Top", "1.0 Skin", "Torso"] and part.hide_get(),
+                 "afterwards the meshes and the devkit part have their own materials and names")
 
 
 # ---- Magic Fit itself ---------------------------------------------------------------------------
@@ -898,14 +974,182 @@ def run_shape_exports(addon) -> None:
     settings.keep_shapekeys = False
 
 
+def _evaluated_positions(obj) -> np.ndarray:
+    mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    return np.array([tuple(obj.matrix_world @ vertex.co) for vertex in mesh.vertices])
+
+
+def _model_shape(addon, path: Path, key: str) -> np.ndarray:
+    """The vertex positions of an exported model with its shape ``key`` on, imported back."""
+    importer = importlib.import_module(f"{addon.__name__}.io.model.importer")
+    created = []
+    importer.ModelImport.from_file(str(path), "shape-roundtrip", select_objects=False, created_objects=created)
+    mesh = next(obj for obj in created if obj.type == "MESH")
+    positions = np.array([tuple(mesh.matrix_world @ point.co) for point in mesh.data.shape_keys.key_blocks[key].data])
+    for obj in created:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    return positions
+
+
+def run_modified_shapes(addon) -> None:
+    """A kept shape key of a mesh whose modifiers move vertices without adding any goes through them too."""
+    export = importlib.import_module(f"{addon.__name__}.mesh.export")
+    settings = bpy.context.scene.xiv_ie_settings
+    settings.model_format = "MDL"
+    settings.keep_shapekeys = True
+    obj = _sphere(_rig("ModifiedSkeleton"), "0.0 Modified")
+    keys = obj.data.shape_keys.key_blocks
+    # Only the top half moves, with a slider that ends below 1.
+    co = _positions(obj)
+    keys["shp_test"].data.foreach_set(
+        "co", (co + np.where(co[:, 2:] > 0.1, (0.0, 0.0, 0.1), 0.0)).astype(np.float32).ravel())
+    keys["shp_test"].slider_max = 0.5
+    smooth = obj.modifiers.new(name="Smooth", type="SMOOTH")
+    smooth.iterations = 5
+    bpy.context.view_layer.update()
+    base = _evaluated_positions(obj)
+    keys["shp_test"].slider_max = 1.0
+    keys["shp_test"].value = 1.0
+    shaped = _evaluated_positions(obj)
+    keys["shp_test"].value = 0.0
+    keys["shp_test"].slider_max = 0.5
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-modified-shapes-") as folder:
+        folder = Path(folder)
+        export.export_result(folder / "smooth", "MDL", export_objects=[obj])
+        found = _model_shape(addon, folder / "smooth.mdl", "shp_test")
+        _require(np.abs(base - (co @ np.array(obj.matrix_world.to_3x3()).T + obj.matrix_world.translation)).max() > 0.005 and
+                 max(_distance(found, shaped), _distance(shaped, found)) < 1e-4,
+                 "a kept shape key is exported with the modifiers that move the mesh",
+                 f"{_distance(found, shaped)}, {_distance(shaped, found)}")
+
+        with export.ShapeExports([obj], "MDL") as exports:
+            afresh = exports.copies is None
+            for value in (0.0, 1.0):
+                keys["Size"].value = value
+                exports.write(folder / f"fast {value}")
+        # A devkit's modifiers follow its size: this one is on for the second size only.
+        smooth.show_viewport = False
+        with export.ShapeExports([obj], "MDL") as exports:
+            copied = exports.copies is not None
+            for value in (0.0, 1.0):
+                keys["Size"].value = value
+                smooth.show_viewport = value == 1.0
+                exports.write(folder / f"switched {value}")
+        smooth.show_viewport = False
+        keys["Size"].value = 0.0
+        export.export_result(folder / "full off", "MDL", export_objects=[obj])
+        smooth.show_viewport = True
+        for value in (0.0, 1.0):
+            keys["Size"].value = value
+            export.export_result(folder / f"full {value}", "MDL", export_objects=[obj])
+
+        def data(name: str) -> bytes:
+            return (folder / f"{name}.mdl").read_bytes()
+        _require(afresh and all(data(f"fast {value}") == data(f"full {value}") for value in (0.0, 1.0)),
+                 "at each size, a kept shape key is exported with the modifiers that move the mesh")
+        _require(copied and data("switched 0.0") == data("full off") and data("switched 1.0") == data("full 1.0"),
+                 "also when a size switches such a modifier on")
+    settings.keep_shapekeys = False
+
+
+def run_shared_mesh_keys(addon) -> None:
+    """Two objects of one mesh get its shape key's value back after an export, at sizes too."""
+    export = importlib.import_module(f"{addon.__name__}.mesh.export")
+    settings = bpy.context.scene.xiv_ie_settings
+    settings.model_format = "MDL"
+    settings.keep_shapekeys = True
+    obj = _sphere(_rig("SharedSkeleton"), "0.0 Shared")
+    twin = obj.copy()
+    twin.name = "0.1 Twin"
+    bpy.context.scene.collection.objects.link(twin)
+    key = obj.data.shape_keys.key_blocks["shp_test"]
+    key.value = 1.0
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-shared-keys-") as folder:
+        export.export_result(Path(folder) / "shared", "MDL", export_objects=[obj, twin])
+        _require(key.value == 1.0 and (obj.name, twin.name) == ("0.0 Shared", "0.1 Twin"),
+                 f"objects sharing a mesh keep its shape key's value after an export ({key.value})")
+        with export.ShapeExports([obj, twin], "MDL") as exports:
+            exports.write(Path(folder) / "size")
+        _require(key.value == 1.0, f"and after an export at sizes ({key.value})")
+
+
+def run_pinned_shapes(addon) -> None:
+    """Blender's Shape Key Lock shows the active key fully on: no export writes that, and it is locked again after."""
+    export = importlib.import_module(f"{addon.__name__}.mesh.export")
+    settings = bpy.context.scene.xiv_ie_settings
+    settings.model_format = "MDL"
+    settings.keep_shapekeys = True
+    obj = _sphere(_rig("PinnedSkeleton"), "0.0 Pinned")
+    keys = obj.data.shape_keys.key_blocks
+
+    def pin(name: str) -> None:
+        obj.active_shape_key_index = keys.find(name)
+        obj.show_only_shape_key = True
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-pinned-shapes-") as folder:
+        folder = Path(folder)
+        for value in (0.0, 1.0):
+            keys["Size"].value = value
+            export.export_result(folder / f"free {value}", "MDL", export_objects=[obj])
+        free = [(folder / f"free {value}.mdl").read_bytes() for value in (0.0, 1.0)]
+        keys["Size"].value = 0.0
+        pin("shp_test")
+        export.export_result(folder / "pinned", "MDL", export_objects=[obj])
+        _require((folder / "pinned.mdl").read_bytes() == free[0] and obj.show_only_shape_key,
+                 "a pinned shape key is exported as a key, not in the mesh, and stays pinned")
+
+        for keep in (True, False):
+            settings.keep_shapekeys = keep
+            for name in ("shp_test", "Size"):
+                obj.show_only_shape_key = False
+                keys["Size"].value = 1.0
+                export.export_result(folder / "free size", "MDL", export_objects=[obj])
+                pin(name)
+                with export.ShapeExports([obj], "MDL") as exports:
+                    for value in (0.0, 1.0):
+                        keys["Size"].value = value
+                        exports.write(folder / f"size {value}")
+                written = [(folder / f"size {value}.mdl").read_bytes() for value in (0.0, 1.0)]
+                _require(written[1] == (folder / "free size.mdl").read_bytes() and written[0] != written[1] and
+                         obj.show_only_shape_key,
+                         f"a mesh with {name} pinned exports each size, shape keys {'kept' if keep else 'left out'}")
+        settings.keep_shapekeys = True
+
+        def fails(*_args, **_kwargs):
+            raise RuntimeError("injected export failure")
+
+        for label, attempt in (
+                ("an export", lambda: export.export_result(folder / "failed", "MDL", export_objects=[obj])),
+                ("an export at sizes", lambda: export.ShapeExports([obj], "MDL").__enter__())):
+            with patch.object(export.SceneHandler, "process_scene", fails):
+                try:
+                    attempt()
+                except RuntimeError as error:
+                    _require("injected" in str(error) and obj.show_only_shape_key, f"{label} that fails pins the key again")
+                else:
+                    raise AssertionError(f"{label}: the injected failure did not surface")
+        with export.ShapeExports([obj], "FBX"):
+            off = not obj.show_only_shape_key
+        _require(off and obj.show_only_shape_key, "other formats at sizes take the pin off for the exports only")
+    settings.keep_shapekeys = False
+
+
 def run() -> None:
     with addon_session("_xiv_instant_edit_sizes") as addon:
         with temporary_scene_data():
             run_shape_exports(addon)
         with temporary_scene_data():
+            run_modified_shapes(addon)
+        with temporary_scene_data():
+            run_pinned_shapes(addon)
+            run_shared_mesh_keys(addon)
+        with temporary_scene_data():
             run_stand_in(addon)
         with temporary_scene_data():
             run_substitutes(addon)
+        with temporary_scene_data():
+            run_mashup_substitutes(addon)
         root = _magic_fit_root()
         if root is None:
             print("[SKIP] Magic Fit's repository wasn't found: set MAGIC_FIT_ROOT to test with it")

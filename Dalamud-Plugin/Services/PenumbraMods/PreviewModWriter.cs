@@ -411,19 +411,8 @@ internal sealed class PreviewModWriter
         var folder = anchorRelative.Contains('/') ? anchorRelative[..(anchorRelative.LastIndexOf('/') + 1)] : "";
 
         bool MapsTo(JsonNode? value, string relative) => ModPathKeys(JsonString(value) ?? "").Any(key => string.Equals(key, relative, StringComparison.OrdinalIgnoreCase));
-        var entries = new List<JsonObject>();
-        void Visit(JsonNode? node)
-        {
-            if (node is JsonObject entry && entry["Files"] is JsonObject map && map.Any(pair => MapsTo(pair.Value, anchorRelative)))
-                entries.Add(entry);
-        }
-        Visit(meta["DefaultData"]);
-        if (meta["Groups"] is JsonArray groups)
-            foreach (var group in groups.OfType<JsonObject>())
-                foreach (var key in new[] { "Options", "Containers" })
-                    if (group[key] is JsonArray list)
-                        foreach (var entry in list)
-                            Visit(entry);
+        var entries = DataContainers(meta)
+            .Where(entry => entry["Files"] is JsonObject map && map.Any(pair => MapsTo(pair.Value, anchorRelative))).ToList();
         if (entries.Count == 0)
             throw new TextureConflictException($"{modDirectory} no longer maps {anchorRelative}. {recheck}.");
 
@@ -498,17 +487,7 @@ internal sealed class PreviewModWriter
                 if (existed && listedEarlier is null)
                     backup = backups?.Create(target, plan.ModDirectory, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                var temporary = target + $".instant-edit-{Guid.NewGuid():N}.tmp";
-                try
-                {
-                    File.WriteAllBytes(temporary, bytes);
-                    File.Move(temporary, target, true);
-                }
-                finally
-                {
-                    if (File.Exists(temporary))
-                        File.Delete(temporary);
-                }
+                ModFileWrite.Replace(target, bytes);
                 if (!existed)
                     created.Add(target);
                 if (replaced is null)
@@ -535,10 +514,7 @@ internal sealed class PreviewModWriter
         catch
         {
             foreach (var file in created)
-            {
-                try { File.Delete(file); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            }
+                ModFileWrite.TryDelete(file);
             throw;
         }
     }
@@ -565,28 +541,30 @@ internal sealed class PreviewModWriter
                     throw new IOException($"{modDirectory}: {relative} is read-only, so nothing was written.");
                 var temporary = file + $".instant-edit-{Guid.NewGuid():N}.tmp";
                 staged.Add((temporary, file, modDirectory, relative, replaced is null ? string.Empty : PreviewSource.Hash(bytes)));
+                ModFileWrite.Step("write", file);
                 File.WriteAllBytes(temporary, bytes);
             }
-            foreach (var plan in plans)
-            {
-                undo.Remember(Path.Combine(plan.ModRoot, "meta.json"), plan.ModDirectory);
-                foreach (var added in plan.Files)
-                    undo.Remember(added.File, plan.ModDirectory);
-            }
-            foreach (var (_, file, modDirectory, _, _) in staged)
-                undo.Remember(file, modDirectory);
             try
             {
-                // Under the gate to the end, so what the write leaves (meta.json included) is what undo keeps as written.
+                // Under the gate from what undo remembers to the end: a rollback puts back the meta.json this write read, not one a
+                // Studio save replaced since, and what the write leaves (meta.json included) is what undo keeps as written.
                 lock (Studio.Services.Project.ModFiles.Gate)
                 {
+                    foreach (var plan in plans)
+                    {
+                        undo.Remember(Path.Combine(plan.ModRoot, "meta.json"), plan.ModDirectory);
+                        foreach (var added in plan.Files)
+                            undo.Remember(added.File, plan.ModDirectory);
+                    }
+                    foreach (var (_, file, modDirectory, _, _) in staged)
+                        undo.Remember(file, modDirectory);
                     // New files first, so a material written below never names a texture its mod lacks.
                     CommitFileAdditions(plans, backups, replaced);
                     foreach (var (temporary, file, modDirectory, relative, afterHash) in staged)
                     {
                         var beforeHash = replaced is null ? null : PreviewSource.Hash(File.ReadAllBytes(file));
                         var backup = backups?.Create(file, modDirectory, relative);
-                        File.Move(temporary, file, true);
+                        ModFileWrite.Move(temporary, file, true);
                         if (beforeHash is not null)
                             replaced!.Add(ReplacedFile(ModFolderOf(file, relative), modDirectory, relative, string.Empty, beforeHash, afterHash, backup));
                     }
@@ -608,10 +586,8 @@ internal sealed class PreviewModWriter
         finally
         {
             foreach (var (temporary, _, _, _, _) in staged)
-            {
-                try { if (File.Exists(temporary)) File.Delete(temporary); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            }
+                if (File.Exists(temporary))
+                    ModFileWrite.TryDelete(temporary);
         }
     }
 
@@ -709,6 +685,8 @@ internal sealed class PreviewModWriter
             var backupPath = _backups.Resolve(backup.TargetId, backup.Name);
             if ((File.GetAttributes(backupPath) & FileAttributes.ReparsePoint) != 0 || new FileInfo(backupPath).Length == 0)
                 throw new IOException($"The backup {backup.Name} can't be read.");
+            if (!ModelBackupStore.IsWhole(backupPath, source.BackupSha256))
+                throw new IOException(ModelBackupStore.Damaged(source.RelativePath));
             targets.Add((file, source.ModDirectory, source.RelativePath, backupPath));
         }
         return targets;
@@ -730,23 +708,15 @@ internal sealed class PreviewModWriter
             foreach (var (file, modDirectory, relativePath, backupPath) in targets)
             {
                 var made = backups.Create(file, modDirectory, relativePath);
-                var temporary = file + $".instant-edit-{Guid.NewGuid():N}.tmp";
                 try
                 {
-                    File.Copy(backupPath, temporary, false);
-                    File.Move(temporary, file, true);
+                    ModFileWrite.ReplaceWithCopy(backupPath, file);
                 }
                 catch
                 {
                     // The file is as it was, so its new backup would only be read as one more save.
-                    try { File.Delete(made); }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    ModFileWrite.TryDelete(made);
                     throw;
-                }
-                finally
-                {
-                    if (File.Exists(temporary))
-                        File.Delete(temporary);
                 }
                 madeAll.Add(made);
             }
@@ -931,30 +901,9 @@ internal sealed class PreviewModWriter
     /// <summary> Deletes an added file and the folders between it and the mod's folder that are empty then; false when the file stayed. </summary>
     private static bool DeleteAdded(string folder, string path)
     {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
+        if (!ModFileWrite.TryDelete(path))
             return false;
-        }
-        try
-        {
-            for (var current = Path.GetDirectoryName(path); current != null && IsPathWithin(current, folder) &&
-                 !string.Equals(Path.TrimEndingDirectorySeparator(current), folder, StringComparison.OrdinalIgnoreCase);
-                 current = Path.GetDirectoryName(current))
-            {
-                if (!Directory.Exists(current) || (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0 ||
-                    Directory.EnumerateFileSystemEntries(current).Any())
-                    break;
-                Directory.Delete(current);
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // An empty folder left behind holds nothing.
-        }
+        RemoveEmptyFolders(folder, Path.GetDirectoryName(path));
         return true;
     }
 
@@ -1069,22 +1018,10 @@ internal sealed class PreviewWriteUndo
                 if (before is null)
                 {
                     if (File.Exists(file))
-                        File.Delete(file);
+                        ModFileWrite.Delete(file);
                 }
                 else if (!File.Exists(file) || !File.ReadAllBytes(file).AsSpan().SequenceEqual(before))
-                {
-                    var temporary = file + $".instant-edit-{Guid.NewGuid():N}.tmp";
-                    try
-                    {
-                        File.WriteAllBytes(temporary, before);
-                        File.Move(temporary, file, true);
-                    }
-                    finally
-                    {
-                        if (File.Exists(temporary))
-                            File.Delete(temporary);
-                    }
-                }
+                    ModFileWrite.Replace(file, before);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {

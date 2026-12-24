@@ -1293,7 +1293,7 @@ internal sealed class TimelinePreview : IPlayGroupMember, IPlaybackHands
         // What the display starts on is the content's (over a built preview, the built file; else the clip's own), in the port's order.
         var shown = content.Display(current.Document, fresh, actor, state.LivePreview is { } built ? (built.Print, built.Frames) : null);
         if (!port.StartDisplay(actor, shown.Print, shown.Also, decoded, shown.Layers, shown.Excluded, shown.Cuts, shown.Length, shown.SavedDuration,
-                shown.BaseDiffers, shown.PlayedOn, shown.PlayedTracks, shown.SameRace, shown.Links, shown.OwnTracks, site))
+                shown.BaseDiffers, shown.PlayedOn, shown.PlayedTracks, shown.SameRace, shown.Links, shown.OwnTracks, decode.GuidesFor(shown.Cuts), site))
             return false;
         content.DisplayStarted(decoded);
         return true;
@@ -1549,9 +1549,10 @@ internal sealed class TimelinePreview : IPlayGroupMember, IPlaybackHands
                     // A new play: the playhead hasn't taken its time yet.
                     playheadFollowed = false;
                     // OnActor: on its actor whoever the GPose target is now (the logged text names the actor either way). Flag: paused at the
-                    // order's seconds in the same call (a paused clip after a redraw).
+                    // order's seconds in the same call (a paused clip after a redraw). A build and a look reload redraw the character and play from 0.
                     lastPlayed = port.Play(order.Timeline, order.Print, order.OnActor ? null : order.Actor, order.Face, order.OnActor ? order.Actor : null,
-                        ownedReplay: order.Owned, pausedAt: order.Flag ? order.Seconds : null, site: order.Site);
+                        ownedReplay: order.Owned, pausedAt: order.Flag ? order.Seconds : null,
+                        fromZero: order.Site is PlaybackSites.StartPreview or PlaybackSites.AfterReload, site: order.Site);
                     return lastPlayed ? (Answer.Ok, null) : (Answer.No, session.Playback.Error);
                 case PlaybackAct.PlayGame:
                     playheadFollowed = false;
@@ -1608,7 +1609,8 @@ internal sealed class TimelinePreview : IPlayGroupMember, IPlaybackHands
                 {
                     var current = running.Editor!;
                     port.ShowDisplay(PreviewContent.LiveLayers(current.Document), current.Document.ExcludedBones, current.Document.Cuts,
-                        PreviewContent.LiveLength(current.Document), PreviewContent.LiveLinks(current.Document, session.Links));
+                        PreviewContent.LiveLength(current.Document), PreviewContent.LiveLinks(current.Document, session.Links),
+                        decode.GuidesFor(current.Document.Cuts));
                     return (Answer.Ok, null);
                 }
                 case PlaybackAct.EnsureRead:

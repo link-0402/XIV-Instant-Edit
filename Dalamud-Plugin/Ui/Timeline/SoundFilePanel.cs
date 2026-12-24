@@ -466,7 +466,7 @@ internal sealed class SoundFilePanel(GameSoundPlayer? soundPlayer)
         var loops = edit.Loop ?? (target.Attributes & ScdSound.LoopAttribute) != 0;
         using (ImRaii.Disabled(target.Type == ScdSound.Empty))
         {
-            if (ImGui.Checkbox("##sound-loop", ref loops))
+            if (Lu.Checkbox("##sound-loop", ref loops))
                 host.SetEdit(edit with { Loop = loops });
         }
         TimelineUi.Tip("Loops the sound, and sets each audio file to loop from start to end.");

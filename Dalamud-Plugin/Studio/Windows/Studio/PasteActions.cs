@@ -77,11 +77,8 @@ internal sealed class PasteActions
     /// <summary>The Copy entry of an option (or the default files, or a combination).</summary>
     public void CopyOptionItem(OptionRef option)
     {
-        var meta = _session.Project?.Meta;
-        var why = !_editor.CanCopy(out var reason) ? reason
-                : meta != null && !option.IsDefault ? ModPaste.WhyNoCopy(meta, option.Group)
-                : null;
-        if (ImGui.MenuItem("Copy", string.Empty, false, why == null))
+        var why = WhyNoCopy(option.IsDefault ? null : option.Group);
+        if (ImGui.MenuItem("Copy", "Ctrl+C", false, why == null))
             CopyOption(option);
         Lu.Tooltip(why ?? "Copies its files, file swaps and manipulations.");
     }
@@ -89,11 +86,74 @@ internal sealed class PasteActions
     /// <summary>The Copy entry of a group.</summary>
     public void CopyGroupItem(ModGroupView group)
     {
-        var meta = _session.Project?.Meta;
-        var why = !_editor.CanCopy(out var reason) ? reason : meta != null ? ModPaste.WhyNoCopy(meta, group.Id) : null;
-        if (ImGui.MenuItem("Copy group", string.Empty, false, why == null))
+        var why = WhyNoCopy(group.Id);
+        if (ImGui.MenuItem("Copy group", "Ctrl+C", false, why == null))
             CopyGroup(group);
         Lu.Tooltip(why ?? "Copies all options in this group and their contents.");
+    }
+
+    /// <summary>Why a group, or an option of it, can't be copied now; null for <paramref name="groupId"/> is the default files.</summary>
+    private string? WhyNoCopy(string? groupId)
+        => !_editor.CanCopy(out var reason) ? reason
+         : groupId != null && _session.Project?.Meta is { } meta ? ModPaste.WhyNoCopy(meta, groupId)
+         : null;
+
+    /// <summary>Copies an option (Ctrl+C), or says in the status why it can't.</summary>
+    public void Copy(OptionRef option)
+    {
+        if (WhyNoCopy(option.IsDefault ? null : option.Group) is { } why)
+            _session.Notify(why, Severity.Warning);
+        else
+            CopyOption(option);
+    }
+
+    public void Copy(ModGroupView group)
+    {
+        if (WhyNoCopy(group.Id) is { } why)
+            _session.Notify(why, Severity.Warning);
+        else
+            CopyGroup(group);
+    }
+
+    /// <summary>The Duplicate entry of an option, or of a group (<paramref name="option"/> null).</summary>
+    public void DuplicateItem(ModGroupView group, OptionRef? option)
+    {
+        var why = WhyNoDuplicate(group, option);
+        if (ImGui.MenuItem("Duplicate", "Ctrl+D", false, why == null))
+            Duplicate(group, option);
+        Lu.Tooltip(why ?? "Makes a copy right after it.");
+    }
+
+    private string? WhyNoDuplicate(ModGroupView group, OptionRef? option)
+        => WhyNoCopy(group.Id) ?? (option != null ? PenumbraModMeta.WhyNoNewOption(group) : null) ?? (_editor.CanPaste(out var reason) ? null : reason);
+
+    /// <summary>Copies an option, or a group, to right after it, without touching what was copied; says in the status why it can't.</summary>
+    public void Duplicate(ModGroupView group, OptionRef? option)
+    {
+        if (_session.Project is not { } project)
+            return;
+        var meta = project.Meta;
+        if ((WhyNoDuplicate(group, option)) is { } why)
+        {
+            _session.Notify(why, Severity.Warning);
+            return;
+        }
+        var clip = option is { } o ? ModPaste.CopyOption(meta, project.FolderPath, _editor.Name, o) : ModPaste.CopyGroup(meta, project.FolderPath, _editor.Name, group.Id);
+        if (clip == null)
+            return;
+        try
+        {
+            var plan = option != null
+                ? Plan(project, clip, PasteTarget.NewOptionIn(group.Id), ModPaste.UniqueName(group.Options.Select(x => x.Name), clip.Name), null)
+                : Plan(project, clip, PasteTarget.NewGroup, ModPaste.UniqueName(meta.Groups.Select(g => g.Name), clip.Name), null);
+            plan.AfterOption = option;
+            plan.AfterGroup = option == null ? group.Id : null;
+            _editor.Paste(plan);
+        }
+        catch (Exception ex)
+        {
+            _session.Notify(ex.Message, Severity.Warning);
+        }
     }
 
     private void CopyFiles(ResourceNode node, bool withUses)
@@ -220,6 +280,7 @@ internal sealed class PasteActions
         ImGui.SetNextWindowSizeConstraints(new Vector2(Theme.S(480), 0), new Vector2(Theme.S(900), Theme.S(700)));
         if (!ImGui.BeginPopupModal(PastePopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
+        var key = Confirm.Keys();
         var project = _session.Project;
         var clip = _clip;
         if (project == null || clip == null || ModPaste.WhyNot(clip, _target, project.Meta, project.FolderPath) != null)
@@ -275,7 +336,7 @@ internal sealed class PasteActions
         bool ready = problem == null && canPaste && plan is { Blocked.Count: 0 } && _planError == null;
         using (Lu.Disabled(!ready))
         {
-            if (Lu.PrimaryButton("Paste", FontAwesomeIcon.Paste, width: Theme.S(120)) && ready)
+            if ((Lu.PrimaryButton("Paste", FontAwesomeIcon.Paste, width: Theme.S(120)) || key == DialogKey.Confirm) && ready)
             {
                 // Worked out once more right before it goes: the mod may have changed since the dialog last looked.
                 _plannedFor = null;
@@ -288,7 +349,7 @@ internal sealed class PasteActions
             }
         }
         ImGui.SameLine();
-        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
+        if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)) || key == DialogKey.Cancel)
         {
             _clip = null;
             ImGui.CloseCurrentPopup();
@@ -349,15 +410,9 @@ internal sealed class PasteActions
             return _plan;
         _plannedFor = key;
 
-        var meta = project.Meta;
-        var here = meta.AllFiles().Select(f => PathNormalizer.GamePath(f.GamePath)).ToHashSet(StringComparer.Ordinal);
-        var graph = _session.Graph;
         try
         {
-            _plan = ModPaste.Plan(_clip!, _target, _name.Trim().Length > 0 ? _name.Trim() : _clip!.Name, retarget, meta, project.FolderPath,
-                project.RelKeysInUse(readDisk: true),
-                path => here.Contains(PathNormalizer.GamePath(path)) || graph.FindAll(path).Any(),
-                (option, key) => MoveInputs.Replaced(project.Sidecar, option, key));
+            _plan = Plan(project, _clip!, _target, _name.Trim().Length > 0 ? _name.Trim() : _clip!.Name, retarget);
             _planError = null;
         }
         catch (Exception ex)
@@ -366,6 +421,17 @@ internal sealed class PasteActions
             _planError = ex.Message;
         }
         return _plan;
+    }
+
+    private PastePlan Plan(Models.Project.ModProject project, ModClip clip, PasteTarget target, string name, ModRetarget? retarget)
+    {
+        var meta = project.Meta;
+        var here = meta.AllFiles().Select(f => PathNormalizer.GamePath(f.GamePath)).ToHashSet(StringComparer.Ordinal);
+        var graph = _session.Graph;
+        return ModPaste.Plan(clip, target, name, retarget, meta, project.FolderPath,
+            project.RelKeysInUse(readDisk: true),
+            path => here.Contains(PathNormalizer.GamePath(path)) || graph.FindAll(path).Any(),
+            (option, key) => MoveInputs.Replaced(project.Sidecar, option, key));
     }
 
     private void DrawPlan(PastePlan? plan, ModRetarget? retarget, PenumbraModMeta meta)

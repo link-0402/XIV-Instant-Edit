@@ -1284,11 +1284,13 @@ internal static class BodySeamAnalyzer
                 return;
             var valueA = Average(c => pick(c)!.Value.Face);
             var valueB = Average(c => pick(c)!.Value.Body);
-            var off = MathF.Abs(valueA - valueB) > 0.03f;
+            // Judged where the parts differ most, not by the averages: a difference at one wrist or ankle alone shows there.
+            var max = comparisons.Max(c => pick(c)!.Value.MaxDifference);
+            var off = max > 0.03f;
             if (off)
                 blend.Add(sampler);
             findings.Add(new NeckSeamFinding(title, valueA.ToString("0.000"), valueB.ToString("0.000"), off ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
-                detail, off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
+                $"{detail} Values are averaged along the seam (max difference: {max:0.000}).", off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
         Channel("Skin tone influence", SkinMaterial.NormalSampler, c => c.SkinInfluence,
             "How strongly skin colour tints the diffuse (normal map blue). A mismatch may only show on certain skin tones.");

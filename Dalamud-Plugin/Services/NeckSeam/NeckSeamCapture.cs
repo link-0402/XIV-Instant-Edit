@@ -114,6 +114,18 @@ internal static class NeckSeamCapture
         => Flatten(roots).Any(node => node.GamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase) &&
                                       (NeckSeamAnalyzer.IsFaceModel(node.GamePath) || BodySeamAnalyzer.SlotOf(node.GamePath) is not null));
 
+    /// <summary>
+    /// Whether the tree's face and body part models are listed with their materials: just after a redraw the game still loads
+    /// some, and a seam measured then misses them.
+    /// </summary>
+    public static bool SkinLoaded(IReadOnlyList<ResourceNode> roots)
+    {
+        var models = Flatten(roots).Where(node => node.GamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase) &&
+                                                  (NeckSeamAnalyzer.IsFaceModel(node.GamePath) || BodySeamAnalyzer.SlotOf(node.GamePath) is not null)).ToList();
+        return models.Any(node => NeckSeamAnalyzer.IsFaceModel(node.GamePath)) &&
+               models.All(node => node.Children.Any(child => child.GamePath.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase)));
+    }
+
     private static IEnumerable<ResourceNode> Flatten(IEnumerable<ResourceNode> nodes)
     {
         foreach (var node in nodes)

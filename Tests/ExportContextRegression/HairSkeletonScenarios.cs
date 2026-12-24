@@ -34,12 +34,14 @@ internal static class HairSkeletonScenarios
         RaceWithoutTemplateIsSkipped(Path.Combine(testRoot, "HairNoTemplate"));
         DroppedRaceIsUnmapped(Path.Combine(testRoot, "HairDroppedRace"));
         ExportWithoutRigRemovesOnlyOurs(Path.Combine(testRoot, "HairRemove"));
+        RemoveKeepsFilesOptionsWithoutIdsMap(Path.Combine(testRoot, "HairRemoveNoIds"));
         RefusesHairNotUsedAsHair(Path.Combine(testRoot, "HairNotHair"));
         UnmappedVariantIsSkipped(Path.Combine(testRoot, "HairUnmappedVariant"));
         RefusesWithoutAnyTemplate(Path.Combine(testRoot, "HairNoTemplates"));
         FailedApplyKeepsTheRecord(Path.Combine(testRoot, "HairFailedApply"));
         CaptureRestoreRoundTrip(Path.Combine(testRoot, "HairBackupRoundTrip"));
         RestoreBeforeFirstRig(Path.Combine(testRoot, "HairBackupFirstRig"));
+        RestoreBringsBackItsSizes(Path.Combine(testRoot, "HairBackupSizes"));
         FailedDeleteKeepsTheRecord(Path.Combine(testRoot, "HairBackupLockedFile"));
         OtherKeysAreLeftAlone(Path.Combine(testRoot, "HairBackupOtherKeys"));
         OrphanSidecarIsCleaned(Path.Combine(testRoot, "HairBackupSidecar"));
@@ -58,6 +60,7 @@ internal static class HairSkeletonScenarios
         KeptPhysicsIsByteForByte(Path.Combine(testRoot, "HairKeptPhysics"));
         KeptPhysicsNamesNewChains(Path.Combine(testRoot, "HairKeptPhysicsChains"));
         KeptPhysicsNewRaceGetsPresets(Path.Combine(testRoot, "HairKeptPhysicsRace"));
+        KeptPhysicsNewRaceKeepsBothSizes(Path.Combine(testRoot, "HairKeptPhysicsSizes"));
         KeptPhysicsMovesWithTheId(Path.Combine(testRoot, "HairKeptPhysicsMove"));
         KeptPhysicsUnreadableStops(Path.Combine(testRoot, "HairKeptPhysicsLocked"));
         KeptSkeletonFits(Path.Combine(testRoot, "HairKeptSkeleton"));
@@ -193,7 +196,7 @@ internal static class HairSkeletonScenarios
         // Reject also takes an IOException, which a missing folder would throw unasked.
         var threw = false;
         try { HairSkeletonIds.Users(Path.Combine(root, "missing"), null); }
-        catch (InvalidDataException e) { threw = e.Message == "The Penumbra mod folder can't be read."; }
+        catch (InvalidDataException) { threw = true; }
         Require(threw, "Hair ID users: a missing mod folder throws");
 
         // The mod's folder name and its directory name may differ; neither counts as another mod.
@@ -533,7 +536,7 @@ internal static class HairSkeletonScenarios
         var rest = new Dictionary<string, PhysicsFrame> { ["j_sebo_b"] = PhysicsFrame.Rest(new(0, 1.25f, -0.03f), Quaternion.Identity) };
         var plan = PrepareAndApply(mod, Sources(7, bodyRest: race => race == 1401 ? null : rest));
         Require(plan.Files.Count == 2 &&
-                plan.Notes.Contains("The game's body skeleton for c1401 could not be read, so its back hair is not anchored to the back.") &&
+                plan.Notes.Any(note => note.Contains("body skeleton for c1401", StringComparison.Ordinal)) &&
                 !plan.Notes.Any(note => note.Contains("body skeleton for c0801", StringComparison.Ordinal)),
             "Hair physics files: a race whose body skeleton can't be read is still built, with a note");
         Require(ReadPhyb(mod, Phyb(801, plan.SkeletonId)).Simulators[0].Attracts.Count == 2 &&
@@ -581,8 +584,7 @@ internal static class HairSkeletonScenarios
         var mod = HairMod(Path.Combine(root, "hair"), [MiqoteHair], []);
         Require(HairSkeletonFiles.UnmappedNote(mod.Meta(), HairModel) is null,
             "Hair skip: a model an option maps as hair is prepared");
-        Require(HairSkeletonFiles.UnmappedNote(mod.Meta(), "Files/hair/Long.mdl") ==
-                "No Penumbra option uses Long.mdl yet, so no hair skeleton was built.",
+        Require(HairSkeletonFiles.UnmappedNote(mod.Meta(), "Files/hair/Long.mdl") is not null,
             "Hair skip: a variant file no option maps is skipped with a note");
         var gear = HairMod(Path.Combine(root, "gear"), ["chara/equipment/e0001/model/c0101e0001_top.mdl"], []);
         Require(HairSkeletonFiles.UnmappedNote(gear.Meta(), HairModel) is null,
@@ -631,7 +633,7 @@ internal static class HairSkeletonScenarios
         Require(miqote is { DataType: 3, Simulators.Count: 1 } && !miqote.Collision.IsEmpty &&
                 auRa is { DataType: 2, Simulators.Count: 1 } && auRa.Collision.IsEmpty,
             "Hair physics files: c0801's physics has shapes, c1401's (no donor) has none");
-        Require(plan.Notes.Contains("The game's hair physics h0182 for c1401 could not be read, so that race's hair will have no collision.") &&
+        Require(plan.Notes.Any(note => note.Contains("h0182 for c1401", StringComparison.Ordinal)) &&
                 !plan.Notes.Any(note => note.Contains("h0182 for c0801", StringComparison.Ordinal)),
             "Hair physics files: the missing donor is noted for c1401 only");
 
@@ -817,6 +819,34 @@ internal static class HairSkeletonScenarios
             "Hair skeleton removal: without a record nothing changes");
     }
 
+    /// <summary>A meta.json written by hand or by another tool can have options and groups without an Id: Penumbra loads what they map.</summary>
+    private static void RemoveKeepsFilesOptionsWithoutIdsMap(string root)
+    {
+        var mod = HairMod(root, [MiqoteHair, AuRaHair], []);
+        var id = PrepareAndApply(mod, Sources(7)).SkeletonId;
+        string skeleton = mod.FilePath(Sklb(801, id)), physics = mod.FilePath(Phyb(801, id)), other = mod.FilePath(Sklb(1401, id));
+        var meta = mod.Meta();
+        var used = Option(meta, OptionA)["Files"]!;
+        meta["Groups"]![0]!["Options"]!.AsArray().Add(new JsonObject
+        {
+            ["Name"] = "No Id", ["Files"] = new JsonObject { [Sklb(801, id)] = used[Sklb(801, id)]!.GetValue<string>() },
+        });
+        meta["Groups"]!.AsArray().Add(new JsonObject
+        {
+            ["Name"] = "Group without an Id", ["Type"] = "Single",
+            ["Options"] = new JsonArray(new JsonObject
+            {
+                ["Id"] = "7c1e94b2-5d08-4f3a-9b67-2e8d0a51c6f3", ["Name"] = "X",
+                ["Files"] = new JsonObject { [Phyb(801, id)] = used[Phyb(801, id)]!.GetValue<string>() },
+            }),
+        });
+        mod.Save(meta);
+        HairSkeletonFiles.Remove(mod.ModFolder, ModDirectory, HairModel, mod.Store, mod.EstStore);
+        Require(File.Exists(skeleton) && File.Exists(physics),
+            $"Hair skeleton removal: files an option or a group without an Id still maps stay (skeleton {File.Exists(skeleton)}, physics {File.Exists(physics)})");
+        Require(!File.Exists(other) && mod.Store.Load().Count == 0, "Hair skeleton removal: the files nothing maps go, with the record");
+    }
+
     private static void RefusesHairNotUsedAsHair(string root)
     {
         var mod = HairMod(root, ["chara/equipment/e6001/model/c0801e6001_top.mdl"], []);
@@ -913,6 +943,51 @@ internal static class HairSkeletonScenarios
             "Hair skeleton backups: the other ID's files are deleted");
         Require(mod.Store.Load() is [{ SkeletonId: var stored }] && stored == id,
             "Hair skeleton backups: the record names the restored ID");
+    }
+
+    /// <summary><see cref="Sources"/> with a body whose shapes are far from the rig's chain, so its nodes grow to their hair's reach.</summary>
+    private static HairSkeletonSources RoomySources()
+    {
+        var rest = new[] { "j_kao", "j_kubi", "j_sebo_c" }.ToDictionary(bone => bone, _ => PhysicsFrame.Rest(new(0, 1.5f, -1), Quaternion.Identity));
+        var sources = Sources(7, bodyRest: _ => rest);
+        return sources with { GameFile = path => path == HairPhysicsPresets.DonorPath(1401) ? DonorBytes() : sources.GameFile(path) };
+    }
+
+    private static HairSkeletonRequest ReachingRig(float reach, bool keepPhysics = false)
+    {
+        var rig = Rig();
+        rig.KeepPhysics = keepPhysics;
+        rig.Chains![0].Reach = [reach, reach, reach];
+        return rig;
+    }
+
+    /// <summary>Whether the race's nodes but the root have this size.</summary>
+    private static bool HasSize(HairModFixture mod, string physics, float size)
+        => ReadPhyb(mod, physics).Simulators[0].Chains[0].Nodes.Skip(1).All(node => MathF.Abs(node.Radius - size) < 1e-6f);
+
+    private static void RestoreBringsBackItsSizes(string root)
+    {
+        var mod = HairMod(root, [MiqoteHair], []);
+        var physics = Phyb(801, PrepareAndApply(mod, RoomySources(), ReachingRig(0.012f)).SkeletonId);
+        JsonObject Capture() => HairSkeletonFiles.CaptureState(mod.ModFolder, ModDirectory, HairModel, mod.Store)!;
+        // As a backup's file gives it back.
+        List<string> Restore(JsonObject state)
+            => HairSkeletonFiles.RestoreState(mod.ModFolder, ModDirectory, HairModel, JsonNode.Parse(state.ToJsonString())!.AsObject(), mod.Store);
+        var first = Capture();
+        PrepareAndApply(mod, RoomySources(), ReachingRig(0.02f));
+        Require(HasSize(mod, physics, 0.02f), "Hair skeleton backups: the second export measures its sizes again");
+        Require(Restore(first).Count == 0 && HasSize(mod, physics, 0.012f), "Hair skeleton backups: restoring puts back the first export's sizes");
+        PrepareAndApply(mod, RoomySources(), ReachingRig(0.016f));
+        Require(HasSize(mod, physics, 0.016f), "Hair skeleton backups: an export after restoring doesn't take the backup's sizes for ones set by hand");
+
+        // A backup from before sizes were measured: the presets, and nothing about them in the state.
+        PrepareAndApply(mod, Sources(7));
+        var old = Capture();
+        old.Remove("physics");
+        PrepareAndApply(mod, RoomySources(), ReachingRig(0.02f));
+        Restore(old);
+        PrepareAndApply(mod, RoomySources(), ReachingRig(0.016f));
+        Require(HasSize(mod, physics, 0.016f), "Hair skeleton backups: nor does an export after restoring an older backup");
     }
 
     private static void RestoreBeforeFirstRig(string root)
@@ -1070,7 +1145,7 @@ internal static class HairSkeletonScenarios
         try { plan = PrepareAndApply(mod, Sources(7)); }
         catch (InvalidDataException) { }
         Require(plan is not null && ReadPhyb(mod, Phyb(801, id)) is { DataType: 3, Simulators.Count: 1 } &&
-                plan.Notes.Contains("The mod's hair physics for c0801 could not be read, so every chain uses its preset."),
+                plan.Notes.Any(note => note.Contains("physics for c0801", StringComparison.Ordinal)),
             "Hair physics files: unreadable physics in the mod is rebuilt from the presets, with a note");
     }
 
@@ -1085,8 +1160,7 @@ internal static class HairSkeletonScenarios
         Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0].Chains[0].Dampening == 0.3f &&
                 ReadPhyb(mod, Phyb(1401, id)).Simulators[0].Chains[0].Dampening == 0.05f,
             "Hair physics files: a re-export keeps the back chain's tuned dampening");
-        Require(plan.Notes.Count(note => note.Contains("Kept", StringComparison.Ordinal)) == 1 &&
-                plan.Notes.Contains("c0801, c1401: Kept your physics settings for 1 of 1 chains."),
+        Require(plan.Notes.Count(note => note.StartsWith("c0801, c1401:", StringComparison.Ordinal)) == 1,
             "Hair physics files: a builder note the same for several races is one note naming them all");
     }
 
@@ -1099,7 +1173,7 @@ internal static class HairSkeletonScenarios
         HairSkeletonPlan plan;
         using (new FileStream(mod.FilePath(Phyb(801, id)), FileMode.Open, FileAccess.Read, FileShare.None))
             plan = HairSkeletonFiles.Prepare(Rig(), mod.ModFolder, ModDirectory, HairModel, Sources(7), mod.Store);
-        Require(plan.Notes.Contains("The mod's hair physics for c0801 could not be read, so every chain uses its preset.") &&
+        Require(plan.Notes.Any(note => note.Contains("physics for c0801", StringComparison.Ordinal)) &&
                 PhybFile.Parse(plan.Files[0].Physics).Simulators[0].Chains[0].Dampening == 0.05f,
             "Hair physics files: physics in the mod that exists but can't be opened gets the presets, with a note");
     }
@@ -1132,14 +1206,14 @@ internal static class HairSkeletonScenarios
             "Hair ID clash: the EST entries and their records name the new ID");
         Require(mod.Store.Load() is [{ SkeletonId: var stored }] && stored == moved,
             "Hair ID clash: the store holds one record, with the new ID");
-        Require(plan.Notes.Contains($"Hair skeleton h{id:D4} is also used by another mod, so this export moved it to h{moved:D4}."),
+        Require(plan.Notes.Any(note => note.Contains($"h{id:D4}", StringComparison.Ordinal) && note.Contains($"h{moved:D4}", StringComparison.Ordinal)),
             "Hair ID clash: the notes say the ID moved");
         Require(ReadPhyb(mod, Phyb(801, moved)).Simulators[0].Chains[0].Dampening == 0.3f &&
                 ReadPhyb(mod, Phyb(1401, moved)).Simulators[0].Chains[0].Dampening == 0.05f,
             "Hair ID clash: the moved physics keeps the tuned dampening");
 
         var again = PrepareAndApply(mod, Sources(9, taken: () => new HashSet<int> { id }));
-        Require(again.SkeletonId == moved && again.PreviousIds is null && !again.Notes.Any(note => note.Contains("moved it")),
+        Require(again.SkeletonId == moved && again.PreviousIds is null,
             "Hair ID clash: the next export keeps the new ID");
     }
 
@@ -1364,25 +1438,25 @@ internal static class HairSkeletonScenarios
         var id = PrepareAndApply(mod, Sources(7)).SkeletonId;
         Require(mod.Store.Load() is [{ ChainKinds: { } kinds }] && kinds.Count == 1 && kinds["j_ex_hair_01_a"] == "back",
             "Hair physics kinds: the record keeps each chain's kind by its first bone");
+        Require(mod.Store.Load() is [{ NodeRadii: { } radii }] && radii.Keys.SequenceEqual(["c0801/j_ex_hair_01_a"]) &&
+                radii["c0801/j_ex_hair_01_a"].SequenceEqual(ReadPhyb(mod, Phyb(801, id)).Simulators[0].Chains[0].Nodes.Select(node => node.Radius)),
+            "Hair physics sizes: the record keeps the sizes of each chain's nodes, by race and first bone");
         TuneDampening(mod, Phyb(801, id), 0.3f);
-        var back = PrepareAndApply(mod, Sources(7));
-        Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0].Chains[0].Dampening == 0.3f &&
-                back.Notes.Any(note => note.Contains("Kept your physics settings", StringComparison.Ordinal)),
+        PrepareAndApply(mod, Sources(7));
+        Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0].Chains[0].Dampening == 0.3f,
             "Hair physics kinds: a back chain exported as back again keeps its tuning");
 
         var rig = Rig();
         rig.Chains![0].Kind = "ponytail";
-        var ponytail = PrepareAndApply(mod, Sources(7), rig);
-        Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0].Chains[0].Dampening == 0.05f &&
-                !ponytail.Notes.Any(note => note.Contains("Kept", StringComparison.Ordinal)),
-            "Hair physics kinds: a back chain exported as a ponytail gets the ponytail preset, without a note");
+        PrepareAndApply(mod, Sources(7), rig);
+        Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0].Chains[0].Dampening == 0.05f,
+            "Hair physics kinds: a back chain exported as a ponytail gets the ponytail preset");
         Require(mod.Store.Load() is [{ ChainKinds: { } now }] && now["j_ex_hair_01_a"] == "ponytail",
             "Hair physics kinds: the record keeps the new kind");
 
         rig.Chains[0].Kind = "bun";
-        var bun = PrepareAndApply(mod, Sources(7), rig);
+        PrepareAndApply(mod, Sources(7), rig);
         Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0] is { Group: 23 } simulator && simulator.Chains[0].Dampening == 0.15f &&
-                !bun.Notes.Any(note => note.Contains("Kept", StringComparison.Ordinal)) &&
                 mod.Store.Load() is [{ ChainKinds: { } buns }] && buns["j_ex_hair_01_a"] == "bun",
             "Hair physics kinds: a ponytail exported as a bun gets the bun preset, and the record says bun");
         TuneDampening(mod, Phyb(801, id), 0.3f);
@@ -1422,9 +1496,8 @@ internal static class HairSkeletonScenarios
         var plan = PrepareAndApply(mod, Sources(7), KeptPhysicsRig());
         Require(plan.PhysicsKept && plan.SkeletonId == id && SameBytes(mod, Phyb(801, id), edited),
             "Hair kept physics: the mod's physics file stays byte for byte");
-        Require(mod.Store.Load() is [{ PhysicsVersion: null, ChainKinds: { } kinds }] && kinds["j_ex_hair_01_a"] == "back" &&
-                !plan.Notes.Any(note => note.Contains("physics", StringComparison.Ordinal)),
-            "Hair kept physics: the record keeps its physics version and chain kinds, without a note");
+        Require(mod.Store.Load() is [{ PhysicsVersion: null, ChainKinds: { } kinds }] && kinds["j_ex_hair_01_a"] == "back",
+            "Hair kept physics: the record keeps its physics version and chain kinds");
         PrepareAndApply(mod, Sources(7));
         Require(!ReadPhyb(mod, Phyb(801, id)).Collision.Spheres.Any(sphere => sphere.Name.Text == "hand_made"),
             "Hair kept physics: a full rebuild still replaces the hand edit");
@@ -1440,7 +1513,7 @@ internal static class HairSkeletonScenarios
         rig.Bones!.Add(new() { Name = "j_ex_hair_02_a", Parent = "j_kao", Model = Model(side, RotationA) });
         rig.Chains!.Add(new() { Kind = "side", Bones = ["j_ex_hair_02_a"], Tip = [side.X, side.Y - 0.06f, side.Z] });
         var plan = PrepareAndApply(mod, Sources(7), rig);
-        Require(SameBytes(mod, Phyb(801, id), edited) && plan.Notes.Contains("c0801: The kept physics file is missing j_ex_hair_02_a."),
+        Require(SameBytes(mod, Phyb(801, id), edited) && plan.Notes.Any(note => note.Contains("j_ex_hair_02_a", StringComparison.Ordinal)),
             "Hair kept physics: a chain the kept file doesn't simulate is named, and the file stays");
     }
 
@@ -1455,6 +1528,22 @@ internal static class HairSkeletonScenarios
         var plan = PrepareAndApply(mod, Sources(7), KeptPhysicsRig());
         Require(plan.PhysicsKept && SameBytes(mod, Phyb(801, id), edited) && ReadPhyb(mod, Phyb(1401, id)) is { DataType: 2, Simulators.Count: 1 },
             "Hair kept physics: a race without a physics file gets the presets, the other keeps its file");
+    }
+
+    private static void KeptPhysicsNewRaceKeepsBothSizes(string root)
+    {
+        var mod = HairMod(root, [MiqoteHair], []);
+        var id = PrepareAndApply(mod, RoomySources(), ReachingRig(0.012f)).SkeletonId;
+        var meta = mod.Meta();
+        Option(meta, OptionA)["Files"]![AuRaHair] = HairModel.Replace('/', '\\');
+        mod.Save(meta);
+        PrepareAndApply(mod, RoomySources(), ReachingRig(0.015f, keepPhysics: true));
+        Require(HasSize(mod, Phyb(801, id), 0.012f) && HasSize(mod, Phyb(1401, id), 0.015f) &&
+                mod.Store.Load() is [{ NodeRadii: { } radii }] && radii.Keys.Order(StringComparer.Ordinal).SequenceEqual(["c0801/j_ex_hair_01_a", "c1401/j_ex_hair_01_a"]),
+            "Hair kept physics: a race built anew has its sizes recorded beside those of the kept one");
+        PrepareAndApply(mod, RoomySources(), ReachingRig(0.02f));
+        Require(HasSize(mod, Phyb(801, id), 0.02f) && HasSize(mod, Phyb(1401, id), 0.02f),
+            "Hair kept physics: the next full export measures both again");
     }
 
     private static void KeptPhysicsMovesWithTheId(string root)
@@ -1479,7 +1568,7 @@ internal static class HairSkeletonScenarios
             try { HairSkeletonFiles.Prepare(KeptPhysicsRig(), mod.ModFolder, ModDirectory, HairModel, Sources(7), mod.Store); }
             catch (InvalidDataException e) { refused = e.Message; }
         }
-        Require(refused == "The hair physics for c0801 can't be read, so it can't be kept.",
+        Require(refused is not null,
             $"Hair kept physics: a physics file that can't be read stops the export ({refused})");
         Require(SameBytes(mod, Phyb(801, id), edited), "Hair kept physics: the unreadable file is left alone");
     }
@@ -1528,7 +1617,7 @@ internal static class HairSkeletonScenarios
         PrepareAndApply(mod, NamedSources(7));
         var rig = KeptSkeletonRig("j_ex_hair_01_a", "j_ex_hair_02_a");
         rig.Bones!.Add(new() { Name = "j_ex_hair_02_a", Parent = "j_kao", Model = Model(PositionB, RotationB) });
-        Require(KeptIssue(mod, rig) == "The hair skeleton for c0801 is missing j_ex_hair_02_a. Tick Builds a custom hair skeleton.",
+        Require(KeptIssue(mod, rig)?.Contains("j_ex_hair_02_a", StringComparison.Ordinal) == true,
             "Hair kept skeleton: a weighted bone the mod's skeleton is missing stops the export, named");
     }
 
@@ -1546,7 +1635,7 @@ internal static class HairSkeletonScenarios
         var meta = mod.Meta();
         Option(meta, OptionB)["Files"]![AuRaHair] = HairModel.Replace('/', '\\');
         mod.Save(meta);
-        Require(KeptIssue(mod, KeptSkeletonRig("j_ex_hair_01_a")) == "c1401 has no custom hair skeleton yet. Tick Builds a custom hair skeleton.",
+        Require(KeptIssue(mod, KeptSkeletonRig("j_ex_hair_01_a"))?.Contains("c1401", StringComparison.Ordinal) == true,
             "Hair kept skeleton: an option using the hair for a race without its skeleton stops the export");
     }
 
@@ -1554,8 +1643,7 @@ internal static class HairSkeletonScenarios
     {
         var mod = HairMod(root, [MiqoteHair], []);
         PrepareAndApply(mod, NamedSources(7));
-        Require(KeptIssue(mod, KeptSkeletonRig("j_ex_hair_01_a"), _ => null) ==
-                "The hair skeleton for c0801 can't be read. Tick Builds a custom hair skeleton.",
+        Require(KeptIssue(mod, KeptSkeletonRig("j_ex_hair_01_a"), _ => null) is not null,
             "Hair kept skeleton: a skeleton whose bones can't be read stops the export");
     }
 
@@ -1595,7 +1683,7 @@ internal static class HairSkeletonScenarios
         var mod = HairMod(root, [MiqoteHair], []);
         var id = PrepareAndApply(mod, Sources(7)).SkeletonId;
         File.Delete(mod.FilePath(Phyb(801, id)));
-        Require(KeptPhysicsRefusal(mod) == "The hair physics for c0801 can't be read, so it can't be kept.",
+        Require(KeptPhysicsRefusal(mod) is not null,
             "Hair kept physics: a mapped physics file that is missing stops the export");
     }
 

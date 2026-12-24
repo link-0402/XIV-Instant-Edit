@@ -38,9 +38,15 @@ internal static class HairPhysicsBuilder
     /// Back hair and ponytails collide with the donor's shoulders; with a body that has a back yoke (<see cref="HairBodyFit.Yoke"/>)
     /// the right shoulder is the left one mirrored and the yoke lies between them. Buns collide with nothing and get no anchors or springs.
     /// Anchors, springs, body shapes and the back shoulders are always rebuilt.
+    /// A node whose hair reaches past it toward the body (<see cref="HairSkeletonChainRequest.Reach"/>) is as big as that reach, up to
+    /// <see cref="HairPhysicsPresets.MaxRadius"/> and to the room it has at rest (<see cref="HairBodyShapes.Room"/>), and never smaller
+    /// than its preset; so what is kept out of the body is the hair, not the bone inside it. <paramref name="radii"/> takes these sizes by
+    /// first bone, root to tip, for the record. <paramref name="previousRadii"/> are the sizes that record holds for the previous
+    /// file (the presets' without one): a node that has another size now was sized by the user and keeps it.
     /// </summary>
     public static PhybFile Build(HairSkeletonRequest rig, ImmutableArray<SkeletonBone> bones, PhybFile? donor, PhybFile? previous,
-        int? previousVersion, ICollection<string> notes, IReadOnlyDictionary<string, string>? previousKinds = null, HairBody? body = null)
+        int? previousVersion, ICollection<string> notes, IReadOnlyDictionary<string, string>? previousKinds = null, HairBody? body = null,
+        IReadOnlyDictionary<string, float[]>? previousRadii = null, IDictionary<string, float[]>? radii = null)
     {
         if (rig.Chains is not { Count: > 0 } chains)
             return new PhybFile { Version = 0, DataType = 0 };
@@ -95,14 +101,23 @@ internal static class HairPhysicsBuilder
                 var points = RestPoints(chain, model, index);
                 rests.Add(points);
                 HairBodyShapes.FlagNodes(built, points, shapeFlags, plane);
+                var presets = built.Nodes.Select(node => node.Radius).ToArray();
+                var written = presets;
                 if (Previous(previous, simulator.Group, chain, previousKinds) is (var owner, var old))
                 {
                     // Collision bits index the simulator's refs, so they only carry over to the same refs.
                     var sameRefs = owner.Collisions.Select(c => c.Name).SequenceEqual(simulator.Collisions.Select(c => c.Name));
                     Keep(old, built, sameRefs);
+                    if (previousRadii is not null && previousRadii.TryGetValue(chain.Bones![0], out var recorded) && recorded.Length == presets.Length)
+                        written = recorded;
                     tuned ??= owner;
                     kept++;
                 }
+                var fitted = Radii(chain, presets, file.Collision, simulator, built, points, body, kind == "side" ? shapes.FirstOrDefault() : null);
+                for (var i = 0; i < fitted.Length; i++)
+                    if (MathF.Abs(built.Nodes[i].Radius - written[i]) <= SameRadius)
+                        built.Nodes[i].Radius = fitted[i];
+                radii?.TryAdd(chain.Bones![0], fitted);
                 simulator.Chains.Add(built);
                 // Back hair hangs from the back as well as the head, as vanilla back hair does.
                 if (kind == "back" && body is not null && body.Rest.TryGetValue(HairBodyShapes.BackBone, out var back))
@@ -132,6 +147,27 @@ internal static class HairPhysicsBuilder
             notes.Add($"Kept your physics settings for {kept} of {file.Simulators.Sum(s => s.Chains.Count)} chains.");
         file.DataType = file.Collision.IsEmpty ? 2u : 3u;
         return file;
+    }
+
+    /// <summary>Two radii this close are the same one, read back.</summary>
+    private const float SameRadius = 1e-6f;
+
+    /// <summary>
+    /// The sizes of a chain's nodes: the <paramref name="presets"/>, grown to the hair's reach where there is room (<see cref="Build"/>).
+    /// The root keeps its preset, as the animation places it, and without a body there is no telling how much room there is.
+    /// <paramref name="chest"/> is the shape side hair's anchors keep clear of.
+    /// </summary>
+    private static float[] Radii(HairSkeletonChainRequest chain, float[] presets, PhybCollision shapes, PhybSimulator simulator, PhybChain built,
+        List<Vector3> points, HairBody? body, PhybEllipsoid? chest)
+    {
+        var result = presets.ToArray();
+        if (chain.Reach is { } reach && body is not null && simulator.Collisions.Count > 0)
+            for (var i = 1; i < result.Length; i++)
+            {
+                var room = HairBodyShapes.Room(shapes, simulator, built.Nodes[i], points[i], body.Rest, chest);
+                result[i] = MathF.Max(presets[i], MathF.Min(MathF.Min(reach[i], HairPhysicsPresets.MaxRadius), room));
+            }
+        return result;
     }
 
     /// <summary>Chains farther apart than this (mean gap of their moving nodes) aren't tied, so two tails stay apart.</summary>

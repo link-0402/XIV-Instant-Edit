@@ -36,13 +36,15 @@ internal sealed class NaturalMarkSearch
     /// <summary>
     /// Each Natural joints and Fix clipping layer's marks by its key, when found for exactly <paramref name="doc"/>'s cuts, length and layers on
     /// <paramref name="output"/>; empty without such a layer. Null while they are searched, during a <paramref name="gesture"/>, or when the
-    /// search for this key failed.
+    /// search for this key failed. <paramref name="links"/> are the partner tracks; they count only with a Fix clipping layer that follows one.
     /// </summary>
-    public ImmutableDictionary<string, NaturalMarks>? Find(string decodeKey, MotionClip output, TimelineDocument doc, bool gesture)
+    public ImmutableDictionary<string, NaturalMarks>? Find(string decodeKey, MotionClip output, TimelineDocument doc, bool gesture, MotionLinkSet? links = null)
     {
         if (!doc.Motion.Any(layer => layer.Fix?.Kind is MotionFixKind.NaturalJoints or MotionFixKind.Clipping))
             return NoMarks;
-        var key = KeyOf(decodeKey, doc);
+        if (!doc.Motion.Any(ClipPartners.FollowsPartner))
+            links = null;
+        var key = KeyOf(decodeKey, doc, links);
         CancellationToken token;
         lock (gate)
         {
@@ -59,22 +61,23 @@ internal sealed class NaturalMarkSearch
             token = cancel.Token;
         }
         var layers = doc.Motion;
-        Start(() => Build(key, decodeKey, output, layers, token));
+        Start(() => Build(key, decodeKey, output, layers, links, token));
         lock (gate)
             return finished is { } now && now.Key == key ? now.Marks : null;
     }
 
-    /// <summary>What marks are found for: the decode, by reference the cuts and each layer (every edit replaces them), and the length.</summary>
-    private static string KeyOf(string decodeKey, TimelineDocument doc) =>
-        $"{decodeKey}|{RuntimeHelpers.GetHashCode(doc.Cuts)}|{doc.Length}|{string.Join(",", doc.Motion.Select(RuntimeHelpers.GetHashCode))}";
+    /// <summary>What marks are found for: the decode, by reference the cuts, each layer (every edit replaces them) and the partner tracks, and the length.</summary>
+    private static string KeyOf(string decodeKey, TimelineDocument doc, MotionLinkSet? links) =>
+        $"{decodeKey}|{RuntimeHelpers.GetHashCode(doc.Cuts)}|{doc.Length}|{string.Join(",", doc.Motion.Select(RuntimeHelpers.GetHashCode))}" +
+        (links == null ? "" : $"|{RuntimeHelpers.GetHashCode(links)}");
 
-    private void Build(string key, string decodeKey, MotionClip output, ImmutableArray<MotionLayer> layers, CancellationToken token)
+    private void Build(string key, string decodeKey, MotionClip output, ImmutableArray<MotionLayer> layers, MotionLinkSet? links, CancellationToken token)
     {
         var marks = ImmutableDictionary.CreateBuilder<string, NaturalMarks>(StringComparer.Ordinal);
         try
         {
             // Without partner tracks, link layers are left out, as everywhere a partner is missing.
-            MotionEvaluator.Apply(output.Clone(), layers, token, searchMarkers: false, naturalMarks: (layer, found) => marks[layer] = found);
+            MotionEvaluator.Apply(output.Clone(), layers, token, links, searchMarkers: false, naturalMarks: (layer, found) => marks[layer] = found);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -114,7 +117,7 @@ internal sealed class NaturalMarkers(TimelineSession session, MotionDecode decod
             return (null, false);
         var gesture = current.Gesture != TimelineGesture.None || current.History.InGesture;
         var decodeKey = decode.DecodedKey ?? "";
-        var found = search.Find(decodeKey, decode.OutputMotion(current, decoded), doc, gesture);
+        var found = search.Find(decodeKey, decode.OutputMotion(current, decoded), doc, gesture, session.Links);
         return (found ?? search.Last(decodeKey), found != null);
     }
 }

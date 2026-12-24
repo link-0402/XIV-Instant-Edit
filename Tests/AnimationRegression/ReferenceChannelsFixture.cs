@@ -3,6 +3,7 @@ using FFXIVClientStructs.Havok.Animation.Animation;
 using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations;
+using InstantEdit.Services.Animations.Motion;
 
 /// <summary>
 /// Quantized and predictive clips leave unstored channels to the sampling skeleton's reference pose, so in
@@ -116,7 +117,7 @@ internal static class ReferenceChannelsFixture
             [.. Enumerable.Range(0, 3).Select(f => Sample(f, false).Select(AnimationSkeleton.Transform).ToArray())]);
         check(AnimationReferenceChannels.Still(decoded, [2, -1, 9]).SetEquals([2]),
             "Live leaves out a follower still at its reference, and ignores bones outside the skeleton");
-        decoded.Set(1, 2, InstantEdit.Services.Animations.Motion.MotionTransform.From(T(0.162f, -0.002f)));
+        decoded.Set(1, 2, MotionTransform.From(T(0.162f, -0.002f)));
         check(AnimationReferenceChannels.Still(decoded, [2]).Count == 0,
             "Live keeps a follower an edit moved, as the save does");
     }

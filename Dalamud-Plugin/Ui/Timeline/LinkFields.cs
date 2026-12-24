@@ -68,7 +68,7 @@ internal static class LinkFields
         if (link.Bone != PinChains.Hips)
             try
             {
-                chain = PinChains.Chain(skeleton, index, MotionLinks.AsPin(link));
+                chain = PinLayers.Chain(skeleton, index, MotionLinks.AsPin(link));
             }
             catch (InvalidDataException e)
             {
@@ -118,7 +118,7 @@ internal static class LinkFields
                 }
             }
             var keep = link.KeepOffset;
-            if (ImGui.Checkbox("Keep offset##link-keep", ref keep))
+            if (Lu.Checkbox("Keep offset##link-keep", ref keep))
                 current.Commit(MotionEdits.SetLink(current.Document, layer.Key, link with { KeepOffset = keep }));
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(TimelineWindowViews.KeepOffsetTip);
@@ -246,7 +246,7 @@ internal static class LinkFields
                     continue;
                 ImGui.SameLine(0, Theme.Scaled(10));
                 var on = link.Holds.Contains(bone);
-                if (ImGui.Checkbox(label + "##link-hold-" + bone, ref on))
+                if (Lu.Checkbox(label + "##link-hold-" + bone, ref on))
                     Commit(current, layer, link with { Holds = [.. DragHolds.Ends.Select(end => end.Bone).Where(b => b == bone ? on : link.Holds.Contains(b))] }, skeleton);
                 if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                     ImGui.SetTooltip("Stays where it is while the hips move.");

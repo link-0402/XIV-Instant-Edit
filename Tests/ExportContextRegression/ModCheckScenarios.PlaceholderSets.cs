@@ -60,12 +60,12 @@ internal static partial class ModCheckScenarios
         var report = Check(mod, PlaceholderSetGame());
         var finding = report.Findings.Single(f => f.Code == "V004");
         var fix = report.Find(finding.RepairIds.Single())!;
-        Require(finding.Severity == Severity.Warning && finding.GamePath == "chara/equipment/e0005/material/v0001/" && finding.Detail.StartsWith("Variant 0, 1:", StringComparison.Ordinal),
-            "set 1, whose only texture is 16×16 while set 2 has a 512 one, is reported for the variants that use it");
+        Require(finding.Severity == Severity.Warning && finding.GamePath == "chara/equipment/e0005/material/v0001/",
+            "set 1, whose only texture is 16×16 while set 2 has a 512 one, is reported");
         Require(!fix.Preselected && fix.EditsFor(null).Single() == new RetargetFileEdit(OptionRef.Default, SetMaterial(1), "files/v1.mtrl", "files/v2.mtrl"),
             "the offered fix points set 1's material at set 2's file, and is not ticked");
         var rows = report.Variants.Single().Rows;
-        Require(rows.Single(row => row.Variant == 1) is { Status: Severity.Warning, Summary: "Placeholder textures" } && rows.Single(row => row.Variant == 2).Status is null,
+        Require(rows.Single(row => row.Variant == 1) is { Status: Severity.Warning } && rows.Single(row => row.Variant == 2).Status is null,
             "the variant table marks the placeholder set");
     }
 

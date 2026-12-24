@@ -113,7 +113,7 @@ internal static class MotionPenetrations
         if (penetration.Holds.Any(hold => hold is not (PinChains.FootL or PinChains.FootR)) ||
             penetration.Holds.Distinct(StringComparer.Ordinal).Count() != penetration.Holds.Length)
             throw new InvalidDataException($"{name} holds a bone twice or a bone other than the feet.");
-        if (penetration.Sound is { } sound && (string.IsNullOrEmpty(sound.Path) || sound.Entry < 0 || Math.Abs(sound.Timing) > PenetrationStrokes.MaxTiming))
+        if (penetration.Sound is { } sound && (string.IsNullOrEmpty(sound.Path) || sound.Entry < 0 || sound.Timing is < -PenetrationStrokes.MaxTiming or > PenetrationStrokes.MaxTiming))
             throw new InvalidDataException($"{name} has a stroke sound that can't be read.");
     }
 

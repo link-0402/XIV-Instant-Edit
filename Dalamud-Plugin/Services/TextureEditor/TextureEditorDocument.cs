@@ -4,24 +4,29 @@ namespace InstantEdit.Services.TextureEditor;
 
 /// <summary>
 /// A texture open in the editor: its original pixels, a downscaled preview, the painted copy and the adjustment
-/// stack. The stack runs on the painted copy once something was painted, on the original before that.
+/// stack. The stack runs on the painted copy once something was painted, on the original before that. A save leaves
+/// all of them as they are, so every save starts from the original; <see cref="Saved"/> remembers what it saved.
 /// </summary>
 internal sealed class TextureEditorDocument
 {
     public const int PreviewEdge = 1024;
 
-    private int savedRevision;
     private RgbaImage? basePreview;
 
-    public TextureEditorDocument(RgbaImage original)
+    /// <param name="stack">The layers of a texture that was saved with some, and <paramref name="painted"/> its painted copy.</param>
+    public TextureEditorDocument(RgbaImage original, IReadOnlyList<TextureAdjustment>? stack = null, RgbaImage? painted = null)
     {
         Original = original;
         Preview = TextureCompose.Downscale(original, PreviewEdge);
+        Stack.AddRange(stack ?? []);
+        Painted = painted;
+        basePreview = painted is null ? null : TextureCompose.Downscale(painted, PreviewEdge);
+        Saved = new SavedState(Snapshot(), painted != null);
     }
 
-    public RgbaImage Original { get; private set; }
+    public RgbaImage Original { get; }
     /// <summary> The original, downscaled: what Before shows. </summary>
-    public RgbaImage Preview { get; private set; }
+    public RgbaImage Preview { get; }
     /// <summary> The full-size painted copy of the original; null until the first paint. </summary>
     public RgbaImage? Painted { get; private set; }
     /// <summary> What the stack runs on: the painted copy, or the original. </summary>
@@ -30,11 +35,12 @@ internal sealed class TextureEditorDocument
     public RgbaImage BasePreview => basePreview ?? Preview;
     public List<TextureAdjustment> Stack { get; } = [];
     public int Revision { get; private set; }
-    public bool Dirty => Revision != savedRevision;
+    /// <summary> The document as last saved, or as opened. </summary>
+    public SavedState Saved { get; private set; }
+    /// <summary> Something differs from the last save. A stroke or fill counts once the history has it. </summary>
+    public bool Dirty => Saved.Differs(Stack);
 
     public void Touch() => Revision++;
-
-    public RgbaImage ComposePreview() => TextureCompose.Compose(BasePreview, Stack);
 
     /// <summary> A deep copy of the stack, safe to compose on a worker while the UI keeps editing. </summary>
     public IReadOnlyList<TextureAdjustment> Snapshot() => Stack.Select(adjustment => adjustment.Clone()).ToArray();
@@ -81,27 +87,21 @@ internal sealed class TextureEditorDocument
         return TextureCompose.DownscaleRectInto(Painted, basePreview, rect);
     }
 
+    /// <summary> Back to the last save, or to the texture as opened. The history's steps don't fit the document any more. </summary>
     public void Revert()
     {
+        Saved.Restore(this);
+        if (!Saved.Painted)
+        {
+            Painted = null;
+            basePreview = null;
+        }
         Stack.Clear();
-        DropPaint();
-        MarkClean();
+        Stack.AddRange(Saved.Stack.Select(adjustment => adjustment.Clone()));
+        MarkSaved(Saved.Stack);
+        Touch();
     }
 
-    public void ReplaceOriginal(RgbaImage saved)
-    {
-        Original = saved;
-        Preview = TextureCompose.Downscale(saved, PreviewEdge);
-        Stack.Clear();
-        DropPaint();
-        MarkClean();
-    }
-
-    private void DropPaint()
-    {
-        Painted = null;
-        basePreview = null;
-    }
-
-    private void MarkClean() => savedRevision = ++Revision;
+    /// <summary> The texture was saved with <paramref name="stack"/> (a <see cref="Snapshot"/>) over the paint as it is now. </summary>
+    public void MarkSaved(IReadOnlyList<TextureAdjustment> stack) => Saved = new SavedState(stack, Painted != null);
 }

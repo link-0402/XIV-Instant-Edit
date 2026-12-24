@@ -236,6 +236,17 @@ internal static class PenetrationFollowFixture
         }
     }
 
+    /// <summary>A shaft following an opening that moves in and out of its reach, and one only turned toward it (<see cref="WholeClipFixture"/>).</summary>
+    internal static IEnumerable<(string Name, MotionClip Clip, MotionLayer Layer, MotionLinkSet Links)> Examples()
+    {
+        var clip = Crouched(31, 1);
+        var top = Model(clip, 0)[Shaft[0]].Position;
+        var links = Set(Openings(clip, i => top + Ahead * (.15f + .03f * MathF.Sin(i * .2f)) + new Vector3(.02f, 0, 0)));
+        var layer = Layer(Follow(), clip);
+        yield return ("penetration following", clip, layer, links);
+        yield return ("penetration turning", clip, layer with { Penetration = Follow() with { Mode = PenetrationMode.AngleOnly } }, links);
+    }
+
     private static MotionPenetration Follow() =>
         new(PenetrationRole.Giving, PenetrationTarget.Vagina, Partner, Clip, 1, PenetrationMode.Follow, [PinChains.FootL, PinChains.FootR]);
 

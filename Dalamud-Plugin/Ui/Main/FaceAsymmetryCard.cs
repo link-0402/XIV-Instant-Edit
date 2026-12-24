@@ -81,7 +81,7 @@ internal sealed class FaceAsymmetryCard
             ImGui.SameLine();
         }
         var automatic = _config.AutoFaceAsymmetry;
-        if (ImGui.Checkbox("Automatically##quick-face-asymmetry", ref automatic))
+        if (Lu.Checkbox("Automatically##quick-face-asymmetry", ref automatic))
         {
             _config.AutoFaceAsymmetry = automatic;
             _saveConfig();
@@ -101,9 +101,9 @@ internal sealed class FaceAsymmetryCard
             using var busy = ImRaii.Disabled(state == FaceCardState.Working);
             var skin = _config.FaceAsymmetrySkin;
             var brows = _config.FaceAsymmetryBrows;
-            var changed = ImGui.Checkbox("Skin##quick-face-asymmetry", ref skin);
+            var changed = Lu.Checkbox("Skin##quick-face-asymmetry", ref skin);
             ImGui.SameLine();
-            changed |= ImGui.Checkbox("Brows and lashes##quick-face-asymmetry", ref brows);
+            changed |= Lu.Checkbox("Brows and lashes##quick-face-asymmetry", ref brows);
             if (changed)
             {
                 _config.FaceAsymmetrySkin = skin;

@@ -36,7 +36,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly CancellationTokenSource _importStop = new();
     private readonly PenumbraService         _penumbra;
     private readonly OnScreenService         _onScreen;
-    private readonly GlamourerService        _glamourer;
     private readonly ExportContextRegistry   _contexts;
     private readonly BlenderClient           _blender;
     private readonly TextureEditService      _textures;
@@ -59,6 +58,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly GameFileBrowserService  _gameFiles;
     private readonly GameFileExportService   _gameExport;
     private readonly Services.Heels.HeelsOffsetService _heels;
+    private readonly Services.BodyParts.BodyPartsService _bodyParts;
     private readonly Services.FaceAsymmetry.FaceAsymmetryService _faceAsymmetry;
     private readonly Services.Physics.PhysicsBuilderService _physics;
     private readonly Services.Skeletons.HeadTrackingService _headTracking;
@@ -79,6 +79,18 @@ public sealed class Plugin : IDalamudPlugin
     private readonly CacheFolderWindow       _cacheFolderWindow;
     private readonly Ui.SoundLibrary.SoundLibraryWindow _soundLibrary;
     private readonly Ui.ItemEffects.ItemEffectsWindow _itemEffects;
+    private readonly Ui.ModelParts.ModelPartsWindow _modelParts;
+    private readonly Ui.Tours.TourRunner     _tourRunner;
+    private readonly Ui.Tours.TourOverlay    _tourOverlay;
+    private readonly Ui.Tours.ToursWindow    _toursWindow;
+    // Posts a model sent to Blender to the tours.
+    private readonly Action<bool, string, bool> _tourModelSent;
+    // Posts a landed export to the tours.
+    private readonly Action<bool, Models.ResultCode> _tourExportLanded;
+    // Posts a finished build of the draft to the tours.
+    private readonly Action<Studio.Services.BuildReport> _tourBuildFinished;
+    private readonly Ui.Tours.TourWindowHints _tourHints;
+    private readonly Ui.Tours.TourVanillaOffer _tourVanillaOffer;
     private readonly LinkUi.LinkUiHost       _host;
 
     public string Name => "XIV Instant Edit";
@@ -267,7 +279,6 @@ public sealed class Plugin : IDalamudPlugin
             // A new, deleted or renamed mod must show up in the next attribution, not up to 5 s later.
             _penumbra.Ipc.ModsChanged += resourceSources.Invalidate;
             _onScreen  = new OnScreenService(objects, clientState, framework, _penumbra.Ipc, resourceSources, log);
-            _glamourer = new GlamourerService(pi, log);
             _contexts  = new ExportContextRegistry(
                 pluginInstanceId,
                 persistedContexts,
@@ -285,7 +296,8 @@ public sealed class Plugin : IDalamudPlugin
                     lock (_configLock)
                     {
                         _config.ExportContexts = contexts.ToList();
-                        _pi.SavePluginConfig(_config);
+                        try { _pi.SavePluginConfig(_config); }
+                        catch (Exception error) { _log.Warning(error, "Could not save export contexts; the next change retries."); }
                     }
                 },
                 _backups,
@@ -300,6 +312,9 @@ public sealed class Plugin : IDalamudPlugin
                 animationError = "Animation editing is unavailable: " + error.Message;
                 log.Warning(error, "Could not initialize animation editing; other features remain available.");
             }
+            // Your character's posed copy in GPose, wherever the game put it.
+            var parents = new PartnerCollections(_penumbra.Ipc, () => _penumbra.Ipc.Available);
+            YourCopy.Attach(new YourCopyFinder(objects, index => _partners?.PresetAt(index) != null, parents.ParentOf).Find);
             _recorder = new AnimationRecorder(framework, objects, clientState, targets, new CustomizePlusPause(pi, framework, log));
             // The timeline editor: what can be placed, the GPose preview through a temporary mod, and playback on the GPose actor.
             // Lip shape lengths come from the game's Havok, read on the framework thread like the observer's clip lengths.
@@ -429,8 +444,16 @@ public sealed class Plugin : IDalamudPlugin
             _window.AttachTextureCompression(_compression);
             // Simple Heels offsets, measured on the model your character's feet are in and written into it; preview mods' files are left alone.
             _heels = new Services.Heels.HeelsOffsetService(pi, framework, objects, clientState, condition, data, skeletons, _penumbra.Ipc, _penumbra.Previews, resourceSources,
-                [neckSeam.Store, faceAsymmetryPreviews], () => _config.AutoFixHeels, log);
+                [neckSeam.Store, faceAsymmetryPreviews], () => _config.AutoFixHeels, _config.HeelsUndoneModels, undone =>
+                {
+                    _config.HeelsUndoneModels = [.. undone];
+                    SaveConfiguration();
+                }, log);
             _window.AttachHeelsOffset(_heels);
+            // Piercings and pubes of the body mod, added to the worn top and bottom that leave them out.
+            _bodyParts = new Services.BodyParts.BodyPartsService(framework, objects, data, _penumbra.Ipc, _penumbra.Activation, _penumbra.Previews, resourceSources,
+                [neckSeam.Store, faceAsymmetryPreviews], log);
+            _window.AttachBodyParts(_bodyParts);
             // The physics builder: body physics for your skeleton, previewed through a temporary mod and saved into a mod of its own.
             _physics = new Services.Physics.PhysicsBuilderService(pi, _penumbra.Ipc, _penumbra.Physics, _penumbra.Previews, data, framework, objects, clientState, skeletons,
                 hairSkeletons, log, _config, SaveConfiguration,
@@ -451,6 +474,7 @@ public sealed class Plugin : IDalamudPlugin
                 : Task.FromResult<System.Collections.Immutable.ImmutableHashSet<string>?>(null);
             // Fix clipping layers measure your body, with its face, as the Physics window's Fit to my body does.
             _timelineWindow.MeasureClipBody = _physics.MeasureClipBodyAsync;
+            _timelineWindow.MeasureClipPartner = _physics.MeasureClipPartnerAsync;
             // Penetration layers aim at the skin opening, read from each actor's drawn body with its Customize+ profile.
             _timelineWindow.ReadOpenings = _physics.Openings.ReadAsync;
             _timelineWindow.ReadImpactBody = _physics.Openings.ReadImpactAsync;
@@ -464,7 +488,7 @@ public sealed class Plugin : IDalamudPlugin
             _timelineWindow.AttachPoseFolders(_config, SaveConfiguration);
             // Partners: a second GPose actor from a preset, with its Penumbra collection, Glamourer design and Customize+ profile.
             var partnerStore = new PartnerPresetStore(configDirectory, message => log.Warning("{Message}", message));
-            _actorSpawner = new ActorSpawner(framework, clientState, objects, log);
+            _actorSpawner = new ActorSpawner(framework, clientState, objects, interop, log);
             _partners = new PartnerService(partnerStore, _actorSpawner, new PartnerCollections(_penumbra.Ipc, () => _penumbra.Ipc.Available),
                 new GlamourerIpc(pi, log), new CustomizePlusProfiles(pi, log), warn: message => log.Warning("{Message}", message));
             // Each spawned preset gets a Timeline workspace of its own, shown while it is the GPose target; the dock lists them.
@@ -476,8 +500,10 @@ public sealed class Plugin : IDalamudPlugin
             // A partner workspace's preview left by a crash goes now, whether or not that workspace is opened again.
             foreach (var preset in Services.Animations.Preview.AnimationPreviewService.PartnerRecords(configDirectory))
                 _workspaceServices.For(new Ui.Timeline.WorkspaceKey(preset));
+            // The shortcut keys of the windows outside the Timeline, and the pick's Escape, taken from the game while a window waits for a click.
+            _materialKeys = new Ui.Timeline.ShortcutKeys(keyState, framework);
             // In GPose your posed character walks or runs for the builder through the Timeline preview's playback.
-            _physicsWindow = new PhysicsWindow(_physics, _animationPlayback, _config, SaveConfiguration, log, framework);
+            _physicsWindow = new PhysicsWindow(_physics, _animationPlayback, _config, SaveConfiguration, log, framework, _materialKeys);
             // Its walk or run ends the Timeline's preview and Live on that playback or actor first, as a loader play does (cell 23).
             _physicsWindow.OutsidePlay = _timelineWindow.OutsidePlay;
             _window.AttachPhysics(_physicsWindow.Open);
@@ -489,8 +515,6 @@ public sealed class Plugin : IDalamudPlugin
             // Picking a row from the character: a material an open window shows gives its current rows. The windows exist before any pick runs.
             var lookPicker = new Services.Materials.LookPicker(framework, objects, data, _penumbra.Ipc, skeletons, log, index => _materialWindows!.OpenOn(index));
             var materialToasts = new Ui.Main.UiNotifications(_config, notifications, log);
-            // The pick's Escape, taken from the game while a window waits for a click.
-            _materialKeys = new Ui.Timeline.ShortcutKeys(keyState, framework);
             _materialWindows = new Ui.Material.MaterialWindows(_windowSystem, Services.Materials.MaterialPreviewService.RecordedSlots(configDirectory),
                 slot => new Services.Materials.MaterialPreviewService(_penumbra.Ipc, _penumbra.Previews, framework, log, configDirectory,
                     () => TextureFiles.EnsureCacheRoot(_config.TextureCacheDirectory), slot),
@@ -513,12 +537,13 @@ public sealed class Plugin : IDalamudPlugin
             // Test tools for XIV Bridge (Tests/*.md checks), only when running as a dev plugin.
             if (pi.IsDev)
                 _bridgeTools = new Services.Testing.BridgeTools(pi, framework, log, _config, _contexts, _backups, estEntries, _physicsWindow, _materialWindows);
-            // Automatic cache cleanup also removes old exports from the cache's export folder, and the
-            // backups of optimized textures and cleaned-up mods, after the days set in Settings.
+            // Automatic cache cleanup also removes old exports from the cache's export folder, the backups of
+            // optimized textures and cleaned-up mods, and the layers of textures changed since, after the days set in Settings.
             _textures.AdditionalCacheCleanup = () =>
             {
                 _compression.ExpireBackups();
                 _studio?.Backups.Expire(DateTime.UtcNow, TextureFiles.CacheRootFor(_config.TextureCacheDirectory), _config.CacheRetention);
+                _textures.CleanUpProjects(DateTimeOffset.UtcNow);
                 var (files, bytes) = _gameExport.CleanCache(TextureFiles.CacheRootFor(_config.TextureCacheDirectory), _config.CacheRetention);
                 if (files > 0)
                     _log.Information($"Cache cleanup removed {files:N0} old Game Files export files ({bytes / (double)(1L << 20):0.0} MB).");
@@ -526,7 +551,8 @@ public sealed class Plugin : IDalamudPlugin
             if (_config.AutomaticCacheCleanup)
                 _textures.RequestCacheCleanup();
             _exportServer.ImportFailureReceived += _window.ReportImportFailure;
-            _glamourer.AppearanceChanged += _window.OnGlamourerAppearanceChanged;
+            _exportServer.ImportReported += _window.ReportImport;
+            _window.AttachListener(() => _exportServer.Problem);
             // Blender, texture editor and Painter setup, shared by first-time setup and Settings.
             _toolSetup = new ToolSetupViews(_config, SaveConfiguration, _blender, _log);
             // The cache folder window, first-time setup and Settings check folders against Penumbra's mod folder, read on the framework thread.
@@ -540,7 +566,7 @@ public sealed class Plugin : IDalamudPlugin
                 _config,
                 SaveConfiguration,
                 _window.RequestCacheSynchronization,
-                _window.Open,
+                _window.OpenAfterSetup,
                 _pi,
                 _toolSetup,
                 _log,
@@ -559,6 +585,8 @@ public sealed class Plugin : IDalamudPlugin
                 cacheStartupError);
             _settingsWindow.AttachAnimations(_animations, animationError);
             _settingsWindow.AttachSoundTools(_soundTools);
+            _settingsWindow.AttachListener(() => _exportServer.Problem);
+            _settingsWindow.AttachReport(() => SupportReportAsync(framework, objects, animationError, cacheStartupError));
             // A mod added, deleted or renamed in Penumbra shows in Settings' library list while it is open.
             _penumbra.Ipc.ModsChanged += _settingsWindow.ModsChanged;
             // The Mod Browser: Penumbra's mods as a library, a window per open mod, and the modpack builder.
@@ -570,7 +598,14 @@ public sealed class Plugin : IDalamudPlugin
                     ? Studio.Models.RaceInfo.FromCustomize(player.Customize[0], player.Customize[1], player.Customize[4])
                     : null,
                 () => framework.RunOnFrameworkThread(_penumbra.Activation.RedrawPlayerOwnedEntitiesOnFramework), recoveryRoot);
-            _studio.Keys = _materialKeys;   // the build window's Ctrl+Z and Ctrl+Y
+            _studio.Keys = _materialKeys;   // the build and mod windows' shortcuts
+            _studio.Jobs.Turn = (mod, on, collection) => _penumbra.Activation.TurnModAsync(mod, on, collection.Id, collection.Name);
+            _studio.History = (_history, () => HistoryUndoFlow);
+            _studio.OpenHistory = () =>
+            {
+                _window.ShowTab(Ui.MainTab.TextureEdits);
+                _window.Open();
+            };
             // A hair the Mod Browser builds from a Blender stash model with a hair rig gets its skeleton, physics and EST entry.
             var hairSkeletonService = _penumbra.HairSkeletons;
             _studio.HairSkeletons = (rig, modFolder, modDirectory, model) =>
@@ -582,6 +617,7 @@ public sealed class Plugin : IDalamudPlugin
                     : (plan.SkeletonId, hairSkeletonService.Apply(plan, modFolder, modDirectory, model));
             };
             _window.AttachStudio(_studio);
+            _onScreen.ItemName = new WornItemNames(_studio.GameData, data).Of;
             _bridgeTools?.AttachStudio(_studio);
             // Each Mod Browser operation that changed files is one save history entry; a history fault never fails the operation.
             _studio.Backups.Recorded += entry =>
@@ -630,6 +666,8 @@ public sealed class Plugin : IDalamudPlugin
                 (row, save, overwrite) => rowRestore.RestoreAsync(row, save, overwrite), rowRestore.PreviewFile);
             // Undo last save in the Timeline goes through the history too.
             _timelineWindow.AttachHistory(_history, HistoryUndoFlow);
+            // A Material window reads its file again after an undo it didn't start put it back.
+            _materialWindows.AttachHistory(HistoryUndoFlow);
             // Settings > Libraries' Edit: a sound library's files added, edited and removed in one save, each save a Save history entry.
             var activation = _penumbra.Activation;
             _soundLibrary = new Ui.SoundLibrary.SoundLibraryWindow(_config, _animations, data, framework, keyState, log, _soundPlayer, _soundTools, _history,
@@ -652,24 +690,51 @@ public sealed class Plugin : IDalamudPlugin
                 else
                     _itemEffects.OpenWorn(row, actor);
             }, Ui.ItemEffects.ItemEffectsWindow.Block);
+            // Model parts: a worn model's parts hidden, removed or given toggles, previewed through a temporary mod, saved into its mod or a new one.
+            // The preview's slot is past every Material window's: their leftover records have up to three digits, so none of them takes it over.
+            const int partsPreviewSlot = 999;
+            _modelParts = new Ui.ModelParts.ModelPartsWindow(new Services.ModelParts.ModelPartsService(_penumbra.Ipc, _penumbra.Sources, resourceSources, activation,
+                    new Services.PenumbraMods.NewModWriter(_penumbra.Ipc, activation, framework, log, _penumbra.ExportGate),
+                    new Services.Materials.MaterialPreviewService(_penumbra.Ipc, _penumbra.Previews, framework, log, configDirectory,
+                        () => TextureFiles.EnsureCacheRoot(_config.TextureCacheDirectory), partsPreviewSlot),
+                    lookPicker, _studio.Backups, [neckSeam.Store, faceAsymmetryPreviews], data, objects, framework, log, _penumbra.ExportGate, () => _studio.CacheRoot,
+                    () => _config.Studio.ModAuthor),
+                _materialKeys, _history, () => HistoryUndoFlow, _window.EditModelInBlender, log);
+            _window.AttachModelParts(_modelParts.Open);
             _penumbra.Ipc.ModsChanged += _soundLibrary.ModsChanged;
-            // Old backups of optimized textures and cleaned-up mods go after the days set in Settings even with automatic
+            // Old backups of optimized textures and cleaned-up mods, and old texture layers, go after the days set in Settings even with automatic
             // cleanup off, now that they no longer sit in a temp folder that empties itself. Once here, off the framework thread and
             // after every store opened on its final folder; again with each cleanup.
             var compression = _compression;
             var studioBackups = _studio.Backups;
+            var textures = _textures;
             var expiryCache = _config.TextureCacheDirectory;
             var expiryRetention = _config.CacheRetention;
             var history = _history;
+            var expiryStop = _importStop.Token;
             _ = Task.Run(() =>
             {
-                try
+                // Each on its own, so a store that can't be cleaned leaves the others their turn; an unload ends it between two.
+                foreach (var expire in new Action[]
+                         {
+                             compression.ExpireBackups,
+                             () =>
+                             {
+                                 // Before the clean-up: what a crash cut off is listed first, so its copies are kept as long as any other's.
+                                 var stopped = studioBackups.RecoverInterrupted(DateTime.UtcNow, TextureFiles.CacheRootFor(expiryCache), expiryRetention);
+                                 if (stopped.Count > 0)
+                                     _log.Information($"Added {stopped.Count:N0} changes that stopped part-way to the save history.");
+                             },
+                             () => studioBackups.Expire(DateTime.UtcNow, TextureFiles.CacheRootFor(expiryCache), expiryRetention),
+                             () => history.Prune(DateTimeOffset.UtcNow),
+                             () => textures.CleanUpProjects(DateTimeOffset.UtcNow),
+                         })
                 {
-                    compression.ExpireBackups();
-                    studioBackups.Expire(DateTime.UtcNow, TextureFiles.CacheRootFor(expiryCache), expiryRetention);
-                    history.Prune(DateTimeOffset.UtcNow);
+                    if (expiryStop.IsCancellationRequested)
+                        return;
+                    try { expire(); }
+                    catch (Exception error) { _log.Warning(error, "Could not clean up old backups at start."); }
                 }
-                catch (Exception error) { _log.Warning(error, "Could not clean up old backups at start."); }
             });
             // The saves the old stores kept go into the save history once, off the framework thread, as the stores stand now; a backup made
             // after this moment is a live save's. Without Penumbra's mod folder or the real backup store (a cache that didn't open leaves the
@@ -741,7 +806,212 @@ public sealed class Plugin : IDalamudPlugin
                 });
             }
 
+            // Guided tours: the windows mark the controls a tour points at as they draw, and the overlay draws the step over them.
+            _tourRunner = new Ui.Tours.TourRunner(() => _config.CompletedTours, SaveConfiguration, paused: _window.TourPaused,
+                ended: tour => _tourVanillaOffer?.Ended(tour));   // made after the overlay, below
+            // Sends and exports end on workers: what the tours wait for is posted to the framework thread, where the seams read it.
+            var tourEvents = new Ui.Tours.TourEvents();
+            _tourModelSent = (success, gamePath, gameData) => _ = framework.RunOnFrameworkThread(() => tourEvents.ModelSent(success, gamePath, gameData));
+            _window.ModelSent += _tourModelSent;
+            _tourExportLanded = (success, code) => _ = framework.RunOnFrameworkThread(() => tourEvents.ExportLanded(success, code));
+            _exportServer.ExportLanded += _tourExportLanded;
+            // Builds finish on the framework thread, in the Mod Browser's update.
+            _tourBuildFinished = report => tourEvents.BuildFinished(report.Succeeded);
+            _studio.Builds.Finished += _tourBuildFinished;
+            var tourSeams = new Ui.Tours.TourSeams
+            {
+                PenumbraAvailable = () =>
+                {
+                    try { return _penumbra.Ipc.Available; }
+                    catch (Exception e) { _log.Debug(e.Message); return false; }
+                },
+                BlenderOnline = () => _window.BlenderState == BlenderConnectionState.Online,
+                IsGPosing = () => clientState.IsGPosing,
+                OpenMainWindow = _window.Open,
+                ShowTab = _window.ShowTab,
+                TexturesPicked = () => _window.OnScreenTexturesPicked,
+                TextureMenuOpen = () => _window.TextureMenuOpen,
+                IncludeVanilla = () => _config.IncludeVanillaResources,
+                OnScreenReading = () => _onScreen.IsRefreshing && _onScreen.Items.Count == 0,
+                Marked = Ui.Tours.TourTargets.Seen,
+                QuickGroupShown = _window.QuickGroupShown,
+                PhysicsEditorOpen = () => _physicsWindow.IsOpen,
+                HistoryHasRows = () => _window.HistoryHasRows,
+                TextureSessionsAny = () => _textures.Sessions.Count > 0,
+                Now = () => DateTime.Now,
+                ShowOnly = _window.ShowOnly,
+                PickedTextureMenuOpen = () => _window.PickedTextureMenuOpen,
+                HistorySaves = () => _history.Counts.Entries,
+                HistoryUndos = () => _history.Counts.Undone,
+                TextureModNamePending = () => _window.TextureModNamePending,
+                PrefillTextureModName = _window.PrefillTextureModName,
+                TextureEditorOpen = () => _textureEditor.IsOpen,
+                ReopenTextureEditor = _textureEditor.Reopen,
+                TextureEditorOpens = () => _textureEditor.Opens,
+                TextureHasDocument = () => _textureEditor.HasDocument,
+                TextureDirty = () => _textureEditor.Dirty,
+                TextureStackCount = () => _textureEditor.StackCount,
+                TexturePaintSteps = () => _textureEditor.PaintSteps,
+                TextureSaving = () => _textureEditor.Saving,
+                TextureSaves = () => _textureEditor.Saves,
+                TextureSession = () => _textureEditor.ShownSession,
+                TextureSessionNeedsMod = () => _textureEditor.ShownSessionNeedsMod,
+                ModelsSent = () => tourEvents.ModelsSent,
+                LastSentGamePath = () => tourEvents.LastSentGamePath,
+                LastSentWasGame = () => tourEvents.LastSentWasGame,
+                NewModExports = () => tourEvents.NewModExports,
+                ModExports = () => tourEvents.ModExports,
+                PointAtSource = _window.PointAtSource,
+                MaterialOpens = () => _materialWindows.Opens,
+                MaterialOpen = () => _materialWindows.Last?.IsOpen == true,
+                ReopenMaterial = () => _materialWindows.Last?.Reopen(),
+                MaterialLoaded = () => _materialWindows.Last?.Loaded == true,
+                MaterialEdits = () => _materialWindows.Last?.Edits ?? 0,
+                MaterialDirty = () => _materialWindows.Last?.Dirty == true,
+                MaterialEditTarget = () => _materialWindows.Last?.TourEditTarget,
+                MaterialSourceIsGame = () => _materialWindows.Last?.SourceIsGame == true,
+                MaterialPresets = () => _materialWindows.Last?.PresetsAvailable == true,
+                MaterialNaming = () => _materialWindows.Last?.NamingMod == true,
+                MaterialSaving = () => _materialWindows.Last?.Saving == true,
+                PrefillMaterialModName = name => _materialWindows.Last?.PrefillModName(name),
+                TimelineOpen = () => _timelineWindow.IsOpen,
+                ShowTimeline = _timelineWindow.Show,
+                ShowTimelineLoader = _timelineWindow.ShowLoader,
+                ResetTimelineScroll = () => _timelineWindow.Shown.ResetCanvasScroll(),
+                TimelineClipOpen = () => _timelineWindow.ClipTitle != null,
+                TimelineClip = () => _timelineWindow.ClipKey,
+                TimelineClipPicks = () => _timelineWindow.ClipPicks,
+                TimelineAsksDiscard = () => _timelineWindow.Shown.AsksDiscard,
+                TimelineKeptHolds = () => _timelineWindow.KeptHolds,
+                TimelineCutParts = () => _timelineWindow.CutParts,
+                TimelineClipMenuOpen = () => _timelineWindow.Shown.ClipMenuShown,
+                TimelineSounds = () => _timelineWindow.SoundEvents,
+                TimelineSoundPickerOpen = () => _timelineWindow.Shown.SoundPickerShown,
+                TimelinePreviewPrint = () => _timelineWindow.Shown.Preview.Fingerprint,
+                TimelinePreviewBuilding = () => _timelineWindow.Shown.PreviewBuilding,
+                TimelineLive = () => _timelineWindow.LiveOnAny,
+                TimelineLiveBlocked = () => _timelineWindow.LiveBlockedNow,
+                TimelinePaused = () => _timelineWindow.Shown.Paused,
+                TimelinePlaying = () => _timelineWindow.PlayingAny,
+                TimelinePlayhead = () => _timelineWindow.ShownPlayhead,
+                TimelineLength = () => _timelineWindow.ClipLength,
+                TimelineAddLayerMenuOpen = () => _timelineWindow.Shown.AddLayerMenuShown,
+                TimelineOffsetLayers = () => _timelineWindow.OffsetLayers,
+                TimelineLayersOf = _timelineWindow.LayersOf,
+                TimelineJitterFixes = () => _timelineWindow.JitterFixes,
+                TimelineMenuHovered = Ui.Tours.TourTargets.Hovered,
+                TimelineLayerKind = () => _timelineWindow.SelectedLayer?.Kind,
+                TimelineLayerAmount = () => _timelineWindow.SelectedLayer?.Amount,
+                TimelineLookFollow = () => _timelineWindow.SelectedLayer?.Look?.Follow,
+                TimelineDocument = () => _timelineWindow.ShownDocument,
+                TimelineSavePopupOpen = () => _timelineWindow.SavePopupOpen,
+                TimelineLastSave = () => _timelineWindow.Shown.Footer.LastSaveId,
+                TimelineSaving = () => _timelineWindow.SaveWorking,
+                TimelineSavesToNewMod = () => _timelineWindow.SavesToNewMod,
+                TimelineModName = () => _timelineWindow.SaveModName,
+                TimelineOfferedModName = () => _timelineWindow.OfferedModName,
+                KeepTimelineSaveInNewMod = _timelineWindow.KeepSaveInNewMod,
+                TimelineLoops = () => _timelineWindow.ClipLoops,
+                TimelineCutSelected = () => _timelineWindow.CutSelected,
+                TimelineLengthOpen = () => _timelineWindow.Shown.LengthPopupShown,
+                TimelineSpawnOpen = () => _timelineWindow.SpawnPopupShown,
+                TimelinePartners = () => _timelineWindow.PartnersHere,
+                BonesOpen = () => _timelineWindow.Bones.IsOpen,
+                ShowBones = () =>
+                {
+                    _timelineWindow.Bones.IsOpen = true;
+                    _timelineWindow.Bones.BringToFront();
+                },
+                TimelineBone = () => _timelineWindow.Shown.PrimaryBone,
+                TimelineBoneKeyed = () => _timelineWindow.BoneKeyed,
+                ShowPhysics = () => _physicsWindow.ShowForTour(),
+                ShowPhysicsSimple = () => _physicsWindow.ShowForTour(inSimple: true),
+                PhysicsSimpleParts = () => _physicsWindow.SimpleParts,
+                PhysicsSimplePart = () => _physicsWindow.SimplePart,
+                PhysicsLookMoves = _physicsWindow.LookMoves,
+                PhysicsBodyOpen = () => _physicsWindow.BodyOpen,
+                PhysicsBusy = () => _physicsWindow.Working,
+                PhysicsAreas = () => _physicsWindow.AreaCount,
+                PhysicsOpenAreas = () => _physicsWindow.OpenAreas,
+                PhysicsFocus = () => _physicsWindow.Focused,
+                PhysicsTab = () => _physicsWindow.FocusTab,
+                PhysicsCanMirror = () => _physicsWindow.CanMirror,
+                PhysicsRevision = () => _physicsWindow.DocumentRevision,
+                PhysicsPreviewOn = () => _physicsWindow.PreviewShown,
+                PhysicsWalking = () => _physicsWindow.WalkingNow,
+                PhysicsFits = () => _physicsWindow.FitsDone,
+                PhysicsFitOpen = () => _physicsWindow.FitPopupShown,
+                PhysicsSaveOpen = () => _physicsWindow.SavePopupShown,
+                PhysicsSavesToNewMod = () => _physicsWindow.SavesToNewMod,
+                KeepPhysicsSaveInNewMod = _physicsWindow.KeepSaveInNewMod,
+                PhysicsSaves = () => _physicsWindow.OwnSaves,
+                BuildOpen = () => _studio.BuildOpen,
+                OpenBuild = _studio.OpenBuild,
+                // The draft's items as the Mod Browser's tile counts them, also before the build window first read them.
+                BuildItems = () => _studio.Configuration.ModpackItems.Count,
+                BuildBrowsing = () => _studio.Pack.ActiveStage == Studio.Models.StageId.Browse,
+                ShowBuildSetUp = () => _studio.Pack.GoToStage(Studio.Models.StageId.Details),
+                ShowBuildOverview = () => _studio.Pack.GoToStage(Studio.Models.StageId.ModInfo),
+                BuildModName = () => _studio.Pack.ModName,
+                BuildDefaultModName = _studio.Pack.DefaultModName,
+                SetBuildModName = name =>
+                {
+                    _studio.Pack.ModName = name;
+                    _studio.Pack.MarkDirty();
+                },
+                BuildRunning = () => _studio.Builds.IsRunning,
+                BuildBlocked = () => _studio.Builds.CanBuild(out var reason) ? null : reason,
+                BuildsSucceeded = () => tourEvents.BuildsSucceeded,
+            };
+            var tours = Ui.Tours.TourCatalog.Build(tourSeams);
+            _tourOverlay = new Ui.Tours.TourOverlay(_tourRunner);
+            // A tour that asked for Include vanilla offers to untick it again as it ends, the way the tick does.
+            _tourVanillaOffer = new Ui.Tours.TourVanillaOffer(() => _config.IncludeVanillaResources, () => _config.IncludeVanillaResources = false,
+                SaveConfiguration, () => _tourRunner.Running, () => _window.IsOpen && _window.ActiveTab == Ui.MainTab.OnScreen,
+                () => _tourOverlay.Hint, _tourOverlay.ShowHint, _tourOverlay.DismissHint);
+            _bridgeTools?.AttachTours(_tourRunner, _tourOverlay);
+            _toursWindow = new Ui.Tours.ToursWindow(_config, SaveConfiguration, _tourRunner, tours, tourSeams);
+            _window.AttachTours(
+                () => _tourRunner.Start(Ui.Tours.TourCatalog.Find(tours, Ui.Tours.TourCatalog.BasicsKey)!),
+                OpenTours,
+                () => _tourOverlay.ShowHint(new Ui.Tours.TourHint(Ui.Tours.TourTargetIds.MainHeaderTours, "Tours live here", "Open them any time.", "Got it")),
+                () => _tourRunner.Running);
+            // The windows that have a tour: a Tour button in each header, lit while its tour runs, and a hint at it as the window first opens.
+            _tourHints = new Ui.Tours.TourWindowHints(
+            [
+                new(Ui.Tours.TourCatalog.AnimationKey, "Timeline", Ui.Tours.TourTargetIds.TimelineHeaderTour, () => _timelineWindow.IsOpen),
+                new(Ui.Tours.TourCatalog.BonesKey, "Bones window", Ui.Tours.TourTargetIds.BonesHeaderTour, () => _timelineWindow.Bones.IsOpen),
+                // One for each mode, as each has a tour of its own.
+                new(Ui.Tours.TourCatalog.PhysicsSimpleKey, "physics editor", Ui.Tours.TourTargetIds.PhysicsHeaderTour,
+                    () => _physicsWindow.IsOpen && _physicsWindow.InSimple),
+                new(Ui.Tours.TourCatalog.PhysicsKey, "physics editor's Advanced mode", Ui.Tours.TourTargetIds.PhysicsHeaderTour,
+                    () => _physicsWindow.IsOpen && !_physicsWindow.InSimple)
+                {
+                    Body = "A tour goes through its settings with you.",
+                },
+                new(Ui.Tours.TourCatalog.TextureKey, "Texture Editor", Ui.Tours.TourTargetIds.TextureHeaderTour, () => _textureEditor.IsOpen),
+                new(Ui.Tours.TourCatalog.MaterialKey, "material editor", Ui.Tours.TourTargetIds.MaterialHeaderTour, () => _materialWindows.Last?.IsOpen == true),
+                new(Ui.Tours.TourCatalog.BuildKey, "build window", Ui.Tours.TourTargetIds.BuildHeaderTour, () => _studio.BuildOpen)
+                {
+                    Body = "A tour builds your first mod with you.",
+                },
+            ],
+                () => _config.TourHints, () => _config.CompletedTours, () => _config.HintedTours, SaveConfiguration,
+                () => _tourRunner.Running || _window.TourOfferPending || _setupWindow.IsOpen,
+                () => _tourOverlay.Hint, _tourOverlay.ShowHint, _tourOverlay.DismissHint,
+                key => _tourRunner.Resume(Ui.Tours.TourCatalog.Find(tours, key)!),
+                Ui.Tours.TourTargets.Seen, () => Environment.TickCount64);
+            _timelineWindow.HeaderActions.Add(TourAction(Ui.Tours.TourCatalog.AnimationKey, Ui.Tours.TourTargetIds.TimelineHeaderTour));
+            _timelineWindow.Bones.HeaderActions.Add(TourAction(Ui.Tours.TourCatalog.BonesKey, Ui.Tours.TourTargetIds.BonesHeaderTour));
+            _physicsWindow.HeaderActions.Add(TourAction(() => _physicsWindow.InSimple ? Ui.Tours.TourCatalog.PhysicsSimpleKey : Ui.Tours.TourCatalog.PhysicsKey,
+                Ui.Tours.TourTargetIds.PhysicsHeaderTour));
+            _textureEditor.HeaderActions.Add(TourAction(Ui.Tours.TourCatalog.TextureKey, Ui.Tours.TourTargetIds.TextureHeaderTour));
+            // Only the window the last material opened in marks its button, as the material tour points into that one.
+            _materialWindows.AddHeaderAction(window => TourAction(Ui.Tours.TourCatalog.MaterialKey, Ui.Tours.TourTargetIds.MaterialHeaderTour, () => window.TourFocus));
+            _studio.BuildHeaderActions.Add(TourAction(Ui.Tours.TourCatalog.BuildKey, Ui.Tours.TourTargetIds.BuildHeaderTour));
+
             _windowSystem.AddWindow(_window);
+            _windowSystem.AddWindow(_toursWindow);
             _windowSystem.AddWindow(_changelogWindow);
             _windowSystem.AddWindow(_setupWindow);
             _windowSystem.AddWindow(_settingsWindow);
@@ -749,6 +1019,7 @@ public sealed class Plugin : IDalamudPlugin
             _windowSystem.AddWindow(_timelineWindow);
             _windowSystem.AddWindow(_timelineWindow.Bones);
             _windowSystem.AddWindow(_timelineWindow.Poses);
+            _windowSystem.AddWindow(_timelineWindow.ModPresets);
             _windowSystem.AddWindow(_timelineWindow.Overlay);
             _windowSystem.AddWindow(_gposeTimelineIcon);
             _windowSystem.AddWindow(_physicsWindow.Overlay);
@@ -757,11 +1028,18 @@ public sealed class Plugin : IDalamudPlugin
             _windowSystem.AddWindow(_soundLibrary);
             _windowSystem.AddWindow(_itemEffects);
             _windowSystem.AddWindow(new Ui.ItemEffects.ItemEffectsOverlay(_itemEffects));
+            _windowSystem.AddWindow(_modelParts);
+            _windowSystem.AddWindow(new Ui.ModelParts.ModelPartsOverlay(_modelParts));
             _materialWindows.AddJoining();
 
             // Material windows opened while the last frame drew join the system first.
             _host.Draw += _materialWindows.AddJoining;
             _host.Draw += _windowSystem.Draw;
+            // After the windows, which mark the hints' controls, and before the overlay, so a hint that should go is gone this frame.
+            _host.Draw += _tourHints.Tick;
+            _host.Draw += _tourVanillaOffer.Tick;
+            // After the windows, so it sees the controls they marked this frame.
+            _host.Draw += _tourOverlay.Draw;
             // After the windows, so the row hovered this frame is lit this frame.
             _host.Draw += _materialHighlight.Pump;
             _host.Draw += _studio.Draw;
@@ -778,7 +1056,7 @@ public sealed class Plugin : IDalamudPlugin
 
             _commands.AddHandler("/ie", new CommandInfo(OnCommand)
             {
-                HelpMessage = "Opens the XIV Instant Edit window. /ie refresh updates the On Screen list; /ie physics opens the physics builder; /ie cam flies the camera (Escape stops it).",
+                HelpMessage = IeCommand.Help,
             });
             _commands.AddHandler("/iesettings", new CommandInfo((_, _) => _settingsWindow.Open())
             {
@@ -805,34 +1083,44 @@ public sealed class Plugin : IDalamudPlugin
         }
         catch
         {
-            _host.Dispose();
+            // Dalamud never unloads a plugin that failed to load: what had started (the receiver, hooks, temporary mods) goes here.
+            Unload(failedLoad: true);
             throw;
         }
     }
 
     private void OnCommand(string command, string args)
     {
-        if (args.Trim().Equals("refresh", StringComparison.OrdinalIgnoreCase))
+        switch (IeCommand.Parse(args))
         {
-            _onScreen.RequestRefresh(fresh: true);
-            return;
-        }
-        if (args.Trim().Equals("physics", StringComparison.OrdinalIgnoreCase))
-        {
-            _physicsWindow.Open();
-            return;
-        }
-        if (args.Trim().Equals("cam", StringComparison.OrdinalIgnoreCase))
-        {
-            var freeCamera = _timelineWindow.FreeCamera;
-            if (!freeCamera.On && freeCamera.Blocked is { } blocked)
-                _chat.Print(blocked);
-            else
-                freeCamera.Toggle();
-            return;
+            case IeAction.Toggle: ToggleMainUi(); break;
+            case IeAction.OnScreen: OpenTab(MainTab.OnScreen); break;
+            case IeAction.Mods: OpenTab(MainTab.ModBrowser); break;
+            case IeAction.Textures: OpenTab(MainTab.TextureEdits); break;
+            case IeAction.GameFiles: OpenTab(MainTab.GameFiles); break;
+            case IeAction.QuickActions: OpenTab(MainTab.QuickActions); break;
+            case IeAction.Build: _studio.OpenBuild(); break;
+            case IeAction.Timeline: _timelineWindow.Show(); break;
+            case IeAction.Physics: _physicsWindow.Open(); break;
+            case IeAction.Tours: OpenTours(); break;
+            case IeAction.Changes: _changelogWindow.Open(); break;
+            case IeAction.Settings: _settingsWindow.Open(); break;
+            case IeAction.Refresh: _onScreen.RequestRefresh(fresh: true); break;
+            case IeAction.Camera:
+                var freeCamera = _timelineWindow.FreeCamera;
+                if (!freeCamera.On && freeCamera.Blocked is { } blocked)
+                    _chat.Print(blocked);
+                else
+                    freeCamera.Toggle();
+                break;
+            default: _chat.Print(IeCommand.Unknown(args)); break;
         }
 
-        ToggleMainUi();
+        void OpenTab(MainTab tab)
+        {
+            OpenMainUi();
+            _window.ShowTab(tab);
+        }
     }
 
     private void OpenMainUi()
@@ -855,6 +1143,99 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         _window.Toggle();
+    }
+
+    /// <summary> Settings' Copy report: the facts read on the framework thread, files on a worker. </summary>
+    private async Task<string> SupportReportAsync(IFramework framework, IObjectTable objects, string? animationError, string cacheError)
+    {
+        var painter = await Task.Run(Services.Painter.PainterInstallation.InstalledVersion).ConfigureAwait(false);
+        var facts = await framework.RunOnFrameworkThread(() => ReadSupportFacts(objects, painter, animationError, cacheError)).ConfigureAwait(false);
+        return await Task.Run(() =>
+        {
+            // The log sits two folders above the plugin's own config folder.
+            var folder = _pi.ConfigDirectory.Parent?.Parent?.FullName;
+            var lines = folder is null ? null : Services.Support.SupportReport.ReadEnd(Path.Combine(folder, "dalamud.log"));
+            return Services.Support.SupportReport.Build(facts, lines is null ? null : Services.Support.SupportReport.Entries(lines, facts.Private), DateTimeOffset.Now);
+        }).ConfigureAwait(false);
+    }
+
+    private Services.Support.SupportFacts ReadSupportFacts(IObjectTable objects, string painter, string? animationError, string cacheError)
+    {
+        var dalamud = _pi.GetDalamudVersion();
+        var versions = new List<(string, string)>
+        {
+            ("Instant Edit", BlenderClient.CurrentPluginVersion + (_pi.IsDev ? " (dev plugin)" : "")),
+            ("Game", _gameFiles.GameVersion),
+            ("Dalamud", $"{dalamud.Version} {dalamud.BetaTrack}".Trim()),
+            ("Blender add-on", _window.BlenderAddonVersion ?? "not connected"),
+            ("Painter plugin", painter.Length > 0 ? painter : "not installed"),
+        };
+        var others = _pi.InstalledPlugins.ToLookup(plugin => plugin.InternalName, StringComparer.OrdinalIgnoreCase);
+        foreach (var name in new[] { "Penumbra", "Glamourer", "CustomizePlus", "SimpleHeels", "Brio", "Ktisis" })
+            if (others[name].OrderByDescending(plugin => plugin.IsLoaded).FirstOrDefault() is { } plugin)
+                versions.Add((name, plugin.IsLoaded ? plugin.Version.ToString() : $"{plugin.Version} (off)"));
+
+        var config = _config;
+        static string Yes(bool value) => value ? "yes" : "no";
+        return new Services.Support.SupportFacts(versions,
+        [
+            ("Penumbra", _penumbra.Ipc.Available ? null : "no answer"),
+            ("Export receiver", _exportServer.Problem),
+            ("Cache folder", cacheError.Length > 0 ? cacheError : null),
+            ("Animations", animationError ?? _animations?.BakingProblem),
+            ("Sounds", _soundPlayer.Problem),
+            ("Save history", _history.Available ? null : "kept for this session only"),
+        ],
+        [
+            ("Ports", $"Blender {config.BlenderPort}, receiver {config.ListenPort}, Painter {config.PainterPort}"),
+            ("Painter actions", Yes(config.PainterIntegrationEnabled)),
+            ("Own cache folder", Yes(config.CacheFolderConfirmed)),
+            ("Cleanup", config.AutomaticCacheCleanup ? $"after {config.CacheRetentionDays} days" : "by hand"),
+            ("Racial scaling", Yes(config.ApplyRacialScaling)),
+            ("Materials in Blender", Yes(config.ApplyTexturesAndMaterials)),
+            ("Existing skeleton", Yes(config.UseExistingSkeleton)),
+            ("Key bone scale", Yes(config.AnimationKeyScale)),
+            ("Automatic refresh", Yes(config.AutoRefreshOnScreen)),
+            ("Automatic heels", Yes(config.AutoFixHeels)),
+            ("Automatic face asymmetry", Yes(config.AutoFaceAsymmetry)),
+            ("Automatic texture optimizing", Yes(config.AutoCompressTextures)),
+            ("Refit hair UVs", Yes(config.RefitHairUvs)),
+            ("Read installed mods", Yes(config.ReadInstalledMods)),
+        ],
+        [
+            (_penumbra.Ipc.GetModDirectory() ?? "", "<mods>"),
+            (config.TextureCacheDirectory, "<cache>"),
+            (_pi.ConfigDirectory.FullName, "<config>"),
+            (Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "<user>"),
+            // Collections are often named after characters; one-word names ("Default") are left, as they are words of other lines too.
+            .. _penumbra.Ipc.Available
+                ? _penumbra.Ipc.CollectionsOnFramework().Values.Where(name => name.Contains(' ')).Select(name => (name, "<collection>")) : [],
+            .. objects.OfType<Dalamud.Game.ClientState.Objects.SubKinds.IPlayerCharacter>()
+                .Select(actor => (actor.Name.TextValue, "<character>")),
+        ]);
+    }
+
+    /// <summary> A window's Tour button: starts its tour (or goes on with it after a pause), lit while it runs. </summary>
+    private LinkUi.HeaderAction TourAction(string key, string target, Func<bool>? marks = null) => TourAction(() => key, target, marks);
+
+    /// <summary> As above, for a window whose tour depends on what it shows. </summary>
+    private LinkUi.HeaderAction TourAction(Func<string> key, string target, Func<bool>? marks = null)
+        => new(Dalamud.Interface.FontAwesomeIcon.Route, "Tour", () =>
+            {
+                if (_tourRunner.Tour?.Key != key())
+                    _tourHints.Start(key());
+            }, () => _tourRunner.Tour?.Key == key(),
+            (min, max) =>
+            {
+                if (marks?.Invoke() != false)
+                    Ui.Tours.TourTargets.MarkRect(target, min, max);
+            });
+
+    /// <summary> The Tours window; the hint at its button has done its job. </summary>
+    private void OpenTours()
+    {
+        _tourOverlay.DismissHint();
+        _toursWindow.Open();
     }
 
     private void OpenSetupFromSettings()
@@ -913,7 +1294,7 @@ public sealed class Plugin : IDalamudPlugin
         var model = new Services.History.ModelUndoer(async (restore, warnings) =>
         {
             var result = await models.RestoreSourceBackupAsync(restore.ModDirectory, restore.FilePath, restore.ModFolder, restore.RelativePath, restore.GamePath,
-                restore.BackupName, restore.BackupTargetId, restore.ModStableId).ConfigureAwait(false);
+                restore.BackupName, restore.BackupTargetId, restore.ModStableId, restore.BackupHash).ConfigureAwait(false);
             Services.History.HistoryUndoers.Warn(warnings, result.Warnings);
             return result.Success ? null : result.Message;
         }, async restore =>
@@ -950,6 +1331,9 @@ public sealed class Plugin : IDalamudPlugin
         // A heels fix goes back as a preview save, with the heels service told around it, from any button.
         var heels = _heels;
         var heelsUndo = new Services.History.HeelsUndoer(preview, () => heels.HistoryUndoBlock, heels.HistoryUndoStarting);
+        // Added body parts too, then the on/off options they came with.
+        var bodyParts = _bodyParts;
+        var bodyPartsUndo = new Services.History.BodyPartsUndoer(preview, () => bodyParts.HistoryUndoBlock, bodyParts.HistoryUndoStarting, bodyParts.UndoTogglesAsync);
 
         // A Mod Browser row's mod after Penumbra renamed its folder: the one folder in Penumbra's mod folder whose meta.json has its id (none
         // when several do). Read only when the row's own folder is gone, off the framework thread.
@@ -963,10 +1347,10 @@ public sealed class Plugin : IDalamudPlugin
             return found.Count == 1 ? found[0] : null;
         }
 
-        // A single save by its journal, a Save every actor row by its batch.
+        // A single save by its journal, a Save every actor row by its batch. One kept only for its layers has expired.
         var animations = _animations;
         Models.AnimationEditJournal? Journal(Services.History.HistoryEntry entry)
-            => animations?.Recovery.FirstOrDefault(journal => journal.Id.ToString("N") == entry.Record);
+            => animations?.Recovery.FirstOrDefault(journal => !journal.LayersOnly && journal.Id.ToString("N") == entry.Record);
         Guid? Batch(Services.History.HistoryEntry entry)
             => entry.Source == Services.History.HistorySource.AnimationBatch && Guid.TryParseExact(entry.Record, "N", out var batch) ? batch : null;
         // The saves the entry undoes: the batch's, or the one by its journal.
@@ -1012,7 +1396,14 @@ public sealed class Plugin : IDalamudPlugin
             folder => framework.RunOnFrameworkThread(() => _studio.RecheckAfterRestore(folder)).GetAwaiter().GetResult(),
             folder => framework.RunOnFrameworkThread(() => _studio.RestoreBlockFor(folder)).GetAwaiter().GetResult(),
             folder => framework.RunOnFrameworkThread(() => _studio.HoldForRestore(folder)).GetAwaiter().GetResult(),
-            folder => framework.RunOnFrameworkThread(() => _studio.ReleaseRestoreHold(folder)).GetAwaiter().GetResult());
+            folder => framework.RunOnFrameworkThread(() => _studio.ReleaseRestoreHold(folder)).GetAwaiter().GetResult(),
+            _studio.RedrawPlayer);
+        _studio.RedoRow = (row, folder) => Task.Run<IReadOnlyList<string>>(() =>
+        {
+            var warnings = new List<string>();
+            modBrowser.Redo(row, folder, warnings);
+            return warnings;
+        });
 
         // A sound library by its folder in Penumbra's mod folder as it is now, read on the framework thread; its backups are the Mod
         // Browser's copies in the cache by content, as the cache folder is now. Refused while the Sound library window saves it (asked on
@@ -1074,8 +1465,11 @@ public sealed class Plugin : IDalamudPlugin
             () => framework.RunOnFrameworkThread(() => _physicsWindow?.HistoryUndoBlock).GetAwaiter().GetResult());
 
         return new Services.History.HistoryUndo(_history,
-            Services.History.HistoryUndoers.Build(preview, model, texture, compressionUndo, refit, animation, modBrowser, soundLibrary, physicsUndo, heelsUndo),
-            Services.History.HistoryImport.HashFile, BackupExists, ModFolderOf);
+            Services.History.HistoryUndoers.Build(preview, model, texture, compressionUndo, refit, animation, modBrowser, soundLibrary, physicsUndo, heelsUndo, bodyPartsUndo),
+            // A meta.json that says what a Mod Browser change left it saying is no change, though saves rewrote it since.
+            path => string.Equals(Path.GetFileName(path), "meta.json", StringComparison.OrdinalIgnoreCase)
+                ? _studio.Backups.HashAs(path) ?? string.Empty : Services.History.HistoryImport.HashFile(path),
+            BackupExists, ModFolderOf);
     }
 
     private static bool MigrateCacheConfiguration(Configuration config)
@@ -1109,95 +1503,138 @@ public sealed class Plugin : IDalamudPlugin
         return true;
     }
 
-    public void Dispose()
+    public void Dispose() => Unload(failedLoad: false);
+
+    /// <summary> Ends everything that started; after a <paramref name="failedLoad"/>, whatever the constructor got to. </summary>
+    private void Unload(bool failedLoad)
     {
-        _importStop.Cancel();
-        _bridgeTools?.Dispose();
-        _commands.RemoveHandler("/ie");
-        _commands.RemoveHandler("/iesettings");
-        _host.Draw -= _materialWindows.AddJoining;
-        _host.Draw -= _windowSystem.Draw;
-        _host.Draw -= _materialHighlight.Pump;
-        _host.Draw -= _studio.Draw;
-        _host.Draw -= _setupWindow.DrawFileDialog;
-        _host.Draw -= _toolSetup.DrawFileDialog;
-        _host.Draw -= _window.DrawFileDialog;
-        _host.Draw -= _timelineWindow.DrawFileDialog;
-        _host.Draw -= _physicsWindow.DrawFileDialog;
-        _host.Draw -= _settingsWindow.DrawFileDialog;
-        _host.Draw -= _cacheFolderWindow.DrawFileDialog;
-        _host.Draw -= _soundLibrary.DrawFileDialog;
-        _pi.UiBuilder.OpenMainUi -= OpenMainUi;
-        _pi.UiBuilder.OpenConfigUi -= _settingsWindow.Open;
-        _windowSystem.RemoveWindow(_window);
-        _windowSystem.RemoveWindow(_changelogWindow);
-        _windowSystem.RemoveWindow(_setupWindow);
-        _windowSystem.RemoveWindow(_settingsWindow);
-        _windowSystem.RemoveWindow(_cacheFolderWindow);
-        _windowSystem.RemoveWindow(_timelineWindow);
-        _windowSystem.RemoveWindow(_timelineWindow.Bones);
-        _windowSystem.RemoveWindow(_timelineWindow.Poses);
-        _windowSystem.RemoveWindow(_timelineWindow.Overlay);
-        _windowSystem.RemoveWindow(_gposeTimelineIcon);
-        _windowSystem.RemoveWindow(_physicsWindow.Overlay);
-        _windowSystem.RemoveWindow(_physicsWindow);
-        _windowSystem.RemoveWindow(_textureEditor);
-        _windowSystem.RemoveWindow(_soundLibrary);
-        _glamourer.AppearanceChanged -= _window.OnGlamourerAppearanceChanged;
-        _glamourer.Dispose();
+        // Each step runs even when one before it threw. Lambdas, not method groups, so nothing is looked up outside its step.
+        // After a failed load the steps of what never started throw, which is no news.
+        var steps = new UnloadSteps((error, message) =>
+        {
+            if (failedLoad && error is NullReferenceException) return;
+            _log.Error(error, message);
+        }, message => _log.Debug(message));
+        steps.Run("save history import", () => _importStop.Cancel());
+        // No more requests from Blender and Painter before any of the services they reach goes.
+        steps.Run("export server events", () =>
+        {
+            _exportServer.ImportFailureReceived -= _window.ReportImportFailure;
+            _exportServer.ImportReported -= _window.ReportImport;
+            _exportServer.ExportLanded -= _tourExportLanded;
+        });
+        steps.Run("export server", () => _exportServer.Dispose());
+        steps.Run("bridge tools", () => _bridgeTools?.Dispose());
+        steps.Run("/ie command", () => _commands.RemoveHandler("/ie"));
+        steps.Run("/iesettings command", () => _commands.RemoveHandler("/iesettings"));
+        steps.Run("draw handlers", () =>
+        {
+            _host.Draw -= _materialWindows.AddJoining;
+            _host.Draw -= _windowSystem.Draw;
+            _host.Draw -= _tourHints.Tick;
+            _host.Draw -= _tourVanillaOffer.Tick;
+            _host.Draw -= _tourOverlay.Draw;
+            _host.Draw -= _materialHighlight.Pump;
+            _host.Draw -= _studio.Draw;
+            _host.Draw -= _setupWindow.DrawFileDialog;
+            _host.Draw -= _toolSetup.DrawFileDialog;
+            _host.Draw -= _window.DrawFileDialog;
+            _host.Draw -= _timelineWindow.DrawFileDialog;
+            _host.Draw -= _physicsWindow.DrawFileDialog;
+            _host.Draw -= _settingsWindow.DrawFileDialog;
+            _host.Draw -= _cacheFolderWindow.DrawFileDialog;
+            _host.Draw -= _soundLibrary.DrawFileDialog;
+        });
+        steps.Run("open UI events", () =>
+        {
+            _pi.UiBuilder.OpenMainUi -= OpenMainUi;
+            _pi.UiBuilder.OpenConfigUi -= _settingsWindow.Open;
+        });
+        steps.Run("main windows", () =>
+        {
+            _windowSystem.RemoveWindow(_window);
+            _windowSystem.RemoveWindow(_toursWindow);
+            _windowSystem.RemoveWindow(_changelogWindow);
+            _windowSystem.RemoveWindow(_setupWindow);
+            _windowSystem.RemoveWindow(_settingsWindow);
+            _windowSystem.RemoveWindow(_cacheFolderWindow);
+        });
+        steps.Run("Timeline windows", () =>
+        {
+            _windowSystem.RemoveWindow(_timelineWindow);
+            _windowSystem.RemoveWindow(_timelineWindow.Bones);
+            _windowSystem.RemoveWindow(_timelineWindow.Poses);
+            _windowSystem.RemoveWindow(_timelineWindow.ModPresets);
+            _windowSystem.RemoveWindow(_timelineWindow.Overlay);
+            _windowSystem.RemoveWindow(_gposeTimelineIcon);
+        });
+        steps.Run("physics, texture and sound windows", () =>
+        {
+            _windowSystem.RemoveWindow(_physicsWindow.Overlay);
+            _windowSystem.RemoveWindow(_physicsWindow);
+            _windowSystem.RemoveWindow(_textureEditor);
+            _windowSystem.RemoveWindow(_soundLibrary);
+        });
         // Despawns the partners and undoes their links while Penumbra, Glamourer and Customize+ are still there.
-        _partners.Dispose();
-        _actorSpawner.Dispose();
-        _recorder.Dispose();
+        steps.Run("partners", () => _partners.Dispose());
+        steps.Run("actor spawner", () => _actorSpawner.Dispose());
+        steps.Run("animation recorder", () => _recorder.Dispose());
         // The window first, then the live display (puts the clip's own motion back), playback (puts the
         // GPose actor back), the preview (removes its temporary mod) and the catalog; all of them before
         // Penumbra goes away.
-        _timelineWindow.Dispose();
+        steps.Run("Timeline", () => _timelineWindow.Dispose());
         // Stops the Sound library window's conversions and link imports, before the sound tools go.
-        _soundLibrary.Dispose();
+        steps.Run("sound library", () => _soundLibrary.Dispose());
         // Removes the item effect preview, before Penumbra and the sound player go.
-        _itemEffects.Dispose();
+        steps.Run("item effects", () => _itemEffects.Dispose());
+        // Its preview's temporary mod too.
+        steps.Run("model parts", () => _modelParts.Dispose());
         // The partner workspaces' Live, playback and preview, each putting back what it changed.
-        _workspaceServices.Dispose();
-        _motionDisplay?.Dispose();
-        _animationPlayback.Dispose();
-        _soundPlayer.Dispose();
-        _settingsWindow.StopSoundTools();
-        _soundTools.Dispose();
-        _animationPreview.Dispose();
-        _timelineCatalog.Dispose();
-        _textures.AdditionalCacheCleanup = null;
-        _gameExport.Dispose();
-        _window.Dispose();
+        steps.Run("partner workspaces", () => _workspaceServices.Dispose());
+        steps.Run("live motion display", () => _motionDisplay?.Dispose());
+        steps.Run("animation playback", () => _animationPlayback.Dispose());
+        steps.Run("sound player", () => _soundPlayer.Dispose());
+        steps.Run("sound tools setup", () => _settingsWindow.StopSoundTools());
+        steps.Run("sound tools", () => _soundTools.Dispose());
+        steps.Run("animation preview", () => _animationPreview.Dispose());
+        steps.Run("Timeline catalog", () => _timelineCatalog.Dispose());
+        steps.Run("extra cache cleanup", () => _textures.AdditionalCacheCleanup = null);
+        steps.Run("game file export", () => _gameExport.Dispose());
+        steps.Run("main window events", () => _window.ModelSent -= _tourModelSent);
+        steps.Run("main window", () => _window.Dispose());
         // Puts the edited texture back on the character and lets go of its session, before the texture service goes.
-        _textureEditor.Dispose();
+        steps.Run("Texture Editor", () => _textureEditor.Dispose());
+        steps.Run("build events", () => _studio.Builds.Finished -= _tourBuildFinished);
         // Writes what the open mods and the modpack still have pending.
-        _studio.Dispose();
-        _compression.Dispose();
-        _heels.Dispose();
-        _faceAsymmetry.Dispose();
+        steps.Run("Mod Browser", () => _studio.Dispose());
+        steps.Run("texture compression", () => _compression.Dispose());
+        steps.Run("heels", () => _heels.Dispose());
+        steps.Run("body parts", () => _bodyParts.Dispose());
+        steps.Run("face asymmetry", () => _faceAsymmetry.Dispose());
         // Removes the physics preview's temporary mod, so it goes before Penumbra.
-        _physicsWindow.Dispose();
+        steps.Run("physics window", () => _physicsWindow.Dispose());
         // The Material windows leave the window system and their previews' temporary mods go, before Penumbra too.
-        _materialHighlight.Dispose();
-        _materialWindows.Dispose();
-        _materialKeys.Dispose();
-        _physics.Dispose();
-        _headTracking.Dispose();
-        _gameFiles.Dispose();
-        _textures.FileChanged -= _previews.Invalidate;
-        _previews.Dispose();
-        _onScreen.Dispose();
-        _animations?.Dispose();
-        _painterJobs.Dispose();
-        _textures.Dispose();
-        _exportServer.ImportFailureReceived -= _window.ReportImportFailure;
-        _exportServer.Dispose();
-        _contexts.Dispose();
-        _blender.Dispose();
-        _penumbra.Dispose();
-        SaveConfiguration();
+        steps.Run("material highlight", () => _materialHighlight.Dispose());
+        steps.Run("material windows", () => _materialWindows.Dispose());
+        steps.Run("material keys", () => _materialKeys.Dispose());
+        steps.Run("physics", () => _physics.Dispose());
+        steps.Run("head tracking", () => _headTracking.Dispose());
+        steps.Run("game files", () => _gameFiles.Dispose());
+        steps.Run("texture file events", () => _textures.FileChanged -= _previews.Invalidate);
+        steps.Run("previews", () => _previews.Dispose());
+        steps.Run("On Screen", () => _onScreen.Dispose());
+        steps.Run("animation editing", () => _animations?.Dispose());
+        steps.Run("Painter jobs", () => _painterJobs.Dispose());
+        steps.Run("texture editing", () => _textures.Dispose());
+        steps.Run("export contexts", () => _contexts.Dispose());
+        steps.Run("Blender client", () => _blender.Dispose());
+        steps.Run("Penumbra", () => _penumbra.Dispose());
+        // After everything that adds to it: a save still running can't write over the next load's history.
+        steps.Run("save history", () => _history?.Close());
+        // A load that failed may not have read the settings, and has changed none worth keeping.
+        if (!failedLoad)
+            steps.Run("settings", SaveConfiguration);
         // Last, after every draw handler and window is gone.
-        _host.Dispose();
+        steps.Run("LinkUi host", () => _host.Dispose());
     }
 }

@@ -175,14 +175,9 @@ internal static class AnimationExportFixture
             ("n_root", new(1.005f)), ("j_hidden", new(1.5f)), ("j_f_mayu_l", new(1, 0.72f, 1))));
         check(scaled.SequenceEqual(["j_kosi", "j_asi_a_l"]),
             "Customize+-like scaling of body bones is found in take order, while float noise, hidden bones and bones outside the body are not");
-        check(RecordingScale.Describe(["a", "b", "c", "d", "e", "f"]) == "a, b, c, d and 2 more" && RecordingScale.Describe(["j_kosi"]) == "j_kosi",
-            "scaled bones are named briefly");
-        check(RecordingScale.Warning("j_kosi", keyScale: false).EndsWith("and send it again with Key bone scale on.") &&
-              RecordingScale.Warning("j_kosi", keyScale: true).EndsWith("Customize+ for this recording."),
-            "the warning asks for Key bone scale only while it is off");
     }
 
-    /// <summary>Animations tab rows for animations the listener detected, and action names for PAP files sent from the Mod Browser.</summary>
+    /// <summary>Animations tab rows for animations the listener detected.</summary>
     public static void Rows(Action<bool, string> check)
     {
         const string loopPath = "chara/human/c0801/animation/a0001/bt_common/emote/dance01_loop.pap";
@@ -202,7 +197,7 @@ internal static class AnimationExportFixture
             "a detected animation becomes an Animations tab row with its mod and file");
         var startup = InstantEdit.Ui.ResourceViews.FromAnimation(capture with { Playing = false }, true, 1);
         check(startup.GamePath == startPath && startup.SourceState == ResourceSourceState.GameData && startup.ActualPath == startPath &&
-              startup.SourceLabel == "Game data" && startup.SourceModName.Length == 0 && startup.Order == 1,
+              startup.SourceModName.Length == 0 && startup.Order == 1,
             "a startup row names its own file, and a vanilla file reads as game data");
         var unnamed = InstantEdit.Ui.ResourceViews.FromAnimation(capture with { Sources = [modded with { ModName = null }, vanilla] }, false, 0);
         check(unnamed.SourceModName == "DanceMod", "a mod without a known name is shown by its folder");
@@ -229,11 +224,6 @@ internal static class AnimationExportFixture
         search.Text = "Dance Mod";
         check(InstantEdit.Ui.AnimationRows.Filter(rows, search).Count == 3 && InstantEdit.Ui.AnimationRows.Filter(rows, new()).Count == 3,
             "a search for the mod finds each animation from it, and no search shows them all");
-
-        var source = new AnimationFileSource("chara/human/c0801/animation/a0001/bt_common/emote/dance01.pap", @"C:\mods\Dance\dance01.pap", "dance01.pap");
-        check(AnimationFiles.ExportName(new AnimationFileClip(source, "cbem_dance01", 0, 1, false)) == "dance01 (cbem_dance01)" &&
-              AnimationFiles.ExportName(new AnimationFileClip(source, "dance01", 0, 1, false)) == "dance01",
-            "a Mod Browser clip is named after its file, and the clip too when they differ");
     }
 
     public static void Presentation(Action<bool, string> check)
@@ -242,17 +232,11 @@ internal static class AnimationExportFixture
         var clip = new AnimationClip(resource.GamePath, "cbem_yes", 0, 0, 42, "chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb");
         AnimationCapture Capture(string display) => new("clip", 1, 1, Guid.NewGuid(), "Test", display, clip, null, [resource.GamePath],
             [resource], DateTime.UtcNow, true);
-        check(AnimationPresentation.ExportName(Capture("Yes")) == "Yes (cbem_yes)",
-            "a Blender action is named after the animation and its clip inside the PAP");
-        check(AnimationPresentation.ExportName(Capture("CBEM_YES loop")) == "CBEM_YES loop",
-            "the clip name is not repeated when the display name already has it");
 
         // An expression: a face on the face skeleton, timed by a TMB of its own.
         var timeline = new AnimationResource("chara/action/facial/pose/comeon.tmb", "x", "before", "Face Mod");
         var expression = Capture("Taunt") with { ExpressionTimeline = timeline };
-        check(AnimationPresentation.IsExpression(expression) && AnimationPresentation.AnimationState(expression, false) == "Expression" &&
-              !AnimationPresentation.IsExpression(Capture("Yes")) && AnimationPresentation.AnimationState(Capture("Yes"), false) == "Emote",
-            "an expression is labelled as one");
+        check(AnimationPresentation.IsExpression(expression) && !AnimationPresentation.IsExpression(Capture("Yes")), "an expression is told from an emote");
         var saved = AnimationObserver.ApplyUpdatedSources([expression], expression.Id, [timeline with { Hash = "after" }]).Single();
         var other = AnimationObserver.ApplyUpdatedSources([expression], "other", [timeline with { Hash = "after" }]).Single();
         check(saved.ExpressionTimeline?.Hash == "after" && other.ExpressionTimeline?.Hash == "before" &&

@@ -101,7 +101,7 @@ internal static class SetupSceneBuilder
     public const string NothingChanged = "Nothing changed in this option. Tick Whole chain to see what is underneath.";
 
     /// <summary>How a group's options are picked, as the build window says it.</summary>
-    public static string KindLabel(PackGroup group) => group.Multi ? "pick any" : "pick one";
+    public static string KindLabel(PackGroup group) => group.Imc != null ? "IMC attributes" : group.Combining ? "combining" : group.Multi ? "pick any" : "pick one";
 
     /// <summary>Where a node's place chip or "Go to" leads: an option (or the default files), or another item.</summary>
     public static Target? TargetOf(NodePlace place)
@@ -268,7 +268,7 @@ internal static class SetupSceneBuilder
         if (slot == null)
             return null;
         var files = session.VariantFiles(slot);
-        var keys = PortSession.VariantKeys(files);
+        var keys = session.VariantKeysOf(slot);
         var key = card.Id[(at + VariantMark.Length)..];
         return files.FirstOrDefault(file => keys[file] == key);
     }
@@ -344,7 +344,7 @@ internal static class SetupSceneBuilder
     public static NodeScene ForGroup(PackGroup group, PortSession session, SetupSource source)
         => Pack(session, source, NodeSceneKind.Group, GroupKey(group.Id),
             group.Options.Select(option => PackPlace.Of(group.Id, option.Id)).ToHashSet(StringComparer.Ordinal),
-            group.Options.Count == 0 ? "No options yet" : "Nothing added yet");
+            group.Imc != null ? PortSession.NoFiles : group.Options.Count == 0 ? "No options yet" : "Nothing added yet");
 
     /// <summary>
     /// What an option could change, as Penumbra applies it while the option is on: every item with a part in a place that
@@ -808,7 +808,7 @@ internal static class SetupSceneBuilder
             if (_split && slot is { UseVariants: true, UseWhiteDummy: false } && _session.VariantGroupOf(slot) is { } group)
             {
                 var files = _session.VariantFiles(slot);
-                var keys = PortSession.VariantKeys(files);
+                var keys = _session.VariantKeysOf(slot);
                 int names = keys.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count();
                 var made = new List<string>();
                 foreach (var file in files)
@@ -880,7 +880,7 @@ internal static class SetupSceneBuilder
                 var files = slot.VariantPaths.Count > 0 ? slot.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList() : _session.VariantFiles(slot).ToList();
                 if (files.Count > 0)
                 {
-                    var keys = PortSession.VariantKeys(files);
+                    var keys = PortSession.VariantKeys(files, slot.VariantNames);
                     return (string.Join(", ", files.Select(file => keys[file])), $"Variants · {files.Count} file(s)", NodeOrigin.Here);
                 }
                 return string.IsNullOrWhiteSpace(slot.SourcePath)
@@ -934,7 +934,7 @@ internal static class SetupSceneBuilder
             if (_split && model is { UseVariants: true, UseDummy: false } && _session.VariantGroupOf(model) is { } group)
             {
                 var files = _session.VariantFiles(model);
-                var keys = PortSession.VariantKeys(files);
+                var keys = _session.VariantKeysOf(model);
                 var made = new List<Part>();
                 foreach (var file in files)
                 {
@@ -992,7 +992,7 @@ internal static class SetupSceneBuilder
             if (model.UseVariants)
                 return model.VariantPaths.Count == 0
                     ? ("Variants · no files set", NodeOrigin.Empty)
-                    : ($"Variants · {model.VariantPaths.Count} file(s): {string.Join(", ", PortSession.VariantNames(model.VariantPaths))}", NodeOrigin.Here);
+                    : ($"Variants · {model.VariantPaths.Count} file(s): {string.Join(", ", PortSession.VariantNames(model.VariantPaths, model.VariantNames))}", NodeOrigin.Here);
             if (string.IsNullOrWhiteSpace(model.SourcePath))
                 return ("No model file set — drop a .mdl here", NodeOrigin.Empty);
             return ($"Model · {Path.GetFileName(model.SourcePath)}", NodeOrigin.Here);

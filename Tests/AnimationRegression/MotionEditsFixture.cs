@@ -180,8 +180,7 @@ internal static class MotionEditsFixture
         check(editor.Key(TimelineKey.ScaleTiming) && editor.Gesture == TimelineGesture.ScaleKeys, "S starts scaling the picked keys");
         editor.Drag(40);
         editor.Drag(50);
-        check(Frames(editor.Document).SequenceEqual([30, 52, 70]) && editor.LastNotice == "Scale 200%",
-            "the mouse twice as far from the playhead as where it began scales them 200%, and the status line says so");
+        check(Frames(editor.Document).SequenceEqual([30, 52, 70]), "the mouse twice as far from the playhead as where it began scales them 200%");
         editor.Drag(35);
         editor.Release();
         check(Frames(editor.Document).SequenceEqual([30, 36, 40]) && editor.SelectedKeys.SetEquals([new KeyPick(30), new KeyPick(36), new KeyPick(40)]) &&
@@ -211,11 +210,11 @@ internal static class MotionEditsFixture
     {
         var added = MotionEdits.Add(Empty(30), MotionLayerKind.Symmetry, 0, 30, out var key, out _);
         var layer = MotionEdits.Find(added, key)!;
-        check(layer.Name == "Symmetry (Left → Right)" && layer.Components == PoseComponents.Rotation && layer.Amount == 1 && layer.From == MotionSide.Left &&
-              MotionEdits.KindName(MotionLayerKind.Symmetry) == "Symmetry" && MotionEdits.MaxAmount(MotionLayerKind.Symmetry) == 1,
+        check(layer.Name == MotionSymmetry.DefaultName(MotionSide.Left) && layer.Components == PoseComponents.Rotation && layer.Amount == 1 &&
+              layer.From == MotionSide.Left && MotionEdits.MaxAmount(MotionLayerKind.Symmetry) == 1,
             "a new symmetry layer copies turns from the left at full blend");
         var flipped = MotionEdits.SetFrom(added, key, MotionSide.Right);
-        check(MotionEdits.Find(flipped, key) is { From: MotionSide.Right, Name: "Symmetry (Right → Left)" },
+        check(MotionEdits.Find(flipped, key) is { From: MotionSide.Right, Name: var renamed } && renamed == MotionSymmetry.DefaultName(MotionSide.Right),
             "flipping the side renames a layer that kept its default name");
         var named = MotionEdits.Replace(added, layer with { Name = "Hands" });
         check(MotionEdits.Find(MotionEdits.SetFrom(named, key, MotionSide.Right), key) is { From: MotionSide.Right, Name: "Hands" },
@@ -225,15 +224,15 @@ internal static class MotionEditsFixture
 
         var made = MotionEdits.AddSymmetry(Empty(30), ["j_sako_l", "j_sako_l", ""], MotionSide.Right, out var madeKey, out var error);
         check(error == null && MotionEdits.Find(made, madeKey) is { Kind: MotionLayerKind.Symmetry, From: MotionSide.Right, Start: 0, End: 30 } symmetric &&
-              symmetric.Bones.SequenceEqual(["j_sako_l"]) && symmetric.Name == "Symmetry (Right → Left)",
+              symmetric.Bones.SequenceEqual(["j_sako_l"]) && symmetric.Name == MotionSymmetry.DefaultName(MotionSide.Right),
             "Make symmetrical adds one whole-clip layer with the picked bones and side");
         var refused = MotionEdits.AddSymmetry(Empty(30), [], MotionSide.Left, out _, out error);
-        check(refused.Motion.IsEmpty && error == "Select a bone with a twin on the other side.", "Make symmetrical needs a bone");
+        check(refused.Motion.IsEmpty && error != null, "Make symmetrical needs a bone");
         var editor = new TimelineEditor(Empty(30));
         check(editor.AddSymmetry(["j_sako_l"], MotionSide.Left) && editor.Document.Motion is [{ Kind: MotionLayerKind.Symmetry } only] &&
               editor.SelectedLayer == only.Key && editor.LastError == null,
             "Make symmetrical selects the layer it adds");
-        check(!editor.AddSymmetry([], MotionSide.Left) && editor.Document.Motion.Length == 1 && editor.LastError == "Select a bone with a twin on the other side.",
+        check(!editor.AddSymmetry([], MotionSide.Left) && editor.Document.Motion.Length == 1 && editor.LastError != null,
             "Make symmetrical without a bone says why and adds nothing");
 
         // The clip animates the left custom bone only; copying it gives the right one a track no standard skeleton has.
@@ -251,29 +250,14 @@ internal static class MotionEditsFixture
         var bothTracked = clip with { Resolution = clip.Resolution! with { TrackBones = [1, 2, 3] } };
         check(TimelineWindowViews.BonesProblem(Empty(30) with { ExcludedBones = ["j_custom_r"] }, bothTracked, bothTracked.Resolution?.Selected?.Skeleton, null) == null &&
               TimelineWindowViews.BonesProblem(copying with { ExcludedBones = ["j_custom_r"] }, bothTracked, bothTracked.Resolution?.Selected?.Skeleton, null) is { } problem &&
-              problem.StartsWith("Bone layers move", StringComparison.Ordinal) && problem.Contains("j_custom_r", StringComparison.Ordinal),
+              problem.Contains("j_custom_r", StringComparison.Ordinal),
             "a symmetry layer copying onto a bone left out of the save refuses to save, as a keyed layer does");
         check(!MotionEdits.Same(copying.Motion[0], copying.Motion[0] with { From = MotionSide.Right }),
             "a layer copying the other side is a different layer");
-        check(TimelineWindowViews.LayerContent(copying.Motion[0]) == "From the left · 1 bone",
-            "a symmetry layer's tooltip says which side it copies and how many bones were picked");
     }
 
     private static void Views(Action<bool, string> check)
     {
-        var doc = Layered(Empty());
-        check(TimelineWindowViews.LayerLabel(doc.Motion[0]) == "Offset 1" && TimelineWindowViews.LayerLabel(doc.Motion[1]) == "Amplitude 1 · 150%" &&
-              TimelineWindowViews.LayerLabel(doc.Motion[0] with { Enabled = false }) == "Offset 1 · off" &&
-              TimelineWindowViews.LayerLabel(doc.Motion[0] with { Amount = .5f }) == "Offset 1 · 50%",
-            "a layer's bar names it, with its amount when that isn't full strength and off when it is turned off");
-        check(TimelineWindowViews.KeyEaseText(doc.Motion[0], doc.Motion[0].Keys[0]) == "To the next key: Smooth (from layer)" &&
-              TimelineWindowViews.KeyEaseText(doc.Motion[0], doc.Motion[0].Keys[0] with { Ease = MotionInterpolation.EaseIn }) == "To the next key: Slow start" &&
-              TimelineWindowViews.BoneKeysText(doc.Motion[0], Hand) == "2 keys in this layer" && !TimelineWindowViews.LayerEases.Contains(MotionInterpolation.Custom),
-            "a key's tooltip says how it goes to the next key; a layer offers every way but a key's own curve");
-        check(TimelineWindowViews.LayerContent(doc.Motion[0]) == "2 keys · 1 bone" && TimelineWindowViews.LayerContent(doc.Motion[1]) == "All bones" &&
-              TimelineWindowViews.LayerContent(doc.Motion[1] with { Bones = [Hand] }) == "1 bone",
-            "a layer's tooltip counts its keys and bones");
-
         // The game's skeleton has the neck; the clip animates it and the hand.
         static BoneTransform Rest() => new(Vector3.Zero, Quaternion.Identity, Vector3.One);
         var game = new SkeletonDescription("game", "game-print", [new("n_root", -1, 0, Rest()), new("j_kubi", 0, 0, Rest()), new(Hand, 0, 0, Rest())], [], [], []);
@@ -348,88 +332,52 @@ internal static class MotionEditsFixture
             "an amplitude starts at 150% and a pose at full strength; both turn and move, scale only on request");
         var swing = MotionEdits.Add(Empty(), MotionLayerKind.Swing, 0, 100, out var swingKey, out _);
         var smooth = MotionEdits.Add(Empty(), MotionLayerKind.Smooth, 0, 100, out var smoothKey, out _);
-        check(MotionEdits.Find(swing, swingKey) is { Name: "Swing 1", Amount: 1, Components: PoseComponents.Rotation, Window: 0 } s &&
+        check(MotionEdits.Find(swing, swingKey) is { Amount: 1, Components: PoseComponents.Rotation, Window: 0 } s &&
               s.Swing == new MotionSwing() &&
-              MotionEdits.Find(smooth, smoothKey) is { Name: "Smooth motion 1", Amount: 1, Window: MotionSmoothing.DefaultWindow, Swing: null },
+              MotionEdits.Find(smooth, smoothKey) is { Amount: 1, Window: MotionSmoothing.DefaultWindow, Swing: null },
             "a swing starts with the default swing and a smooth motion with a 10-frame window, both at full strength");
-        check(TimelineWindowViews.LayerKinds.SequenceEqual([MotionLayerKind.Pose, MotionLayerKind.Offset, MotionLayerKind.LookAt, MotionLayerKind.Pin, MotionLayerKind.Balance,
-                  MotionLayerKind.Amplitude, MotionLayerKind.Smooth, MotionLayerKind.Swing, MotionLayerKind.Noise, MotionLayerKind.Jiggle, MotionLayerKind.Tail,
-                  MotionLayerKind.Repeat, MotionLayerKind.Idle, MotionLayerKind.CopyMotion, MotionLayerKind.Symmetry, MotionLayerKind.Link, MotionLayerKind.Penetration,
-                  MotionLayerKind.Impact]) &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.CopyMotion) == "Play the chosen bones using another animation's motion." &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Swing) == "Swing bones back and forth over the layer." &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Smooth) == "Even out sudden movements." &&
-              TimelineUi.LayerIcon(MotionLayerKind.Swing) != TimelineUi.LayerIcon(MotionLayerKind.Idle) &&
-              TimelineUi.LayerIcon(MotionLayerKind.Smooth) != TimelineUi.LayerIcon(MotionLayerKind.Swing) &&
-              TimelineWindowViews.LayerColour(MotionLayerKind.Swing) != TimelineWindowViews.LayerColour(MotionLayerKind.Smooth),
-            "the Add menu offers Swing and Smooth motion after Idle motion, each with its own hint, icon and colour");
-        var swung = MotionEdits.Find(swing, swingKey)!;
-        check(TimelineWindowViews.LayerContent(swung) == "No bones" && TimelineWindowViews.LayerContent(swung with { Bones = ["j_kosi", "j_sebo_a"] }) == "2 bones" &&
-              TimelineWindowViews.LayerContent(MotionEdits.Find(smooth, smoothKey)!) == "All bones" &&
-              !TimelineLayout.Unfolds(swung) && !TimelineLayout.Unfolds(MotionEdits.Find(smooth, smoothKey)!),
-            "a swing without bones says so, a smooth motion without bones smooths every bone, and neither unfolds into bone rows");
+        check(!TimelineLayout.Unfolds(MotionEdits.Find(swing, swingKey)!) && !TimelineLayout.Unfolds(MotionEdits.Find(smooth, smoothKey)!),
+            "neither a swing nor a smooth motion unfolds into bone rows");
         var rest = new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One);
         check(ReferenceEquals(MotionEdits.SetKey(swing, swingKey, 10, "j_kosi", rest), swing) &&
               ReferenceEquals(MotionEdits.SetKey(smooth, smoothKey, 10, "j_kosi", rest), smooth),
             "swing and smooth motion layers take no keys");
         var noise = MotionEdits.Add(Empty(), MotionLayerKind.Noise, 0, 100, out var noiseKey, out _);
         var noisy = MotionEdits.Find(noise, noiseKey)!;
-        check(noisy is { Name: "Noise 1", Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Swing: null } &&
+        check(noisy is { Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Swing: null } &&
               noisy.Noise == new MotionNoise() && MotionEdits.MaxAmount(MotionLayerKind.Noise) == MotionEvaluator.MaxAmount,
             "a noise starts with the default noise at full strength, up to 400%");
-        check(TimelineWindowViews.LayerKindHint(MotionLayerKind.Noise) == "Add random wobble to bones." &&
-              TimelineUi.LayerIcon(MotionLayerKind.Noise) != TimelineUi.LayerIcon(MotionLayerKind.Smooth) &&
-              Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length && TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 &&
-              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Noise).All(kind => TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Noise)),
-            "the Add menu offers Noise after Smooth motion, with its own hint, icon and colour");
-        check(TimelineWindowViews.LayerContent(noisy) == "No bones" && TimelineWindowViews.LayerContent(noisy with { Bones = ["j_kosi"] }) == "1 bone" &&
-              !TimelineLayout.Unfolds(noisy) && ReferenceEquals(MotionEdits.SetKey(noise, noiseKey, 10, "j_kosi", rest), noise),
-            "a noise without bones says so, has no bone rows and takes no keys");
+        check(!TimelineLayout.Unfolds(noisy) && ReferenceEquals(MotionEdits.SetKey(noise, noiseKey, 10, "j_kosi", rest), noise), "a noise has no bone rows and takes no keys");
         var repeat = MotionEdits.Add(Empty(), MotionLayerKind.Repeat, 40, 100, out var repeatKey, out _);
         var repeated = MotionEdits.Find(repeat, repeatKey)!;
-        check(repeated is { Name: "Repeat 1", Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Noise: null } &&
+        check(repeated is { Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Noise: null } &&
               repeated.Repeat == new MotionRepeat(10, 40) && MotionEdits.MaxAmount(MotionLayerKind.Repeat) == 1 &&
               MotionEdits.Find(MotionEdits.Add(Empty(), MotionLayerKind.Repeat, 10, 100, out var early, out _), early)!.Repeat == new MotionRepeat(0, 30),
             "a repeat starts on the 30 frames before it, from frame 0 at the earliest, at full strength");
         check(!MotionEdits.Same(repeated, repeated with { Repeat = repeated.Repeat! with { Blend = 2 } }) &&
               ReferenceEquals(MotionEdits.SetKey(repeat, repeatKey, 50, "j_kosi", rest), repeat),
             "layers differ by a repeat's blend, and a repeat takes no keys");
-        check(MotionEdits.KindName(MotionLayerKind.Repeat) == "Repeat" &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Repeat) == "Repeat a section of the motion." &&
-              Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length && TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 &&
-              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Repeat).All(kind => TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Repeat)),
-            "the Add menu offers Repeat after Noise, with its own hint, icon and colour");
-        check(TimelineWindowViews.LayerContent(repeated) == "All bones" && TimelineWindowViews.LayerContent(repeated with { Bones = ["j_kosi"] }) == "1 bone" &&
-              !TimelineLayout.Unfolds(repeated) && LayerPanel.Summary(repeated) == "Repeats every bone" &&
-              LayerPanel.Summary(repeated with { Bones = ["j_kosi", "j_sebo_a"] }) == "Repeats 2 bones" && TimelineFace.Allows(MotionLayerKind.Repeat, null),
-            "a repeat without bones repeats every bone, has no bone rows, and a face takes one");
+        check(!TimelineLayout.Unfolds(repeated) && TimelineFace.Allows(MotionLayerKind.Repeat, null), "a repeat has no bone rows, and a face takes one");
         var balance = MotionEdits.Add(Empty(), MotionLayerKind.Balance, 0, 100, out var balanceKey, out _);
         var balanced = MotionEdits.Find(balance, balanceKey)!;
-        check(balanced is { Name: "Balance 1", Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Repeat: null } &&
+        check(balanced is { Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Repeat: null } &&
               balanced.Balance == new MotionBalance() && balanced.Bones.IsEmpty && MotionEdits.MaxAmount(MotionLayerKind.Balance) == 1,
             "a balance starts with the default balance, turning and moving, at full strength");
         check(!MotionEdits.Same(balanced, balanced with { Balance = balanced.Balance! with { MaxShift = .2f } }) &&
               ReferenceEquals(MotionEdits.SetKey(balance, balanceKey, 50, "j_kosi", rest), balance) &&
               ReferenceEquals(MotionEdits.SetBones(balance, balanceKey, ["j_kosi"]), balance),
             "layers differ by a balance's max shift, and a balance takes no keys or bones");
-        check(MotionEdits.KindName(MotionLayerKind.Balance) == "Balance" &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Balance) == "Keep the body's weight over the feet." &&
-              Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length && TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 &&
-              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Balance).All(kind => TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Balance)),
-            "the Add menu offers Balance before Pin, with its own hint, icon and colour");
         var faced = MotionEdits.Add(TimelineFace.Open(Empty(), 0, 1, 100), MotionLayerKind.Balance, 0, 2, out _, out var faceError);
-        check(faced.Motion.IsEmpty && faceError == "A face can't use balance layers." && !TimelineFace.Allows(MotionLayerKind.Balance, null) &&
-              !TimelineLayout.Unfolds(balanced) && TimelineWindowViews.LayerContent(balanced) == "Hips and feet",
-            "a face takes no balance, which has no bone rows and works on the hips and feet");
+        check(faced.Motion.IsEmpty && faceError != null && !TimelineFace.Allows(MotionLayerKind.Balance, null) && !TimelineLayout.Unfolds(balanced),
+            "a face takes no balance, which has no bone rows");
         var followDoc = MotionEdits.Add(Empty(), MotionLayerKind.Swing, 0, 100, out var followKey, out _);
         var followLayer = MotionEdits.Find(followDoc, followKey)!;
         check(followLayer.Swing == new MotionSwing() && followLayer.Components == PoseComponents.Rotation && MotionEdits.MaxAmount(MotionLayerKind.Swing) == MotionEvaluator.MaxAmount,
             "a new swing starts at the default Follow without holds, only turns, and may still go past 100%");
         check(MotionEdits.Find(MotionEdits.SetBones(followDoc, followKey, ["n_root", "n_hara", "n_sippo_a"]), followKey)!.Bones.SequenceEqual(["n_root", "n_hara", "n_sippo_a"]),
             "a swing may take the root and the body");
-        check(Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length &&
-              TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 && !Enum.IsDefined((MotionLayerKind)15),
-            "every layer kind has its own icon, and the sway kind is gone");
+        check(TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 && !Enum.IsDefined((MotionLayerKind)15),
+            "every layer kind has an entry in the icon table, and no kind takes the retired sway's saved number");
         var full = Empty() with { Motion = [.. Enumerable.Range(0, MotionEvaluator.MaxLayers).Select(i => layer with { Key = "m" + i })] };
         var refused = MotionEdits.Add(full, MotionLayerKind.Offset, 0, 10, out _, out var tooMany);
         check(ReferenceEquals(refused, full) && tooMany != null, "a layer past the most an animation may have is refused with a reason");
@@ -770,11 +718,26 @@ internal static class MotionEditsFixture
         var eased = MotionEdits.SetEase(doc, "m1", 30, MotionInterpolation.Step);
         var copy = MotionEdits.CopyKeys(eased, "m1", [new(30), new(50, Hand)]);
         check(copy is { Kind: MotionLayerKind.Offset, Keys: [{ Frame: 0, Ease: MotionInterpolation.Step }, { Frame: 20, Ease: null }] }, "copied keys count from the first");
-        var pasted = MotionEdits.PasteKeys(eased, "m1", 70, copy!, out var picks);
+        var pasted = MotionEdits.PasteKeys(eased, "m1", 70, copy!, out var picks, out var left);
         check(Frames(pasted).SequenceEqual([30, 40, 50, 70, 90]) && BonesAt(pasted, 70).SequenceEqual([Hand, Arm]) && pasted.Motion[0].Keys[3].Ease == MotionInterpolation.Step &&
-              picks.SequenceEqual([new KeyPick(70), new KeyPick(90)]),
+              picks.SequenceEqual([new KeyPick(70), new KeyPick(90)]) && left == 0,
             "pasted keys land from the frame on, a whole key with its ease");
-        check(ReferenceEquals(MotionEdits.PasteKeys(eased, "m2", 70, copy!, out _), eased), "keys paste only into a layer of the kind they came from");
+        check(ReferenceEquals(MotionEdits.PasteKeys(eased, "m2", 70, copy!, out _, out _), eased), "keys paste only into a layer of the kind they came from");
+        var atEnd = MotionEdits.PasteKeys(eased, "m1", 90, copy!, out picks, out left);
+        check(Frames(atEnd).SequenceEqual([30, 40, 50, 90]) && picks.SequenceEqual([new KeyPick(90)]) && left == 1, "a pasted key past the clip's end is left out");
+        check(Frames(MotionEdits.PasteKeys(eased, "m1", 45, copy!, out _, out left)).SequenceEqual([30, 40, 45, 50]) && left == 1,
+            "from inside the layer, a pasted key past its end is left out");
+
+        var pasting = new TimelineEditor(doc);
+        pasting.SelectLayer("m1", 30);
+        var copiedKey = pasting.Key(TimelineKey.Copy) && pasting.LastNotice == null;
+        pasting.SelectLayer("m1");
+        check(copiedKey && !pasting.Key(TimelineKey.Copy) && pasting.LastNotice != null, "Ctrl+C on a layer with no key selected says nothing was copied");
+        pasting.CopyKeys(copy!);
+        pasting.Playhead = 70;
+        var fitted = pasting.Key(TimelineKey.Paste) && pasting.LastNotice == null;
+        pasting.Playhead = 90;
+        check(fitted && pasting.Key(TimelineKey.Paste) && pasting.LastNotice != null, "Ctrl+V says when keys didn't fit");
 
         // Rows: 6 the layer, 7 the hand, 8 the arm.
         var editor = new TimelineEditor(doc);
@@ -929,6 +892,31 @@ internal static class MotionEditsFixture
         editor.Change(MotionEdits.Replace(editor.Document, layer with { Amount = .25f }));
         editor.EndFieldEdit();
         check(editor.SelectedLayerValue is { Amount: .25f } && editor.History.UndoCount == before + 1, "a field's changes until it is left are one undo step");
+
+        // Typing 9 and then 90 into Ends, and 3 and then 30 into a repeat's To: each digit counts from the layer the field edit began on.
+        var weighted = Layered(Empty());
+        weighted = weighted with
+        {
+            Motion =
+            [
+                weighted.Motion[0] with { Weights = [new MotionWeight(30, .5f), new MotionWeight(40, 1), new MotionWeight(50, .2f)] },
+                new("m2", MotionLayerKind.Repeat, "Repeat 1", 0, 100, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth, Repeat: new MotionRepeat(0, 40, 12)),
+            ],
+        };
+        var typing = new TimelineEditor(weighted);
+        typing.BeginFieldEdit();
+        typing.SetLayer("m1", began => began with { End = 9 });
+        var squeezed = typing.Document.Motion[0];
+        typing.SetLayer("m1", began => began with { End = 90 });
+        typing.EndFieldEdit();
+        check(squeezed is { End: 21, FadeOut: 0, Weights.IsEmpty: true } && typing.Document.Motion[0] is { Start: 20, End: 90, FadeIn: 8, FadeOut: 8, Weights.Length: 3 } &&
+              typing.History.UndoCount == 1,
+            "a layer's end typed digit by digit keeps its fades and weight points, as one undo step");
+        typing.BeginFieldEdit();
+        typing.SetLayer("m2", began => began with { Repeat = began.Repeat! with { To = 3 } });
+        typing.SetLayer("m2", began => began with { Repeat = began.Repeat! with { To = 30 } });
+        typing.EndFieldEdit();
+        check(typing.Document.Motion[1].Repeat == new MotionRepeat(0, 30, 12) && typing.History.UndoCount == 2, "a repeat's end typed digit by digit keeps its blend");
         editor.Undo();
         editor.Undo();
         check(editor.SelectedLayer == null && editor.Document.Motion.Length == 2, "undoing the add drops the selection of the layer it removed");

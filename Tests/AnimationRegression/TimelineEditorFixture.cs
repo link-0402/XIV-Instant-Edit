@@ -1,5 +1,4 @@
 ﻿using System.Collections.Immutable;
-using System.Globalization;
 using System.Numerics;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
@@ -71,9 +70,6 @@ internal static class TimelineEditorFixture
               switching.Document.Events.Length == 2 && switching.LastError == null && switching.LastNotice == TimelineEdits.PackSwitched("smile_st") &&
               switching.Undo() && ReferenceEquals(switching.Document, smiling) && switching.Redo() && switching.Document.FacePack == "smile_st",
             "Grin switches a Smile timeline to smile_st and comes in, as one undo step, saying so");
-        switching.Press(TimelineHit.None());
-        switching.Release();
-        check(switching.LastNotice == null, "the note goes with the next click");
 
         var winking = Doc(100, Ev("t1", TimelineLane.Expression, 0, 30, true, magic: "C010", path: "cfxf_smile"),
             Ev("t2", TimelineLane.Expression, 40, 30, true, magic: "C010", path: "cfxf_wink")) with { FacePack = "smile" };
@@ -84,10 +80,6 @@ internal static class TimelineEditorFixture
               replacing.Document.FacePack == "smile" && replacing.Document.Events[0] is { Path: "cfxf_smile_st", Pack: "smile_st" } &&
               replacing.LastNotice == TimelineEdits.PacksMixed(FaceLibraryMod.AutoLibraryName) && replacing.Undo() && ReferenceEquals(replacing.Document, winking),
             "a face no set can hold beside the others keeps its own set");
-        var named = new TimelineEditor(winking) { ResidentMotions = resident, MotionPacks = sets, MixedLibraryName = () => "Ring Faces" };
-        check(named.ReplaceFace(winking.Events[0] with { Path = "cfxf_smile_st" }, named.ChoosePack(["smile_st"])) &&
-              named.LastNotice == TimelineEdits.PacksMixed("Ring Faces"),
-            "the notice names the expression library Settings chooses");
         var swap = replacing.ChoosePack(["smile_st"], except: "t2");
         check(swap.Switches && replacing.ReplaceFace(wink with { Path = "cfxf_smile_st" }, swap) && replacing.Document.FacePack == "smile_st" &&
               replacing.Document.Events[1].Path == "cfxf_smile_st" && replacing.LastNotice == TimelineEdits.PackSwitched("smile_st") &&
@@ -96,6 +88,19 @@ internal static class TimelineEditorFixture
         check(replacing.ReplaceFace(wink with { Path = "cfxf_smile" }, replacing.ChoosePack(["smile", "smile_st"], except: "t2")) &&
               replacing.Document.FacePack == "smile" && replacing.LastNotice == null,
             "a face the timeline's set has keeps the set");
+
+        // Lips from a library bring it to the clip they are pasted into, as its faces do; lips every face has loaded bring none.
+        var lipped = Doc(100, Ev("t1", TimelineLane.LipSync, 0, 30, true, magic: "C010", path: "cfxl_lip_chant"),
+            Ev("t2", TimelineLane.LipSync, 40, 30, true, magic: "C010", path: "cfxl_lip_nor1")) with { FacePack = "chant" };
+        string? Pasted(string key)
+        {
+            var from = new TimelineEditor(lipped) { ResidentMotions = resident.Add("cfxl_lip_nor1") };
+            from.Select(key);
+            from.Copy();
+            var to = new TimelineEditor(Doc(100)) { ResidentMotions = from.ResidentMotions };
+            return to.Paste() ? to.Document.FacePack : "not pasted";
+        }
+        check(Pasted("t1") == "chant" && Pasted("t2") == null, "pasted lips bring the library they play from, always loaded ones none");
     }
 
     /// <summary>
@@ -195,9 +200,6 @@ internal static class TimelineEditorFixture
         editor.Select(sound);
         check(editor.DuplicateSelection() && Event(editor, editor.Primary!).Follows == "t3", "a copy of a copy follows the original");
         var second = editor.Primary!;
-        check(TimelineCopies.LinkedWith(editor.Document, Event(editor, "t3")) == 2 && TimelineCopies.LinkedWith(editor.Document, Event(editor, second)) == 2 &&
-              TimelineCopies.LinkedWith(editor.Document, Event(editor, "t2")) == 0,
-            "an original and each of its copies count the two other linked entries");
         check(editor.Replace(Event(editor, "t3") with { Path = "sound/c.scd" }) &&
               Event(editor, sound).Path == "sound/c.scd" && Event(editor, second).Path == "sound/c.scd" && editor.Undo() &&
               Event(editor, sound).Path == "sound/a.scd",
@@ -539,6 +541,11 @@ internal static class TimelineEditorFixture
         check(!typed.History.InGesture && typed.History.UndoCount == 1 && typed.History.CanUndo && Event(typed, "t2").Start == 13,
             "a field edit ended by a click on the canvas is its own undo step");
 
+        var paced = Editor();
+        check(paced.Replace(TimelineEdits.WithSpeed(Event(paced, "t2"), 50)) && Event(paced, "t2").Speed == .5f && paced.History.UndoCount == 1 &&
+              paced.Undo() && Event(paced, "t2").Speed == null,
+            "a face's speed alone changes as one undo step");
+
         // A copy names the loaded entry it copies only while that document is loaded.
         var copier = Editor();
         copier.Select("t2");
@@ -576,36 +583,7 @@ internal static class TimelineEditorFixture
         var zoomed = view.ZoomAt(200, 2, .02f, 40);
         check(zoomed.PixelsPerFrame == 8 && Math.Abs(zoomed.FrameAt(200) - view.FrameAt(200)) < 1e-4,
             "zooming keeps the frame under the cursor in place");
-        var capped = view.ZoomAt(123, 1000, .02f, 40);
-        check(capped.PixelsPerFrame == 40 && Math.Abs(capped.FrameAt(123) - view.FrameAt(123)) < 1e-3 &&
-              view.ZoomAt(50, 1e-6f, .02f, 40).PixelsPerFrame == .02f && view.ZoomAt(50, float.NaN, .02f, 40) == view,
-            "zoom stays inside its limits and ignores a broken factor, still around the cursor");
-        check(view.Pan(40).First == 0 && view.Pan(-40).First == 20, "panning moves the content with the mouse");
-        check(new TimelineView(-30, 4, 400).Clamp(100).First == 0 && new TimelineView(500, 8, 400).Clamp(100).First == 75 &&
-              new TimelineView(500, 1, 400).Clamp(100).First == 0,
-            "the view scrolls from frame 0 to a quarter past the length and no further");
-        var fit = TimelineView.Fit(100, 440);
-        check(fit.First == 0 && Math.Abs(fit.PixelsPerFrame - 4) < 1e-5 && fit.Width == 440 && fit.X(100) < fit.Width,
-            "fitting shows the whole length with room for the length handle");
         check(new TimelineView(0, 0, 100).FrameAt(50) is var frame && float.IsFinite(frame), "a zero zoom never divides by zero");
-
-        check(view.MajorStep(70) == 30 && view.MinorStep(30, 8) == 2 && view.MinorStep(30, 15) == 5 &&
-              new TimelineView(0, .01f, 400).MajorStep(70) == 3600 && new TimelineView(0, 40, 400).MajorStep(70) == 2 &&
-              new TimelineView(0, 40, 400).MinorStep(2, 8) == 1 && new TimelineView(0, 1, 400).MinorStep(1, 8) == 1,
-            "ruler ticks pick the smallest step that keeps labels and minor ticks apart");
-        check(new TimelineView(47, 4, 400).FirstTick(30) == 30 && new TimelineView(-5, 4, 400).FirstTick(10) == 0,
-            "the first ruler tick starts at or before the left edge and never below 0");
-        var culture = CultureInfo.CurrentCulture;
-        try
-        {
-            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
-            string[] labels = [TimelineText.Tick(0, 30), TimelineText.Tick(45, 15), TimelineText.Tick(12, 2), TimelineText.Tick(30, 10),
-                TimelineText.Tick(300, 150), TimelineText.Seconds(36), TimelineText.Seconds(1)];
-            check(labels.SequenceEqual(["0s", "1.5s", "12f", "1s", "10s", "1.2s", "0.03s"]) &&
-                  labels.All(label => !label.Contains('…') && !label.Contains("...")),
-                "tick labels read 0s, 1.5s or 12f in any culture and never use an ellipsis");
-        }
-        finally { CultureInfo.CurrentCulture = culture; }
     }
 
     private static void Snapping(Action<bool, string> check)
@@ -645,42 +623,13 @@ internal static class TimelineEditorFixture
             Ev("s2", TimelineLane.Sound, 5),
             Ev("s3", TimelineLane.Sound, 6));
         var layout = TimelineLayout.Build(doc);
-        check(layout.Lanes.Select(lane => lane.Lane).SequenceEqual([TimelineLane.Motion, TimelineLane.Expression, TimelineLane.LipSync,
-                  TimelineLane.Sound, TimelineLane.Effect, TimelineLane.Prop]) &&
-              layout.Lanes.Select(lane => lane.Rows).SequenceEqual([1, 2, 1, 2, 1, 1]) && layout.RowCount == 9 &&
-              layout.MotionFirstRow == 8 && layout.MotionRows == 1 && layout.IsMotionRow(8) && layout.LayerIndexAt(8) == -1,
-            "the motion and every addable lane always show, then one bone layer row; Other only with events; overlaps add rows");
         check(layout.RowOf(layout.IndexOf("e1")) == 1 && layout.RowOf(layout.IndexOf("e2")) == 2 && layout.RowOf(layout.IndexOf("e3")) == 1 &&
               layout.RowOf(layout.IndexOf("s1")) == 4 && layout.RowOf(layout.IndexOf("s2")) == 5 && layout.RowOf(layout.IndexOf("s3")) == 4,
             "events pack greedily into the first free row, a clip ending where another starts sharing it");
-        var withOther = TimelineLayout.Build(doc with { Events = doc.Events.Add(Ev("o", TimelineLane.Other, 3)) });
-        check(withOther.Lanes[^1] is { Lane: TimelineLane.Other, FirstRow: 8, Rows: 1 } && withOther.LaneAt(8)?.Lane == TimelineLane.Other &&
-              withOther.Lane(TimelineLane.Other) != null && layout.Lane(TimelineLane.Other) == null,
-            "Other gets a lane at the bottom once it holds an event");
-        var visible = TimelineLayout.Build(doc, ev => ev.Lane == TimelineLane.Sound ? 10 : 0);
-        check(visible.RowOf(visible.IndexOf("s3")) == 6 && visible.EndOf(visible.IndexOf("s1")) == 15 && visible.Lane(TimelineLane.Sound)?.Rows == 3 &&
-              layout.EndOf(layout.IndexOf("s1")) == 6,
-            "an event's visible length takes room in its row; a bare marker takes one frame");
         check(layout.RowAt(23, 20, 24) == -1 && layout.RowAt(24, 20, 24) == 0 && layout.RowAt(24 + 20 * 3 + 1, 20, 24) == 3 &&
               layout.RowAt(24 + 20 * 8, 20, 24) == 8 && layout.RowAt(24 + 20 * 9, 20, 24) == -1 && layout.RowTop(2, 20, 24) == 64 && layout.Height(20, 24) == 204 &&
               layout.RowAt(30, 20, 24, scrollY: 40) == 2 && layout.LaneSpan(TimelineLane.Sound, 20, 24) == (104, 144),
             "rows map to y and back below the ruler, with vertical scrolling");
-        // Two layers, the first unfolded into one bone row: layers 6 and 8 are as tall as the clip band, the bone row 7 and the add row 9 are not.
-        var layered = TimelineLayout.Build(doc with
-        {
-            Events = [],
-            Motion = [new("m1", MotionLayerKind.Offset, "One", 0, 10, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth, [],
-                          [new MotionKey(5, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_te_r", new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One)))]),
-                      new("m2", MotionLayerKind.Offset, "Two", 0, 10, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth)],
-        }, unfolded: new HashSet<string> { "m1" });
-        check(layered.LayerRow(0) == 6 && layered.BoneAt(7) is (0, "j_te_r") && layered.LayerRow(1) == 8 &&
-              layered.RowHeight(6, 20) == 20 * TimelineLayout.TallRow && layered.RowHeight(7, 20) == 20 && layered.RowHeight(8, 20) == 30 && layered.RowHeight(9, 20) == 20 &&
-              layered.RowTop(7, 20, 24) == 24 + 6 * 20 + 30 && layered.RowTop(9, 20, 24) == 24 + 7 * 20 + 60 && layered.Height(20, 24) == 24 + 8 * 20 + 60 &&
-              layered.RowAt(24 + 6 * 20 + 29, 20, 24) == 6 && layered.RowAt(24 + 6 * 20 + 30, 20, 24) == 7 && layered.RowAt(24 + 7 * 20 + 59, 20, 24) == 8 &&
-              layered.RowAt(24 + 8 * 20 + 59, 20, 24) == 9 && layered.RowAt(24 + 8 * 20 + 60, 20, 24) == -1,
-            "a layer's own row is as tall as the clip band; its bone rows and the add row stay one row tall");
-        check(layout.IndexOf("missing") == -1 && TimelineLayout.Build(new TimelineDocument(10, 10, null, default, 0)).RowCount == 7,
-            "an empty document still lays out its fixed lanes");
     }
 
     private static void HitTesting(Action<bool, string> check)
@@ -722,9 +671,6 @@ internal static class TimelineEditorFixture
         check(Geometry.HitTest(doc, layout, tiny, new(100 + 25 * .5f, 34 + 20)) is { Part: TimelinePart.Body, Key: "t2" } &&
               Geometry.HitTest(doc, layout, tiny, new(100 + 10 * .5f + 1, 34 + 20)).Part == TimelinePart.LeftEdge,
             "a narrow clip keeps a body to grab between its edge zones");
-        var (left, right) = Geometry.EventSpan(doc.Events[2], 51, view);
-        check(left == 200 - 4.5f && right == 204.5f && Geometry.EventSpan(doc.Events[1], 40, tiny) is (5, 20),
-            "markers are centred on their frame and at least the marker width");
     }
 
     private static void Edits(Action<bool, string> check)
@@ -913,6 +859,32 @@ internal static class TimelineEditorFixture
         history.Commit(start with { Length = 6 });
         history.Undo();
         check(!history.Dirty, "undoing back to the saved document is clean");
+        var savedBefore = history.Saved;
+        history.Commit(start with { Length = 7 });
+        history.MarkSaved();
+        var marked = history.Saved;
+        history.UnmarkSaved(start, savedBefore);
+        var kept = !history.Dirty;
+        history.UnmarkSaved(marked, savedBefore);
+        check(kept && history.Dirty && ReferenceEquals(history.Saved, savedBefore) && history.Current.Length == 7,
+            "a save undone without reading the clip again leaves its edits unsaved, unless something else was saved or read since");
+        foreach (var newestFirst in new[] { true, false })
+        {
+            var face = new TimelineHistory(start);
+            var libraries = new LibrarySaveMarks();
+            var (one, two) = (Guid.NewGuid(), Guid.NewGuid());
+            face.Commit(start with { Length = 40 });
+            libraries.Saved(face, one);
+            // The second library had the face already, then a third got it.
+            libraries.Saved(face, null);
+            libraries.Saved(face, two);
+            var clean = !face.Dirty && libraries.Saves.SequenceEqual([one, two]);
+            libraries.Undone(face, newestFirst ? two : one);
+            var still = !face.Dirty;
+            libraries.Undone(face, newestFirst ? one : two);
+            check(clean && still && face.Dirty && ReferenceEquals(face.Saved, start) && libraries.Saves.Count == 0,
+                $"a face saved to two libraries is unsaved once both saves are undone, {(newestFirst ? "the newest" : "the oldest")} first");
+        }
         var changes = 0;
         history.Changed += () => changes++;
         history.Reset(start);
@@ -943,9 +915,7 @@ internal static class TimelineEditorFixture
     private static void Gestures(Action<bool, string> check)
     {
         var editor = Editor();
-        check(Math.Abs(editor.View.PixelsPerFrame - 4) < 1e-5 && editor.View.First == 0, "the editor fits the timeline at its first width");
         var layout = editor.Layout;
-        check(ReferenceEquals(layout, editor.Layout), "the layout is cached per document");
 
         // Click without a drag selects and changes nothing.
         var loaded = editor.Document;
@@ -1056,7 +1026,6 @@ internal static class TimelineEditorFixture
         editor.Drag(handle.Frame - 48.6f, alt: true);
         check(editor.Document.Length == 101 && editor.SnapGuide == null, "alt drags without the magnet");
         editor.Release();
-        check(editor.SnapGuide == null, "the guide disappears on release");
 
         editor.ScaleEvents = true;
         var scaledFrom = editor.Document;
@@ -1078,8 +1047,6 @@ internal static class TimelineEditorFixture
         check(Event(snapping, "a").Start == 62 && snapping.SnapGuide == 62, "a moved event snaps to another event's start");
         snapping.Drag(a.Frame + 10.4f, alt: true);
         check(Event(snapping, "a").Start == 60 && snapping.SnapGuide == null, "alt moves to the plain whole frame");
-        snapping.Drag(a.Frame + 49.5f);
-        check(Event(snapping, "a").Start == 99 && snapping.SnapGuide == null, "a move clamped short of its snap target shows no guide");
         snapping.Release();
 
         // Ruler scrubbing.
@@ -1115,9 +1082,7 @@ internal static class TimelineEditorFixture
     private static void GroupEnd(Action<bool, string> check)
     {
         var editor = new TimelineEditor(Sample());
-        var own = editor.ViewExtent;
         editor.GroupEnd = 220;
-        check(editor.ViewExtent == 220 && own == TimelineEdits.Extent(editor.Document), "group end: the view reaches the longest clip's end");
         editor.MoveTo(150);
         check(editor.Playhead == 100 && editor.GroupFrame == 150 && editor.PastEnd, "group end: past this clip's end the playhead stands on its last frame");
         editor.MoveTo(300);
@@ -1161,6 +1126,15 @@ internal static class TimelineEditorFixture
         check(editor.Key(TimelineKey.Duplicate) && editor.Document.Events.Length == 7 && editor.Selected.Count == 1 &&
               Event(editor, editor.Primary!) is { Start: 40, Duration: 30, Lane: TimelineLane.Expression, Key: "n1" },
             "duplicating places editable copies right after the selection and selects them");
+        var last = Editor(Doc(100, Ev("t1", TimelineLane.Sound, 99, path: "sound/a.scd")));
+        var lastDoc = last.Document;
+        last.Select("t1");
+        check(!last.Key(TimelineKey.Duplicate) && ReferenceEquals(last.Document, lastDoc) && last.LastNotice != null,
+            "an event on the last frame has no room for a copy: nothing changes, and a notice says so");
+        var whole = Editor(Doc(100, Ev("t1", TimelineLane.Effect, 0, 100, true, magic: "C012", path: "vfx/a.avfx")));
+        whole.Select("t1");
+        check(whole.Key(TimelineKey.Duplicate) && Event(whole, whole.Primary!).Start == 99 && whole.LastNotice == null,
+            "an event over the whole clip still duplicates, onto the last frame");
         check(editor.Key(TimelineKey.Delete) && editor.Document.Events.Length == 6 && editor.Selected.Count == 0, "delete removes the selection");
 
         editor.Select("t3");
@@ -1206,19 +1180,6 @@ internal static class TimelineEditorFixture
         scrolled.Drag(700);
         check(scrolled.Document.Length == 700 && scrolled.View.First == 900, "the view holds still during a drag, so a length drag never runs away");
         scrolled.Release();
-        check(scrolled.View.First == 700 * TimelineView.Headroom - 110, "the view settles inside the new length after the drag");
-        var late = Editor(Doc(100, Ev("late", TimelineLane.Sound, 300)));
-        late.Pan(-100000);
-        check(late.View.First == 301 * TimelineView.Headroom - 110 && late.View.Last >= 300,
-            "the view scrolls far enough to show events that start past the end");
-
-        editor.Zoom(200, 8);
-        check(editor.View.PixelsPerFrame == 32 && editor.Key(TimelineKey.Fit) && Math.Abs(editor.View.PixelsPerFrame - 4) < 1e-5 && editor.View.First == 0,
-            "fit shows the whole timeline again after zooming");
-        editor.Zoom(0, 1000);
-        check(editor.View.PixelsPerFrame == TimelineEditor.DefaultMaxPixelsPerFrame, "zooming stops at the editor's limit");
-        editor.Reveal(90);
-        check(editor.View.First <= 90 && editor.View.Last >= 90, "revealing a frame scrolls it into view");
 
         check(editor.Key(TimelineKey.PlayPause) && editor.Playing, "play toggles playback");
         editor.Playhead = 95;

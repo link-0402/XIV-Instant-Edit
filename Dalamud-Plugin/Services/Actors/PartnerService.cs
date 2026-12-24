@@ -49,6 +49,8 @@ internal sealed class PartnerService : IDisposable, IRecordingProfiles
     private readonly Func<TimeSpan> clock;
     private readonly Action<string>? warn;
     private readonly List<Partner> partners = [];
+    // The user's own collections that the names of partners gone by themselves still have to get back.
+    private readonly Dictionary<string, Guid> vanished = new(StringComparer.OrdinalIgnoreCase);
     // How many actors this service spawned; each partner's view carries its number.
     private int spawns;
 
@@ -179,14 +181,17 @@ internal sealed class PartnerService : IDisposable, IRecordingProfiles
             }
             if (preset.Collection is { } link)
             {
-                // A name whose assignment we made and never removed (a crash) has no previous one of the user's to put back.
+                // A name whose assignment we made and never removed (a crash) has no previous one of the user's to put back; one whose
+                // partner went by itself still has the user's from then.
                 var current = collections.Current(actor.ObjectIndex);
-                var previous = store.OwnsAssignment(name) || current is not { IndividualSet: true } set ? (Guid?)null : set.Collection;
+                var previous = vanished.TryGetValue(name, out var theirs) ? theirs
+                    : store.OwnsAssignment(name) || current is not { IndividualSet: true } set ? (Guid?)null : set.Collection;
                 var outcome = collections.Assign(actor.ObjectIndex, link.Id, true, true);
                 if (outcome.Status == LinkStatus.Applied)
                 {
                     partner.Assigned = true;
                     partner.Previous = previous;
+                    vanished.Remove(name);
                     if (previous == null)
                         store.SetOwnsAssignment(name, true);
                 }
@@ -375,13 +380,41 @@ internal sealed class PartnerService : IDisposable, IRecordingProfiles
                 else if (collections.Assign(index, null, false, true).Status == LinkStatus.Applied)
                     store.SetOwnsAssignment(partner.Name, false);
             });
+        Guarded(partner, "the collection cleanup", () => ClearLeftovers(partner));
         actors.Delete(partner.Actor);
     }
 
-    /// <summary>An actor gone by itself: only the profile can go without the object, and the assignment stays recorded as ours.</summary>
+    /// <summary>
+    /// Undoes the assignments partners gone by themselves left on names no preset has any more: no spawn of those comes to do it. Penumbra
+    /// finds a name only by an object called that, so <paramref name="leaving"/>, about to be deleted, takes each name for it.
+    /// </summary>
+    private void ClearLeftovers(Partner leaving)
+    {
+        if (!collections.Available)
+            return;
+        var index = leaving.Actor.ObjectIndex;
+        var used = store.Presets.Select(preset => preset.Name).Concat(partners.Select(partner => partner.Name)).Append(leaving.Name)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in store.OwnedAssignments.Concat(vanished.Keys).Where(name => !used.Contains(name)).ToArray())
+        {
+            actors.Rename(leaving.Actor, name);
+            var theirs = vanished.TryGetValue(name, out var collection) ? collection : (Guid?)null;
+            if (collections.Assign(index, theirs, false, theirs == null).Status != LinkStatus.Applied)
+                continue;
+            vanished.Remove(name);
+            store.SetOwnsAssignment(name, false);
+        }
+    }
+
+    /// <summary>
+    /// An actor gone by itself: only the profile can go without the object. The assignment stays recorded, for the next spawn of the name
+    /// or, once no preset has it, the next despawn (<see cref="ClearLeftovers"/>).
+    /// </summary>
     private void Lose(Partner partner)
     {
         partners.Remove(partner);
+        if (partner is { Assigned: true, Previous: { } theirs })
+            vanished[partner.Name] = theirs;
         if (partner.View.TemporaryProfile is { } temporary)
             Guarded(partner, "the profile removal", () => profiles.Remove(temporary));
     }

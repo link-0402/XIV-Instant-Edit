@@ -18,20 +18,21 @@ namespace InstantEdit.Studio.Services;
 internal sealed record DyeableMaskSource(string Path, DyeablePick Dye);
 
 /// <summary>
-/// What a builder material's Make dyeable reads: its diffuse file, its settings, the models that draw it and its region
-/// masks (null: none).
+/// What a builder material's Make dyeable reads: its diffuse file, its settings, the models that draw it, its region
+/// masks (null: none) and what was changed by hand in its parts (null: nothing).
 /// </summary>
 internal sealed record DyeableBuildSource(string DiffusePath, float Grouping, bool KeepShading, int MaterialIndex, IReadOnlyList<DyeableModelRef> Models,
-    IReadOnlyList<DyeableMaskSource>? Masks = null)
+    IReadOnlyList<DyeableMaskSource>? Masks = null, DyeableEdits? Edits = null)
 {
     /// <summary> Every field as text, the models' links and written names included; compare sources by it, since the lists break record equality. </summary>
     public string Key() => $"{AnalysisKey()}|{KeepShading}";
 
-    /// <summary> <see cref="Key"/> without Keep shading, which the analysis does not read. Masks add to it only when there are any. </summary>
+    /// <summary> <see cref="Key"/> without Keep shading, which the analysis does not read. Masks and edits add to it only when there are any. </summary>
     internal string AnalysisKey()
         => string.Join("|", new[] { DyeableBuild.AnalysisVersion, DiffusePath, Grouping.ToString("R", CultureInfo.InvariantCulture), MaterialIndex.ToString(CultureInfo.InvariantCulture) }
             .Concat(Models.Select(m => $"{m.Path};{string.Join(",", m.Links)};{string.Join(",", m.Written)}"))
-            .Concat((Masks ?? []).Select(m => $"mask;{m.Path};{m.Dye}")));
+            .Concat((Masks ?? []).Select(m => $"mask;{m.Path};{m.Dye}"))
+            .Concat(Edits is { } edits ? [$"edits;{edits.Key()}"] : []));
 }
 
 /// <summary> One diffuse's analysis: its parts, the mask factor per texel and its alpha per texel (null when every texel is opaque). </summary>
@@ -53,7 +54,7 @@ internal static class DyeableBuild
     /// Bumped when the analysis changes which texels go to which part (as 2bf25799 and aad98e7c did), so an index made
     /// before is never paired with a table made after.
     /// </summary>
-    internal const string AnalysisVersion = "2";
+    internal const string AnalysisVersion = "4";
 
     private static readonly object Gate = new();
 
@@ -81,6 +82,38 @@ internal static class DyeableBuild
                 return cached;
         }
 
+        if (Read(source, out error) is not { } read)
+            return null;
+        var (diffuse, domain, masks) = read;
+        var analysis = DyeableParts.Finish(DyeableParts.Split(diffuse, domain, DyeableParts.Tolerance(source.Grouping), masks), source.Edits);
+        if (analysis.Parts.Count == 0)
+        {
+            error = NoParts;
+            return null;
+        }
+        var result = new DyeableResult(analysis, DyeableTextures.ShadingFactor(diffuse, analysis), AlphaOf(diffuse));
+        lock (Gate)
+        {
+            if (Hit(key) is { } made)
+                return made; // made by another caller meanwhile
+            Cache.Add((key, result));
+            cachedBytes += SizeOf(result);
+            while (cachedBytes > Budget && Cache.Count > 1)
+            {
+                cachedBytes -= SizeOf(Cache[0].Result);
+                Cache.RemoveAt(0);
+            }
+        }
+        return result;
+    }
+
+    /// <summary> Why a diffuse without any used texel has no analysis. </summary>
+    internal const string NoParts = "the diffuse has no colour parts";
+
+    /// <summary> What the parts are found from: the decoded diffuse, its UV islands (null: the whole texture) and its masks. Null with why. </summary>
+    internal static (DecodedTexture Diffuse, int[]? Domain, IReadOnlyList<DyeablePartMask> Masks)? Read(DyeableBuildSource source, out string error)
+    {
+        error = string.Empty;
         if (string.IsNullOrWhiteSpace(source.DiffusePath) || !File.Exists(source.DiffusePath))
         {
             error = $"diffuse not found ({source.DiffusePath})";
@@ -105,27 +138,7 @@ internal static class DyeableBuild
             masks.Add(new DyeablePartMask(Path.GetFileNameWithoutExtension(mask.Path), inside, mask.Dye));
         }
 
-        var domain = DyeableDomain.Build(source.Models, source.MaterialIndex, diffuse.Width, diffuse.Height);
-        var analysis = DyeableParts.Find(diffuse, domain, DyeableParts.Tolerance(source.Grouping), masks);
-        if (analysis.Parts.Count == 0)
-        {
-            error = "the diffuse has no colour parts";
-            return null;
-        }
-        var result = new DyeableResult(analysis, DyeableTextures.ShadingFactor(diffuse, analysis), AlphaOf(diffuse));
-        lock (Gate)
-        {
-            if (Hit(key) is { } made)
-                return made; // made by another caller meanwhile
-            Cache.Add((key, result));
-            cachedBytes += SizeOf(result);
-            while (cachedBytes > Budget && Cache.Count > 1)
-            {
-                cachedBytes -= SizeOf(Cache[0].Result);
-                Cache.RemoveAt(0);
-            }
-        }
-        return result;
+        return (diffuse, DyeableDomain.Build(source.Models, source.MaterialIndex, diffuse.Width, diffuse.Height), masks);
     }
 
     /// <summary> Forgets every analysis. </summary>

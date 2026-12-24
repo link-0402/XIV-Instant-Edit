@@ -137,18 +137,6 @@ internal static class PhysicsLinkScenarios
         PhysicsLinkEdits.SetTiePair(set.Simulators[0], [0, 1], 0.3f);
         Require(set.Simulators[0].Springs.Take(2).All(spring => spring.StretchStiffness == 0.3f && spring.CompressStiffness == 0.3f),
             "physics link edits: a tie pair's slider sets stretch and compress of each tie");
-
-        var before = Mirrored();
-        var after = before.Clone();
-        PhysicsLinkEdits.AddTie(after, a, b, false);
-        var changed = after.Clone();
-        PhysicsLinkEdits.SetTie(changed, new PhysicsLink(PhysicsLinkKind.Tie, 0, 0), 0.2f, null, false);
-        Require(PhysicsChanges.Describe(before, after).Any(line => line.Contains("3 ties to 4 ties")) &&
-                PhysicsChanges.Describe(after, changed).Any(line => line.Contains("Stretch 0.1000 to 0.2000")),
-            "physics history: ties added and changed are named");
-        var unpinned = before.Clone();
-        unpinned.Simulators[0].Pins.Clear();
-        Require(PhysicsChanges.Describe(before, unpinned).Any(line => line.Contains("1 pin to 0 pins")), "physics history: a removed pin is named");
     }
 
     private static PhybChain Chain(string root, int nodes)

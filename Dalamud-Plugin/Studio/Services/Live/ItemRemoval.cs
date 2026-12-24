@@ -11,9 +11,10 @@ namespace InstantEdit.Studio.Services.Live;
 /// <summary>
 /// What <see cref="ItemRemoval.Apply"/> took out of the mod, the operation that backed it up, and the
 /// options a group took with it (<see cref="Gone"/>) or moved up (<see cref="Moved"/>, see <see cref="ModProject.ForgetOptions"/>).
+/// <see cref="Unrecorded"/>: why the backup list couldn't be saved, or null.
 /// </summary>
 internal sealed record ItemRemovalResult(int Files, int Manipulations, int Groups, int Deleted, BackupEntry Backup,
-    IReadOnlyCollection<OptionRef> Gone, IReadOnlyDictionary<OptionRef, OptionRef> Moved);
+    IReadOnlyCollection<OptionRef> Gone, IReadOnlyDictionary<OptionRef, OptionRef> Moved, Exception? Unrecorded = null);
 
 /// <summary>
 /// Takes an item out of an open mod in one write of meta.json: its file entries, its metadata entries
@@ -55,7 +56,7 @@ internal static class ItemRemoval
     /// <summary>Throws, with nothing changed, when the backup can't be made or meta.json can't be written.</summary>
     public static ItemRemovalResult Apply(ModProject project, ModBackupStore backups, string cacheRoot, string itemName,
         IReadOnlyList<(OptionRef Option, string GamePath)> files, IReadOnlyList<(OptionRef Option, string Identity)> manipulations,
-        IReadOnlyList<string> groupIds, AddedItem? added)
+        IReadOnlyList<string> groupIds, IReadOnlyCollection<AddedItem>? added)
     {
         var folder = project.FolderPath;
         project.RefreshFromDisk();
@@ -112,9 +113,9 @@ internal static class ItemRemoval
         sidecar.Manipulations.RemoveAll(e => !e.Removes && metaKeys.Contains(ModMetaMerger.ManipulationKey(OptionRef.Parse(e.Option), e.Identity)));
         sidecar.OwnedGroups.RemoveAll(g => groupIds.Contains(g.Id, StringComparer.OrdinalIgnoreCase));
         if (added != null)
-            sidecar.AddedItems.Remove(added);
+            sidecar.AddedItems.RemoveAll(added.Contains);
         project.MarkSidecarDirty();
-        if (gone.Count > 0)
+        if (gone.Count > 0 || moved.Count > 0)   // a part toggle group has no options with files of its own, but the ones after it move up
             project.ForgetOptions(gone, moved, Array.Empty<string>());
 
         // The files left unused. Those an update wrote are deleted by the next update, as stale.
@@ -151,7 +152,8 @@ internal static class ItemRemoval
         }
         if (deleted > 0)
             FileRetry.DeleteEmptyDirectories(folder);
-        operation.Commit();
-        return new ItemRemovalResult(removedFiles, removedMeta, removedGroups, deleted, operation.Entry, gone, moved);
+        operation.OptionsMoved(moved);
+        var unrecorded = operation.CommitDone();
+        return new ItemRemovalResult(removedFiles, removedMeta, removedGroups, deleted, operation.Entry, gone, moved, unrecorded);
     }
 }

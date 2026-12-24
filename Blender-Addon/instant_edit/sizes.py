@@ -1,4 +1,4 @@
-"""Exports at every size picked in Magic Fit's Resize panel, through Magic Fit's API (its api.py).
+"""Exports at every size picked in Magic Fit's Auto Resize panel, through Magic Fit's API (its api.py).
 
 Magic Fit resizes the clothing to each size as a shape key and shows one size at a time; an export
 reads the meshes at rest pose, so it writes the size shown. A model's copies of the devkit's body
@@ -24,7 +24,7 @@ API_VERSION = 1
 # The api.VERSION from which Magic Fit resizes a size at a time (api.Resizer) and finds the devkit
 # parts a model's meshes stand for (substitute=True).
 SUBSTITUTE_VERSION = 3
-NO_SIZES = "Pick sizes in Magic Fit's Resize panel."
+NO_SIZES = "Pick sizes in Magic Fit's Auto Resize."
 # The most sizes Instant Edit takes in one export (its ExportServer.Sizes MaxSizes).
 MAX_SIZES = 64
 TOO_MANY = f"Pick up to {MAX_SIZES} sizes."
@@ -59,7 +59,7 @@ def _picked(api, scene=None) -> list:
 
 
 def picked_names(scene=None) -> list[str]:
-    """The names of the sizes picked in Magic Fit's Resize panel; none without Magic Fit or sizes, or with too many."""
+    """The names of the sizes picked in Magic Fit's Auto Resize panel; none without Magic Fit or sizes, or with too many."""
     api = magic_fit_api()
     if api is None:
         return []
@@ -326,11 +326,29 @@ def _put_settings(part, kept) -> None:
 
 
 @contextmanager
-def _standing_in(stand_ins):
+def _lent_materials(materials):
+    """For the block, give the meshes of ``materials`` the path they export with: Magic Fit matches a mesh
+    to a devkit part by its xiv_material. Never yield a Step inside, so nothing else sees the lent paths."""
+    own = [(obj, "xiv_material" in obj, obj.get("xiv_material")) for obj in materials]
+    try:
+        for obj, material in materials.items():
+            obj["xiv_material"] = material
+        yield
+    finally:
+        for obj, had, material in own:
+            if had:
+                obj["xiv_material"] = material
+            else:
+                obj.pop("xiv_material", None)
+
+
+@contextmanager
+def _standing_in(stand_ins, materials):
     """For the block, export each devkit part of ``stand_ins`` ({part: the model's mesh it's exported in
     place of}) as that mesh: shown in the viewport, so the export can copy it with its modifiers (a
-    devkit hides its parts in excluded collections), under that mesh's name and with its material,
-    attributes, transparency and heels offsets. Everything is put back afterwards."""
+    devkit hides its parts in excluded collections), under that mesh's name and with its material (the
+    one of ``materials``, when it exports with another), attributes, transparency and heels offsets.
+    Everything is put back afterwards."""
     undo = []
     view_layer = bpy.context.view_layer
 
@@ -352,7 +370,7 @@ def _standing_in(stand_ins):
                 part.hide_set(False, view_layer=view_layer)
                 undo.append(lambda part=part: part.hide_set(True, view_layer=view_layer)
                             if part.name in view_layer.objects else None)
-            material = _material(obj)
+            material = materials.get(obj) or _material(obj)
             if material is not None and part.get("xiv_material") != material:
                 had, old = "xiv_material" in part, part.get("xiv_material")
                 part["xiv_material"] = material
@@ -384,13 +402,15 @@ def _standing_in(stand_ins):
                 print(f"XIV Instant Edit: could not put a devkit part back as it was: {error}")
 
 
-def export_steps(objects, export, session=None):
+def export_steps(objects, export, session=None, materials=None):
     """Resize ``objects``, the meshes an export writes, to each size picked in Magic Fit, and call
     ``export(sized, index, name)`` (``name`` from option_names) while each size shows, a size at a time: a generator yielding a Step
     before each resize and export, so Blender can draw between them (see steps.start). ``session``, when
     given, makes a context manager the exports run in from the meshes to export (``objects``, the
     devkit's parts in place of the model's copies of them), entered once out of Edit Mode before the
-    first size (mesh.export.ShapeExports). Returns Magic Fit's SizedMeshes, in order.
+    first size (mesh.export.ShapeExports). ``materials`` maps meshes of ``objects`` to the material
+    path they export with in place of their own; the exports of ``session`` need it too. Returns Magic
+    Fit's SizedMeshes, in order.
 
     Raises ValueError with a message for the user.
     """
@@ -404,15 +424,17 @@ def export_steps(objects, export, session=None):
     issue = option_name_issue(names)
     if issue:
         raise ValueError(issue)
+    materials = materials or {}
     total = len(picked)
     results = []
     resizing = 0.0
     with _object_mode():
         yield Step(0, total, names[0], "Resizing to")
         started = time.perf_counter()
-        resize, exported, stand_ins = _resizing(api, objects, picked)
+        with _lent_materials(materials):
+            resize, exported, stand_ins = _resizing(api, objects, picked)
         resizing += time.perf_counter() - started
-        with _standing_in(stand_ins), (session(exported) if session is not None else nullcontext()):
+        with _standing_in(stand_ins, materials), (session(exported) if session is not None else nullcontext()):
             for index, (size, name) in enumerate(zip(picked, names)):
                 if index:
                     yield Step(index, total, name, "Resizing to")

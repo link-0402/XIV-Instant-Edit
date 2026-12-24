@@ -250,15 +250,21 @@ def adopt_collection(scene, character: CharacterImport, collection) -> None:
 
 def _remove_objects(objects) -> None:
     import bpy
+    from .material_preview import discard_unused_previews
 
+    materials = {}
     for obj in objects:
         if obj.name not in bpy.data.objects:
             continue
         data, kind = obj.data, obj.type
+        for slot in obj.material_slots:
+            if slot.material is not None:
+                materials[slot.material.as_pointer()] = slot.material
         bpy.data.objects.remove(obj, do_unlink=True)
         data_blocks = {"MESH": bpy.data.meshes, "ARMATURE": bpy.data.armatures}.get(kind)
         if data is not None and data_blocks is not None and data.users == 0 and data.name in data_blocks:
             data_blocks.remove(data)
+    discard_unused_previews(materials.values())
 
 
 def revoke_records(records) -> None:
@@ -293,12 +299,20 @@ def _revocation_records(context_collections) -> list[dict]:
 # A cheap summary of an imported mesh, kept on the object, so a later send can tell whether the
 # mesh was edited since it was imported.
 FINGERPRINT_PROPERTY = "xiv_ie_import_fingerprint"
+# Starts a stamp and says what it covers; one from an older add-on is compared by its own rule. "2:"
+# covers normals and modifiers too, "v3:" also what the object itself holds. The "v" keeps it apart
+# from the oldest stamps, which start with the vertex count.
+_FINGERPRINT_VERSION = "v3:"
+_FINGERPRINT_VERSIONS = (_FINGERPRINT_VERSION, "2:", "")
 
 
-def mesh_fingerprint(obj) -> str:
-    """The vertex count and a hash of what the user may edit on the mesh: vertex positions, vertex
-    group names and weights, UV maps, colour attributes, shape keys (not how far they are on) and
-    material slots. Not for a mesh in Edit Mode (see edited_in_previous)."""
+def mesh_fingerprint(obj, version: str = _FINGERPRINT_VERSION) -> str:
+    """The vertex count and a hash of what the user may edit on the mesh: vertex positions, custom
+    normals with the sharp edges and flat faces that shape them, vertex group names and weights, UV
+    maps, colour attributes, shape keys (not how far they are on), material slots, modifiers, model
+    attributes, the mesh IDs in the name (not the rest of it, nor their side), the object's own
+    transform and whether its preview images are painted on. An older ``version`` leaves out what
+    it didn't cover. Not for a mesh in Edit Mode (see edited_in_previous)."""
     from array import array
     import hashlib
 
@@ -336,14 +350,76 @@ def mesh_fingerprint(obj) -> str:
     digest.update("\n".join(group.name for group in obj.vertex_groups).encode("utf-8"))
     digest.update(b"\0" + "\n".join(
         slot.material.name if slot.material is not None else "" for slot in obj.material_slots).encode("utf-8"))
-    return f"{vertices}:{digest.hexdigest()}"
+    if version:
+        add("smooth", mesh.polygons, "use_smooth", len(mesh.polygons), bool)
+        add("sharp", mesh.edges, "use_edge_sharp", len(mesh.edges), bool)
+        # The stored normals, not corner_normals: those are computed, so another Blender version
+        # may give slightly different ones.
+        normals = mesh.attributes.get("custom_normal")
+        if normals is not None:
+            field, width, dtype = (("value", 2, np.int16) if normals.data_type == "INT16_2D"
+                                   else ("vector", 3, np.float32))
+            add(f"normals {normals.domain}", normals.data, field, len(normals.data) * width, dtype)
+        for modifier in obj.modifiers:
+            # Of the import's own modifier only the armature it follows matters. The send's armature
+            # gets its final name later, so its send stands for it.
+            target = modifier.object if modifier.type == "ARMATURE" else None
+            follows = target.get(SEND_PROPERTY, target.name) if target is not None else ""
+            digest.update(f"modifier {modifier.type} {follows}\0".encode("utf-8"))
+    if version == _FINGERPRINT_VERSION:
+        from ..xivpy.model import is_model_attribute_name
+        from .context import try_mesh_ids_from_name
+        from .material_preview import preview_painted
+
+        digest.update(json.dumps([
+            try_mesh_ids_from_name(obj),
+            sorted(key for key in obj.keys() if is_model_attribute_name(key) and obj[key]),
+            # Adding 0.0 makes a rounded -0.0 the same as 0.0.
+            [round(value, 5) + 0.0 for row in obj.matrix_basis for value in row],
+            [slot.material is not None and preview_painted(slot.material) for slot in obj.material_slots],
+        ]).encode("utf-8"))
+    return f"{version}{vertices}:{digest.hexdigest()}"
+
+
+# The rest pose of a send's armature as it was imported, as JSON: each bone's parent and rest
+# matrix. Not a hash: Edit Mode changes a matrix's last digits without an edit.
+REST_PROPERTY = "xiv_ie_import_rest"
+REST_TOLERANCE = 1e-4
+
+
+def _rest_pose(armature) -> dict[str, list]:
+    return {bone.name: [bone.parent.name if bone.parent is not None else "",
+                        *(round(value, 6) for row in bone.matrix_local[:3] for value in row)]
+            for bone in armature.data.bones}
+
+
+def _rest_pose_edited(armature) -> bool:
+    """Whether bones of a send's armature were added, removed, moved or reparented since its import.
+    One in Edit Mode counts as edited, as a mesh does."""
+    was = armature.get(REST_PROPERTY)
+    if not was:
+        return False
+    if armature.data.is_editmode:
+        return True
+    was, now = json.loads(was), _rest_pose(armature)
+    return was.keys() != now.keys() or any(
+        was[name][0] != bone[0] or any(abs(a - b) > REST_TOLERANCE for a, b in zip(was[name][1:], bone[1:]))
+        for name, bone in now.items())
 
 
 def stamp_fingerprints(objects) -> None:
-    """Remember how a send's meshes were imported."""
+    """Remember how a send's meshes, and the armatures they are bound to, were imported."""
+    armatures = {}
     for obj in objects:
         if obj.type == "MESH":
             obj[FINGERPRINT_PROPERTY] = mesh_fingerprint(obj)
+            if obj.parent is not None and obj.parent.type == "ARMATURE":
+                armatures[obj.parent.name] = obj.parent
+    for armature in armatures.values():
+        # A later model of the send adds bones; the ones already stamped keep their stamp, so an
+        # edit made in between still shows.
+        armature[REST_PROPERTY] = json.dumps(
+            {**_rest_pose(armature), **json.loads(armature.get(REST_PROPERTY, "{}"))}, separators=(",", ":"))
 
 
 def _previous_sends(scene, character: CharacterImport) -> list[tuple]:
@@ -371,16 +447,21 @@ def _previous_sends(scene, character: CharacterImport) -> list[tuple]:
 
 
 def edited_in_previous(scene, character: CharacterImport) -> list[str]:
-    """Names of the meshes of the character's earlier sends that differ from how they were
-    imported. A mesh from a send made before fingerprints existed counts as unchanged. A mesh in
+    """Names of the meshes and armatures of the character's earlier sends that differ from how they
+    were imported. One from a send made before it was stamped counts as unchanged. A mesh in
     Edit Mode counts as edited: Edit Mode holds its edits until it is left, and Blender reads no
     UVs or colours of a mesh in Edit Mode."""
     edited = []
     for _holder, _tree, _contexts, imported, _kept in _previous_sends(scene, character):
         for obj in imported:
             was = obj.get(FINGERPRINT_PROPERTY)
-            if obj.type == "MESH" and was and (obj.data.is_editmode or was != mesh_fingerprint(obj)):
-                edited.append(obj.name)
+            if obj.type == "ARMATURE":
+                if _rest_pose_edited(obj):
+                    edited.append(obj.name)
+            elif obj.type == "MESH" and was:
+                version = next(version for version in _FINGERPRINT_VERSIONS if was.startswith(version))
+                if obj.data.is_editmode or was != mesh_fingerprint(obj, version):
+                    edited.append(obj.name)
     return edited
 
 

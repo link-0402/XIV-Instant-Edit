@@ -40,15 +40,6 @@ public static class TextureConverter
     private const uint DdsMagic = 0x20534444; // "DDS "
 
     /// <summary>
-    /// Converts the image at <paramref name="sourcePath"/> into a complete .tex
-    /// file (header + mip data). When <paramref name="compressBc7"/> is set, the
-    /// texture is compressed to BC7 in-process. Returns false with an error
-    /// message on failure.
-    /// </summary>
-    public static bool Convert(string sourcePath, bool compressBc7, out byte[] texData, out string error)
-        => Convert(sourcePath, compressBc7 ? TextureCompression.Bc7 : TextureCompression.None, out texData, out error);
-
-    /// <summary>
     /// Converts the image at <paramref name="sourcePath"/> into a complete .tex file (header + mip
     /// data), in the format <paramref name="compression"/> asks for. <paramref name="progress"/> is
     /// reported through while a block format is compressed, which is the slow part by far.

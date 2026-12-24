@@ -29,6 +29,7 @@ See [Installation and setup](https://github.com/link-0402/XIV-Instant-Edit/wiki/
 - **[Textures](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Textures)**: Edit textures in Photoshop, GIMP, Krita, Paint.NET, or any TGA editor and save variants directly as Penumbra option groups.
 - **[Substance Painter](https://github.com/link-0402/XIV-Instant-Edit/wiki/Painting-in-Substance-Painter)**: Paint directly on any model using its active textures and save edits back in one click, or send your full character with "Paint my skin" to make skin, tattoo, and makeup mods.
 - **[Animations](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Animations)**: Capture your character's active animation or load emotes, idles, movement tracks, and expressions in the [Timeline](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-the-Timeline) to edit length, sounds, lip sync, effects, props, and motion layers (time-ranged offsets, amplitude, and pose blending) with GPose preview. You can also send motions to [edit in Blender](https://github.com/link-0402/XIV-Instant-Edit/wiki/Animations-in-Blender) and bring them back.
+- **[Body physics](https://github.com/link-0402/XIV-Instant-Edit/wiki/Body-Physics)** (Beta): Generate fitted physics for the chest and IVCS/YAS skeleton bones with a live character preview before saving.
 - **[Game Files](https://github.com/link-0402/XIV-Instant-Edit/wiki/Game-Files)**: Browse vanilla game models to edit them or batch-export their files and skeletons.
 - **[Mod Browser](https://github.com/link-0402/XIV-Instant-Edit/wiki/The-Mod-Browser)**: Inspect any Penumbra mod's options and assets, replace files via drag-and-drop, send them to editors, and run checks or cleanup with every change backed up.
 - **[Build a mod](https://github.com/link-0402/XIV-Instant-Edit/wiki/Building-a-New-Mod)** (Beta): Import Sims 4 packages, Unity packages, or loose files, map their models and textures onto a target item, and build a new Penumbra mod.
@@ -36,7 +37,7 @@ See [Installation and setup](https://github.com/link-0402/XIV-Instant-Edit/wiki/
   - **[Fix skin seams](https://github.com/link-0402/XIV-Instant-Edit/wiki/Fixing-the-Neck-Seam)**: Automatically blend textures and materials between models and face parts (such as the neck or ears) to remove visible seams.
   - **Optimize character textures**: Compress uncompressed mod textures on load without visual quality loss (reducing VRAM use by 75%) and crop unused texture space and UVs on hair mods, with originals backed up to restore anytime.
   - **Fix [Simple Heels](https://github.com/Caraxi/SimpleHeels) offsets**: Measure how far shoes sink below the ground and write the offset into the model file as an attribute.
-  - **[Body physics](https://github.com/link-0402/XIV-Instant-Edit/wiki/Body-Physics)** (Beta): Generate fitted physics for the chest and IVCS/YAS skeleton bones with a live character preview before saving.
+  - **Add body parts**: Add the piercings and pubes of your body mod to tops and bottoms that leave them out, with an optional on/off option in Penumbra.
 
 ## Requirements
 

@@ -144,6 +144,8 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     private string? useForKey;
     // The face session a library save started from (its clip key) and the event it was opened from: Back may change both before it ends.
     private (string Clip, FaceOrigin? Origin)? libraryFrom;
+    // The library saves that counted the face session's edits as saved.
+    private readonly LibrarySaveMarks libraryMarks = new();
     // The undo running is a library save's, which leaves the open clip as it is.
     private bool undoLibrary;
     // The undo running is a batch's that wrote nothing of the open clip: this row only says how it ended, and the clip stays as it is.
@@ -350,6 +352,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             saveError = null;
             saveMessage = null;
             lastSaveId = null;
+            libraryMarks.Clear();
             lastBatch = null;
             linksWait = false;
             session.SavedPrints = MotionLinks.NoPrints;
@@ -619,6 +622,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             if (ImGui.Button("Save"))
                 SaveEveryActor!();
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.FooterSave);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(missing ?? "Choose where to save.");
         // In the popup the questions show under this actor's row, or under its settings (DrawBatchQuestion).
@@ -643,16 +647,11 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             ImGui.TextColored(Theme.Muted, linksWait ? "Reading the link"
                 : saveTask != null || libraryTask != null && !service.Busy ? "Stopping the preview" : service.Status);
             // A save waiting for its stop's redraw has no job in the service yet: its own Cancel stops it before its edit starts.
-            if ((service.CanCancel && saveTask == null || waitsForBody) && !linksWait)
+            if (CanCancelSave)
             {
                 ImGui.SameLine(0, Theme.Gap);
                 if (ImGui.SmallButton("Cancel"))
-                {
-                    if (waitsForBody)
-                        CancelWait();
-                    else
-                        service.Cancel();
-                }
+                    CancelSave();
             }
         }
         else if (saveMessage != null && saveMessage != AnimationEditService.SavedSkeletonTooSmall)
@@ -667,9 +666,10 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     /// <summary>
     /// The save popup's settings for this clip, one labelled line each: Save to (with the mod name for New mod), for Library the
     /// Library and Face name, else All races, with the race list (<paramref name="showRaces"/>: the popup shows no actor rows, which
-    /// would hold it). The choices are every workspace's (<see cref="TimelineSaveSettings"/>). Framework thread, inside the popup.
+    /// would hold it), and the option without sounds when a clip the popup saves adds one (<paramref name="addsSwitch"/>). The choices are
+    /// every workspace's (<see cref="TimelineSaveSettings"/>). Framework thread, inside the popup.
     /// </summary>
-    internal void DrawSaveSettings(bool showRaces = true)
+    internal void DrawSaveSettings(bool showRaces, bool addsSwitch)
     {
         if (session.Source is not { } loaded || session.Editor?.Document is not { } doc)
             return;
@@ -680,21 +680,24 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         else
         {
             DrawAllRaces(loaded, doc, showRaces);
-            DrawSilentTwin(loaded, doc);
+            if (addsSwitch)
+                DrawSilentTwin();
         }
     }
 
+    /// <summary>Whether a save of the open clip adds an option without sounds (<see cref="AddsSwitch"/>).</summary>
+    internal bool SaveAddsSwitch =>
+        session.Source is { } loaded && session.Editor?.Document is { } doc && AddsSwitch(doc, loaded.Standalone, settings.Destination);
+
     /// <summary>
-    /// The save popup's option without sounds, for a clip whose save adds one (<see cref="AddsSwitch"/>): unticked, the save adds none, and an In
+    /// The save popup's option without sounds, for clips whose save adds one (<see cref="SaveAddsSwitch"/>): unticked, the save adds none, and an In
     /// place save takes out the one the mod has. The choice is every workspace's, kept in the settings.
     /// </summary>
-    private void DrawSilentTwin(AnimationTimelineSource loaded, TimelineDocument doc)
+    private void DrawSilentTwin()
     {
-        if (!AddsSwitch(doc, loaded.Standalone, settings.Destination))
-            return;
         var on = SilentTwinWanted;
         ImGui.AlignTextToFramePadding();
-        if (ImGui.Checkbox("No sounds option##timeline-silent-twin", ref on))
+        if (Lu.Checkbox("No sounds option##timeline-silent-twin", ref on))
             SetSilentTwinOn?.Invoke(on);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Adds an option without sounds or effects for the mod's Sounds and effects switch.\nUnticked, an In place save takes out the one the mod has.");
@@ -709,12 +712,9 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         session.Editor?.Document is { Face: null } doc
             ? SaveResourceRows.ExpressionCounts(doc, session.Catalog.Data.ResidentMotions, intoMod, ownPacks) : (0, 0);
 
-    /// <summary>The save popup's Expressions to row for this clip's save to <paramref name="d"/>, or null.</summary>
-    internal SaveResourceRow? ExpressionsRow(AnimationDestination d) => ExpressionsRow(d, ExpressionCounts());
-
     /// <summary>
-    /// The Expressions to row for <paramref name="counts"/> faces and lips (several actors' together), or null; on This mod or not as
-    /// <paramref name="intoMod"/> says, else as the settings do.
+    /// The save popup's Expressions to row for a save to <paramref name="d"/> with <paramref name="counts"/> faces and lips (several
+    /// actors' together), or null; on This mod or not as <paramref name="intoMod"/> says, else as the settings do.
     /// </summary>
     internal SaveResourceRow? ExpressionsRow(AnimationDestination d, (int Faces, int Lips) counts, bool? intoMod = null) =>
         SaveResourceRows.Expressions(d, intoMod ?? ExpressionsIntoMod?.Invoke() ?? true, session.ExpressionLibraryName(), counts.Faces, counts.Lips);
@@ -823,7 +823,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         var ticked = build || keepProblem != null;
         using (ImRaii.Disabled(keepProblem != null))
         {
-            if (ImGui.Checkbox("##timeline-expressions-build", ref ticked) && keepProblem == null)
+            if (Lu.Checkbox("##timeline-expressions-build", ref ticked) && keepProblem == null)
                 buildPicked(ticked);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
@@ -906,7 +906,10 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         SettingsLabel("Save to", column);
         // As wide as the longest choice of any clip, so it keeps its width from a body clip to a face.
         var widest = LibrarySaveRules.Destinations(true).Max(place => ImGui.CalcTextSize(LibrarySaveRules.Name(place)).X);
-        ImGui.SetNextItemWidth(widest + ImGui.GetStyle().FramePadding.X * 2 + ImGui.GetFrameHeight());
+        var comboWidth = widest + ImGui.GetStyle().FramePadding.X * 2 + ImGui.GetFrameHeight();
+        // The guided tours mark the choice with the name after it; taken here, as an open combo's list is the window drawing after it.
+        var tourAt = ImGui.GetCursorScreenPos();
+        ImGui.SetNextItemWidth(comboWidth);
         using (var combo = ImRaii.Combo("##timeline-save-to", LibrarySaveRules.Name(settings.Destination)))
         {
             if (combo.Success)
@@ -929,11 +932,15 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
                 ? choices + "\n" + AnimationBakeRules.CompanionNote(loaded.Startup)
                 : choices);
         if (settings.Destination != AnimationDestination.NewMod)
+        {
+            Tours.TourTargets.MarkRect(Tours.TourTargetIds.SaveDestination, tourAt, tourAt + new System.Numerics.Vector2(comboWidth, ImGui.GetFrameHeight()));
             return;
+        }
         ImGui.SameLine(0, Theme.Gap);
         ImGui.SetNextItemWidth(Theme.Scaled(220));
         if (ImGui.InputTextWithHint("##timeline-mod-name", "Mod name", ref settings.ModName, 128))
             settings.ModName = PathRules.PlainDashes(settings.ModName);
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.SaveDestination, tourAt, ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("The new mod's name.");
     }
@@ -985,7 +992,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         if (EditedFrom?.Invoke() is { } origin)
         {
             ImGui.AlignTextToFramePadding();
-            ImGui.Checkbox("Use on this event##timeline-library-use", ref useOnEvent);
+            Lu.Checkbox("Use on this event##timeline-library-use", ref useOnEvent);
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip($"{origin.Label} at {origin.Start} plays it at its own length.");
         }
@@ -999,7 +1006,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         var chosen = ChosenExpression(choices, loaded);
         ImGui.AlignTextToFramePadding();
         using (ImRaii.Disabled(chosen == null))
-            ImGui.Checkbox("Use for##timeline-library-use-for", ref useFor);
+            Lu.Checkbox("Use for##timeline-library-use-for", ref useFor);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(choices.IsDefault ? "Reading the expressions." : chosen == null ? "No expression can play it." : $"{chosen.Name} plays it from a new mod.");
         ImGui.SameLine(0, Theme.Gap);
@@ -1167,6 +1174,23 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         timelinePreview.ReleaseSave();
     }
 
+    /// <summary>Cancel can stop what runs here now: the service's job, or a save that waits for its stop's redraw or for a link track.</summary>
+    internal bool CanCancelSave => linksWait || waitsForBody || session.Animations is { CanCancel: true } && saveTask == null;
+
+    /// <summary>The save row's Cancel. A save waiting for a link track has started nothing yet, so it only stops waiting.</summary>
+    internal void CancelSave()
+    {
+        if (linksWait)
+        {
+            linksWait = false;
+            saveError = "The save was cancelled.";
+        }
+        else if (waitsForBody)
+            CancelWait();
+        else
+            session.Animations?.Cancel();
+    }
+
     /// <summary>Whether another workspace's save waits for its stop's redraw (<see cref="WaitsForBody"/>): Save waits for it as for a running edit.</summary>
     public Func<bool>? OtherSaveWaits { get; set; }
 
@@ -1226,11 +1250,19 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         if (outcome.Asks.IsEmpty && save is { Document.Face: { } face } && libraryFrom is { } from && session.Source is { } open &&
             TimelineSession.ClipKey(open) == from.Clip)
         {
-            session.Editor?.MarkSaved();
+            if (session.Editor is { History: var edits })
+                libraryMarks.Saved(edits, outcome.JournalId);
             libraryUse = new LibraryFaceUse(save.Name, outcome.Pack, face.Frames, outcome.LibraryName,
                 LibrarySaveRules.OnEvent(useOnEvent, from.Origin != null && from.Origin == EditedFrom?.Invoke(), outcome), Joined(races, outcome.Expression),
                 Joined(racesProblem, outcome.ExpressionError));
         }
+    }
+
+    /// <summary>The last save, into a library, was undone: the face it held is in no file any more, so its edits are unsaved again.</summary>
+    private void LibrarySaveUndone()
+    {
+        if (lastSaveId is { } save)
+            libraryMarks.Undone(session.Editor?.History, save);
     }
 
     /// <summary>The question when the library has another face of the save's name: replace it, or leave the library as it is.</summary>
@@ -1549,17 +1581,13 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     };
 
     /// <summary>This clip's turn runs a job the service can stop now, as the row's own Cancel would (the popup covers the row).</summary>
-    internal bool CanCancelBatchSave => InBatch && (session.Animations is { CanCancel: true } && saveTask == null || waitsForBody) && !linksWait;
+    internal bool CanCancelBatchSave => InBatch && CanCancelSave;
 
     /// <summary>The popup's Cancel during this clip's turn: stops its running job, which ends the turn as failed.</summary>
     internal void CancelBatchSave()
     {
-        if (!CanCancelBatchSave)
-            return;
-        if (waitsForBody)
-            CancelWait();
-        else
-            session.Animations!.Cancel();
+        if (CanCancelBatchSave)
+            CancelSave();
     }
 
     /// <summary>The mod folder this clip's batch save went into, once it saved: a new mod's, for the batch's later options.</summary>
@@ -1631,7 +1659,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     /// Ends the preview (Penumbra must resolve the clip's own file again before a commit checks it),
     /// then hands the document to the service. The editor stays read-only until the job ends.
     /// </summary>
-    private void StartSave(TimelineEditor current, AnimationTimelineSource loaded)
+    internal void StartSave(TimelineEditor current, AnimationTimelineSource loaded)
     {
         // A link track still building, or stroke hits not placed yet: the save waits for them, so the file holds what Live shows (see Poll).
         if (session.LinksBuilding || session.HitsWait())
@@ -1813,6 +1841,14 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         if (session.Animations is not { } service)
             return;
         PollRaceCopies();
+        // A library save that marked this face saved was undone elsewhere, as in the save history.
+        if (!service.Busy)
+            foreach (var save in libraryMarks.Saves)
+                if (service.Recovery.Any(entry => entry.Id == save && entry.State == "Undone"))
+                {
+                    libraries = null;
+                    libraryMarks.Undone(session.Editor?.History, save);
+                }
         // Your libraries are read while a face session can save into one, and again after a save or an undo into one.
         if (libraries == null && librariesTask == null && session.Editor is { Document.Face: not null })
             librariesTask = service.InstantEditLibrariesAsync();
@@ -1931,6 +1967,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
                 bakedClip = saveBakes ? jobClip : null;
                 retimedClip = saveRetimes ? jobClip : null;
                 lastSaveId = job;
+                libraryMarks.Clear();
                 // A rebuilt file's header names the character's race, so it offers no rebuild. A repaired one is
                 // repaired again when it reads back as a smaller skeleton (see PickRebuild).
                 session.Rebuild = null;
@@ -1954,6 +1991,8 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             undoLeavesClip = false;
             if (libraryUndone)
                 libraries = null;
+            if (libraryUndone && !service.LastFailed)
+                LibrarySaveUndone();
             // An undone All races save took its copies with it.
             racePlanKey = null;
             // An undo refused, failed or never started left the file as the save wrote it: the carried layers don't come on top of it,
@@ -2087,7 +2126,11 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         // Before the early out below: a save without prop layers lets go of bases an earlier save kept.
         propBases = KeptProps(loaded, document) is { } bases ? (clip, bases) : null;
         if (!CarriesOverSave(loaded, document))
+        {
+            // Layers an earlier save's failed read back left waiting: this save is without them.
+            motionCarry = null;
             return;
+        }
         if (motionBase?.Clip != clip)
             motionBase = KeptMotion(loaded);
         motionCarry = Carry(clip, document, false);
@@ -2228,7 +2271,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             foreach (var entry in service.Recovery)
                 if (entry.Id == id)
                 {
-                    journal = entry.State == "Undone" ? null : entry;
+                    journal = entry.State == "Undone" || entry.LayersOnly ? null : entry;
                     break;
                 }
         // A batch is undone whole, newest first: this clip's own save, when it saved, says what comes back here.
@@ -2240,7 +2283,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         // A save into a library wrote only the library: the open clip and its edits stay as they are.
         var library = own?.Request.Destination == AnimationDestination.Library;
         // Without a save of its own in the batch, this clip's changes block only if a save of the batch wrote it (BatchUndoBlock).
-        var blocked = journal == null && saves == null ? "No save to undo for this timeline."
+        var blocked = journal == null && saves == null ? "Older saves are in Save history."
             : current.Dirty && !library && own != null ? "Save or undo your changes first."
             : service.Busy || session.ReadOnly || libraryTask != null || libraryAsk != null ? "Another edit is running. Wait for it to finish."
             : history?.OtherRunning == true ? HistoryButton.OtherRunningText
@@ -2276,6 +2319,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
                     service.Undo(journal!);
             }
         }
+        Tours.TourTargets.Mark(Tours.TourTargetIds.FooterUndo);
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(blocked ?? (saves != null ? "Restore the files for every actor from before the last save." : "Restore the files to how they were before the last save."));
     }
@@ -2330,7 +2374,10 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         if (result.Undone > 0)
         {
             if (libraryUndone)
+            {
                 libraries = null;
+                LibrarySaveUndone();
+            }
             // An undone All races save took its copies with it.
             racePlanKey = null;
         }
@@ -2367,6 +2414,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Skeleton");
         ImGui.SameLine(0, Theme.Gap);
+        Tours.TourTargets.MarkNext(Tours.TourTargetIds.FooterSkeleton, Theme.Scaled(race != null ? 300 : 170));
         ImGui.SetNextItemWidth(Theme.Scaled(race != null ? 300 : 170));
         using (ImRaii.Disabled(session.ReadOnly))
         using (var combo = ImRaii.Combo("##repair", current.Name))
@@ -2459,9 +2507,10 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         ImGui.AlignTextToFramePadding();
         using (ImRaii.Disabled(why != null || session.ReadOnly))
         {
-            if (ImGui.Checkbox("All races", ref on))
+            if (Lu.Checkbox("All races", ref on))
                 SetAllRaces(on);
         }
+        Tours.TourTargets.MarkRect(Tours.TourTargetIds.SaveAllRaces, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(why ?? (face ? LibrarySaveRules.FaceRacesTooltip : AllRacesTooltip()));
         if (!LibrarySaveRules.ShowsRaceList(face, showRaces) || ShownRacePlan() == null)
@@ -2507,7 +2556,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             var on = file.Action == RaceFileAction.Edited || !skippedRaces.Contains(file.Race);
             using (ImRaii.Disabled(file.Action == RaceFileAction.Edited))
             {
-                if (ImGui.Checkbox($"{RaceCopies.PickLabel(file)}##race{file.Race}", ref on))
+                if (Lu.Checkbox($"{RaceCopies.PickLabel(file)}##race{file.Race}", ref on))
                 {
                     if (on)
                         skippedRaces.Remove(file.Race);

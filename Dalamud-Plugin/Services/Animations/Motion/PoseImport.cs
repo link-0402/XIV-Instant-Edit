@@ -6,8 +6,8 @@ namespace InstantEdit.Services.Animations.Motion;
 
 /// <summary>
 /// A pose to key into a pose layer, on the clip's skeleton: each bone's local transform, the bones the
-/// pose moves away from where the body it was made on puts them, and whether that body had other
-/// proportions, so that its positions would reshape this one.
+/// pose moves away from where the body it was made on puts them (the body's own place, n_hara, always), and
+/// whether that body had other proportions, so that its positions would reshape this one.
 /// </summary>
 /// <param name="Missing">Bones of the pose the clip's skeleton lacks, left out.</param>
 internal sealed record PoseImport(ImmutableDictionary<string, MotionTransform> Local, ImmutableHashSet<string> Moved, bool OtherProportions,
@@ -35,7 +35,8 @@ internal static class PoseImports
     /// below it still find their parent. Moved bones and proportions are judged against the skeleton's
     /// rest pose, since the file doesn't say which body it was made on. Only the body's own bones count
     /// as moved (see <see cref="Positional"/>): the others sit elsewhere on other skeleton versions and
-    /// with other gear even when nobody moved them.
+    /// with other gear even when nobody moved them. The body's place (n_hara) always counts: standing near
+    /// its rest height it would otherwise keep the clip's, which may sit or lie.
     /// </summary>
     public static PoseImport FromModel(SkeletonDescription skeleton, IReadOnlyDictionary<string, MotionTransform> model,
         ReadOnlySpan<MotionTransform> fill)
@@ -71,7 +72,7 @@ internal static class PoseImports
             var value = bone.Parent < 0 ? models[b] : MotionEvaluator.Relative(models[bone.Parent], models[b]);
             local[bone.Name] = value;
             var away = Away(value.Position, bone.Reference.Position);
-            if (away && Positional(bone.Name))
+            if ((away || bone.Name == MotionHold.Body) && Positional(bone.Name))
                 moved.Add(bone.Name);
             if (Measures(bone))
             {
@@ -134,7 +135,7 @@ internal static class PoseImports
             if (local.ContainsKey(name))
                 continue;
             local[name] = value;
-            if (Away(value.Position, rest))
+            if (name == MotionHold.Body || Away(value.Position, rest))
                 moved.Add(name);
             var bone = skeleton.Bones[at];
             if (Measures(bone))

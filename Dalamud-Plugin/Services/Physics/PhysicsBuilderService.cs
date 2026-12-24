@@ -56,10 +56,11 @@ internal sealed record PhysicsTarget(PhysicsCharacter Character, Guid Collection
 /// Your body as the game draws it, standing in the measuring pose, to fit physics to; what to know
 /// about the measuring; and a line saying what shaped it. <see cref="Unshaped"/> is the same body in the
 /// rest pose without Customize+, where physics places its shapes; null without a Customize+ profile.
-/// <see cref="Plus"/> is that profile's bones.
+/// <see cref="Plus"/> is that profile's bones. <see cref="Race"/> is the character's gender-race code, and <see cref="Shape"/>
+/// the breasts and cheeks APE finds on the same models in the same pose; null when they couldn't be measured.
 /// </summary>
-internal sealed record PhysicsBodyMeasure(PhysicsBody Body, PhysicsSkeleton Skeleton, IReadOnlyList<string> Warnings, string Note = "",
-    PhysicsBody? Unshaped = null, IReadOnlyDictionary<string, PhysicsPlusBone>? Plus = null);
+internal sealed record PhysicsBodyMeasure(PhysicsBody Body, PhysicsSkeleton Skeleton, ushort Race, IReadOnlyList<string> Warnings, string Note = "",
+    PhysicsBody? Unshaped = null, IReadOnlyDictionary<string, PhysicsPlusBone>? Plus = null, PhysicsBodyShape? Shape = null);
 
 /// <summary>
 /// The physics builder's game side: finds your character, its skeleton and the physics files its
@@ -76,7 +77,7 @@ internal sealed class PhysicsBuilderService : IDisposable
     /// <summary> The name a save suggests first; later ones get a number. </summary>
     public const string ModName = "IE Physics";
     private const string ModDescription =
-        "Physics created with XIV Instant Edit's physics editor in Quick Actions. Open the editor to make changes.";
+        "Physics created with XIV Instant Edit's physics editor. Open the editor to make changes.";
 
     private const long MaxModelBytes = 256L * 1024 * 1024;
 
@@ -181,7 +182,7 @@ internal sealed class PhysicsBuilderService : IDisposable
         if (!clientState.IsGPosing || objects.LocalPlayer is not ICharacter player || player.Address == 0)
             return null;
         var shown = PhysicsLiveReader.Shown(objects, player, posing: true);
-        return shown.ObjectIndex >= PhysicsLiveReader.FirstPosed ? shown.ObjectIndex : null;
+        return shown.ObjectIndex >= Actors.YourCopy.First ? shown.ObjectIndex : null;
     }
 
     /// <summary>
@@ -376,6 +377,24 @@ internal sealed class PhysicsBuilderService : IDisposable
         // One of your own mods: saving suggests its name, so the changes go back into it.
         return new PhysicsDocument(await ReadFileAsync(loaded.ResolvedPath).ConfigureAwait(false),
             new PhysicsSource(loaded.Mine ? PhysicsSourceKind.Mine : kind, loaded.Label, loaded.ResolvedPath, loaded.Mod), race, slot, gamePath);
+    }
+
+    /// <summary>
+    /// A new document from the slot the preview shows: reads the character again, ends the preview and loads the file behind it. Returns
+    /// the character as read, without the preview.
+    /// </summary>
+    public async Task<(PhysicsTarget Target, PhysicsDocument Document)> ReloadAsync(PhysicsTarget target, PhysicsSlot slot, PhysicsSourceKind kind,
+        CancellationToken token)
+    {
+        target = await FindAsync(target).ConfigureAwait(false);
+        await StopPreviewAsync(target).ConfigureAwait(false);
+        if (target.File(slot) is { Preview: true } shown)
+        {
+            var file = await UnpreviewedAsync(target, slot, shown.GamePath, token).ConfigureAwait(false) with { HairMod = shown.HairMod };
+            file = file with { ManagedHair = slot == PhysicsSlot.Hair && ManagedHair(file) };
+            target = target with { Files = [.. target.Files.Select(other => other.Slot == slot ? file : other)] };
+        }
+        return (target, await LoadAsync(target, slot, kind).ConfigureAwait(false));
     }
 
     private readonly Dictionary<ushort, PhybFile?> gameFiles = [];
@@ -601,7 +620,7 @@ internal sealed class PhysicsBuilderService : IDisposable
                 // Your character draws the preview: without it, your collection loads the mod's file for the game path.
                 await Preview.StopAsync(redrawObject: null).ConfigureAwait(false);
                 stopped = true;
-                file = await UnpreviewedAsync(target, document, token).ConfigureAwait(false);
+                file = await UnpreviewedAsync(target, document.Slot, document.GamePath, token).ConfigureAwait(false);
             }
             // Only into the mod and file the popup named: another option or mod above it may load something else now.
             if (!PhysicsSlots.CanSaveIntoOwner(file) || !PhysicsSlots.SameOwnerFile(offered, file))
@@ -647,7 +666,7 @@ internal sealed class PhysicsBuilderService : IDisposable
             {
                 await Preview.StopAsync(redrawObject: null).ConfigureAwait(false);
                 stopped = true;
-                file = await UnpreviewedAsync(target, document, token).ConfigureAwait(false) with { HairMod = file.HairMod };
+                file = await UnpreviewedAsync(target, document.Slot, document.GamePath, token).ConfigureAwait(false) with { HairMod = file.HairMod };
             }
             // The writer checks the mod still maps the model.
             if (PhysicsSlots.HairSave(file, mapped: true, documentSource: "") != HairSaveTarget.HairMod || !PhysicsSlots.SameHairMod(wanted, file.HairMod!))
@@ -677,22 +696,22 @@ internal sealed class PhysicsBuilderService : IDisposable
     }
 
     /// <summary>
-    /// The document's file as your collection loads it once the preview is gone. Retried because Penumbra may still resolve to the
+    /// A slot's file as your collection loads it once the preview is gone. Retried because Penumbra may still resolve to the
     /// removed preview for a moment, as it lags after adding one.
     /// </summary>
-    private async Task<PhysicsLoadedFile> UnpreviewedAsync(PhysicsTarget target, PhysicsDocument document, CancellationToken token)
+    private async Task<PhysicsLoadedFile> UnpreviewedAsync(PhysicsTarget target, PhysicsSlot slot, string gamePath, CancellationToken token)
     {
         string? resolved = null;
         for (var attempt = 0; attempt < 10; attempt++)
         {
-            resolved = (await penumbra.ResolveCollectionPathsAsync(target.CollectionId, [document.GamePath]).ConfigureAwait(false))[0];
+            resolved = (await penumbra.ResolveCollectionPathsAsync(target.CollectionId, [gamePath]).ConfigureAwait(false))[0];
             if (resolved is null || !IsPreviewFile(resolved))
                 break;
             await Task.Delay(100, token).ConfigureAwait(false);
         }
         if (resolved is not null && IsPreviewFile(resolved))
             throw new InvalidOperationException("This mod changed. Read your character again.");
-        return await DescribeAsync(document.GamePath, resolved, _ => string.Empty).ConfigureAwait(false) with { Slot = document.Slot };
+        return await DescribeAsync(gamePath, resolved, _ => string.Empty).ConfigureAwait(false) with { Slot = slot };
     }
 
     /// <summary> The preview is gone, so your character is redrawn without it even though nothing was saved. </summary>
@@ -731,7 +750,7 @@ internal sealed class PhysicsBuilderService : IDisposable
             var folder = Path.Combine(Path.GetFullPath(root), mod.Directory);
             var model = Path.GetFullPath(mod.Model);
             return ModPaths.IsPathWithin(model, folder) &&
-                   EstEntryService.MapsModel(ModMetadata.LoadV4ModMetadata(folder), Path.GetRelativePath(folder, model).Replace('\\', '/'));
+                   PhysicsModService.HairMaps(folder, Path.GetRelativePath(folder, model));
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
@@ -845,7 +864,7 @@ internal sealed class PhysicsBuilderService : IDisposable
     /// </summary>
     public async Task<PhysicsBodyMeasure> MeasureBodyAsync(CancellationToken token)
     {
-        var (capture, models, skeleton, rest, pose, plus, _, warnings, _) = await ReadMeasureAsync(face: false, token).ConfigureAwait(false);
+        var (capture, models, deformers, skeleton, rest, pose, plus, _, warnings, _) = await ReadMeasureAsync(face: false, token).ConfigureAwait(false);
         var look = capture.Customize;
         // Both sides measure alike where they're shaped alike, as one physics file fits both.
         IReadOnlyList<string> uneven = [];
@@ -859,7 +878,11 @@ internal sealed class PhysicsBuilderService : IDisposable
         var unshaped = plus is null ? null : await Task.Run(() => PhysicsBody.Measure(models, rest, rest).Symmetric(rest, out _), token).ConfigureAwait(false);
         var shaped = plus is null ? "your body mod" : "your body mod and Customize+ profile";
         var note = look.Female ? $"Measured standing still with {shaped}, bust size {look.BustSize}." : $"Measured standing still with {shaped}.";
-        return new PhysicsBodyMeasure(measured, skeleton, warnings, note, unshaped, plus);
+        var race = capture.Character.Race;
+        PhysicsBodyShape? shape = null;
+        try { shape = await Task.Run(() => PhysicsBodyShape.Measure(models, skeleton, race, deformers, measured.Pose), token).ConfigureAwait(false); }
+        catch (Exception e) when (e is not OperationCanceledException) { log.Warning(e, "Could not measure the body's shape from its models."); }
+        return new PhysicsBodyMeasure(measured, skeleton, race, warnings, note, unshaped, plus, shape);
     }
 
     /// <summary>
@@ -869,15 +892,24 @@ internal sealed class PhysicsBuilderService : IDisposable
     /// away from its rest place is left out (<see cref="ClipCapture.LeaveOut"/>: skirts, and the hair, ears, earrings, tails and extra
     /// chains your loaded physics files move); physics-driven flesh such as breasts stays. Throws <see cref="IOException"/> with the problem.
     /// </summary>
-    public async Task<ClipBodyMeasure> MeasureClipBodyAsync(CancellationToken token)
+    public Task<ClipBodyMeasure> MeasureClipBodyAsync(CancellationToken token) => MeasureClipBodyAsync(null, null, token);
+
+    /// <summary>
+    /// Measures GPose actor <paramref name="actor"/>'s body, a Fix clipping layer's partner, as <see cref="MeasureClipBodyAsync(CancellationToken)"/>
+    /// does yours, with the Customize+ profile <paramref name="profile"/> when given (a spawned partner's). Its arms are only in the way, so
+    /// they are read off their triangles as the rest is.
+    /// </summary>
+    public Task<ClipBodyMeasure> MeasureClipPartnerAsync(ushort actor, Guid? profile, CancellationToken token) => MeasureClipBodyAsync(actor, profile, token);
+
+    private async Task<ClipBodyMeasure> MeasureClipBodyAsync(ushort? actor, Guid? profile, CancellationToken token)
     {
         try
         {
-            var (capture, models, skeleton, rest, pose, plus, bust, _, face) = await ReadMeasureAsync(face: true, token).ConfigureAwait(false);
+            var (capture, models, _, skeleton, rest, pose, plus, bust, _, face) = await ReadMeasureAsync(face: true, token, actor, profile).ConfigureAwait(false);
             var driven = await PhysicsDrivenBones.ReadAsync(penumbra, data, framework, log, (ushort)capture.ObjectIndex, token).ConfigureAwait(false)
                          ?? [];
             var left = ClipCapture.LeftOut(skeleton.Names, driven).Keys.ToHashSet(StringComparer.Ordinal);
-            var body = await Task.Run(() => ClipCapture.From(PhysicsBody.Measure(models, rest, pose), skeleton, plus, bust, left), token).ConfigureAwait(false);
+            var body = await Task.Run(() => ClipCapture.From(PhysicsBody.Measure(models, rest, pose), skeleton, plus, bust, left, arms: actor != null), token).ConfigureAwait(false);
             return new ClipBodyMeasure(body, face);
         }
         catch (Exception e) when (e is InvalidDataException or NotSupportedException)
@@ -891,21 +923,39 @@ internal sealed class PhysicsBuilderService : IDisposable
     /// collection loads with their racial deformers, the skeleton with its rest places and the measuring pose (<see cref="PhysicsPose.Reference"/>),
     /// your Customize+ profile, the bust's scale and what to know so far. With <paramref name="face"/>, also your face model and the
     /// face skeleton's bones, chained onto the body's j_kao, in both poses. Throws <see cref="IOException"/> when there is no body to measure.
+    /// With <paramref name="actor"/>, that GPose actor's instead, with the profile <paramref name="spawned"/> when given; a body model of
+    /// theirs Penumbra doesn't list yet is asked for again (<see cref="PhysicsDrawnFiles.ResolveAsync"/>), and one that stays unlisted or can't
+    /// be read throws.
     /// </summary>
-    private async Task<MeasureInputs> ReadMeasureAsync(bool face, CancellationToken token)
+    private async Task<MeasureInputs> ReadMeasureAsync(bool face, CancellationToken token, ushort? actor = null, Guid? spawned = null)
     {
         var (capture, resolved, plus, plusInstalled, plusProblem) = await framework.RunOnFrameworkThread(() =>
         {
-            var (body, problem) = PhysicsLiveReader.ReadBody(objects, clientState.IsGPosing);
+            var (body, problem) = PhysicsLiveReader.ReadBody(objects, clientState.IsGPosing, actor, facts: true);
             if (body is null)
-                throw new IOException(problem ?? "Couldn't read your character.");
+                throw new IOException(problem ?? (actor is null ? "Couldn't read your character." : "Couldn't read the partner."));
+            // Without the actor ReadBody reads your own character instead: that is another body.
+            if (actor is not null && body.ObjectIndex != actor)
+                throw new IOException("The partner isn't visible.");
             // Penumbra's resource tree and Customize+ read the character, so they have to run here.
             var paths = penumbra.GetResourcePaths((ushort)body.ObjectIndex);
-            var profile = customizePlus.Read((ushort)body.Character.ObjectIndex, out var installed, out var why);
+            bool installed;
+            string? why;
+            var profile = spawned is { } id ? customizePlus.Read(id, out installed, out why)
+                : customizePlus.Read((ushort)body.Character.ObjectIndex, out installed, out why);
             return (body, paths, profile, installed, why);
         }).ConfigureAwait(false);
         if (capture.Models.Count == 0)
-            throw new IOException("Your character has no visible body right now.");
+            throw new IOException($"{(actor is null ? "Your character" : "The partner")} has no visible body right now.");
+        // A partner is often measured right after its spawn or redraw, before Penumbra lists every model: a body part missing would leave a hole
+        // nobody is told of, so it is asked for again, and the measure fails when it never comes or can't be read. Your own warns instead.
+        IReadOnlyDictionary<string, HashSet<string>>? listed = resolved;
+        (string Actual, string GamePath)?[] files;
+        if (actor is { } partner)
+            (files, listed) = await PhysicsDrawnFiles.ResolveAsync(capture.Models, resolved,
+                async () => await penumbra.GetResourcePathsAsync(partner).ConfigureAwait(false), "the partner", token).ConfigureAwait(false);
+        else
+            files = [.. capture.Models.Select(model => PhysicsPaths.ResolveDrawn(resolved, model.File, model.Slot))];
 
         var warnings = new List<string>();
         if (plusProblem is not null)
@@ -916,11 +966,11 @@ internal sealed class PhysicsBuilderService : IDisposable
         if (scaling is null && problem is not null)
             warnings.Add($"Measured without racial scaling: {problem}.");
         var models = new List<PhysicsBodyModel>();
-        foreach (var drawn in capture.Models)
+        foreach (var (drawn, file) in capture.Models.Zip(files))
         {
             var slot = PhysicsPaths.SlotName(drawn.Slot);
             var accessory = PhysicsPaths.IsAccessory(drawn.Slot);
-            if (PhysicsPaths.ResolveDrawn(resolved, drawn.File, drawn.Slot) is not var (actual, gamePath))
+            if (file is not var (actual, gamePath))
             {
                 warnings.Add($"Penumbra doesn't list your {slot} model, so it wasn't measured. Redraw your character and try again.");
                 continue;
@@ -928,7 +978,8 @@ internal sealed class PhysicsBuilderService : IDisposable
             // Accessories are gear by nature: they count only where they move with a body area.
             if (!accessory && !PhysicsPaths.IsBareBody(gamePath))
                 warnings.Add($"You're wearing {slot} gear, so the fit measured the gear, not your skin.");
-            var bytes = await Task.Run(() => ReadModel(actual), token).ConfigureAwait(false);
+            var bytes = actor is null ? await Task.Run(() => ReadModel(actual), token).ConfigureAwait(false)
+                : await PhysicsDrawnFiles.ReadAsync(drawn, () => ReadModel(actual), "the partner", token).ConfigureAwait(false);
             if (bytes is null)
             {
                 warnings.Add($"Your {slot} model couldn't be read, so it wasn't measured.");
@@ -952,15 +1003,16 @@ internal sealed class PhysicsBuilderService : IDisposable
                 }
             }
             RacialDeformer? deformer = null;
-            try { deformer = scaling?.For(gamePath.Length > 0 ? gamePath : Path.GetFileName(actual))?.Deformer; }
+            var madeFor = gamePath.Length > 0 ? gamePath : Path.GetFileName(actual);
+            try { deformer = scaling?.For(madeFor)?.Deformer; }
             catch (InvalidDataException e) { warnings.Add($"Your {slot} model was measured without racial scaling: {e.Message}"); }
-            models.Add(new PhysicsBodyModel(slot, bytes, deformer, drawn.Attributes, drawn.Shapes, accessory ? slot : null));
+            models.Add(new PhysicsBodyModel(slot, bytes, deformer, drawn.Attributes, drawn.Shapes, accessory ? slot : null, madeFor));
         }
         if (models.Count == 0)
-            throw new IOException("Couldn't read any of your body models.");
+            throw new IOException(actor is null ? "Couldn't read any of your body models." : "Couldn't read any of the partner's body models.");
         // The face's skin, not hair or a hat: no face read only leaves it out.
         var faceMeasured = false;
-        if (face && FaceModel(capture.Heads, resolved) is var (drawnFace, actualFace, faceGamePath))
+        if (face && FaceModel(capture.Heads, listed) is var (drawnFace, actualFace, faceGamePath))
         {
             var faceBytes = await Task.Run(() => ReadModel(actualFace), token).ConfigureAwait(false);
             // Read as the measure reads it, so a face that can't be read doesn't stop the body's measure.
@@ -1000,11 +1052,14 @@ internal sealed class PhysicsBuilderService : IDisposable
             : Vector3.One, token).ConfigureAwait(false);
         // With the face, its bones are shaped too: a Customize+ change to the head carries to them.
         var pose = PhysicsPose.Reference(skeleton, plus, bust, face ? rest : null);
-        return new MeasureInputs(capture, models, skeleton, rest, pose, plus, bust, warnings, faceMeasured);
+        return new MeasureInputs(capture, models, scaling?.Deformers, skeleton, rest, pose, plus, bust, warnings, faceMeasured);
     }
 
-    /// <summary> What <see cref="ReadMeasureAsync"/> read; <paramref name="Face"/> when the face model is among the models. </summary>
-    private sealed record MeasureInputs(PhysicsBodyCapture Capture, List<PhysicsBodyModel> Models, PhysicsSkeleton Skeleton,
+    /// <summary>
+    /// What <see cref="ReadMeasureAsync"/> read; <paramref name="Face"/> when the face model is among the models, and
+    /// <paramref name="Deformers"/> the <c>human.pbd</c> the character is drawn with.
+    /// </summary>
+    private sealed record MeasureInputs(PhysicsBodyCapture Capture, List<PhysicsBodyModel> Models, byte[]? Deformers, PhysicsSkeleton Skeleton,
         Dictionary<string, PhysicsFrame> Rest, Dictionary<string, PhysicsFrame> Pose, IReadOnlyDictionary<string, PhysicsPlusBone>? Plus, Vector3 Bust,
         List<string> Warnings, bool Face);
 

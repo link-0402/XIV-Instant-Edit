@@ -192,19 +192,45 @@ internal static class MotionExpressionMixes
     /// </summary>
     public static void Apply(Span<MotionTransform> pose, MotionLayer layer, Dictionary<string, int> index, float weight)
     {
-        if (layer.Mix is not { } mix || !(weight > 0))
-            return;
-        foreach (var e in mix.Expressions)
+        if (weight > 0)
+            Play(pose, Resolve(layer, index), weight);
+    }
+
+    /// <summary>One bone's change, with the bone found on a skeleton.</summary>
+    internal readonly record struct BoneChange(int Bone, ImmutableArray<float> Change);
+
+    /// <summary>An expression's weight and the changes it plays on a skeleton, in the order they apply.</summary>
+    internal readonly record struct ResolvedExpression(float Weight, BoneChange[] Changes);
+
+    /// <summary>
+    /// <paramref name="layer"/>'s mix found once on the skeleton <paramref name="index"/> names, to <see cref="Play"/> on many poses: its
+    /// expressions above 0 in list order, with the bones it allows and the skeleton has.
+    /// </summary>
+    internal static ResolvedExpression[] Resolve(MotionLayer layer, Dictionary<string, int> index) =>
+        layer.Mix is not { } mix
+            ? []
+            : [.. mix.Expressions.Where(e => e.Weight > 0).Select(e => new ResolvedExpression(e.Weight, Resolve(e.Changes, index, bone => Allowed(bone, mix))))];
+
+    /// <summary><paramref name="changes"/> on the bones <paramref name="index"/> has and <paramref name="allowed"/> takes, in their own order.</summary>
+    internal static BoneChange[] Resolve(ImmutableDictionary<string, ImmutableArray<float>> changes, Dictionary<string, int> index, Func<string, bool> allowed)
+    {
+        var resolved = new List<BoneChange>(changes.Count);
+        foreach (var (bone, c) in changes)
+            if (index.TryGetValue(bone, out var b) && allowed(bone))
+                resolved.Add(new(b, c));
+        return [.. resolved];
+    }
+
+    /// <summary>Plays a resolved mix onto one pose at <paramref name="weight"/>, as <see cref="Apply"/> describes.</summary>
+    internal static void Play(Span<MotionTransform> pose, ResolvedExpression[] mix, float weight)
+    {
+        foreach (var e in mix)
         {
             var k = e.Weight * weight;
             if (!(k > 0))
                 continue;
-            foreach (var (bone, c) in e.Changes)
-            {
-                if (!index.TryGetValue(bone, out var b) || !Allowed(bone, mix))
-                    continue;
+            foreach (var (b, c) in e.Changes)
                 pose[b] = ApplyDelta(pose[b], c.AsSpan(), k);
-            }
         }
     }
 

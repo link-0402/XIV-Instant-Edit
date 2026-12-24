@@ -13,7 +13,10 @@ internal static class AudioConvert
     public const string NoAudio = "The file has no audio.";
     private const int MaxErrorLength = 120;
 
-    /// <summary>ffmpeg's arguments, without the executable.</summary>
+    /// <summary>
+    /// ffmpeg's arguments, without the executable. Without an end it stops a second past the longest clip,
+    /// so a longer file is still refused (<see cref="AudioClip.CheckLength"/>) but not converted whole.
+    /// </summary>
     public static IReadOnlyList<string> Arguments(string input, TimeSpan? start, TimeSpan? end, string output)
     {
         var arguments = new List<string> { "-hide_banner", "-nostdin", "-y" };
@@ -21,6 +24,8 @@ internal static class AudioConvert
             arguments.AddRange(["-ss", Seconds(from)]);
         if (end is { } to)
             arguments.AddRange(["-to", Seconds(to)]);
+        else // before -i: after it, a sound starting later than its video would be cut short instead of refused
+            arguments.AddRange(["-t", Seconds(TimeSpan.FromSeconds(AudioClip.MaxSeconds + 1))]);
         arguments.AddRange(["-i", input, "-vn", "-map", "0:a:0", "-c:a", "libvorbis", "-q:a", "5", "-ar", "48000", "-ac", "2", output]);
         return arguments;
     }

@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Numerics;
 using System.Text.RegularExpressions;
 
 namespace InstantEdit.Studio.Services.Unity;
 
 /// <summary>
 /// The few things read from Unity's YAML files: a meta file's GUID, texture type and material
-/// remap, a material's name, shader and textures, and the materials a prefab references. Only
+/// remap, a material's name, shader, textures, numbers and colours, and the materials a prefab references. Only
 /// that subset, by pattern, not a YAML parser: Unity writes these files in one fixed layout.
 /// </summary>
 internal static partial class UnityYaml
@@ -31,9 +33,25 @@ internal static partial class UnityYaml
     [GeneratedRegex(@"^[ \t]*m_Shader:\s*\{[^}]*?guid:\s*([0-9a-fA-F]{32})", RegexOptions.Multiline)]
     private static partial Regex ShaderLine();
 
+    // "  m_Parent: {fileID: 2100000, guid: <32 hex>, type: 2}" in a variant, "{fileID: 0}" in any other.
+    [GeneratedRegex(@"^[ \t]*m_Parent:\s*\{[^}]*?guid:\s*[0-9a-fA-F]{32}", RegexOptions.Multiline)]
+    private static partial Regex ParentLine();
+
     // "    - _MainTex:" then "        m_Texture: {fileID: 2800000, guid: <32 hex>, type: 3}".
     [GeneratedRegex(@"^[ \t]*-[ \t]+(\w+):[ \t]*\r?\n[ \t]*m_Texture:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?", RegexOptions.Multiline)]
     private static partial Regex TextureEntry();
+
+    // "    - _Metallic: 0.5"
+    [GeneratedRegex(@"^[ \t]*-[ \t]+(\w+):[ \t]*(-?[0-9.]+(?:[eE][-+]?[0-9]+)?)[ \t]*\r?$", RegexOptions.Multiline)]
+    private static partial Regex FloatEntry();
+
+    // "    - _Color: {r: 1, g: 0.5, b: 0, a: 1}"
+    [GeneratedRegex(@"^[ \t]*-[ \t]+(\w+):[ \t]*\{r:[ \t]*([-0-9.eE+]+),[ \t]*g:[ \t]*([-0-9.eE+]+),[ \t]*b:[ \t]*([-0-9.eE+]+)", RegexOptions.Multiline)]
+    private static partial Regex ColorEntry();
+
+    /// <summary>The numbers and colours the stash reads; a material can hold thousands of others.</summary>
+    private static readonly HashSet<string> FloatNames = new(StringComparer.Ordinal) { "_Metallic", "_AlphaMaskMode", "_AlphaMaskScale", "_AlphaMaskValue" };
+    private static readonly HashSet<string> ColorNames = new(StringComparer.Ordinal) { "_Color", "_BaseColor" };
 
     [GeneratedRegex(@"\{fileID:\s*2100000,\s*guid:\s*([0-9a-fA-F]{32})")]
     private static partial Regex MaterialReference();
@@ -73,7 +91,7 @@ internal static partial class UnityYaml
         return (guid, type);
     }
 
-    /// <summary>A material's name, shader GUID and the texture GUID of every property that has one; null when it is no material.</summary>
+    /// <summary>A material's name, shader GUID, the texture GUID of every property that has one, and the numbers and colours the stash reads; null when it is no material.</summary>
     public static UnityMaterial? ReadMaterial(string guid, string text)
     {
         var header = text.IndexOf("Material:", StringComparison.Ordinal);
@@ -90,7 +108,17 @@ internal static partial class UnityYaml
                 continue;
             textures.TryAdd(entry.Groups[1].Value, texture);
         }
-        return new UnityMaterial(guid.ToLowerInvariant(), name, shader, textures);
+
+        static float? Number(string text) => float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : null;
+        var floats = new Dictionary<string, float>(StringComparer.Ordinal);
+        foreach (Match entry in FloatEntry().Matches(text, header))
+            if (FloatNames.Contains(entry.Groups[1].Value) && Number(entry.Groups[2].Value) is { } number)
+                floats.TryAdd(entry.Groups[1].Value, number);
+        var colors = new Dictionary<string, Vector3>(StringComparer.Ordinal);
+        foreach (Match entry in ColorEntry().Matches(text, header))
+            if (ColorNames.Contains(entry.Groups[1].Value) && Number(entry.Groups[2].Value) is { } r && Number(entry.Groups[3].Value) is { } g && Number(entry.Groups[4].Value) is { } b)
+                colors.TryAdd(entry.Groups[1].Value, new Vector3(r, g, b));
+        return new UnityMaterial(guid.ToLowerInvariant(), name, shader, textures) { IsVariant = ParentLine().IsMatch(text, header), Floats = floats, Colors = colors };
     }
 
     /// <summary>

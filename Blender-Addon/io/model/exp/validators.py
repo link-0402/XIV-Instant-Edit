@@ -1,11 +1,14 @@
 import re
 import bmesh
+import numpy as np
 
 from numpy     import ushort, iinfo
 from bpy.types import Object
 
 
 USHORT_LIMIT = iinfo(ushort).max
+# A vertex names each of its bones in one byte.
+BONE_LIMIT   = 256
 
 def clean_material_path(name: str):
     name = re.sub(r'\.\d{3}$', "", name.strip())
@@ -22,6 +25,16 @@ def clean_material_path(name: str):
     return name
 
 def remove_loose_verts(obj: Object) -> None:
+    # On most meshes every vertex has a face: nothing to remove, so no BMesh to fill.
+    mesh = obj.data
+    loop_vertices = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", loop_vertices)
+    used = np.zeros(len(mesh.vertices), dtype=bool)
+    used[loop_vertices] = True
+    if used.all():
+        mesh.update()
+        return
+
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     

@@ -7,6 +7,8 @@ using System.Text.Json.Nodes;
 using InstantEdit.Models;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.Previews;
+using InstantEdit.Studio.Services;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Services.Painter;
 
@@ -30,7 +32,8 @@ internal sealed class PainterJobService : IDisposable
     private readonly Action<Exception, string> _log;
     private readonly PainterLiveReader? _live;
     private readonly PainterSkinResolver? _skin;
-    private readonly ConcurrentDictionary<string, SendState> _sends = new(StringComparer.Ordinal);
+    // Ids name the sends' export folders too, so they ignore case as paths do.
+    private readonly ConcurrentDictionary<string, SendState> _sends = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _life = new();
 
     private sealed class SendState(Guid jobId)
@@ -173,7 +176,7 @@ internal sealed class PainterJobService : IDisposable
                     .Select(target => started.Contains(target.SessionId) ? target : target with { SessionReused = true })
                     .ToList(),
             };
-            _store.Save(job);
+            _store.Save(job, files.Coverage);
         }
         catch
         {
@@ -258,6 +261,9 @@ internal sealed class PainterJobService : IDisposable
     public async Task DiscardAsync(Guid jobId)
     {
         var job = _store.Find(jobId) ?? throw new IOException("The Painter project no longer exists.");
+        // The Texture Editor's session can't go now, and once the project is forgotten nothing would remove the rest.
+        if (job.Targets.Any(target => !target.SessionReused && !_store.LinksSession(target.SessionId, jobId) && _textures.IsClaimed(target.SessionId)))
+            throw new InvalidOperationException(TextureEditService.ClaimedMessage);
         _store.Remove(jobId);
         foreach (var target in job.Targets)
         {
@@ -385,10 +391,18 @@ internal sealed class PainterJobService : IDisposable
             return Error(400, ResultCode.InvalidSend, "The send id is invalid.");
         var jobDir = JobDirectory(_textures.EnsureConfiguredCache(), job.Id);
         var folder = Path.Combine(jobDir, "export", sendId);
-        var files = ReadFiles(request, folder, job);
         var state = new SendState(job.Id);
+        // Taken before anything is refused: the folder of a send already listed is that send's.
         if (!_sends.TryAdd(sendId, state))
             return Error(409, ResultCode.DuplicateSend, "This send is already being applied.");
+        IReadOnlyList<(string Key, string Path)> files;
+        try { files = ReadFiles(request, folder, job); }
+        catch
+        {
+            DeleteQuietly(folder);
+            _sends.TryRemove(sendId, out _);
+            throw;
+        }
         foreach (var stale in _sends.Where(pair => pair.Value.Work?.IsCompleted == true && DateTimeOffset.UtcNow - pair.Value.Started > TimeSpan.FromHours(1)).ToList())
             _sends.TryRemove(stale.Key, out _);
         state.Work = Task.Run(() => ApplySendAsync(job, files, folder, state));
@@ -399,7 +413,8 @@ internal sealed class PainterJobService : IDisposable
     {
         if (!_sends.TryGetValue(Text(request, "sendId"), out var state) || state.JobId != job.Id)
             return Error(404, ResultCode.UnknownSend, "Instant Edit has no record of this send.");
-        if (state.Work is { IsCompleted: false })
+        // Listed just before its work starts, so a send without any yet hasn't been applied either.
+        if (state.Work is null or { IsCompleted: false })
             return (200, Json(new { ok = true, state = "pending" }));
         return (200, Json(new
         {
@@ -416,6 +431,8 @@ internal sealed class PainterJobService : IDisposable
         {
             var saves = new List<ExternalTextureSave>();
             var targets = new Dictionary<Guid, PainterTarget>();
+            var unpainted = new HashSet<Guid>();
+            var saved = new Lazy<IReadOnlyDictionary<string, Vector2[]>?>(() => _store.LoadCoverage(job.Id));
             var meshCache = new Dictionary<string, ModelMesh>(StringComparer.OrdinalIgnoreCase);
             var refused = 0;
             foreach (var (key, path) in files)
@@ -423,12 +440,22 @@ internal sealed class PainterJobService : IDisposable
                 var target = job.Targets.First(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase));
                 targets[target.SessionId] = target;
                 var image = ReadExport(job, key, path);
-                // Back to the first export means the session's original, unless the session is older
-                // than the project: then its original predates it, and the export is applied as painted.
-                if (!target.SessionReused && target.BaselineHash.Length > 0 && image.PixelHash() == target.BaselineHash)
+                if (target.BaselineHash.Length > 0 && image.PixelHash() == target.BaselineHash)
                 {
-                    saves.Add(new ExternalTextureSave(target.SessionId, null));
-                    continue;
+                    // Every send exports all textures. One this project never changed keeps what other edits made of it since.
+                    if (!(target.Sent ?? job.LastSent is not null))
+                    {
+                        state.Results.Add((target.Key, Path.GetFileName(target.GamePath), "unchanged", ""));
+                        continue;
+                    }
+                    unpainted.Add(target.SessionId);
+                    // Back to the first export means the session's original, unless the session is older
+                    // than the project: then its original predates it, and the export is applied as painted.
+                    if (!target.SessionReused)
+                    {
+                        saves.Add(new ExternalTextureSave(target.SessionId, null));
+                        continue;
+                    }
                 }
                 if (SendRefusal(target) is { } refusal)
                 {
@@ -436,7 +463,7 @@ internal sealed class PainterJobService : IDisposable
                     refused++;
                     continue;
                 }
-                var (merged, problem) = await MergeWithCoverageAsync(target, image, meshCache).ConfigureAwait(false);
+                var (merged, problem) = await MergeWithCoverageAsync(target, image, saved, meshCache).ConfigureAwait(false);
                 if (merged is null)
                 {
                     state.Results.Add((target.Key, Path.GetFileName(target.GamePath), "failed", problem));
@@ -466,6 +493,13 @@ internal sealed class PainterJobService : IDisposable
             state.Failed = failed > 0 && applied == 0;
             _store.Update(() =>
             {
+                foreach (var result in results.Where(r => r.Outcome != ExternalTextureOutcome.Failed))
+                {
+                    if (unpainted.Contains(result.SessionId))
+                        targets[result.SessionId].Sent = false;
+                    else if (result.Outcome == ExternalTextureOutcome.Applied)
+                        targets[result.SessionId].Sent = true;
+                }
                 job.LastSent = DateTimeOffset.UtcNow;
                 job.Message = state.Message;
             });
@@ -497,18 +531,34 @@ internal sealed class PainterJobService : IDisposable
     /// <summary>
     /// Painter's pixels inside this project's UV islands (plus a seam margin), and the texture's current pixels
     /// everywhere else, which other faces, races or meshes may draw. Null, with why, when the current pixels or
-    /// the islands can't be read: taking Painter's whole image would wipe what they draw.
+    /// the islands can't be read: taking Painter's whole image would wipe what they draw. The islands are the
+    /// ones the project was made with; projects older than <paramref name="saved"/> read their models again.
     /// </summary>
-    private async Task<(RgbaImage? Image, string Problem)> MergeWithCoverageAsync(PainterTarget target, RgbaImage painter, Dictionary<string, ModelMesh> meshCache)
+    private async Task<(RgbaImage? Image, string Problem)> MergeWithCoverageAsync(PainterTarget target, RgbaImage painter,
+        Lazy<IReadOnlyDictionary<string, Vector2[]>?> saved, Dictionary<string, ModelMesh> meshCache)
     {
         var session = _textures.Sessions.FirstOrDefault(s => s.Id == target.SessionId);
         if (session is null || !File.Exists(session.WorkingFile))
             return (null, "Its texture session is gone.");
-        var current = TgaImage.Read(TextureFiles.Read(session.WorkingFile));
+        var working = TextureFiles.Read(session.WorkingFile);
+        // Edits a paused session hasn't saved would reach the mod outside the islands. A conflict gives its own reason.
+        if (session.Paused && !session.Conflict && TextureFiles.Hash(working) != session.WorkingHash)
+            return (null, "Its paused session has unsaved TGA edits; resume it first.");
+        var current = TgaImage.Read(working);
+        // Painter works in powers of two, so a texture of another size comes back larger and takes that size,
+        // as does one that was too small to paint on.
+        if (painter.Width == target.Width && painter.Height == target.Height &&
+            (PainterChannelMap.NextPowerOfTwo(current.Width) == painter.Width && PainterChannelMap.NextPowerOfTwo(current.Height) == painter.Height ||
+             current.Width == target.SourceWidth && current.Height == target.SourceHeight))
+            current = TextureEditService.Resized(current, painter.Width, painter.Height,
+                index: AutoCompression.UsesFor(session.GamePath, session.RelativePath).All(use => use.Role == TextureRole.Index));
         if (current.Width != painter.Width || current.Height != painter.Height)
             return (null, "Its size changed since the project started.");
         var triangles = new List<(Vector2, Vector2, Vector2)>();
-        foreach (var model in target.Coverage)
+        if (saved.Value?.GetValueOrDefault(target.TextureSet) is { } corners)
+            for (var i = 0; i + 2 < corners.Length; i += 3)
+                triangles.Add((corners[i], corners[i + 1], corners[i + 2]));
+        foreach (var model in saved.Value is null ? target.Coverage : [])
         {
             if (!meshCache.TryGetValue(model.Source, out var mesh))
             {

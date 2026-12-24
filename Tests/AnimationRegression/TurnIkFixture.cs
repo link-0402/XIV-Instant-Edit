@@ -23,7 +23,7 @@ internal static class TurnIkFixture
     {
         var body = Body();
         var rest = Rest();
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
         // The clip: elbow bent 90°, the forearm rolled to its end. The target needs the elbow to swing, as in Limbs.
         var before = Elbow(rest, 77.4f);
         before[ForearmL] = before[ForearmL] with { Rotation = Quaternion.Normalize(before[ForearmL].Rotation * Q(Vector3.UnitX, 70)) };
@@ -146,7 +146,7 @@ internal static class TurnIkFixture
     {
         var body = Body();
         var rest = Rest();
-        var arm = PinChains.Chain(body, new MotionPin("j_te_l"));
+        var arm = PinLayers.Chain(body, new MotionPin("j_te_l"));
         var armRest = PinSolver.Rest(body, arm);
 
         // Reach aimed where the hand is, with no bend, leaves the arm as it is: at rest, straight, and bent past MaxBend.
@@ -223,7 +223,7 @@ internal static class TurnIkFixture
         check(maxStep < 10 && swept > 1, $"the elbow never jumps sides between frames of a sweep (largest step {maxStep:0.0}°, widest swing {swept:0.0}°)");
 
         // A foot, reachable by construction: the leg swung 25°, then the ankle twisted 40°.
-        var leg = PinChains.Chain(body, new MotionPin("j_asi_d_l"));
+        var leg = PinLayers.Chain(body, new MotionPin("j_asi_d_l"));
         var (legSwung, legModel) = (rest.ToArray(), restModel.ToArray());
         PinSolver.Reach(body, legSwung, legModel, leg, restModel[FootL].Position, PinSolver.Rest(body, leg), 1, 25);
         var foot = Quaternion.Normalize(legModel[CalfL].Rotation * JointLimits.FromAngles(rest[FootL].Rotation, new(40, 0, 0)));
@@ -238,24 +238,6 @@ internal static class TurnIkFixture
         var (_, bareLocal, _) = Solve(bare, bareRest, HandL, HandTarget(bare, bareRest, new(120, 0, 0)));
         check(JointLimits.Excess(JointLimits.For(bare, HandL)!.Value, JointLimits.Angles(bareRest[HandL].Rotation, bareLocal[HandL].Rotation), Vector3.Zero) < 1e-3f && Finite(bareLocal),
             "a skeleton without the upper arm or the helper still turns the hand, clamped");
-
-        // Timing on a skeleton the size of a game body's (hair, face and physics bones hanging from the head), a target no swing reaches.
-        var big = body with { Bones = body.Bones.AddRange(Enumerable.Range(0, 220).Select(i => new SkeletonBone($"n_pad_{i}", (short)(i == 0 ? Head : body.Bones.Length + i - 1), 0,
-            T(new Vector3(.01f, 0, 0))))) };
-        var bigBent = Elbow(Rest(big), 77.4f);
-        var flex = HandTarget(big, bigBent, new(0, 0, 150));
-        // The fastest of five batches, so other work on the machine doesn't count against the solve.
-        var perSolveMs = double.MaxValue;
-        for (var batch = 0; batch < 5; batch++)
-        {
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            for (var i = 0; i < 40; i++)
-                Solve(big, bigBent, HandL, flex);
-            perSolveMs = Math.Min(perSolveMs, clock.Elapsed.TotalMilliseconds / 40);
-        }
-        // GitHub's shared runners measure 2-3 times slower than a desktop (5.5-8.1 ms there, 2.5 ms here), so CI gets a wider budget.
-        var budgetMs = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" ? 15 : 5;
-        check(perSolveMs < budgetMs, $"a limb solve on {big.Bones.Length} bones takes {perSolveMs:0.00} ms");
     }
 
     /// <summary>

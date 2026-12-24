@@ -58,13 +58,13 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
     private SimsScanResult? _scan;
     private SimsPackageInspector.ExtractionResult? _extraction;
 
-    private Task<List<SimsScanResult>>? _scanTask;
+    private Task<PackageScans<SimsScanResult>>? _scanTask;
     private Task<SimsPackageInspector.ExtractionResult>? _extractTask;
 
     // ── Unity ────────────────────────────────────────────────────────────────
     private readonly List<UnityScanResult> _unityScans = new();
     private UnityScanResult? _unityScan;
-    private Task<List<UnityScanResult>>? _unityScanTask;
+    private Task<PackageScans<UnityScanResult>>? _unityScanTask;
     private Task<UnityExtraction>? _unityExtractTask;
 
     /// <summary>The package file each listed asset came from, when more than one package is listed.</summary>
@@ -185,15 +185,24 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
         {
             if (dropped.Folders.Count > 0)
             {
+                _errorMessage = string.Empty;
                 foreach (var folder in dropped.Folders)
-                    if (_stash.OpenFolder(folder) == null)
-                        _showStash = true;
+                    FolderOpened(_stash.OpenFolder(folder));
             }
             else
             {
                 StartScan(dropped.Files, add: false);
             }
         });
+
+    /// <summary>Shows the stash with the folder just opened, or says here why it wasn't (<paramref name="problem"/>).</summary>
+    private void FolderOpened(string? problem)
+    {
+        if (problem == null)
+            _showStash = true;
+        else
+            _errorMessage = problem;
+    }
 
     /// <summary>A drop target on the last drawn item, taking packages and folders as the package field does.</summary>
     private void PackageDropTarget()
@@ -342,7 +351,11 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
             }
             if (Lu.IconTextButton(FontAwesomeIcon.FolderPlus, "Open a folder",
                     "Open a folder of loose files in the stash, such as a VRChat avatar's. Nothing is written to it."))
-                _stash.BrowseFolder(() => _showStash = true);
+                _stash.BrowseFolder(problem =>
+                {
+                    _errorMessage = string.Empty;
+                    FolderOpened(problem);
+                });
 
             if (_scan != null || _unityScan != null)
             {
@@ -484,7 +497,7 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
         bool selected = asset.Selected;
         using (Lu.Disabled(asset.Error != null))
         {
-            if (ImGui.Checkbox("##Sel", ref selected))
+            if (Lu.Checkbox("##Sel", ref selected))
                 TickPicked(index, selected, scan.Assets.Count, i => scan.Assets[i].Error == null, (i, v) => scan.Assets[i].Selected = v);
         }
 
@@ -594,7 +607,7 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
         using (Lu.Disabled(!asset.Extractable))
         {
             bool selected = asset.Selected && asset.Extractable;
-            if (ImGui.Checkbox("##Sel", ref selected))
+            if (Lu.Checkbox("##Sel", ref selected))
                 TickPicked(index, selected, scan.Assets.Count, i => scan.Assets[i].Extractable, (i, v) => scan.Assets[i].Selected = v);
         }
         if (!asset.Extractable)
@@ -801,21 +814,17 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
 
         var cancel = NewWork();
         if (unity)
-            _unityScanTask = Task.Run(() => ScanAll(list, UnityPackageReader.Scan, cancel), cancel);
+            _unityScanTask = Task.Run(() => PackageScans<UnityScanResult>.Of(list, UnityPackageReader.Scan, s => _progress = s, cancel), cancel);
         else
-            _scanTask = Task.Run(() => ScanAll(list, SimsPackageInspector.Scan, cancel), cancel);
+            _scanTask = Task.Run(() => PackageScans<SimsScanResult>.Of(list, SimsPackageInspector.Scan, s => _progress = s, cancel), cancel);
     }
 
-    /// <summary>Scans each package in turn, on the worker; the progress line names the package when there are several.</summary>
-    private List<T> ScanAll<T>(List<string> paths, Func<string, Action<string>, CancellationToken, T> scan, CancellationToken cancel)
+    /// <summary>Names the packages a scan could not read.</summary>
+    private void ReportUnread(string problem, IReadOnlyList<(string Path, Exception Error)> failed)
     {
-        var scans = new List<T>();
-        for (int i = 0; i < paths.Count; i++)
-        {
-            var prefix = paths.Count > 1 ? $"{Path.GetFileName(paths[i])} ({i + 1} of {paths.Count}): " : string.Empty;
-            scans.Add(scan(paths[i], s => _progress = prefix + s, cancel));
-        }
-        return scans;
+        foreach (var (path, error) in failed)
+            StudioServices.Log.Warning(error, "[Studio] Failed to scan package {0}", path);
+        _errorMessage = problem;
     }
 
     /// <summary>Lists every scanned package's assets as one table, the first package's first.</summary>
@@ -923,12 +932,17 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
                 _status = "Stopped.";
             else if (scanTask.IsCompletedSuccessfully)
             {
-                _scans.AddRange(scanTask.Result);
-                ShowScans();
-                var scan = _scan!;
-                _status = $"Found {scan.Meshes.Count()} mesh(es) and {scan.Textures.Count()} texture(s){InPackages()}.";
-                foreach (var added in scanTask.Result.Where(s => s.Warnings.Count > 0))
-                    StudioServices.Log.Information("[Studio] Sims scan warnings for {0}:\n  {1}", added.PackagePath, string.Join("\n  ", added.Warnings));
+                var result = scanTask.Result;
+                ReportUnread(result.Problem, result.Failed);
+                if (result.Read.Count > 0)
+                {
+                    _scans.AddRange(result.Read);
+                    ShowScans();
+                    var scan = _scan!;
+                    _status = $"Found {scan.Meshes.Count()} mesh(es) and {scan.Textures.Count()} texture(s){InPackages()}.";
+                    foreach (var added in result.Read.Where(s => s.Warnings.Count > 0))
+                        StudioServices.Log.Information("[Studio] Sims scan warnings for {0}:\n  {1}", added.PackagePath, string.Join("\n  ", added.Warnings));
+                }
             }
             else
             {
@@ -945,14 +959,19 @@ public sealed class PackageImportWindow : LinkUi.ToolWindow, IDisposable
                 _status = "Stopped.";
             else if (unityScanTask.IsCompletedSuccessfully)
             {
-                _unityScans.AddRange(unityScanTask.Result);
-                ShowScans();
-                var scan = _unityScan!;
-                _unityTick = 0;
-                _status = $"Found {scan.Assets.Count(a => a.Kind == UnityAssetKind.Texture)} texture(s), " +
-                          $"{scan.Assets.Count(a => a.Kind == UnityAssetKind.Model)} model(s) and {scan.Materials.Count} material(s){InPackages()}.";
-                foreach (var added in unityScanTask.Result.Where(s => s.Warnings.Count > 0))
-                    StudioServices.Log.Information("[Studio] Unity scan warnings for {0}:\n  {1}", added.PackagePath, string.Join("\n  ", added.Warnings));
+                var result = unityScanTask.Result;
+                ReportUnread(result.Problem, result.Failed);
+                if (result.Read.Count > 0)
+                {
+                    _unityScans.AddRange(result.Read);
+                    ShowScans();
+                    var scan = _unityScan!;
+                    _unityTick = 0;
+                    _status = $"Found {scan.Assets.Count(a => a.Kind == UnityAssetKind.Texture)} texture(s), " +
+                              $"{scan.Assets.Count(a => a.Kind == UnityAssetKind.Model)} model(s) and {scan.Materials.Count} material(s){InPackages()}.";
+                    foreach (var added in result.Read.Where(s => s.Warnings.Count > 0))
+                        StudioServices.Log.Information("[Studio] Unity scan warnings for {0}:\n  {1}", added.PackagePath, string.Join("\n  ", added.Warnings));
+                }
             }
             else
             {

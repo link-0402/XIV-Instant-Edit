@@ -103,7 +103,7 @@ public sealed class FirstTimeSetupWindow : LinkUi.ToolWindow
     private void SetCacheDirectory(string path)
     {
         _cacheDirectory = path.Trim().Trim('"');
-        _cacheProblem = CacheFolderRules.Problem(_cacheDirectory, _tempRoots, _modDirectory.Directory);
+        _cacheProblem = CacheFolderRules.Problem(_cacheDirectory, _tempRoots, _modDirectory.Directory, _config.TextureCacheDirectory);
     }
 
     /// <summary>Why the cache step can't be left: Penumbra's folder isn't known yet, or the folder's problem.</summary>
@@ -382,6 +382,8 @@ public sealed class FirstTimeSetupWindow : LinkUi.ToolWindow
         _config.PreviousCacheDirectories = [.. choice.Previous];
         _config.TextureEditorPath = editorPath;
         _config.FirstTimeSetupCompleted = true;
+        // A fresh install has nothing new to read: the changelog opens from the next update on.
+        _config.LastSeenChangelogVersion = BlenderClient.CurrentPluginVersion;
         _saveConfig();
         try { _requestCacheSynchronization(); }
         catch (Exception error) { _log.Debug(error.Message); }

@@ -305,7 +305,7 @@ internal static class MotionFixes
                 {
                     var (rotation, position) = Neighbour(keyRotations, keyPositions, k + d, wraps);
                     var (w, t) = (Window[d + 2], KeyPlace(keys, k + d, wraps, clip.Samples) - at);
-                    var turn = MotionCutter.Log(MotionEvaluator.Align(rotation, q) * back);
+                    var turn = turns ? MotionCutter.Log(MotionEvaluator.Align(rotation, q) * back) : Vector3.Zero;
                     (weights, spread, square) = (weights + w, spread + w * t, square + w * t * t);
                     (average, turnSlope) = (average + w * turn, turnSlope + w * t * turn);
                     (mean, moveSlope) = (mean + w * position, moveSlope + w * t * position);
@@ -643,7 +643,11 @@ internal static class MotionFixes
     }
 
     /// <summary>Each side's finger targets on <paramref name="skeleton"/>, left first; a side without a usable hand gives none.</summary>
-    private static IEnumerable<Dictionary<int, Quaternion>> Hands(SkeletonDescription skeleton, MotionHand hand)
+    private static IEnumerable<Dictionary<int, Quaternion>> Hands(SkeletonDescription skeleton, MotionHand hand) =>
+        Rigs(skeleton, hand).Select(rig => HandShapes.Targets(skeleton, rig, hand, rig.HasTips && hand.Tips));
+
+    /// <summary>The hands <paramref name="hand"/> shapes on <paramref name="skeleton"/>, left first; a side without a usable one is left out.</summary>
+    internal static IEnumerable<HandRig> Rigs(SkeletonDescription skeleton, MotionHand hand)
     {
         MotionSide[] sides = hand.Side switch
         {
@@ -653,7 +657,7 @@ internal static class MotionFixes
         };
         foreach (var side in sides)
             if (HandRig.For(skeleton, side) is { } rig)
-                yield return HandShapes.Targets(skeleton, rig, hand, rig.HasTips && hand.Tips);
+                yield return rig;
     }
 
     /// <summary>
@@ -730,23 +734,30 @@ internal static class MotionFixes
                 var (rb, pb) = Neighbour(keyRotations, keyPositions, a - 1, wraps);
                 var (ry, py) = Neighbour(keyRotations, keyPositions, z + 1, wraps);
                 rz = MotionEvaluator.Align(rz, ra);
-                var backTurn = MotionCutter.Log(MotionEvaluator.Align(ra, rb) * Quaternion.Inverse(rb)) / (ta - tb);
-                var onTurn = MotionCutter.Log(MotionEvaluator.Align(rz, ry) * Quaternion.Inverse(ry)) / (tz - ty);
                 bool twists = turns, shifts = moves;
-                for (var j = 0; j < run; j++)
+                var (turnApart, moveApart) = (twists ? Degrees(ra, rz) : 0, shifts ? Vector3.Distance(pa, pz) : 0);
+                // The cheapest tests first, and none once the run can't be a twist or a shift: nearly every run lies near its line.
+                for (var j = 0; j < run && (twists || shifts); j++)
                 {
                     var at = wraps ? Near(k + j, count, true) : k + j;
                     var t = Place(k + j);
                     var s = (t - ta) / (tz - ta);
-                    lines[j] = (MotionEvaluator.Slerp(ra, rz, s), Vector3.Lerp(pa, pz, s));
-                    var line = lines[j].Rotation;
-                    var turnOff = Degrees(keyRotations[at], line);
-                    var turnCarried = MathF.Max(Degrees(MotionCutter.Exp(backTurn * (t - ta)) * ra, line), Degrees(MotionCutter.Exp(onTurn * (t - tz)) * rz, line));
-                    twists &= turnOff > MathF.Max(TwistDegrees, TwistRatio * MathF.Max(Degrees(ra, rz), turnCarried));
-                    var moveOff = Vector3.Distance(keyPositions[at], lines[j].Position);
-                    var moveCarried = MathF.Max(Vector3.Distance(pa + (pa - pb) * (t - ta) / (ta - tb), lines[j].Position),
-                        Vector3.Distance(pz + (pz - py) * (t - tz) / (tz - ty), lines[j].Position));
-                    shifts &= moveOff > MathF.Max(TwistDistance, TwistRatio * MathF.Max(Vector3.Distance(pa, pz), moveCarried));
+                    if (twists)
+                    {
+                        var line = lines[j].Rotation = MotionEvaluator.Slerp(ra, rz, s);
+                        var off = Degrees(keyRotations[at], line);
+                        twists = off > TwistDegrees && off > TwistRatio * turnApart &&
+                                 off > TwistRatio * Degrees(TurnedOn(ra, rb, ta - tb, t - ta), line) &&
+                                 off > TwistRatio * Degrees(TurnedOn(rz, ry, tz - ty, t - tz), line);
+                    }
+                    if (shifts)
+                    {
+                        var line = lines[j].Position = Vector3.Lerp(pa, pz, s);
+                        var off = Vector3.Distance(keyPositions[at], line);
+                        shifts = off > TwistDistance && off > TwistRatio * moveApart &&
+                                 off > TwistRatio * Vector3.Distance(MovedOn(pa, pb, ta - tb, t - ta), line) &&
+                                 off > TwistRatio * Vector3.Distance(MovedOn(pz, py, tz - ty, t - tz), line);
+                    }
                 }
                 if (!twists && !shifts)
                     continue;
@@ -773,6 +784,16 @@ internal static class MotionFixes
     // millimetre off, and twice as far off as the keys round it lie apart or the motion either side carried on would put it.
     private const int TwistKeys = 2;
     private const float TwistDegrees = .25f, TwistDistance = 5e-4f, TwistRatio = 2;
+
+    /// <summary>
+    /// Where the turn from <paramref name="before"/> to <paramref name="key"/> over <paramref name="gap"/> samples goes
+    /// <paramref name="on"/> samples past the key at the same speed.
+    /// </summary>
+    private static Quaternion TurnedOn(Quaternion key, Quaternion before, float gap, float on) =>
+        MotionCutter.Exp(MotionCutter.Log(MotionEvaluator.Align(key, before) * Quaternion.Inverse(before)) / gap * on) * key;
+
+    /// <summary><see cref="TurnedOn"/> for a place.</summary>
+    private static Vector3 MovedOn(Vector3 key, Vector3 before, float gap, float on) => key + (key - before) * on / gap;
 
     private static float Degrees(Quaternion a, Quaternion b) =>
         2 * MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(Quaternion.Normalize(a), Quaternion.Normalize(b))), 0, 1)) * 180 / MathF.PI;

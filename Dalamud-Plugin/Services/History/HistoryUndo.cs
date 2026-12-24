@@ -70,6 +70,8 @@ internal sealed class HistoryUndo
 
     public HistoryPlan Plan(Guid id, int? save = null)
     {
+        // Another game client may have saved over the files, or undone the entry.
+        _log.Refresh();
         var entries = _log.Entries;
         return HistoryPlanner.Plan(Located(entries, id), id, save, _hashOf, _backupExists);
     }
@@ -130,10 +132,38 @@ internal sealed class HistoryUndo
     private static bool FolderExists(HistoryEntry entry)
         => entry.Files.Count > 0 && Directory.Exists(Path.Combine(entry.Files[0].ModRoot, entry.Files[0].ModDirectory));
 
+    /// <summary>The runs in progress, or -1 while a restore holds them off.</summary>
     private int _running;
 
-    /// <summary>A run is in progress: from <see cref="RunAsync"/> being called until it returns.</summary>
-    public bool Running => Volatile.Read(ref _running) > 0;
+    /// <summary>A run is in progress, from <see cref="RunAsync"/> being called until it returns, or a restore holds them off (<see cref="TryHold"/>).</summary>
+    public bool Running => Volatile.Read(ref _running) != 0;
+
+    /// <summary>Holds off every run until disposed, for a restore that writes what a run may write; null while a run or another restore is in progress.</summary>
+    public IDisposable? TryHold() => Interlocked.CompareExchange(ref _running, -1, 0) == 0 ? new Hold(this) : null;
+
+    private sealed class Hold(HistoryUndo undo) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+                Volatile.Write(ref undo._running, 0);
+        }
+    }
+
+    /// <summary>Counts a run in; false while a restore holds them off.</summary>
+    private bool TryStart()
+    {
+        for (var running = Volatile.Read(ref _running); running >= 0;)
+        {
+            var seen = Interlocked.CompareExchange(ref _running, running + 1, running);
+            if (seen == running)
+                return true;
+            running = seen;
+        }
+        return false;
+    }
 
     /// <summary>Whether the undo of <paramref name="entry"/> overwrites a file something else changed: it wrote one of the plan's changed files.</summary>
     internal static bool Overwrites(HistoryPlan plan, HistoryEntry entry)
@@ -149,7 +179,8 @@ internal sealed class HistoryUndo
     /// </summary>
     public async Task<HistoryRunResult> RunAsync(HistoryPlan plan, bool undoChain, bool overwriteChanged, CancellationToken token, IProgress<int>? stepDone = null)
     {
-        Interlocked.Increment(ref _running);
+        if (!TryStart())
+            return new HistoryRunResult(0, plan.Operations.Select(op => op.Entry.Id).Distinct().Count(), "A restore is running.");
         var scopes = _undoers.Values.OfType<IHistoryRunScope>().Distinct().ToArray();
         foreach (var scope in scopes)
             scope.RunStarts();
@@ -296,6 +327,8 @@ internal sealed class HistoryUndo
             at = at.AddMilliseconds(1);
 
         var copies = new List<(Guid Owner, HistoryFile Kept)>();
+        // A file can be listed more than once: a move is changed at both its places, and a later entry names the place it went to.
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var name = string.Empty;
         try
         {
@@ -304,7 +337,7 @@ internal sealed class HistoryUndo
                 var local = relative.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
                 var source = Path.Combine(file.ModRoot, file.ModDirectory, local);
                 name = Path.GetFileName(local);
-                if (!File.Exists(source))
+                if (!taken.Add($"{owner.Id:N}|{source}") || !File.Exists(source))
                     continue;
                 var hash = _hashOf(source);
                 if (hash.Length == 0)

@@ -33,7 +33,7 @@ internal static class SwingFields
             value => layer with { Swing = swing with { Twist = value } });
         TimelineUi.Fact("");
         var opposite = swing.TwinsOpposite;
-        if (ImGui.Checkbox("Twins opposite##swing-twins", ref opposite))
+        if (Lu.Checkbox("Twins opposite##swing-twins", ref opposite))
             current.Commit(MotionEdits.Replace(current.Document, layer with { Swing = swing with { TwinsOpposite = opposite } }));
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("The right side runs half a swing behind.");
@@ -56,7 +56,7 @@ internal static class SwingFields
                 ImGui.SameLine(0, Theme.Scaled(10));
             first = false;
             var on = swing.Holds.HasFlag(hold);
-            if (ImGui.Checkbox(label + "##swing-hold-" + bone, ref on))
+            if (Lu.Checkbox(label + "##swing-hold-" + bone, ref on))
                 current.Commit(MotionEdits.Replace(current.Document, layer with { Swing = swing with { Holds = on ? swing.Holds | hold : swing.Holds & ~hold } }));
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip("Stays in place while the bones swing.");
@@ -115,7 +115,7 @@ internal static class SwingFields
             using (ImRaii.Disabled(missing))
             {
                 var on = part.On;
-                if (ImGui.Checkbox("##jiggle-on-" + area, ref on))
+                if (Lu.Checkbox("##jiggle-on-" + area, ref on))
                     current.Commit(MotionEdits.Replace(current.Document, layer with { Jiggle = MotionJiggles.WithPart(jiggle, part with { On = on }) }));
                 TimelineUi.Tip(missing ? $"This skeleton has no {JiggleBoneWord(area)} bones." : $"Bounce the {name.ToLowerInvariant()}.");
                 ImGui.SameLine(0, Theme.Gap);

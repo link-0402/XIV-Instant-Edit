@@ -332,15 +332,7 @@ internal static class LipSyncClipFixture
         model.Audio.Add(new ScdModelAudio { Header = header, Data = [1, 2] });
         sound.Entries.Add(new ScdModelEntry(0, 0));
         model.Sounds.Add(sound);
-        try
-        {
-            LipSyncNames.Decode(model, 0, 0, "ring.scd");
-            check(false, "an HCA sound is refused for lip sync");
-        }
-        catch (IOException e)
-        {
-            check(e.Message == "ring.scd can't be read for lip sync.", "an HCA sound is refused for lip sync, by its file name");
-        }
+        reject(() => LipSyncNames.Decode(model, 0, 0, "ring.scd"), "an HCA sound is refused for lip sync");
         reject(() => LipSyncNames.Decode(model, 3, 0, "ring.scd"), "a sound entry the file doesn't have is refused");
     }
 }

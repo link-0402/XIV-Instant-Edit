@@ -39,8 +39,7 @@ internal sealed class PortItem
     {
         if (Animation is { } animation)
         {
-            int files = animation.Timelines.Sum(t => (string.IsNullOrWhiteSpace(t.PapSource) ? 0 : 1) + (string.IsNullOrWhiteSpace(t.TmbSource) ? 0 : 1));
-            return $"{animation.Timelines.Count} animation(s) · {files} file(s)";
+            return $"{animation.Timelines.Count} animation(s) · {animation.FileCount} file(s)";
         }
         var text = $"{Models.Count} {(Subject.HasRaces ? "race model(s)" : "model(s)")} · {Materials.Count} material(s)";
         return withTextures ? $"{text} · {Materials.Sum(m => m.Textures.Count)} texture(s)" : text;
@@ -50,6 +49,6 @@ internal sealed class PortItem
     public bool ReplacesFiles => Materials.Count > 0 || Models.Exists(m => !string.IsNullOrWhiteSpace(m.SourcePath) || m.UseVariants || m.UseDummy)
                               || Animation is { HasWork: true };
 
-    /// <summary>Whether anything would be built for this item.</summary>
-    public bool HasWork => ReplacesFiles || Meta.Effect != null;
+    /// <summary>Whether anything would be built for this item: files, an effect, or metadata alone.</summary>
+    public bool HasWork => ReplacesFiles || Meta.Effect != null || Meta.WritesRows(Models);
 }

@@ -113,7 +113,7 @@ internal sealed class SendCharacterCard
             ImGui.SameLine();
             CharacterPoseChoice("Playing animation", CharacterPose.Animation);
             var weapons = _config.CharacterSendWeapons;
-            if (ImGui.Checkbox("Include weapons", ref weapons))
+            if (Lu.Checkbox("Include weapons", ref weapons))
             {
                 _config.CharacterSendWeapons = weapons;
                 _saveConfig();
@@ -296,6 +296,7 @@ internal sealed class SendCharacterCard
             var weaponNotes = new List<string>();
             var leftOut = plan.LeftOut.ToList();
             var hiddenParts = 0;
+            var send = _models.StatusLine.Begin((text, severity) => _characterSendMessage = new CharacterSendMessage(text, severity));
             for (var i = 0; i < plan.Models.Count; i++)
             {
                 token.ThrowIfCancellationRequested();
@@ -326,7 +327,7 @@ internal sealed class SendCharacterCard
                         drawn.AttributeMasks.Count > 0 ? drawn.AttributeMasks : null, drawn.Shapes);
                     var result = await _models.SendModelToBlenderAsync(actor, model, view, port, _config.ListenPort, importOptions,
                         new CharacterModelSend(entry, skeletonPayload, scaling, scalingProblem, previewResources, collection, bytes),
-                        token).ConfigureAwait(false);
+                        send, token).ConfigureAwait(false);
                     sent.Add(new CharacterSentModel(result.FileName, result.Notes, result.Scaled));
                     hiddenParts += hidden;
                 }
@@ -361,13 +362,14 @@ internal sealed class SendCharacterCard
                     poseError = e.Message;
                 }
             }
-            var summary = CharacterSendPlan.Summary(new CharacterSendOutcome(request.Pose, sent, failed,
+            var outcome = new CharacterSendOutcome(request.Pose, sent, failed,
                 poseResult, poseError, request.Pose == CharacterPose.Current && take is not null ? _recorder.RecordingWarning(take) : null,
                 weaponNotes, skeleton.Warnings)
             {
                 LeftOut = leftOut, HiddenParts = hiddenParts, Missing = plan.Missing, External = plan.External, DrawStateKnown = plan.Known,
-            });
-            ReportCharacterSend(summary.Text, summary.Warned ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
+            };
+            var summary = CharacterSendPlan.Summary(outcome);
+            send.Show(summary.Text, CharacterSendPlan.Summary(outcome with { Imported = true }).Text, summary.Warned);
             _chat.Print($"XIV Instant Edit: Sent {sent.Count} models of your character to Blender.");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -439,33 +441,23 @@ internal sealed class SendCharacterCard
 
     /// <summary>
     /// Waits until Blender has run every queued import, so the pose sent next finds the armature they
-    /// built. A count that stops falling (Blender held up by a dialog, say) ends the wait: Blender keys
-    /// the pose once the imports are done either way.
+    /// built (see <see cref="ImportWait"/>).
     /// </summary>
     private async Task WaitForBlenderImportsAsync(int port, CancellationToken token)
     {
-        _characterSendProgress = "Waiting for Blender to import the models";
-        var fewest = int.MaxValue;
-        var sinceProgress = Stopwatch.StartNew();
-        while (sinceProgress.Elapsed < CharacterImportStall)
+        var wait = new ImportWait(CharacterImportStall);
+        var clock = Stopwatch.StartNew();
+        while (true)
         {
+            _characterSendProgress = wait.Progress;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                // Blender answers slowly while an import holds its main thread; that counts as no progress.
                 timeout.CancelAfter(TimeSpan.FromSeconds(5));
                 var status = await _blender.GetStatusAsync(port, timeout.Token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                if (status.Reachable)
-                {
-                    if (status.PendingImports <= 0)
-                        return;
-                    if (status.PendingImports < fewest)
-                    {
-                        fewest = status.PendingImports;
-                        sinceProgress.Restart();
-                    }
-                    _characterSendProgress = $"Blender is importing the models: {status.PendingImports} to go";
-                }
+                if (wait.Over(status, clock.Elapsed))
+                    return;
+                _characterSendProgress = wait.Progress;
             }
             await Task.Delay(500, token).ConfigureAwait(false);
         }

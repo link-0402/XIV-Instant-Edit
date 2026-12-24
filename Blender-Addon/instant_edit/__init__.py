@@ -20,11 +20,12 @@ _switched_from = None
 def _prepare_for_scene_load(_dummy) -> None:
     """Invalidate work before Blender discards nonpersistent timers and scene IDs."""
     global _visibility_check_pending, _last_visible_context_ids, _switched_from
-    from .ops import reset_material_coverage_state
+    from .ops import forget_replaced_pick, reset_material_coverage_state
 
     cancel_recovery()
     cancel_revocations()
     reset_material_coverage_state()
+    forget_replaced_pick()
     if bpy.app.timers.is_registered(_run_visibility_check):
         bpy.app.timers.unregister(_run_visibility_check)
     _visibility_check_pending = False

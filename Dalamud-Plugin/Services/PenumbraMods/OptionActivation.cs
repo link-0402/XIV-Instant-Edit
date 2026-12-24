@@ -51,16 +51,25 @@ internal static class OptionActivation
 
     /// <summary>
     /// Sets <paramref name="set"/>: the group's options first (an inherited mod gets its own settings there), then the
-    /// priority, then the mod on, so it only plays once set up.
+    /// priority, then the mod on, so it only plays once set up. When one of them fails, <paramref name="inherit"/> (for a mod
+    /// that was inherited) makes it inherited again.
     /// </summary>
     internal static void Apply(CollectionChange set, Func<IReadOnlyList<string>, PenumbraApiEc> options, Func<int, PenumbraApiEc> priority,
-        Func<bool, PenumbraApiEc> enabled)
+        Func<bool, PenumbraApiEc> enabled, Func<PenumbraApiEc>? inherit = null)
     {
-        Require(options(set.Options), "Penumbra could not turn on the option");
-        if (set.Priority is { } raised)
-            Require(priority(raised), "Penumbra could not raise the mod");
-        if (set.Enable)
-            Require(enabled(true), "Penumbra could not turn on the mod");
+        try
+        {
+            Require(options(set.Options), "Penumbra could not turn on the option");
+            if (set.Priority is { } raised)
+                Require(priority(raised), "Penumbra could not raise the mod");
+            if (set.Enable)
+                Require(enabled(true), "Penumbra could not turn on the mod");
+        }
+        catch when (inherit != null)
+        {
+            inherit();
+            throw;
+        }
     }
 
     private static void Require(PenumbraApiEc result, string failed)
@@ -118,15 +127,16 @@ internal static class OptionActivation
 
     /// <summary>
     /// Whether the mod's settings are still exactly what the save left: its on state, priority and every group's picks (as
-    /// another save into another group of the mod may have changed them). Not when the save's picks weren't read.
+    /// another save into another group of the mod may have changed them), groups whose names differ only in case each on their own.
+    /// Not when the save's picks weren't read.
     /// </summary>
     private static bool AsSet(CollectionBefore now, CollectionBefore before, CollectionChange set) =>
         now.Enabled == (before.Enabled || set.Enable) && now.Priority == (set.Priority ?? before.Priority) &&
         set.Groups is { } left && now.Groups is { } groups &&
-        left.Keys.Concat(groups.Keys).Distinct(StringComparer.OrdinalIgnoreCase).All(group => SamePicks(Picks(left, group), Picks(groups, group)));
+        left.Keys.Concat(groups.Keys).Distinct(StringComparer.Ordinal).All(group => SamePicks(Picks(left, group), Picks(groups, group)));
 
     private static IReadOnlyList<string> Picks(IReadOnlyDictionary<string, IReadOnlyList<string>> groups, string group) =>
-        groups.FirstOrDefault(pair => string.Equals(pair.Key, group, StringComparison.OrdinalIgnoreCase)).Value ?? [];
+        groups.FirstOrDefault(pair => string.Equals(pair.Key, group, StringComparison.Ordinal)).Value ?? [];
 
     private static bool SamePicks(IReadOnlyList<string> a, IReadOnlyList<string> b) =>
         a.Count == b.Count && a.All(picked => b.Contains(picked, StringComparer.OrdinalIgnoreCase));

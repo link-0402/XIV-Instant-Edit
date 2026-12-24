@@ -53,8 +53,8 @@ internal static class ModFileReplace
     /// <summary>
     /// Where <paramref name="gamePath"/> in <paramref name="option"/> takes a file: the mod's own file
     /// there (the one before this plugin pointed the entry elsewhere), or a free name at its natural
-    /// place when the option has none or shares its file with other entries. Null when the file there is one this plugin made or added:
-    /// that one stays a set-up.
+    /// place when the option has none or shares its file with other entries. Null when the file there is one this plugin made or added,
+    /// or stands in for one other entries share: that one stays a set-up.
     /// </summary>
     public static ReplaceTarget? Target(PenumbraModMeta meta, WriteLedger ledger, ResourceReplacement? record, OptionRef option, string gamePath,
         Func<string, bool> taken)
@@ -64,7 +64,7 @@ internal static class ModFileReplace
 
         var key = WriteConflict.KeyFor(option, gamePath);
         if (ledger.Files.FirstOrDefault(f => WriteConflict.KeyFor(OptionRef.Parse(f.Option), f.GamePath) == key) is { } written)
-            return string.IsNullOrEmpty(written.OriginalRelPath) || !PathNormalizer.IsSafeRel(written.OriginalRelPath)
+            return string.IsNullOrEmpty(written.OriginalRelPath) || !PathNormalizer.IsSafeRel(written.OriginalRelPath) || OthersUse(written.OriginalRelPath)
                 ? null
                 : new ReplaceTarget(written.OriginalRelPath, Adds: false);
 
@@ -73,13 +73,19 @@ internal static class ModFileReplace
             if (!PathNormalizer.IsSafeRel(rel))
                 return null;
             // A file other entries point at too (a white mask and index sharing one) gets a new file for this entry, so theirs stay.
-            if (!meta.AllFiles().Any(f => !f.IsAbsolute && PathNormalizer.SameRel(f.RelPath, rel) && WriteConflict.KeyFor(f.Option, f.GamePath) != key))
+            if (!OthersUse(rel))
                 return new ReplaceTarget(rel, Adds: false);
         }
 
         if (!PathNormalizer.IsSafeRel(PathNormalizer.GamePath(gamePath)))
             return null;
         return new ReplaceTarget(ModPaste.Free(ModWriter.ReplacementRel(meta, gamePath, option), taken), Adds: true);
+
+        // Another entry points at the file, or goes back to it once its set-up here goes.
+        bool OthersUse(string file)
+            => meta.AllFiles().Any(f => !f.IsAbsolute && PathNormalizer.SameRel(f.RelPath, file) && WriteConflict.KeyFor(f.Option, f.GamePath) != key)
+               || ledger.Files.Any(f => !string.IsNullOrEmpty(f.OriginalRelPath) && PathNormalizer.SameRel(f.OriginalRelPath, file)
+                                        && WriteConflict.KeyFor(OptionRef.Parse(f.Option), f.GamePath) != key);
     }
 
     /// <summary>
@@ -167,8 +173,8 @@ internal static class ModFileReplace
         var content = File.ReadAllBytes(source);
         token.ThrowIfCancellationRequested();
         var backup = begin();
-        var full = Write(modFolder, target, content, backup, token);
-        return new ReplaceDone(gamePath, option, source, target, full, backup, Unique: true);
+        ReplaceDone Copy() => new(gamePath, option, source, target, Write(modFolder, target, content, backup, token), backup, Unique: true);
+        return backup is null ? Copy() : backup.OrEnd(Copy);
     }
 
     /// <summary>

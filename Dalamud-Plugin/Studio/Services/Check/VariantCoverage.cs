@@ -11,6 +11,8 @@ internal sealed partial class ModCheck
 {
     private void VariantFindings()
     {
+        // Options shipping one model file with one mask share a finding.
+        var hidden = new HashSet<(string Path, string File, int Variant, ushort Mask)>();
         foreach (var walk in _walks.Where(w => w.Info is { UsesImc: true } && w.Layout is not null))
         {
             var model = walk.Info!;
@@ -52,8 +54,9 @@ internal sealed partial class ModCheck
             PlaceholderSetFindings(walk);
 
             if (walk.Layout!.Structured && model.Slot is { } slot)
-                foreach (var row in walk.Rows.Where(row => !AnySubmeshVisible(walk.Layout, slot, row.Entry.AttributeMask)))
-                    AddFinding($"V003:{walk.Path}:{row.Variant}", "V003", CheckCategory.Variants, row.Items.Count > 0 ? Severity.Warning : Severity.Info,
+                foreach (var row in walk.Rows.Where(row => !AnySubmeshVisible(walk.Layout, slot, row.Entry.AttributeMask)
+                                                        && hidden.Add((walk.Path, FileOf(walk), row.Variant, row.Entry.AttributeMask))))
+                    AddFinding($"V003:{walk.Container.Option.Serialize()}:{walk.Path}:{row.Variant}", "V003", CheckCategory.Variants, row.Items.Count > 0 ? Severity.Warning : Severity.Info,
                         "Variant hides the whole model",
                         $"{(row.Items.Count > 0 ? string.Join(", ", row.Items) : $"Variant {row.Variant}")}: the IMC attribute mask 0x{row.Entry.AttributeMask:X3} hides every part of {walk.Path}.",
                         walk.Path, walk.Container,
@@ -208,11 +211,13 @@ internal sealed partial class ModCheck
             {
                 var uses = walk.Materials.Where(m => m.MaterialSet == row.Entry.MaterialId && m.Resolved is not null).ToArray();
                 var broken = uses.Count(m => m.Resolved!.Resolution.Source is ResolutionSource.Unresolved or ResolutionSource.Exclusive);
+                var invalid = walk.Materials.Count(m => m.MaterialSet == row.Entry.MaterialId && m.Request.Kind == MaterialRequestKind.Invalid);
                 var conditional = uses.Count(m => m.Resolved!.Resolution.Source is ResolutionSource.Conditional);
                 var hidden = walk.Layout!.Structured && walk.Info!.Slot is { } slot && !AnySubmeshVisible(walk.Layout, slot, row.Entry.AttributeMask);
                 var placeholder = broken == 0 && IsPlaceholderSet(walk, row.Entry.MaterialId);
-                Severity? status = broken > 0 ? Severity.Error : hidden || conditional > 0 || placeholder ? Severity.Warning : null;
+                Severity? status = broken + invalid > 0 ? Severity.Error : hidden || conditional > 0 || placeholder ? Severity.Warning : null;
                 var summary = broken > 0 ? $"{broken} material{(broken == 1 ? string.Empty : "s")} missing"
+                    : invalid > 0 ? $"{invalid} material name{(invalid == 1 ? string.Empty : "s")} invalid"
                     : hidden ? "Attribute mask hides all parts"
                     : conditional > 0 ? $"Depends on another option ({conditional} material{(conditional == 1 ? string.Empty : "s")})"
                     : placeholder ? "Placeholder textures"

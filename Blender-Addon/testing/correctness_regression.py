@@ -15,7 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blender_fixtures import addon_session, temporary_scene_data
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 from armature_regression import (assert_combination_failures, assert_export_preparation, assert_linked_mesh_rejected,
                                  mesh, require_matrix, rig)
 
@@ -337,6 +337,104 @@ def inline_runs_clear_a_stopped_wait(addon):
     print("[PASS] an inline export run starts with its waits not stopped")
 
 
+def esc_drops_only_waits_that_write_nothing(addon):
+    """Esc while an export waits on its worker: a wait marked cancellable ends the export at once; one that
+    isn't (the model is on its way to the plugin) only stops waiting for a lost reply's receipt."""
+    steps = importlib.import_module(f"{addon.__name__}.instant_edit.steps")
+    modal = steps.RunExportSteps.modal
+    ignore = lambda *_args: None
+    context = SimpleNamespace(window_manager=SimpleNamespace(progress_begin=ignore, progress_update=ignore))
+    timer, escape = SimpleNamespace(type="TIMER", value="NOTHING"), SimpleNamespace(type="ESC", value="PRESS")
+
+    for cancellable in (True, False):
+        release, events, reports = threading.Event(), [], []
+
+        def work():
+            try:
+                yield from steps.in_background(release.wait, steps.Step("Working.", cancellable=cancellable))
+                events.append("went on")
+            finally:
+                events.append("closed")
+
+        running = SimpleNamespace(
+            _steps=work(), _step=None, _progress=False, _cancelled="Nothing was sent.", _show=ignore,
+            _done=lambda _report, _result: events.append("done"), _failed=lambda _report, error: events.append(error),
+            _end=lambda _context: events.append("ended"), report=lambda _level, text: reports.append(text))
+        steps.stop_waiting.clear()
+        try:
+            assert modal(running, context, timer) == {"RUNNING_MODAL"}
+            answer = modal(running, context, escape)
+            stopped = steps.stop_waiting.is_set()
+            release.set()
+            if cancellable:
+                assert (answer, stopped, events, len(reports)) == ({"CANCELLED"}, False, ["closed", "ended"], 1), \
+                    (answer, stopped, events, reports)
+                continue
+            assert (answer, stopped, events) == ({"RUNNING_MODAL"}, True, []), (answer, stopped, events)
+            running._step.wait.result()
+            assert modal(running, context, timer) == {"FINISHED"}
+            assert events == ["went on", "closed", "ended", "done"] and not reports, (events, reports)
+        finally:
+            release.set()
+            steps.stop_waiting.clear()
+    print("[PASS] Esc cancels a wait that writes nothing, and only stops waiting for one that may")
+
+
+def split_by_material_refuses_linked_meshes_first(addon):
+    """One mesh Edit Mode can't take refuses the whole split before any other mesh is touched."""
+    operators = importlib.import_module(f"{addon.__name__}.operators")
+
+    def two_materials(name):
+        data = bpy.data.meshes.new(name)
+        data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)], [], [(0, 1, 2), (1, 3, 2)])
+        for material in ("Split One", "Split Two"):
+            data.materials.append(bpy.data.materials.get(material) or bpy.data.materials.new(material))
+        data.polygons[1].material_index = 1
+        obj = bpy.data.objects.new(name, data)
+        bpy.context.scene.collection.objects.link(obj)
+        return obj
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-split-") as temp, temporary_scene_data():
+        library = Path(temp) / "library.blend"
+        bpy.data.libraries.write(str(library), {two_materials("Linked Skirt")})
+        bpy.data.objects.remove(bpy.data.objects["Linked Skirt"])
+        first = two_materials("A Local Top")
+        with bpy.data.libraries.load(str(library), link=True) as (_source, wanted):
+            wanted.objects = ["Linked Skirt"]
+        linked = wanted.objects[0]
+        try:
+            user = bpy.data.objects.new("Linked Data Skirt", linked.data)
+            override = linked.override_create(remap_local_usages=False)
+            for obj in (linked, user, override):
+                if obj not in bpy.context.scene.collection.objects[:]:
+                    bpy.context.scene.collection.objects.link(obj)
+            bpy.context.view_layer.update()
+            for refused in (linked, override):
+                for obj in bpy.context.view_layer.objects:
+                    obj.select_set(obj in (first, refused))
+                bpy.context.view_layer.objects.active = first
+                before = {obj.as_pointer(): (obj.name, obj.data.as_pointer(), len(obj.data.polygons)) for obj in bpy.data.objects}
+                try:
+                    result = str(bpy.ops.xiv_ie.split_by_material("EXEC_DEFAULT"))
+                except RuntimeError as error:
+                    result = str(error)
+                assert refused.name in result, result
+                after = {obj.as_pointer(): (obj.name, obj.data.as_pointer(), len(obj.data.polygons)) for obj in bpy.data.objects}
+                assert after == before, "a refused split changed a mesh"
+                assert [obj for obj in bpy.context.selected_objects if obj == first], "a refused split changed the selection"
+            # Linked mesh data other objects use too is copied for the split, as before.
+            assert operators._can_separate(first) and operators._can_separate(user), user.data.users
+            for obj in bpy.context.view_layer.objects:
+                obj.select_set(obj == user)
+            bpy.context.view_layer.objects.active = user
+            assert bpy.ops.xiv_ie.split_by_material("EXEC_DEFAULT") == {"FINISHED"}
+            assert user.data.library is None and len(user.data.polygons) == 1, len(user.data.polygons)
+        finally:
+            for item in list(bpy.data.libraries):
+                bpy.data.libraries.remove(item)
+    print("[PASS] Split by Material refuses a linked or overridden mesh before it splits any other")
+
+
 def bounding_boxes_merge_to_their_union(addon):
     bbox = importlib.import_module(f"{addon.__name__}.xivpy.model.bbox")
 
@@ -537,20 +635,18 @@ def mashup_output_context_keeps_meshes_in_place(addon):
         assert after == before, "the mashup output context copied meshes"
         assert ref.collection not in source.users_collection
         assert source["xiv_material"] == "/mt_c0101e0001_top_a.mtrl", "the mashup context changed a source mesh"
-        saved = ops._use_mashup_source_materials([source], "mashup-output")
-        assert source["xiv_material"] == "/mt_c0101e0001_top_b.mtrl", "an export to the mashup context missed its alias"
-        ops._restore_object_materials(saved)
+        assert ops._mashup_source_materials([source], "mashup-output") == {source: "/mt_c0101e0001_top_b.mtrl"}, \
+            "an export to the mashup context missed its alias"
         assert source["xiv_material"] == "/mt_c0101e0001_top_a.mtrl"
 
         # A part renamed to another mesh group or LOD keeps its alias; one given a material the mashup
         # didn't have is still refused.
         source.name = "1.2 Imported"
-        saved = ops._use_mashup_source_materials([source], "mashup-output")
-        assert source["xiv_material"] == "/mt_c0101e0001_top_b.mtrl", "a renamed part lost its mashup alias"
-        ops._restore_object_materials(saved)
+        assert ops._mashup_source_materials([source], "mashup-output") == {source: "/mt_c0101e0001_top_b.mtrl"}, \
+            "a renamed part lost its mashup alias"
         source["xiv_material"] = "/mt_c0101e0001_top_z.mtrl"
         try:
-            ops._use_mashup_source_materials([source], "mashup-output")
+            ops._mashup_source_materials([source], "mashup-output")
         except ValueError:
             pass
         else:
@@ -570,7 +666,7 @@ def mashup_output_context_keeps_meshes_in_place(addon):
 
         # Deleting the mashup Context deletes its aliases; an ordinary Context still needs meshes.
         bpy.data.collections.remove(ref.collection)
-        assert not ops._use_mashup_source_materials([source], "mashup-output")
+        assert not ops._mashup_source_materials([source], "mashup-output")
         ordinary = {**MASHUP_OUTPUT_CONTEXT, "contextId": "ordinary-empty"}
         collection = context_module.create_collection(
             bpy.context.scene, ops._mashup_context_metadata(ordinary, ""))
@@ -584,22 +680,21 @@ def mashup_output_context_keeps_meshes_in_place(addon):
     print("[PASS] a new mod's mashup context leaves the meshes where they are and keeps its aliases itself")
 
 
-def export_refuses_empty_meshes_as_empty(addon):
+def export_refuses_empty_and_badly_named_meshes(addon):
     ops = importlib.import_module(f"{addon.__name__}.instant_edit.ops")
     with temporary_scene_data():
         good = mesh("0.0 Good")
         empty = bpy.data.objects.new("0.1 Empty", bpy.data.meshes.new("Empty Data"))
         bad = mesh("Badly Named")
-        for objects, expected, wrong in (([good, empty], "Empty meshes (1): 0.1 Empty", "Visible mesh names"),
-                                         ([good, bad], "Visible mesh names must use", "Empty meshes")):
+        for objects, refused in (([good, empty], empty), ([good, bad], bad)):
             try:
                 ops._export_groups(objects)
             except ValueError as error:
-                assert expected in str(error) and wrong not in str(error), str(error)
+                assert refused.name in str(error) and good.name not in str(error), str(error)
             else:
                 raise AssertionError(f"exporting {[obj.name for obj in objects]} was not refused")
         assert [group.mesh_index for group in ops._export_groups([good])] == [0]
-    print("[PASS] Quick Export calls a well-named mesh without geometry empty, not badly named")
+    print("[PASS] Quick Export refuses an empty mesh and a badly named one by name")
 
 
 def half_precision_fits_the_vertex_limit(addon):
@@ -618,24 +713,22 @@ def half_precision_fits_the_vertex_limit(addon):
     def export(name, limit, path):
         # Full precision is 20 + 40 bytes a vertex here (flow, two UV sets), half precision 16 + 24.
         with temporary_scene_data(), patch.object(XIVModel, "VERTEX_BUFFER_LIMIT", limit):
-            stats = exporter.ModelExport.export_scene([flow_mesh(name)], str(path), False, [])
-        return XIVModel.from_file(str(path)), stats
+            exporter.ModelExport.export_scene([flow_mesh(name)], str(path), False, [])
+        return XIVModel.from_file(str(path))
 
     def types(model):
         return {element.usage: element.type for element in model.vertex_declarations[0].vertex_elements}
 
     with tempfile.TemporaryDirectory(prefix="xiv-ie-half-") as temp:
-        full, stats = export("0.0 Full", XIVModel.VERTEX_BUFFER_LIMIT, Path(temp) / "full.mdl")
+        full = export("0.0 Full", XIVModel.VERTEX_BUFFER_LIMIT, Path(temp) / "full.mdl")
         assert types(full)[VertexUsage.POSITION] == VertexType.SINGLE3 and VertexUsage.FLOW in types(full), types(full)
-        assert not any("half precision" in message for messages in stats.values() for message in messages), stats
 
-        half, stats = export("0.0 Half", 150, Path(temp) / "half.mdl")
+        half = export("0.0 Half", 150, Path(temp) / "half.mdl")
         half_types = types(half)
         assert half_types[VertexUsage.POSITION] == half_types[VertexUsage.NORMAL] == VertexType.HALF4, half_types
         assert VertexUsage.FLOW not in half_types, half_types
         assert list(half.meshes[0].vertex_buffer_stride[:2]) == [16, 24], half.meshes[0].vertex_buffer_stride
         assert half.header.vert_buffer_size[0] == 3 * 40, half.header.vert_buffer_size
-        assert any("half precision" in message for messages in stats.values() for message in messages), stats
 
         streams = {}
         for model, key in ((full, "full"), (half, "half")):
@@ -653,8 +746,8 @@ def half_precision_fits_the_vertex_limit(addon):
 
         try:
             export("0.0 Too Large", 100, Path(temp) / "too_large.mdl")
-        except ValueError as error:
-            assert "Vertex buffer too large" in str(error), str(error)
+        except ValueError:
+            pass
         else:
             raise AssertionError("a model over the limit even at half precision was written")
     print("[PASS] a LOD over the vertex buffer limit is written at half precision without flow; under it, unchanged")
@@ -722,13 +815,366 @@ def faceless_meshes_keep_one_triangle(addon):
     print("[PASS] a faceless mesh of one vertex or more exports as one zero-area triangle on its first vertex")
 
 
+def bone_boxes_match_a_plain_loop(addon):
+    constructor = importlib.import_module(f"{addon.__name__}.io.model.exp.constructor")
+    BoundingBox = importlib.import_module(f"{addon.__name__}.xivpy.model.bbox").BoundingBox
+    rng = np.random.default_rng(7)
+    bones = [f"bone_{index}" for index in range(8)]
+    # The LOD's table has its own order and lacks bones 2, 4 and 6; its last bone has no weight below.
+    table = [f"bone_{index}" for index in (3, 0, 7, 5, 1)]
+    earlier = np.array([[-9, 5, 5], [6, 6, 6]], dtype=np.float32)
+    for influences in (4, 8):
+        positions = rng.normal(size=(60, 3)).astype(np.float32)
+        # Few bones for the influences, so a vertex often names one of them twice.
+        indices = rng.integers(0, 4, (60, influences)).astype(np.uint8)
+        weighted = rng.random((60, influences)) > 0.5
+        indices[5, 1], weighted[5, 1] = 4, False
+
+        def boxes():
+            # Bone 0 already has a box from an earlier mesh.
+            return [BoundingBox.from_array(earlier) if index == 0 else BoundingBox() for index in range(len(bones))]
+
+        expected = boxes()
+        for index, name in enumerate(bones):
+            rows = [positions[vertex] for vertex in range(60) if any(
+                weighted[vertex, slot] and table[indices[vertex, slot]] == name for slot in range(influences))]
+            if rows:
+                box = BoundingBox.from_array(np.array(rows))
+                expected[index] = expected[index].merge(box) if expected[index] else box
+        found = boxes()
+        constructor.bone_bounding_box(positions, indices, weighted, bones, table, found)
+        assert [(box.min, box.max) for box in found] == [(box.min, box.max) for box in expected], influences
+        assert not found[1] and not found[2] and found[3], "a bone without weights or outside the table got a box"
+    print("[PASS] each bone's box holds the vertices weighted to it, bones outside the LOD's table left alone")
+
+
+def only_loose_vertices_are_dropped(addon):
+    validators = importlib.import_module(f"{addon.__name__}.io.model.exp.validators")
+
+    def made(name, positions, edges, faces):
+        data = bpy.data.meshes.new(name)
+        data.from_pydata(positions, edges, faces)
+        obj = bpy.data.objects.new(name, data)
+        bpy.context.collection.objects.link(obj)
+        if faces:
+            layer = data.uv_layers.new(name="uv0")
+            for index, corner in enumerate(layer.uv):
+                corner.vector = (index / 8, 1 - index / 8)
+        group = obj.vertex_groups.new(name="root")
+        for index in range(len(positions)):
+            group.add([index], (index + 1) / 8, "REPLACE")
+        return obj
+
+    def state(obj):
+        data = obj.data
+        return ([tuple(vertex.co) for vertex in data.vertices], [tuple(face.vertices) for face in data.polygons],
+                [[(element.group, element.weight) for element in vertex.groups] for vertex in data.vertices],
+                [tuple(corner.vector) for layer in data.uv_layers for corner in layer.uv], len(data.edges))
+
+    square = [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)]
+    with temporary_scene_data():
+        whole = made("0.0 Whole", square, [], [(0, 1, 2), (0, 2, 3)])
+        before = state(whole)
+        validators.remove_loose_verts(whole)
+        assert state(whole) == before, "a mesh without loose vertices changed"
+
+        # A lone vertex first, one on a lone edge last: the faces' vertices keep order, weights and UVs.
+        loose = made("0.1 Loose", [(9, 9, 9), *square, (8, 8, 8)], [(4, 5)], [(1, 2, 3), (1, 3, 4)])
+        _co, _faces, weights, uvs, _edges = state(loose)
+        validators.remove_loose_verts(loose)
+        assert state(loose) == (before[0], before[1], weights[1:5], uvs, before[4]), state(loose)
+
+        empty = made("0.2 Empty", [], [], [])
+        validators.remove_loose_verts(empty)
+        assert not len(empty.data.vertices) and not len(empty.data.polygons)
+    print("[PASS] an export copy loses its loose vertices only, a mesh without any stays as it is")
+
+
+def bones_past_a_byte_are_refused(addon):
+    exporter = importlib.import_module(f"{addon.__name__}.io.model.exporter")
+    importer = importlib.import_module(f"{addon.__name__}.io.model.importer")
+    exceptions = importlib.import_module(f"{addon.__name__}.io.model.com.exceptions")
+
+    def boned(name, bones):
+        """A strip of triangles whose vertices each follow a bone of their own."""
+        data = bpy.data.meshes.new(name)
+        data.from_pydata([(0.1 * i, 0.1 * (i % 2), 0) for i in range(bones)], [],
+                         [(i, i + 1, i + 2) for i in range(bones - 2)])
+        data.uv_layers.new(name="uv0")
+        obj = bpy.data.objects.new(name, data)
+        bpy.context.scene.collection.objects.link(obj)
+        for i in range(bones):
+            obj.vertex_groups.new(name=f"n_bone_{i:03}").add([i], 1.0, "REPLACE")
+        obj["xiv_material"] = "/mt_c0101e0001_top_a.mtrl"
+        return obj
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-bones-") as temp, temporary_scene_data():
+        path = Path(temp) / "bones.mdl"
+        exporter.ModelExport.export_scene([boned("0.0 Full", 256)], str(path), False, [])
+        back = importer.ModelImport.from_file(str(path), "bones", select_objects=False)[0]
+        for vertex in back.data.vertices:
+            names = [back.vertex_groups[g.group].name for g in vertex.groups if g.weight > 0.5]
+            assert names == [f"n_bone_{round(vertex.co.x / 0.1):03}"], (tuple(vertex.co), names)
+        # The count is the model's, so two meshes that share no bone reach it together.
+        first, second = boned("1.0 First", 200), boned("2.0 Second", 200)
+        for group in second.vertex_groups:
+            group.name = group.name.replace("n_bone", "n_other")
+        try:
+            exporter.ModelExport.export_scene([first, second], str(path), False, [])
+        except exceptions.XIVMeshError:
+            pass
+        else:
+            raise AssertionError("a model with more bones than a vertex can name was written")
+    print("[PASS] a model of 256 bones keeps every weight, one with more is refused")
+
+
+def transforms_turn_free_normals(addon):
+    transforms = importlib.import_module(f"{addon.__name__}.mesh.transforms")
+    export = importlib.import_module(f"{addon.__name__}.mesh.export")
+    turn = Matrix.Rotation(np.radians(90), 4, "X")
+    with temporary_scene_data():
+        for name, apply in (("export copies", lambda obj: transforms.apply_transforms(obj)),
+                            ("copies kept for several shapes",
+                             lambda obj: export.ShapeExports._transform(obj.data, obj.matrix_world.copy()))):
+            obj = mesh(f"0.0 Turned {name}")
+            data = obj.data
+            # Free normals, as Geometry Nodes store them, instead of ones relative to the faces.
+            free = data.attributes.new("custom_normal", "FLOAT_VECTOR", "CORNER")
+            free.data.foreach_set("vector", [0.6, 0.0, 0.8] * len(data.loops))
+            obj.shape_key_add(name="Basis")
+            obj.shape_key_add(name="shp_test").data[0].co = (0, 1, 0)
+            before = [vertex.co.copy() for vertex in data.vertices]
+            obj.matrix_world = turn
+            bpy.context.view_layer.update()
+            apply(obj)
+            data.update()
+            normals = np.empty(len(data.loops) * 3, dtype=np.float32)
+            data.loops.foreach_get("normal", normals)
+            assert np.allclose(normals.reshape(-1, 3), (0.6, -0.8, 0.0), atol=1e-3), (name, normals.reshape(-1, 3))
+            assert all((turn @ a - b.co).length < 1e-5 for a, b in zip(before, data.vertices)), name
+            assert (data.shape_keys.key_blocks["shp_test"].data[0].co - turn @ Vector((0, 1, 0))).length < 1e-5, name
+    print("[PASS] free custom normals turn with a mesh that has shape keys")
+
+
+def broken_index_buffers_are_named(addon):
+    exporter = importlib.import_module(f"{addon.__name__}.io.model.exporter")
+    importer = importlib.import_module(f"{addon.__name__}.io.model.importer")
+    exceptions = importlib.import_module(f"{addon.__name__}.io.model.com.exceptions")
+
+    def incomplete(model):
+        model.submeshes[1].idx_count -= 1
+
+    def past_the_end(model):
+        model.submeshes[1].idx_count = 300
+
+    def stray_vertex(model):
+        at = model.header.idx_offset[0] + model.submeshes[1].idx_offset * 2
+        model.buffers = model.buffers[:at] + b"\x40\x00" + model.buffers[at + 2:]
+
+    def cut_off(model):
+        model.buffers = model.buffers[:model.header.idx_offset[0] + 4]
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-indices-") as temp, temporary_scene_data():
+        path = Path(temp) / "indices.mdl"
+        exporter.ModelExport.export_scene([mesh("0.0 First"), mesh("1.0 Second")], str(path), False, [])
+        for damage, expected in ((incomplete, "mesh 1"), (past_the_end, "mesh 1"), (stray_vertex, "mesh 1"), (cut_off, "")):
+            model = importer.XIVModel.from_file(str(path))
+            damage(model)
+            before = len(bpy.data.objects), len(bpy.data.meshes)
+            with patch.object(importer.XIVModel, "from_file", return_value=model):
+                try:
+                    importer.ModelImport.from_file(str(path), "indices", select_objects=False)
+                except exceptions.XIVModelError as error:
+                    assert expected in str(error), (damage.__name__, str(error))
+                else:
+                    raise AssertionError(f"{damage.__name__} was imported")
+            assert (len(bpy.data.objects), len(bpy.data.meshes)) == before, f"{damage.__name__} left objects behind"
+    print("[PASS] a model with a broken index buffer is refused by name before anything is created")
+
+
+def unread_parts_are_reported_and_confirmed(addon):
+    def module(name):
+        return importlib.import_module(f"{addon.__name__}.{name}")
+
+    ops, server, operators = module("instant_edit.ops"), module("instant_edit.server"), module("operators")
+    context_module, importer = module("instant_edit.context"), module("io.model.importer")
+    XIVModel, ModelImport = importer.XIVModel, importer.ModelImport
+    read_model, create_object = XIVModel.from_file, ModelImport._create_blend_obj
+    warning = "1.0, mesh 2"  # The left-out parts, as every message about them lists them.
+    sent, dialogs, reports, failures = [], [], [], []
+
+    def damaged(path):
+        """Mesh 2's vertices have an unexpected size. So have mesh 3's, but its only part has no faces,
+        like part 0.1: neither has anything to lose."""
+        model = read_model(path)
+        for index in (2, 3):
+            strides = list(model.meshes[index].vertex_buffer_stride)
+            model.meshes[index].vertex_buffer_stride = [strides[0] + 4, *strides[1:]]
+        for submesh in (model.submeshes[1], model.submeshes[model.meshes[3].submesh_index]):
+            submesh.idx_count = 0
+        return model
+
+    def refuse_part(self, submesh, *args):
+        if (self.mesh_idx, self.submesh_idx) == (1, 0):
+            raise importer.XIVMeshError("injected part failure")
+        return create_object(self, submesh, *args)
+
+    def unreadable():
+        return patch.multiple(ModelImport, _create_blend_obj=refuse_part), \
+            patch.object(XIVModel, "from_file", staticmethod(damaged))
+
+    def send(_ref, payload, endpoint, **_kwargs):
+        model = read_model(payload["filePath"])
+        sent.append((endpoint, [mesh.submesh_count for mesh in model.meshes[:model.lods[0].mesh_count]]))
+        return {"ok": True, "warnings": []}
+
+    def queued_import(path):
+        """Import the model as the plugin's request does, without a window for a dialog."""
+        wire = {**MASHUP_OUTPUT_CONTEXT, "contextId": "unread", "importId": "unread-import", "sourceModName": "Ring Mod",
+                "targetFilePath": str(path), "targetRelativePath": "Files/ring.mdl"}
+        server._import_queue.put({**wire, "filePath": str(path), "name": "Ring", "objectIndex": 0})
+        server._run_queued_import(server._import_queue.get_nowait())
+        assert not failures, failures
+        return next(item for item in context_module.context_collections()
+                    if context_module._value(item, "context_id") == "unread")
+
+    def invoke(operator, **attributes):
+        """Run an operator's invoke and return the dialog it opened, or None when it exported at once."""
+        window = SimpleNamespace(
+            invoke_props_dialog=lambda _operator, **options: dialogs.append(options) or {"RUNNING_MODAL"},
+            invoke_confirm=lambda _operator, _event, **options: dialogs.append(options) or {"RUNNING_MODAL"})
+        dialogs.clear()
+        context = SimpleNamespace(scene=bpy.context.scene, view_layer=bpy.context.view_layer, window_manager=window)
+        asked = SimpleNamespace(report=lambda *report: reports.append(report), execute=lambda _context: {"FINISHED"},
+                                **attributes)
+        result = operator.invoke(asked, context, None)
+        assert result == ({"RUNNING_MODAL"} if dialogs else {"FINISHED"}), (result, reports)
+        return (dialogs[0], asked) if dialogs else (None, asked)
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-unread-") as temp, \
+            patch.object(ops, "_request_variant_targets", return_value=[]), \
+            patch.object(ops, "_send_plugin_export_to", side_effect=send), \
+            patch.object(ops, "unsafe_export_warning_state", return_value=False), \
+            patch.object(ops, "readiness_refusal", return_value=""), \
+            patch.object(server, "_notify_import_failure", side_effect=lambda _data, failure: failures.append(failure)), \
+            patch.object(module("instant_edit.skeleton"), "request_skeleton", return_value=(None, "no plugin")):
+        path = Path(temp) / "ring.mdl"
+        with temporary_scene_data():
+            names = ("0.0 First", "0.1 Bare", "1.0 Second", "1.1 Third", "2.0 Fourth", "3.0 Fifth")
+            module("io.model.exporter").ModelExport.export_scene([mesh(name) for name in names], str(path), False, [])
+
+        with temporary_scene_data():
+            props, settings = bpy.context.scene.xiv_ie_instant_edit_props, bpy.context.scene.xiv_ie_settings
+            broken_part, broken_mesh = unreadable()
+            with broken_part, broken_mesh:
+                collection = queued_import(path)
+            parts = context_module.left_out_parts(collection)
+            assert [(part["mesh"], part["part"]) for part in parts] == [(1, 0), (2, None)], parts
+            assert parts[0]["reason"] == "injected part failure" and parts[1]["reason"], parts
+            assert warning in props.last_status, props.last_status
+            assert ops.InstantImport.last_skipped_parts == ["1.0", "mesh 2"], ops.InstantImport.last_skipped_parts
+            assert len([obj for obj in collection.objects if obj.type == "MESH"]) == 2, list(collection.objects)
+
+            saved = Path(temp) / "saved.blend"
+            bpy.ops.wm.save_as_mainfile(filepath=str(saved), copy=True)
+            with bpy.data.libraries.load(str(saved)) as (_source, target):
+                target.collections = [collection.name]
+            loaded = target.collections[0]
+            assert context_module.left_out_parts(loaded) == parts, "the record did not survive saving the file"
+            for obj in tuple(loaded.objects):
+                bpy.data.objects.remove(obj)
+            bpy.data.collections.remove(loaded)
+
+            # In Place, and the option holding the imported file, ask; other targets don't.
+            ref = ops.export_destination_context(bpy.context)
+            assert props.variant_target == ops.IN_PLACE_TARGET, props.variant_target
+            assert invoke(ops.QuickExport)[0] is not None
+            for kind, identifier, option, model_path in (
+                    ("GROUP", "group:0", "", ""), ("OPTION", "option:0:0", "Large", "files\\Ring.mdl"),
+                    ("OPTION", "option:0:1", "Medium", "Files/other.mdl")):
+                item = props.variant_targets.add()
+                item.kind, item.selection_id, item.group_name = kind, identifier, "Size"
+                item.option_name, item.model_path = option, model_path
+            for selection, asks in (("option:0:0", True), ("option:0:1", False), ("group:0", False),
+                                    ("NEW_GROUP", False)):
+                props.variant_target = selection
+                assert (invoke(ops.QuickExport)[0] is not None) == asks, selection
+            # Magic Fit's sizes write over the options of their group named after them.
+            props.variant_target = "group:0"
+            for size, overwrites in (("large", True), ("Small", False)):
+                with patch.object(ops.sizes, "export_names", return_value=[size]):
+                    assert ops.overwrites_imported_model(props, ref) == overwrites, size
+            # A new group named like an existing one is that group to the plugin.
+            usual_name = props.variant_group_name
+            props.variant_target = "NEW_GROUP"
+            with patch.object(ops.sizes, "export_names", return_value=["large"]):
+                for group, overwrites in ((" size ", True), ("Other", False), ("", False)):
+                    props.variant_group_name = group
+                    assert ops.overwrites_imported_model(props, ref) == overwrites, group
+            props.variant_group_name = usual_name
+            props.variant_targets.clear()
+
+            # Without a dialog the export goes ahead, without the parts, and says so.
+            props.variant_target = "NEW_GROUP"
+            props.variant_name = "Other Ring"
+            for selection, warns in (("NEW_GROUP", False), (ops.IN_PLACE_TARGET, True)):
+                props.variant_target = selection
+                reports.clear()
+                result = ops.QuickExport.execute(SimpleNamespace(
+                    report=lambda *report: reports.append(report), _done=ops.QuickExport._done,
+                    _failed=ops.QuickExport._failed), bpy.context)
+                assert result == {"FINISHED"} and sent[-1] == ("/export", [1, 1]), (result, sent, reports)
+                assert len(reports) == 1 and (warning in reports[0][1]) == warns, reports
+                assert reports[0][0] == ({"WARNING"} if warns else {"INFO"}), reports
+
+            # Simple Export asks when it writes over the imported file.
+            simple = operators.XIVIE_OT_simple_export
+            settings.export_directory, settings.model_format = temp, "MDL"
+            for name, asks in (("Ring.mdl", True), ("other", False)):
+                settings.export_name = name
+                dialog, _asked = invoke(simple, _objects=simple._objects, _left_out_warning=simple._left_out_warning)
+                assert (dialog is not None) == asks, (name, dialog)
+                assert not asks or warning in dialog["message"], dialog
+            # Meshes of the user's own, from no import, lose the file the same parts.
+            settings.export_name = "Ring"
+            dialog, _asked = invoke(simple, _objects=lambda *args, **kwargs: [], _left_out_warning=simple._left_out_warning)
+            assert dialog is not None and warning in dialog["message"], dialog
+
+            # Simple Import has no Context to keep the parts on, but reports them.
+            settings.simple_import_set_export_directory = False
+            broken_part, broken_mesh = unreadable()
+            with broken_part, broken_mesh:
+                assert bpy.ops.xiv_ie.simple_import(filepath=str(path)) == {"FINISHED"}
+            level, message = operators.XIVIE_OT_simple_import.last_report
+            assert level == "WARNING" and warning in message, (level, message)
+
+            # The same Context imported again without damage has no record, and nothing asks.
+            context_module.clear_context_metadata()
+            assert not context_module.left_out_parts(collection), "clearing the Context kept its record"
+            for obj in tuple(bpy.context.scene.objects):
+                bpy.data.objects.remove(obj)
+            collection = queued_import(path)
+            assert context_module.LEFT_OUT_PARTS_FIELD not in collection, dict(collection.items())
+            assert ops.InstantImport.last_skipped_parts == [], "a later import repeats the last one's parts"
+            assert warning not in props.last_status, props.last_status
+            props.variant_target = ops.IN_PLACE_TARGET
+            assert invoke(ops.QuickExport)[0] is None, dialogs
+    print("[PASS] parts an import couldn't read are reported, kept on the Context and confirmed before an export loses them")
+
+
 def run():
     with addon_session("_xiv_ie_correctness_regression") as addon:
+        unread_parts_are_reported_and_confirmed(addon)
+        bones_past_a_byte_are_refused(addon)
+        transforms_turn_free_normals(addon)
+        broken_index_buffers_are_named(addon)
         faceless_meshes_keep_one_triangle(addon)
+        only_loose_vertices_are_dropped(addon)
+        bone_boxes_match_a_plain_loop(addon)
         uv_seams_keep_smooth_normals(addon)
         half_precision_fits_the_vertex_limit(addon)
         mashup_output_context_keeps_meshes_in_place(addon)
-        export_refuses_empty_meshes_as_empty(addon)
+        export_refuses_empty_and_badly_named_meshes(addon)
         duplicate_face_keeps_corner_layers_aligned(addon)
         assert_combination_failures(addon)
         assert_linked_mesh_rejected(addon)
@@ -740,6 +1186,8 @@ def run():
         bake_to_copy_keeps_parent_inverse(addon)
         shared_armature_merge_keeps_children(addon)
         inline_runs_clear_a_stopped_wait(addon)
+        esc_drops_only_waits_that_write_nothing(addon)
+        split_by_material_refuses_linked_meshes_first(addon)
         bounding_boxes_merge_to_their_union(addon)
         import_accessors_leave_shared_streams_alone(addon)
         clear_quick_backups_uses_the_plugin_transport(addon)

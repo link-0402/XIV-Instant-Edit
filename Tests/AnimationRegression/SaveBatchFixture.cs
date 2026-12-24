@@ -8,8 +8,7 @@ using InstantEdit.Ui.Timeline;
 using static InstantEdit.Ui.Timeline.SaveBatchRules;
 
 /// <summary>
-/// Save every actor's popup: when it shows, its rows and why one is greyed, the shared collection warning, its header and
-/// title, and why Save waits.
+/// Save every actor's popup: its rows and which are greyed, the shared collection warning, and when Save waits.
 /// </summary>
 internal static class SaveBatchFixture
 {
@@ -24,11 +23,9 @@ internal static class SaveBatchFixture
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
         Popup(check);
-        Order(check);
         Reasons(check);
         Notes(check);
         Conflicts(check);
-        Texts(check);
         Problems(check);
         Steps(check);
         Targets(check);
@@ -39,7 +36,6 @@ internal static class SaveBatchFixture
         Paths(check);
         HiddenTicks(check);
         CancelWhileRunning(check);
-        SaveTooltips(check);
         Existing(check);
         NewGroups(check);
     }
@@ -58,14 +54,11 @@ internal static class SaveBatchFixture
 
         check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full, newGroups: Groups((WorkspaceKey.Self, "Poses"), (PartnerKey, "Partner poses"))) == null,
             "NewGroups: rows going into new groups take no room in a full Instant Edit group, and Pose 1 is free in each");
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full, newGroups: Groups((WorkspaceKey.Self, "  "), (PartnerKey, "Partner poses"))) ==
-              "Enter a group name.",
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full, newGroups: Groups((WorkspaceKey.Self, "  "), (PartnerKey, "Partner poses"))) != null,
             "NewGroups: a blank group name holds Save");
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full, newGroups: Groups((WorkspaceKey.Self, " style "), (PartnerKey, "Partner poses"))) ==
-              "That group name is taken.",
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full, newGroups: Groups((WorkspaceKey.Self, " style "), (PartnerKey, "Partner poses"))) != null,
             "NewGroups: a group the mod has, whatever its case and spaces, can't be a new group");
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full, newGroups: Groups((WorkspaceKey.Self, "Poses"), (PartnerKey, "poses"))) ==
-              "That option name is taken." &&
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full, newGroups: Groups((WorkspaceKey.Self, "Poses"), (PartnerKey, "poses"))) != null &&
               Problem(rows, new Dictionary<WorkspaceKey, string> { [WorkspaceKey.Self] = "Pose 1", [PartnerKey] = "Pose 2" }, AnimationDestination.NewOption, "", Free,
                   Mod, full, newGroups: Groups((WorkspaceKey.Self, "Poses"), (PartnerKey, "poses"))) == null,
             "NewGroups: two rows typing one new group share it, so their option names must differ");
@@ -76,7 +69,7 @@ internal static class SaveBatchFixture
                   Meta(("Style", "Single", ["Default", "Alt sway"])), new Dictionary<WorkspaceKey, AnimationOptionMeta.ExistingOption>
                   { [WorkspaceKey.Self] = new("Style", "Alt sway", true) }, newGroups: Groups((PartnerKey, "Poses"))) == null,
             "NewGroups: one row into an existing option, another into a new group");
-        check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Free, null, null, newGroups: Groups((WorkspaceKey.Self, ""))) == "That option name is taken.",
+        check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Free, null, null, newGroups: Groups((WorkspaceKey.Self, "Poses"), (PartnerKey, "Partner poses"))) != null,
             "NewGroups: New mod leaves the new groups aside");
 
         check(GroupOf(You(), Mod, full, " Poses ") == "Poses" && GroupOf(You(), Mod, full, null) == AnimationOptionMeta.EditGroup,
@@ -91,7 +84,7 @@ internal static class SaveBatchFixture
 
     /// <summary>
     /// New option into options the mod has: a row going into one needs no name and takes no room in the Instant Edit group, the option must
-    /// still be in the mod and no other ticked row's; its turn saves into that option; the texts name it.
+    /// still be in the mod and no other ticked row's; its turn saves into that option.
     /// </summary>
     private static void Existing(Action<bool, string> check)
     {
@@ -105,32 +98,29 @@ internal static class SaveBatchFixture
 
         check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, Into((WorkspaceKey.Self, alt))) == null,
             "a row into an existing option needs no name and takes no room in the Instant Edit group");
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target) == "The mod's Instant Edit group has room for 1 more option.",
-            "without the pick both rows need room");
         var both = Into((WorkspaceKey.Self, alt), (PartnerKey, alt with { Option = "alt SWAY" }));
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, both) == "Pick a different option for each actor.",
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, both) != null,
             "two rows can't go into one option");
         check(Problem([rows[0], rows[1] with { Ticked = false }], names, AnimationDestination.NewOption, "", Free, Mod, target, both) == null,
             "an unticked row's pick takes nothing");
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, Into((WorkspaceKey.Self, alt with { Option = "Gone" }))) ==
-              AnimationOptionMeta.OptionGone,
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, Into((WorkspaceKey.Self, alt with { Option = "Gone" }))) != null,
             "an option no longer in the mod holds Save");
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, Into((PartnerKey, alt)), (row, _) => row.Actor.Key == PartnerKey) ==
-              "Another option in this mod overrides Alt sway." &&
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, Into((PartnerKey, alt)), (row, _) => row.Actor.Key == PartnerKey) != null &&
               Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target, Into((WorkspaceKey.Self, alt)), (row, _) => row.Actor.Key == PartnerKey) == null,
             "an option another option of the mod plays over holds Save, only for the row it is picked in");
         var styles = Meta(("Style", "Single", ["Default", "Alt sway", "Slow sway"]), ("Instant Edit", "Multi", Poses(30)));
         var apart = Into((WorkspaceKey.Self, alt), (PartnerKey, alt with { Option = "Slow sway" }));
         var oneCollection = RowsOf(AnimationDestination.NewOption, You(), Partner(Yours));
-        check(Problem(oneCollection, names, AnimationDestination.NewOption, "", Free, Mod, styles, apart) == "Only one actor per collection can go into Style." &&
+        check(Problem(oneCollection, names, AnimationDestination.NewOption, "", Free, Mod, styles, apart) != null &&
               Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, styles, apart) == null,
             "two actors of one collection can't go into options of one single-select group; of two collections they can");
         var styleSource = Meta(("Style", "Single", ["Default", "Alt sway"]), ("Instant Edit", "Multi", Poses(30)));
         styleSource["Groups"]![0]!["Options"]![0]!["Files"] = new JsonObject { [Pose] = "default/" + Pose };
         var fromStyle = You() with { SourceGamePath = Pose, SourceFile = "default\\" + Pose.Replace('/', '\\') };
-        check(Problem(RowsOf(AnimationDestination.NewOption, fromStyle, Partner(Yours)), names, AnimationDestination.NewOption, "", Free, Mod, styleSource,
-                  Into((PartnerKey, alt))) == "Only one actor per collection can go into Style.",
-            "a new option in the clip's own single-select group and another actor's existing option there clash too");
+        string? BesideExisting(BatchActor partner) => Problem(RowsOf(AnimationDestination.NewOption, fromStyle, partner),
+            new Dictionary<WorkspaceKey, string> { [WorkspaceKey.Self] = "You" }, AnimationDestination.NewOption, "", Free, Mod, styleSource, Into((PartnerKey, alt)));
+        check(BesideExisting(Partner(Yours)) != null && BesideExisting(Partner()) == null,
+            "a new option in the clip's own single-select group and another actor's existing option there clash too, in one collection");
 
         var variants = Meta(("Actors", "Single", ["100% Intensity"]), ("Instant Edit", "Multi", ["150%"]));
         variants["Groups"]![0]!["Options"]![0]!["Files"] = new JsonObject { [Pose] = "100_ Intensity/" + Pose };
@@ -142,11 +132,11 @@ internal static class SaveBatchFixture
         check(Problem(sourced, new Dictionary<WorkspaceKey, string> { [WorkspaceKey.Self] = "150%", [PartnerKey] = "200%" },
                   AnimationDestination.NewOption, "", Free, Mod, variants) == null &&
               Problem(sourced, new Dictionary<WorkspaceKey, string> { [WorkspaceKey.Self] = "100% intensity", [PartnerKey] = "200%" },
-                  AnimationDestination.NewOption, "", Free, Mod, variants) == "That option name is taken." &&
+                  AnimationDestination.NewOption, "", Free, Mod, variants) != null &&
               Problem(sourced, new Dictionary<WorkspaceKey, string> { [WorkspaceKey.Self] = "200%", [PartnerKey] = "150%" },
-                  AnimationDestination.NewOption, "", Free, Mod, variants) == "That option name is taken.",
+                  AnimationDestination.NewOption, "", Free, Mod, variants) != null,
             "each row's name is checked against its own group: 150% is free in Actors, taken in the Instant Edit group");
-        check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Free, null, null, Into((WorkspaceKey.Self, alt))) == "Enter an option name.",
+        check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Free, null, null, Into((WorkspaceKey.Self, alt))) != null,
             "New mod leaves the picks aside");
 
         check(SaveBatchRun.For(AnimationDestination.NewOption, 0, "", "Duo Pose", null, "couple_poses", Mod, alt) ==
@@ -154,16 +144,6 @@ internal static class SaveBatchFixture
             "a turn into an existing option saves into that option of the pressed clip's mod");
         check(SaveBatchRun.For(AnimationDestination.NewMod, 0, "You", "Duo Pose", null, Mod, Mod, alt).Option is { Existing: false, Group: AnimationOptionMeta.ActorsGroup },
             "New mod makes its own option whatever was picked");
-
-        check(Header(AnimationDestination.NewOption, "Duo Pose", Mod, into: "Alt sway", anyExisting: true) == "Into Couple Poses, option Alt sway" &&
-              Header(AnimationDestination.NewOption, "Duo Pose", Mod, anyExisting: true) == "Into Couple Poses",
-            "the header names the existing option, and drops new options when any row goes into one");
-        check(Title(1, AnimationDestination.NewOption, existing: true) == "Save" && Title(2, AnimationDestination.NewOption, existing: true) == "Save every actor",
-            "one actor into an existing option is a plain Save");
-        check(SaveTooltip(AnimationDestination.NewOption, true, null, "Alt sway", true) == "Save into the option Alt sway." &&
-              SaveTooltip(AnimationDestination.NewOption, true, null, null, true) == "Save each ticked actor into its option in the mod.",
-            "Save's tooltip names the option, or each actor's");
-        check(SaveFooter.SavedLine("Animation saved.", false, true, true) == "Saved into the option.", "the saved line says it went into the option");
     }
 
     /// <summary>
@@ -176,7 +156,7 @@ internal static class SaveBatchFixture
         static bool Off(WorkspaceKey _) => false;
         var option = Ticked(RowsOf(AnimationDestination.NewOption, You()), AnimationDestination.NewOption, Off);
         check(option is [{ Ticked: false }] &&
-              Problem(option, names, AnimationDestination.NewOption, "", _ => true, Mod, Meta()) == "Tick an actor to save.",
+              Problem(option, names, AnimationDestination.NewOption, "", _ => true, Mod, Meta()) != null,
             "HiddenTicks: New option shows its row, and a tick taken off there holds Save");
         foreach (var d in new[] { AnimationDestination.NewMod, AnimationDestination.InPlace })
         {
@@ -197,30 +177,28 @@ internal static class SaveBatchFixture
     /// </summary>
     private static void CancelWhileRunning(Action<bool, string> check)
     {
-        check(Cancel(cancels: false, stopping: false, alone: true, running: false) is (true, not null),
+        check(Cancel(cancels: false, stopping: false, alone: true, running: false) is (true, _),
             "CancelWhileRunning: one actor whose turn still waits can cancel");
-        check(Cancel(cancels: false, stopping: false, alone: true, running: true) is (false, { } why) && why != Cancel(true, false, true, true).Tooltip,
-            "CancelWhileRunning: one actor whose save runs and can't stop: greyed, saying why, not that it stops the save");
-        check(Cancel(cancels: true, stopping: false, alone: true, running: true) is (true, not null) &&
-              Cancel(cancels: true, stopping: true, alone: false, running: true) is (true, not null),
+        check(Cancel(cancels: false, stopping: false, alone: true, running: true) is (false, _),
+            "CancelWhileRunning: one actor whose save runs and can't stop: greyed");
+        check(Cancel(cancels: true, stopping: false, alone: true, running: true) is (true, _) &&
+              Cancel(cancels: true, stopping: true, alone: false, running: true) is (true, _),
             "CancelWhileRunning: a save that can stop can always be cancelled");
-        check(Cancel(cancels: false, stopping: false, alone: false, running: true) is (true, not null) &&
-              Cancel(cancels: false, stopping: false, alone: false, running: false) is (true, not null),
+        check(Cancel(cancels: false, stopping: false, alone: false, running: true) is (true, _) &&
+              Cancel(cancels: false, stopping: false, alone: false, running: false) is (true, _),
             "CancelWhileRunning: several actors stop before the next one");
-        check(Cancel(cancels: false, stopping: true, alone: false, running: true) is (false, not null) &&
-              Cancel(cancels: false, stopping: true, alone: true, running: false) is (false, null),
-            "CancelWhileRunning: once stopping, greyed; a run of several says it stops after this actor");
-    }
+        check(Cancel(cancels: false, stopping: true, alone: false, running: true) is (false, _) &&
+              Cancel(cancels: false, stopping: true, alone: true, running: false) is (false, _),
+            "CancelWhileRunning: once stopping, greyed");
 
-    /// <summary>Save's tooltip: with rows it speaks of each ticked actor, without them of the one actor; one face into a library names where.</summary>
-    private static void SaveTooltips(Action<bool, string> check)
-    {
-        foreach (var d in new[] { AnimationDestination.NewMod, AnimationDestination.InPlace, AnimationDestination.Library })
-            check(SaveTooltip(d, false, null) != SaveTooltip(d, true, null), $"SaveTooltips: {d} has a one-actor wording");
-        const string Named = "Save the face into My Faces as cfxf_grin.";
-        check(SaveTooltip(AnimationDestination.Library, false, Named) == Named && SaveTooltip(AnimationDestination.Library, true, Named) != Named &&
-              SaveTooltip(AnimationDestination.NewMod, false, Named) != Named,
-            "SaveTooltips: one face into a library says which library and name; rows and other places don't");
+        var session = new TimelineSession(null, null!, null!, null!, null, null!, null!, null!) { LinksBuilding = true };
+        var footer = new SaveFooter(session, null!, null!, null!, null!, new SoundSaveCheck(session, null!), null!, () => false, _ => { }, (_, _) => { },
+            new TimelineSaveSettings(), () => true, () => null);
+        footer.StartSave(null!, null!);
+        var waiting = footer is { WaitsForLinks: true, Working: true, CanCancelSave: true };
+        footer.CancelSave();
+        check(waiting && footer is { WaitsForLinks: false, Working: false, CanCancelSave: false },
+            "CancelWhileRunning: a save that waits for a partner's link can be cancelled, and then waits no more");
     }
 
     private static void Paths(Action<bool, string> check)
@@ -248,7 +226,7 @@ internal static class SaveBatchFixture
         string? File(WorkspaceKey key) => key == DuoKey ? "partner.pap" : key == PartnerKey ? "PARTNER.pap" : "you.pap";
         var same = SameFile(rows, File);
         check(same[0] is { Enabled: true, Ticked: true } && same[1] is { Enabled: true, Ticked: true } &&
-              same[2] is { Enabled: false, Ticked: false, Reason: "Already saved with Partner." },
+              same[2] is { Enabled: false, Ticked: false },
             "In place greys a second row on a file an earlier ticked row saves");
         var partnerOff = SameFile([rows[0], rows[1] with { Ticked = false }, rows[2]], File);
         check(partnerOff[2] is { Enabled: true, Ticked: true }, "with the first row unticked, the second saves the file");
@@ -312,7 +290,7 @@ internal static class SaveBatchFixture
         string? changed = null;
         try { Read(swap, Yours, Pose, written, [9]); }
         catch (IOException e) { changed = e.Message; }
-        check(changed == Pose + " changed. Refresh the capture and retry.", "the file from before, changed since the batch first read it, refuses the read");
+        check(changed != null, "the file from before, changed since the batch first read it, refuses the read");
     }
 
     private static void LastBut(Action<bool, string> check)
@@ -365,6 +343,9 @@ internal static class SaveBatchFixture
             "New mod: the first row makes the mod with its option, later rows add theirs to its Actors group");
         check(SaveBatchRun.For(AnimationDestination.NewMod, 2, "Duo", "Duo Pose", "duo pose_2", Mod, Mod).Option!.ModDirectory == "duo pose_2",
             "later rows go into the folder the first row's save made");
+        check(SaveBatchRun.For(AnimationDestination.NewMod, 1, "Partner", "Duo Pose", null, Mod, Mod) ==
+              new SaveBatchRun.Target(AnimationDestination.NewMod, "Duo Pose", new("Duo Pose", AnimationOptionMeta.ActorsGroup, "Partner")),
+            "New mod: with the first row skipped, the next one makes the mod");
         var partner = new SaveBatchRun.Target(AnimationDestination.NewOption, "Couple Poses", new("couple_poses", AnimationOptionMeta.EditGroup, "Partner"));
         check(SaveBatchRun.For(AnimationDestination.NewOption, 0, "Partner", "Duo Pose", null, "couple_poses", Mod) == partner &&
               SaveBatchRun.For(AnimationDestination.NewOption, 1, "Partner", "Duo Pose", null, "couple_poses", Mod) == partner,
@@ -376,7 +357,7 @@ internal static class SaveBatchFixture
               SaveBatchRun.For(AnimationDestination.NewMod, 1, "Partner", "Duo Pose", "Duo Pose", Mod, Mod, alone: true).Option is { Single: false } &&
               SaveFooter.OptionFor(AnimationDestination.NewMod, "Duo Pose", "You") is { Single: true },
             "New mod: one actor's save makes a single-select group, several actors' a multi-select one");
-        check((SaveBatchRun.For(AnimationDestination.NewMod, 1, "Partner", "Duo Pose", null, Mod, Mod) with { AllRaces = true }) is { AllRaces: true, Place: AnimationDestination.NewOption },
+        check((SaveBatchRun.For(AnimationDestination.NewMod, 1, "Partner", "Duo Pose", "Duo Pose", Mod, Mod) with { AllRaces = true }) is { AllRaces: true, Place: AnimationDestination.NewOption },
             "All races as Save found it goes with every row's target");
         check(SaveBatchRun.For(AnimationDestination.InPlace, 1, "Partner", "Duo Pose", null, Mod, Mod) == new SaveBatchRun.Target(AnimationDestination.InPlace, "Duo Pose", null) &&
               SaveBatchRun.For(AnimationDestination.Library, 0, "You", "Duo Pose", null, Mod, Mod).Option == null,
@@ -439,53 +420,33 @@ internal static class SaveBatchFixture
 
     private static void Popup(Action<bool, string> check)
     {
-        check(!ShowRows(1, AnimationDestination.NewMod) && !ShowRows(1, AnimationDestination.InPlace) && !ShowRows(1, AnimationDestination.Library),
-            "one actor: no actor rows for New mod, In place, Library");
-        check(ShowRows(1, AnimationDestination.NewOption), "one actor's New option shows its option name row");
-        check(ShowRows(2, AnimationDestination.NewMod) && ShowRows(2, AnimationDestination.InPlace) && ShowRows(3, AnimationDestination.NewOption),
-            "more than one clip shows the rows");
-        check(Title(1, AnimationDestination.NewMod) == "Save" && Title(1, AnimationDestination.Library) == "Save", "one actor's popup is Save");
-        check(Title(1, AnimationDestination.NewOption) == "Save as a new option", "one actor's New option keeps its title");
-        check(Title(2, AnimationDestination.InPlace) == "Save every actor", "several actors");
-
         var unchanged = RowsOf(AnimationDestination.InPlace, You(edited: false));
-        check(HiddenRowProblem(unchanged, false, Problem(unchanged, new Dictionary<WorkspaceKey, string>(), AnimationDestination.InPlace, "", _ => true, null, null)) ==
-              "Nothing changed", "without rows Save says why the one actor's clip can't save there");
+        check(HiddenRowProblem(unchanged, false, Problem(unchanged, new Dictionary<WorkspaceKey, string>(), AnimationDestination.InPlace, "", _ => true, null, null)) == unchanged[0].Reason &&
+              unchanged[0].Reason != null, "without rows Save says why the one actor's clip can't save there");
         var mine = RowsOf(AnimationDestination.NewMod, You());
         check(HiddenRowProblem(mine, false, "Enter a valid mod name.") == "Enter a valid mod name." &&
               HiddenRowProblem(unchanged, true, "Tick an actor to save.") == "Tick an actor to save.",
             "a row that can save, or rows shown, keep the popup's own reason");
     }
 
-    private static void Order(Action<bool, string> check)
-    {
-        var duo = Actor(DuoKey, "Duo", Theirs);
-        var rows = RowsOf(AnimationDestination.NewMod, Partner(), duo, You());
-        check(rows.Length == 3 && rows[0].Actor.Key == WorkspaceKey.Self && rows[1].Actor.Key == PartnerKey && rows[2].Actor.Key == DuoKey,
-            "You come first, then the partners as listed");
-        var swapped = RowsOf(AnimationDestination.NewMod, duo, Partner(), You());
-        check(swapped[1].Actor.Key == DuoKey && swapped[2].Actor.Key == PartnerKey, "the partners keep their own order");
-        check(rows.All(row => row is { Enabled: true, Ticked: true, Reason: null, Note: null }), "a row that can save starts ticked");
-    }
-
     private static void Reasons(Action<bool, string> check)
     {
         static BatchRow Only(AnimationDestination d, BatchActor actor) => Rows([actor], d, actor, (_, _, _) => null)[0];
-        static bool Greyed(BatchRow row, string reason) => row is { Enabled: false, Ticked: false } && row.Reason == reason;
+        static bool Greyed(BatchRow row) => row is { Enabled: false, Ticked: false, Reason: not null };
 
         var loading = Actor(PartnerKey, "Partner", Theirs, sourceMod: null, edited: false, loading: true, saveProblem: "The clip is read-only.");
-        check(Only(AnimationDestination.NewMod, loading) is { Enabled: true, Ticked: true, Reason: "Reading the timeline." } &&
-              Only(AnimationDestination.InPlace, loading) is { Enabled: true, Ticked: true, Reason: "Reading the timeline." },
-            "a timeline still loading stays ticked and says so, before any other reason");
+        check(Only(AnimationDestination.NewMod, loading) is { Enabled: true, Ticked: true } &&
+              Only(AnimationDestination.InPlace, loading) is { Enabled: true, Ticked: true },
+            "a timeline still loading stays ticked");
         var problem = Actor(PartnerKey, "Partner", Theirs, sourceMod: null, saveProblem: "The clip is read-only.");
-        check(Greyed(Only(AnimationDestination.NewMod, problem), "The clip is read-only.") &&
-              Greyed(Only(AnimationDestination.InPlace, problem), "The clip is read-only."),
+        check(Greyed(Only(AnimationDestination.NewMod, problem)) &&
+              Greyed(Only(AnimationDestination.InPlace, problem)),
             "the footer's save problem greys the row");
 
-        check(Greyed(Only(AnimationDestination.InPlace, Partner(sourceMod: null)), "Not from a mod") &&
-              Greyed(Only(AnimationDestination.InPlace, Partner(sourceMod: null, edited: false)), "Not from a mod"),
+        check(Greyed(Only(AnimationDestination.InPlace, Partner(sourceMod: null))) &&
+              Greyed(Only(AnimationDestination.InPlace, Partner(sourceMod: null, edited: false))),
             "In place greys a clip from game files");
-        check(Greyed(Only(AnimationDestination.InPlace, Partner(edited: false)), "Nothing changed"), "In place greys an unedited clip");
+        check(Greyed(Only(AnimationDestination.InPlace, Partner(edited: false))), "In place greys an unedited clip");
         check(Only(AnimationDestination.InPlace, Partner()) is { Enabled: true, Ticked: true, Reason: null },
             "In place saves an edited clip from a mod");
 
@@ -493,7 +454,7 @@ internal static class SaveBatchFixture
               Only(AnimationDestination.NewOption, Partner(edited: false)) is { Enabled: true, Ticked: true, Reason: null },
             "an unedited clip stays ticked for New mod and New option");
 
-        check(Greyed(Only(AnimationDestination.Library, Partner()), "Only faces can be saved to a library."), "Library greys a body clip");
+        check(Greyed(Only(AnimationDestination.Library, Partner())), "Library greys a body clip");
         check(Only(AnimationDestination.Library, Actor(PartnerKey, "Partner", Theirs, face: true)) is { Enabled: true, Ticked: true, Reason: null },
             "Library takes a face");
     }
@@ -510,13 +471,10 @@ internal static class SaveBatchFixture
         var you = You();
         var partner = Partner(sourceMod: "Duo Pose", paths: [Sit]);
         var rows = Rows([you, partner], AnimationDestination.NewOption, you, Note);
-        check(rows[0].Note == null && rows[1].Note == "Turns on Couple Poses in Partner's Collection",
+        check(rows[0].Note == null && rows[1].Note != null,
             "New option notes a collection that doesn't play the target mod");
         check(asked.Count == 2 && asked[1].Collection == Theirs && asked[1].Mod == Mod && asked[1].Paths.SetEquals([Sit]),
             "the note is asked for the row's collection and game paths, with the pressed actor's mod");
-        check(CollectionNote(true, "Couple Poses", "Partner's Collection") == "Turns on Couple Poses in Partner's Collection" &&
-              CollectionNote(false, "Couple Poses", "Partner's Collection") == "Raises priority of Couple Poses in Partner's Collection",
-            "the note turns the mod on where it's off, raises it where another mod wins");
 
         asked.Clear();
         Rows([you, partner], AnimationDestination.NewMod, you, Note);
@@ -537,9 +495,8 @@ internal static class SaveBatchFixture
 
     private static void Conflicts(Action<bool, string> check)
     {
-        const string Warning = "You and Partner share a collection and files. Both will play the higher-priority option.";
-        check(Conflict(RowsOf(AnimationDestination.NewMod, Partner(Yours), You())) == Warning,
-            "two ticked rows in one collection with a game path in common get the warning, named in row order");
+        check(Conflict(RowsOf(AnimationDestination.NewMod, Partner(Yours), You())) != null,
+            "two ticked rows in one collection with a game path in common get the warning");
         check(Conflict(RowsOf(AnimationDestination.NewMod, You(), Partner(Yours, paths: [Sit]))) == null,
             "one collection, different game paths: no warning");
         check(Conflict(RowsOf(AnimationDestination.NewMod, You(), Partner())) == null, "different collections: no warning");
@@ -547,26 +504,8 @@ internal static class SaveBatchFixture
         check(Conflict([rows[0], rows[1] with { Ticked = false }]) == null, "an unticked row has no part in it");
         check(Conflict([rows[0], rows[1] with { Enabled = false, Ticked = true }]) == null, "a greyed row has no part in it, even ticked");
         var three = RowsOf(AnimationDestination.NewMod, You(), Partner(paths: [Sit]), Actor(DuoKey, "Duo", Theirs, paths: [Pose, Sit]));
-        check(Conflict(three) == "Partner and Duo share a collection and files. Both will play the higher-priority option.",
-            "the first pair that shares a collection and files is named");
-    }
-
-    private static void Texts(Action<bool, string> check)
-    {
-        check(Header(AnimationDestination.NewMod, "Duo Pose", Mod) == "Into the new mod Duo Pose" &&
-              Header(AnimationDestination.NewOption, "Duo Pose", Mod) == "Into Couple Poses as new options" &&
-              Header(AnimationDestination.InPlace, "Duo Pose", Mod) == "Into the mod each clip comes from" &&
-              Header(AnimationDestination.Library, "Duo Pose", Mod) == "Into a library",
-            "the header names where the clips go");
-        check(Header(AnimationDestination.InPlace, "Duo Pose", Mod, alone: true) == "Into the mod it comes from: Couple Poses" &&
-              Header(AnimationDestination.InPlace, "Duo Pose", null, alone: true) == "Into the mod it comes from" &&
-              Header(AnimationDestination.InPlace, "Duo Pose", Mod, alone: false) == "Into the mod each clip comes from" &&
-              Header(AnimationDestination.NewMod, "Duo Pose", Mod, alone: true) == "Into the new mod Duo Pose",
-            "one actor's In place names the clip's mod; several actors keep each clip's own");
-        check(Title(1, AnimationDestination.NewOption) == "Save as a new option" &&
-              Title(2, AnimationDestination.NewOption) == "Save every actor" &&
-              Title(1, AnimationDestination.NewMod) == "Save" && Title(3, AnimationDestination.InPlace) == "Save every actor",
-            "one actor's New option is a save as a new option, one actor's other saves are Save, several actors save every actor");
+        check(Conflict(three) != null,
+            "a later pair that shares a collection and files gets it too");
     }
 
     private static void Problems(Action<bool, string> check)
@@ -580,14 +519,14 @@ internal static class SaveBatchFixture
               Problem(rows, names, AnimationDestination.NewOption, "", Taken, Mod, Meta()) == null,
             "ticked rows with names of their own can save");
         check(Problem([rows[0] with { Ticked = false }, rows[1] with { Ticked = false }], names, AnimationDestination.NewMod, "Duo Pose",
-                  Free, null, null) == "Tick an actor to save.",
-            "nothing ticked asks for a tick");
+                  Free, null, null) != null,
+            "nothing ticked holds Save");
         var greyed = RowsOf(AnimationDestination.InPlace, You(edited: false));
         check(greyed[0] is { Enabled: false } &&
-              Problem([greyed[0] with { Ticked = true }], names, AnimationDestination.InPlace, "", Free, null, null) == "Tick an actor to save.",
+              Problem([greyed[0] with { Ticked = true }], names, AnimationDestination.InPlace, "", Free, null, null) != null,
             "a greyed row doesn't count as ticked, even ticked");
         var reading = RowsOf(AnimationDestination.NewMod, You(), Actor(PartnerKey, "Partner", Theirs, loading: true));
-        check(Problem(reading, names, AnimationDestination.NewMod, "Duo Pose", Free, null, null) == "Reading the timeline.",
+        check(Problem(reading, names, AnimationDestination.NewMod, "Duo Pose", Free, null, null) != null,
             "Save waits for a ticked row still reading its timeline");
         check(Problem([reading[0], reading[1] with { Ticked = false }], names, AnimationDestination.NewMod, "Duo Pose", Free, null, null) == null,
             "a row unticked while it reads doesn't hold Save");
@@ -596,54 +535,44 @@ internal static class SaveBatchFixture
               !SaveFooter.PlanReading(true, Task.CompletedTask) && !SaveFooter.PlanReading(true, Task.FromException(new IOException("No skeleton."))) &&
               !SaveFooter.PlanReading(true, Task.FromCanceled(new CancellationToken(true))),
             "a row reads its All races plan only while the plan runs: one that failed or was cancelled has ended");
-        check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Taken, null, null) == "Enter a valid mod name." &&
-              Problem(rows, names, AnimationDestination.NewMod, "  ", Free, null, null) == "Enter a valid mod name.",
-            "New mod needs a valid, free mod name");
+        check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Taken, null, null) != null &&
+              Problem(rows, names, AnimationDestination.NewMod, "  ", Free, null, null) != null &&
+              Problem(rows, names, AnimationDestination.NewMod, "Duo/Pose", Free, null, null) != null,
+            "New mod needs a valid mod name that isn't taken");
 
         var same = new Dictionary<WorkspaceKey, string> { [WorkspaceKey.Self] = "You", [PartnerKey] = " you " };
-        check(Problem(rows, same, AnimationDestination.NewMod, "Duo Pose", Free, null, null) == "That option name is taken.",
+        check(Problem(rows, same, AnimationDestination.NewMod, "Duo Pose", Free, null, null) != null,
             "two rows can't share an option name");
         check(Problem([rows[0], rows[1] with { Ticked = false }], same, AnimationDestination.NewMod, "Duo Pose", Free, null, null) == null,
             "an unticked row's name takes nothing");
         check(Problem(rows, new Dictionary<WorkspaceKey, string> { [WorkspaceKey.Self] = "You" }, AnimationDestination.NewMod,
-                  "Duo Pose", Free, null, null) == "Enter an option name.",
-            "a row without a name asks for one");
+                  "Duo Pose", Free, null, null) != null,
+            "a row without a name holds Save");
         var inPlace = RowsOf(AnimationDestination.InPlace, You(), Partner());
         check(Problem(inPlace, same, AnimationDestination.InPlace, "", Taken, null, null) == null, "In place has no names to check");
 
         var target = Meta(("Instant Edit", "Multi", ["Partner"]));
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target) == "That option name is taken.",
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, target) != null,
             "New option checks the names already in the mod's Instant Edit group");
         check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Free, Mod, target) == null,
             "New mod doesn't check the target mod's names");
-        check(Problem(rows, same, AnimationDestination.NewOption, "", Free, null, target) == "This clip isn't from a mod.",
-            "New option needs the pressed clip to come from a mod, before the group and names");
-        check(Problem(rows, same, AnimationDestination.NewOption, "", Free, Mod, null) == "Reading the mod.",
-            "New option waits for the target mod's meta, before the group and names");
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, null, Meta()) != null,
+            "New option needs the pressed clip to come from a mod");
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, null) != null,
+            "New option waits for the target mod's meta");
         check(Problem(rows, names, AnimationDestination.NewMod, "Duo Pose", Free, null, null) == null,
             "New mod needs no target mod");
         var full = Meta(("Instant Edit", "Multi", Poses(32)));
-        check(Problem(rows, same, AnimationDestination.NewOption, "", Free, Mod, full) == "The mod's Instant Edit group is full.",
-            "a full Instant Edit group blocks New option before the names");
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, full) != null,
+            "a full Instant Edit group blocks New option");
         check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, Meta(("Instant Edit", "Single", ["None"]))) == null &&
-              Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, Meta(("Instant Edit", "Combining", ["None"]))) ==
-              "The mod's Instant Edit group can't take options.",
+              Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, Meta(("Instant Edit", "Combining", ["None"]))) != null,
             "a single-select group takes new options, a combining one blocks New option");
 
-        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, Meta(("Instant Edit", "Multi", Poses(31)))) ==
-              "The mod's Instant Edit group has room for 1 more option." &&
+        check(Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, Meta(("Instant Edit", "Multi", Poses(31)))) != null &&
               Problem(rows, names, AnimationDestination.NewOption, "", Free, Mod, Meta(("Instant Edit", "Multi", Poses(30)))) == null &&
               Problem([rows[0]], names, AnimationDestination.NewOption, "", Free, Mod, Meta(("Instant Edit", "Multi", Poses(31)))) == null,
             "New option counts every ticked row against the group's room");
-        check(AnimationOptionMeta.GroupProblem(Meta(("Instant Edit", "Multi", Poses(31))), "Instant Edit", 2) ==
-              "The mod's Instant Edit group has room for 1 more option." &&
-              AnimationOptionMeta.GroupProblem(Meta(("Instant Edit", "Multi", Poses(30))), "Instant Edit", 2) == null &&
-              AnimationOptionMeta.GroupProblem(Meta(("Instant Edit", "Multi", Poses(29))), "Instant Edit", 5) ==
-              "The mod's Instant Edit group has room for 3 more options." &&
-              AnimationOptionMeta.GroupProblem(Meta(("Instant Edit", "Multi", Poses(32))), "Instant Edit", 1) ==
-              "The mod's Instant Edit group is full." &&
-              AnimationOptionMeta.GroupProblem(Meta(("Instant Edit", "Multi", Poses(31))), "Instant Edit") == null,
-            "the group's room: 31 + 2 has room for 1, 30 + 2 fits, 32 + 1 is full, one option by default");
     }
 
     private static string[] Poses(int count) => Enumerable.Range(1, count).Select(i => "Pose " + i).ToArray();

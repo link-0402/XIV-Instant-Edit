@@ -182,7 +182,8 @@ internal sealed partial class TextureEditorWindow
             if (read.IsCompletedSuccessfully && read.Result.Generation == generation)
             {
                 maskSources = read.Result;
-                mirrorLayout = read.Result.Mirror;
+                if (read.Result.Mirror != MirrorLayoutKind.Unknown)
+                    mirrorLayout = read.Result.Mirror;
                 if (read.Result.Normal is { } normal)
                     textureIsNormal = normal;
                 // Overlays already on the stack show the verdicts at once; not an undo step.

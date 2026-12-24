@@ -11,6 +11,7 @@ internal static partial class ModCheckScenarios
     private static void RunRepairs()
     {
         MissingFilesCanBeRetargeted();
+        AMissingTexturesListHasItsOwnKindFirst();
         DeadRaceModelsGetTheirEqdpBit();
         RacesWithTheirOwnModelCanOptIntoTheModModel();
         TextureAndSkinPacksAreNeverTreatedAsLeftovers();
@@ -48,6 +49,20 @@ internal static partial class ModCheckScenarios
         var fix = report.Find(finding.RepairIds.Single())!;
         Require(fix.Preselected && fix.EditsFor(null).Single() == new RetargetFileEdit(OptionRef.Default, GearTexture, "files/base.tex", "moved/base.tex"),
             "a redirection to a missing file is pointed at the one file of that name elsewhere in the mod");
+    }
+
+    private static void AMissingTexturesListHasItsOwnKindFirst()
+    {
+        const string normal = "chara/equipment/e0005/texture/mt_c0201e0005_top_a_norm.tex";
+        using var mod = GearMod(material: ModCheckFixtures.Mtrl([normal]));
+        for (int i = 0; i < 80; i++)
+            mod.File($"a/{i:00}_d.tex", ModCheckFixtures.Tex());
+        mod.File("z/red_n.tex", ModCheckFixtures.Tex());
+        var report = Check(mod);
+
+        var candidates = report.Find(report.Findings.Single(f => f.GamePath == normal && f.RepairIds.Count > 0).RepairIds.Single())!.Candidates!;
+        Require(candidates.Any(c => c.Label == "z/red_n.tex") && candidates.Any(c => c.Label == "a/00_d.tex"),
+            $"a missing normal map can be any normal map of a mod with many textures, and still another file ({candidates.Count})");
     }
 
     private static void DeadRaceModelsGetTheirEqdpBit()

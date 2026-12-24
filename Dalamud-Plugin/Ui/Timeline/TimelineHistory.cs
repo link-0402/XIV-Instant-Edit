@@ -371,6 +371,17 @@ internal sealed class TimelineHistory
     }
 
     /// <summary>
+    /// The save that made <paramref name="marked"/> the saved document was undone while the clip stays as it is: <paramref name="before"/>,
+    /// the saved document before that save, is again. Does nothing once another save or a read has set the saved document.
+    /// </summary>
+    public void UnmarkSaved(TimelineDocument marked, TimelineDocument before)
+    {
+        OwnOnly();
+        if (ReferenceEquals(saved, marked))
+            saved = before;
+    }
+
+    /// <summary>
     /// Starts over with <paramref name="doc"/> as both current and saved, forgetting all steps. Not through a lens: the steps are
     /// its owner's.
     /// </summary>

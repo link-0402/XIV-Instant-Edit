@@ -67,6 +67,28 @@ def armature_for_object(obj: Object) -> Object | None:
         return obj.parent
     return None
 
+def customize_plus_refusal(objects: list[Object]) -> str:
+    """Why an export of ``objects`` would write Magic Fit's Customize+ preview, or "" when it is off.
+
+    While the preview is on, a mesh's Armature modifier is switched off and a copy after it follows
+    a hidden rig, a child of the armature with the custom property "mf_cplus" (Magic Fit's
+    cplus/rig.py). The rig's constraints change the bones at rest pose too, so the export would
+    write the template's body shape.
+    """
+    rigs = [
+        modifier.object
+        for obj in objects
+        for modifier in obj.modifiers
+        if modifier.type == "ARMATURE"
+        and modifier.show_viewport
+        and modifier.object is not None
+        and "mf_cplus" in modifier.object
+    ]
+    if not rigs:
+        return ""
+    names = dict.fromkeys((rig.parent or rig).name for rig in rigs)
+    return f"Turn off Magic Fit's Customize+ on {', '.join(names)} before exporting."
+
 def safe_object_delete(obj: Object) -> None:
     """Safely delete an object with proper reference cleanup."""
     if not obj or obj.name not in bpy.data.objects:
@@ -153,8 +175,11 @@ def quick_copy(source_obj: Object, key_name: str=None) -> Object:
 
         # When using these you will need to call a despgraph update afterwards if you want to evaluate them
         if key_name:
-            temp_obj.data.shape_keys.key_blocks[key_name].mute = False
-            temp_obj.data.shape_keys.key_blocks[key_name].value = 1
+            key = temp_obj.data.shape_keys.key_blocks[key_name]
+            key.mute = False
+            # A slider that ends below 1 would hold the value there.
+            key.slider_max = max(key.slider_max, 1)
+            key.value = 1
 
         for collection in source_obj.users_collection:
             collection.objects.link(temp_obj)

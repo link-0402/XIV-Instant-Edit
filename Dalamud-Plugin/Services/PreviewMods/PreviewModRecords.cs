@@ -19,6 +19,9 @@ internal record PreviewSource
     public string RelativePath { get; init; } = string.Empty;
     public Guid? ModStableId { get; init; }
     public required string Sha256 { get; init; }
+    /// <summary> For a restore: what the backup put back must still hash to, or empty when that isn't known. </summary>
+    [JsonIgnore]
+    public string BackupSha256 { get; init; } = string.Empty;
 
     /// <summary> A file inside a loaded Penumbra mod, which a preview can be written back to. </summary>
     [JsonIgnore]

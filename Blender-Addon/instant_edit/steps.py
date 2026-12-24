@@ -27,16 +27,23 @@ def inline_run() -> bool:
     return _inline
 
 
+def running() -> bool:
+    """Whether an export is taking its steps, with Blender's timers running between them."""
+    return _running
+
+
 class Step:
     """Where an export is: ``text`` for the status bar, ``done`` of ``total`` for the progress bar.
     ``wait``, when set, is work on a worker thread the export waits for; Esc can't stop it, only
-    the waiting that can give up (see stop_waiting)."""
+    the waiting that can give up (see stop_waiting). A ``cancellable`` wait is for work that writes
+    nothing: Esc ends the export there, as at a step without one, and the work's answer is dropped."""
 
-    def __init__(self, text: str, done: int = 0, total: int = 1, wait=None):
+    def __init__(self, text: str, done: int = 0, total: int = 1, wait=None, cancellable: bool = False):
         self.text, self.done, self.total, self.wait = text, done, total, wait
+        self.cancellable = cancellable
 
     def status(self) -> str:
-        return self.text if self.wait is not None else f"{self.text} Press Esc to cancel."
+        return self.text if self.wait is not None and not self.cancellable else f"{self.text} Press Esc to cancel."
 
     def cancelled(self) -> str:
         """The status after Esc stopped the export at this step."""
@@ -163,11 +170,16 @@ class RunExportSteps(bpy.types.Operator):
         self._show(context, "Starting export. Press Esc to cancel.")
         return {"RUNNING_MODAL"}
 
+    def cancel(self, _context):
+        # Blender ended the run itself, as it does when another file is opened.
+        global _running
+        _running = False
+
     def modal(self, context, event):
         step = self._step
         waiting = step is not None and step.wait is not None and not step.wait.done()
         # Not even once the work ended: the plugin may have written the export already.
-        if event.type == "ESC" and event.value == "PRESS" and (step is None or step.wait is None):
+        if event.type == "ESC" and event.value == "PRESS" and (step is None or step.wait is None or step.cancellable):
             try:
                 self._steps.close()
             finally:

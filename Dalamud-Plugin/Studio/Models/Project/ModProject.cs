@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json.Linq;
+using InstantEdit.Studio.Services.Backups;
 using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Models.Project;
@@ -51,6 +52,21 @@ internal sealed class ModProject
 
     /// <summary>Set when meta.json was written since the last <see cref="TakeMetaWritten"/>, so Penumbra can be asked to reload the mod.</summary>
     private bool _metaWritten;
+
+    /// <summary>Set when something that shows only once redrawn changed (<see cref="OweRedraw"/>).</summary>
+    private bool _redrawOwed;
+
+    /// <summary>Whether an option applies to the player now, null when not known (see <see cref="ActiveSettings.IsOn"/>). Set by the editor that has the mod open.</summary>
+    public Func<OptionRef, bool?>? IsOn { get; set; }
+
+    /// <summary>
+    /// Keeps meta.json as it is on disk in the mod's backups, for the change the save history will name so; null when it can't (the change
+    /// goes through all the same). Set by the session that has the mod open.
+    /// </summary>
+    public Func<string, BackupOperation?>? Backup { get; set; }
+
+    /// <summary>The change several edits are part of (see <see cref="OneChange"/>), while it is made.</summary>
+    private Change? _change;
 
     /// <summary>Why the sidecar could not be read, if it could not (a fresh one is used instead, and nothing is overwritten until the user edits).</summary>
     public string? SidecarError { get; private set; }
@@ -207,8 +223,14 @@ internal sealed class ModProject
     /// meta.json cannot be written (locked by Penumbra or a scanner, read-only, a full disk), changed
     /// on disk and can't be read, or the edit throws, this throws and the open mod is left exactly as it was.
     /// </summary>
-    public void EditStructure(Action<PenumbraModMeta> edit)
+    /// <param name="edit">Changes the copy.</param>
+    /// <param name="label">What the save history calls the change, kept there so it can be undone; null for one its caller keeps itself.</param>
+    /// <param name="moved">After the edit, the options it gave another address (old to new): undoing it moves their set-ups back.</param>
+    /// <param name="looksSame">The edit only points at other copies of the same files (a clean-up), so the character needs no redraw.</param>
+    public void EditStructure(Action<PenumbraModMeta> edit, string? label = null, Func<IReadOnlyDictionary<OptionRef, OptionRef>>? moved = null,
+        bool looksSame = false)
     {
+        var change = _change ?? (label == null ? null : new Change(label));
         lock (ModFiles.Gate)
         {
             RequireCurrent();
@@ -217,13 +239,98 @@ internal sealed class ModProject
             edit(edited);
             if (edited.Revision == before)
                 return;
+            bool redraw = !looksSame && ShowsOnRedraw(Meta, edited);
+            if (label != null)
+                change?.Keep(Backup);
             edited.Save(FolderPath, backupFirst: !CreatedHere);
             Meta = edited;
+            _redrawOwed |= redraw;
             _pendingFields.Clear();
             MetaDirty    = false;
             _metaWritten = true;
             _metaStamp   = MetaStamp();
             Revision++;
+            if (label != null)
+                change?.Wrote(moved?.Invoke());
+        }
+        if (change != null && change != _change)
+            Record(change);
+    }
+
+    /// <summary>Whether an edit changed something that shows only once redrawn (<see cref="PenumbraModMeta.ShownOnRedraw"/>), in an option not known to be off.</summary>
+    private bool ShowsOnRedraw(PenumbraModMeta before, PenumbraModMeta after)
+    {
+        bool Off(OptionRef option) => IsOn?.Invoke(option) == false;
+        // Once an option came, went or moved, Penumbra may have others picked than were known.
+        Func<OptionRef, bool>? skip = Off(OptionRef.Default) || before.FileCarriers().SequenceEqual(after.FileCarriers()) ? Off : null;
+        return !before.ShownOnRedraw(skip).SequenceEqual(after.ShownOnRedraw(skip));
+    }
+
+    /// <summary>
+    /// Makes every labelled <see cref="EditStructure"/> until the result is disposed one change of the save history, called
+    /// <paramref name="label"/>. Inside another one it adds to that.
+    /// </summary>
+    public IDisposable OneChange(string label)
+    {
+        if (_change != null)
+            return new ChangeEnd(null);
+        var change = _change = new Change(label);
+        return new ChangeEnd(() =>
+        {
+            _change = null;
+            Record(change);
+        });
+    }
+
+    private void Record(Change change)
+    {
+        if (change.Record() is { } failure)
+            Warn(failure, "[Studio] Could not record a change to {0} in the save history", FolderPath);
+    }
+
+    private sealed class ChangeEnd(Action? end) : IDisposable
+    {
+        private Action? _end = end;
+
+        public void Dispose()
+        {
+            _end?.Invoke();
+            _end = null;
+        }
+    }
+
+    /// <summary>One change of meta.json for the save history: the file as it was before its first edit, and where its edits moved options.</summary>
+    private sealed class Change(string label)
+    {
+        private BackupOperation? _backup;
+        private bool _asked;
+        private bool _written;
+        private IReadOnlyDictionary<OptionRef, OptionRef> _moved = new Dictionary<OptionRef, OptionRef>();
+
+        public void Keep(Func<string, BackupOperation?>? backup)
+        {
+            if (_asked)
+                return;
+            _asked  = true;
+            _backup = backup?.Invoke(label);
+        }
+
+        public void Wrote(IReadOnlyDictionary<OptionRef, OptionRef>? moved)
+        {
+            _written = true;
+            if (moved is { Count: > 0 })
+                _moved = Services.Project.OptionMove.Then(_moved, moved);
+        }
+
+        public Exception? Record()
+        {
+            if (!_written || _backup == null)
+            {
+                _backup?.Dispose();
+                return null;
+            }
+            _backup.OptionsMoved(_moved);
+            return _backup.CommitDone();
         }
     }
 
@@ -297,30 +404,24 @@ internal sealed class ModProject
 
     /// <summary>
     /// After options left meta.json (already written): what was set up here for them goes too — their
-    /// replacements, added items and ledger entries — and whatever was addressed by position follows
-    /// the options that moved up. The ledger is written at once (the next update reads it from disk);
+    /// replacements, metadata edits, added items and ledger entries — and whatever was addressed by position follows
+    /// the options that moved up (see <see cref="OptionMove.Readdress"/>). The ledger is written at once (the next update reads it from disk);
     /// only then are <paramref name="deleteFiles"/>, the files they carried, deleted, and only those
     /// nothing else still needs. Nothing is deleted when the ledger could not be written.
     /// </summary>
     public ForgetResult ForgetOptions(IReadOnlyCollection<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved,
         IReadOnlyCollection<string> deleteFiles, Action<string, Exception>? failed = null)
     {
-        string? Moved(string serialized)
-            => moved.TryGetValue(OptionRef.Parse(serialized), out var now) ? now.Serialize() : null;
-
-        int dropped = Sidecar.Replacements.RemoveAll(r => gone.Contains(OptionRef.Parse(r.Option)));
-        int items = Sidecar.AddedItems.RemoveAll(i => gone.Contains(OptionRef.Parse(i.Option)));
-        bool changed = dropped + items > 0;
-        foreach (var replacement in Sidecar.Replacements)
-            if (Moved(replacement.Option) is { } now) { replacement.Option = now; changed = true; }
-        foreach (var item in Sidecar.AddedItems)
-            if (Moved(item.Option) is { } now) { item.Option = now; changed = true; }
+        bool Gone(string serialized) => gone.Contains(OptionRef.Parse(serialized));
 
         // The removed options' entries go before the others move up: left behind, they would sit at
         // the address of the option that takes their place.
-        bool ledger = Sidecar.Ledger.Files.RemoveAll(f => gone.Contains(OptionRef.Parse(f.Option))) > 0;
-        foreach (var file in Sidecar.Ledger.Files)
-            if (Moved(file.Option) is { } now) { file.Option = now; ledger = true; }
+        int dropped = Sidecar.Replacements.RemoveAll(r => Gone(r.Option));
+        int others = Sidecar.AddedItems.RemoveAll(i => Gone(i.Option)) + Sidecar.Manipulations.RemoveAll(m => Gone(m.Option))
+                   + Sidecar.AdoptedCopies.RemoveAll(c => Gone(c.Option));
+        bool changed = dropped + others > 0;
+        bool ledger = Sidecar.Ledger.Files.RemoveAll(f => Gone(f.Option)) + Sidecar.Ledger.Manipulations.RemoveAll(m => Gone(m.Option)) > 0;
+        ledger |= OptionMove.Readdress(Sidecar, moved);
 
         string? saveError = null;
         if (ledger)
@@ -388,19 +489,23 @@ internal sealed class ModProject
         Exception? metaError = null;
         if (MetaDirty)
         {
+            var change = new Change("Mod details");
             lock (ModFiles.Gate)
             {
                 try
                 {
                     RequireCurrent();
+                    change.Keep(Backup);
                     Meta.Save(FolderPath, backupFirst: !CreatedHere);
                     _pendingFields.Clear();
                     MetaDirty    = false;
                     _metaWritten = true;
                     _metaStamp   = MetaStamp();
+                    change.Wrote(null);
                 }
                 catch (Exception ex) { metaError = ex; }
             }
+            Record(change);
         }
 
         if (SidecarDirty && MetaGone())
@@ -428,6 +533,17 @@ internal sealed class ModProject
         bool written = _metaWritten;
         _metaWritten = false;
         return written;
+    }
+
+    /// <summary>The character has to be redrawn once Penumbra read the mod again (<see cref="Resources.ResourceKinds.NeedsRedraw"/>).</summary>
+    public void OweRedraw() => _redrawOwed = true;
+
+    /// <summary>True once after <see cref="OweRedraw"/>.</summary>
+    public bool TakeRedraw()
+    {
+        bool owed = _redrawOwed;
+        _redrawOwed = false;
+        return owed;
     }
 
     /// <summary>

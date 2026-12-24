@@ -91,7 +91,7 @@ internal static class NodeHeader
         if (scene.HasChainTick)
         {
             bool whole = canvas.State.WholeChain;
-            if (ImGui.Checkbox("Whole chain", ref whole))
+            if (Lu.Checkbox("Whole chain", ref whole))
                 canvas.State.WholeChain = whole;
             Lu.Tooltip("Also show what is used from elsewhere");
             if (foldWidth > 0)

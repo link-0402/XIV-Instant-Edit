@@ -212,6 +212,11 @@ internal static class ReplacementValidator
                 issues.Add(new(Severity.Error, target, $"{slot}: {Path.GetFileName(tex.SourcePath)} could not be read as an image."));
             else if (TextureSources.SizeProblem(images.Read(tex.SourcePath)) is { Length: > 0 } size)
                 issues.Add(new(Severity.Error, target, $"{slot}: {size}"));
+            else if (tex.UseDiffuseNormal)
+            {
+                if (PortValidator.OpacityProblem(tex, images) is { } problem)
+                    issues.Add(new(Severity.Error, target, $"{slot}: {problem}"));
+            }
             else if (tex.UseAlphaOverlay && string.IsNullOrWhiteSpace(tex.AlphaSourcePath))
                 issues.Add(new(Severity.Error, target, $"{slot}: no alpha map set."));
             else if (tex.UseAlphaOverlay && !File.Exists(tex.AlphaSourcePath))

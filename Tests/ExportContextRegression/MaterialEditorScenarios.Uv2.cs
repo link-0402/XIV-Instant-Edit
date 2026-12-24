@@ -68,6 +68,17 @@ internal static partial class MaterialEditorScenarios
             copied &= added.AsSpan(at, 4).SequenceEqual(added.AsSpan(at + 4, 4));
         }
         Require(copied, "each vertex's second UV map is a copy of its first");
+
+        // One LOD, with the unused LODs' offsets (header and LOD table) at the end of LOD 0's index data, as many mod models have them.
+        var lods = MeshTableOffset(model) - 3 * 60;
+        int[] unused = [16 + 4, 16 + 8, 28 + 4, 28 + 8, lods + 60 + 32, lods + 60 + 52, lods + 60 + 56, lods + 120 + 52, lods + 120 + 56];
+        var padded = (byte[])model.Clone();
+        foreach (var at in unused)
+            BinaryPrimitives.WriteUInt32LittleEndian(padded.AsSpan(at), (uint)padded.Length);
+        var paddedAdded = ModelUv2.Add(padded, "mt_b.mtrl");
+        Require(model[64] == 1 && unused.All(at => BinaryPrimitives.ReadUInt32LittleEndian(paddedAdded.AsSpan(at)) == paddedAdded.Length)
+                && new[] { 16, 28, lods + 52, lods + 56 }.All(at => paddedAdded.AsSpan(at, 4).SequenceEqual(added.AsSpan(at, 4))),
+            "the unused LODs' offsets move with the geometry they end at, the used one's stay exact");
         Require(Throws<InvalidOperationException>(() => ModelUv2.Add(added, "mt_b.mtrl")), "a model that has the map already isn't changed again");
         Require(ModelUv2.Check(model[..200], "mt_b.mtrl").Blocked != null, "a cut-short model is reported, not thrown");
     }

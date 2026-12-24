@@ -8,6 +8,7 @@ using InstantEdit.Services;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.Previews;
 using InstantEdit.Studio.Services;
+using InstantEdit.Ui.Tours;
 using DroppedPaths = InstantEdit.Studio.Windows.UI.DroppedPaths;
 using FileDrop = InstantEdit.Studio.Windows.UI.FileDrop;
 using HeldDrop = InstantEdit.Studio.Windows.UI.HeldDrop;
@@ -88,6 +89,9 @@ internal sealed class TextureSessionsTab
     /// <summary> Draws the History section below the open sessions. </summary>
     public void AttachHistory(HistoryList history) => _history = history;
 
+    /// <summary> The History section lists a save that can be undone. </summary>
+    public bool HistoryHasRows => _history?.HasRows == true;
+
     /// <summary> The tab's label, with the open sessions, Painter jobs and unfinished animation edits. </summary>
     public string SessionsTabLabel(int unfinished)
     {
@@ -119,7 +123,7 @@ internal sealed class TextureSessionsTab
         {
             // Reopen existing vanilla work without asking for a second destination.
             var existing = _textures.FindReusable(request);
-            if (existing is not null) TextureAction(() => _textures.OpenEditorAsync(existing.Id));
+            if (existing is not null) TextureAction(() => _textures.OpenEditorAsync(existing.Id), fromRow: true);
             else
             {
                 _newTexture = request;
@@ -127,7 +131,7 @@ internal sealed class TextureSessionsTab
                 _textureModName = UiText.Sanitize("Texture Edit " + Path.GetFileNameWithoutExtension(resource.GamePath));
             }
         }
-        else TextureAction(async () => { await _textures.StartAsync(request).ConfigureAwait(false); });
+        else TextureAction(async () => { await _textures.StartAsync(request).ConfigureAwait(false); }, fromRow: true);
     }
 
     /// <summary> The Texture Editor's open, which the brush, Edit here and Edit as a separate copy call once the session is ready. </summary>
@@ -145,10 +149,23 @@ internal sealed class TextureSessionsTab
             _newTexture = request;
             _newTextureImage = null;
             _newTextureInGame = (actor, resource);
-            _textureModName = UiText.Sanitize("Texture Edit " + Path.GetFileNameWithoutExtension(resource.GamePath));
+            _textureModName = _textureModOffered = UiText.Sanitize("Texture Edit " + Path.GetFileNameWithoutExtension(resource.GamePath));
             return;
         }
         StartInGame(request, actor, resource);
+    }
+
+    // The name the in-game edit's "New texture mod" offered, which a tour may replace with its own.
+    private string _textureModOffered = "";
+
+    /// <summary> Edit here on a game texture waits in "New texture mod" for its new mod's name. </summary>
+    public bool NamingInGameMod => _newTexture is not null && _newTextureInGame is not null;
+
+    /// <summary> A tour's name for that new mod, put in while the field is empty or still holds the name offered. </summary>
+    public void PrefillTourModName(string name)
+    {
+        if (NamingInGameMod)
+            _textureModName = TourCatalog.Prefill(_textureModName, _textureModOffered, name);
     }
 
     /// <summary> Starts the session and opens it in the Texture Editor; the row gives the editor its material and model for the masks. </summary>
@@ -161,7 +178,7 @@ internal sealed class TextureSessionsTab
         {
             var id = await _textures.StartAsync(request, launchEditor: false).ConfigureAwait(false);
             open(id, request, actor, row);
-        });
+        }, fromRow: true);
     }
 
     /// <summary> Whether the Texture Editor has the row's texture session open, which keeps the session's own actions off. </summary>
@@ -199,7 +216,7 @@ internal sealed class TextureSessionsTab
         if (_openTextureEditor is not null)
             StartInGame(request, actor, texture);
         else
-            TextureAction(async () => { await _textures.StartAsync(request).ConfigureAwait(false); });
+            TextureAction(async () => { await _textures.StartAsync(request).ConfigureAwait(false); }, fromRow: true);
     }
 
     /// <summary> Whether the texture comes from another mod than its material, such as a MatCap library. </summary>
@@ -246,13 +263,13 @@ internal sealed class TextureSessionsTab
             {
                 var refresh = await _textures.DuplicateIntoModAsync(request).ConfigureAwait(false);
                 var attention = refresh.Contains("attention", StringComparison.Ordinal);
-                _feed.SetTextureStatus(attention ? $"{done} {refresh}" : done, attention ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
+                _feed.SetStatus(attention ? $"{done} {refresh}" : done, attention ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
             }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
             catch (Exception error)
             {
                 _log.Warning(error, "Could not copy a texture for its material.");
-                _feed.SetTextureStatus($"{failed}: {error.Message}", FeedbackSeverity.Error);
+                _feed.SetStatus($"{failed}: {error.Message}", FeedbackSeverity.Error);
             }
             finally { Busy.Exit(); }
         });
@@ -312,6 +329,8 @@ internal sealed class TextureSessionsTab
             return;
         if (sessions.Count > 0)
         {
+            var top = ImGui.GetCursorScreenPos();
+            var width = ImGui.GetContentRegionAvail().X;
             Lu.SectionHeader("Open sessions", sessions.Count == 1 ? "1 session" : $"{sessions.Count} sessions");
             foreach (var (group, members) in SessionViews.Group(sessions))
             {
@@ -320,6 +339,8 @@ internal sealed class TextureSessionsTab
                     DrawSessionCard(session, busy);
                 ImGui.Spacing();
             }
+            // The tours point at the sessions together.
+            TourTargets.MarkVisibleRect(TourTargetIds.HistorySessions, top, new Vector2(top.X + width, ImGui.GetCursorScreenPos().Y));
         }
         _history?.Draw();
     }
@@ -517,6 +538,7 @@ internal sealed class TextureSessionsTab
             ImGui.SetNextItemWidth(-1);
             if (ImGui.InputTextWithHint("##texture-mod-name", "Mod name", ref _textureModName, 120))
                 _textureModName = PathRules.PlainDashes(_textureModName);
+            TourTargets.Mark(TourTargetIds.TexNewModName);
             ImGui.Spacing();
             using (ImRaii.Disabled(string.IsNullOrWhiteSpace(_textureModName)))
             {
@@ -531,7 +553,7 @@ internal sealed class TextureSessionsTab
                     if (image is null && inGame is { } target)
                         StartInGame(request, target.Actor, target.Row);
                     else if (image is null)
-                        TextureAction(async () => { await _textures.StartAsync(request).ConfigureAwait(false); });
+                        TextureAction(async () => { await _textures.StartAsync(request).ConfigureAwait(false); }, fromRow: true);
                     else
                         RunTextureReplace(request, image);
                 }
@@ -1058,14 +1080,16 @@ internal sealed class TextureSessionsTab
         });
     }
 
-    private void TextureAction(Func<Task> action)
+    /// <param name="fromRow">Started from a row outside this tab, whose tab shows the other status line.</param>
+    private void TextureAction(Func<Task> action, bool fromRow = false)
     {
         if (!Busy.TryEnter()) return;
+        Action<string, FeedbackSeverity> report = fromRow ? _feed.SetStatus : _feed.SetTextureStatus;
         _ = Task.Run(async () =>
         {
-            try { await action().ConfigureAwait(false); _feed.SetTextureStatus("Texture session updated.", FeedbackSeverity.Success); }
+            try { await action().ConfigureAwait(false); report("Texture session updated.", FeedbackSeverity.Success); }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-            catch (Exception error) { _log.Warning(error, "Texture session action failed."); _feed.SetTextureStatus(error.Message, FeedbackSeverity.Error); }
+            catch (Exception error) { _log.Warning(error, "Texture session action failed."); report(error.Message, FeedbackSeverity.Error); }
             finally { Busy.Exit(); }
         });
     }

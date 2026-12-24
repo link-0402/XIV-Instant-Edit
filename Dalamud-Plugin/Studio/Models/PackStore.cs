@@ -15,6 +15,10 @@ internal interface IPackStore
     bool Keeps { get; }
 
     List<PackGroup> Groups { get; }
+
+    /// <summary>What the default files carry beside items (see <see cref="PackExtras"/>).</summary>
+    PackExtras Extras { get; }
+
     string ModName { get; }
     string ModDescription { get; }
 
@@ -42,8 +46,12 @@ internal sealed class DraftStore : IPackStore
 
     public bool Keeps => true;
     public List<PackGroup> Groups => _settings.PackGroups;
+    public PackExtras Extras => _settings.PackExtras;
     public string ModName => _settings.ModName;
     public string ModDescription => _settings.ModDescription;
+
+    /// <summary>Penumbra's tags of the built mod.</summary>
+    public List<string> ModTags => _settings.ModTags;
 
     /// <summary>The author, version and website the built mod carries.</summary>
     public string ModAuthor  => _settings.ModAuthor;
@@ -178,21 +186,20 @@ internal sealed class DraftStore : IPackStore
     }
 
     /// <summary>
-    /// Starts a new modpack: the set-ups of <paramref name="keys"/> and of every item in it are deleted, and
+    /// Starts a new modpack: every saved set-up is deleted, those of items taken out of it before included, and
     /// the groups, name, description and mod id go too. The last build's report is forgotten.
     /// </summary>
-    public void Reset(IEnumerable<uint> keys)
+    public void Reset()
     {
-        foreach (var key in keys.Concat(Keys).Distinct().ToList())
-        {
-            _settings.ModelsByItem.Remove(key);
-            _settings.MaterialsByItem.Remove(key);
-            _settings.ModelMaterialSlotsByItem.Remove(key);
-            _settings.MetaByItem.Remove(key);
-            _settings.AnimationsByItem.Remove(key);
-        }
+        _settings.ModelsByItem.Clear();
+        _settings.MaterialsByItem.Clear();
+        _settings.ModelMaterialSlotsByItem.Clear();
+        _settings.MetaByItem.Clear();
+        _settings.AnimationsByItem.Clear();
         Keys.Clear();
         _settings.PackGroups.Clear();
+        _settings.PackExtras     = new PackExtras();
+        _settings.ModTags.Clear();
         _settings.ModName        = string.Empty;
         _settings.ModDescription = string.Empty;
         _settings.ModId          = null;
@@ -252,11 +259,8 @@ internal sealed class DraftStore : IPackStore
 
     // ── Undo snapshots ───────────────────────────────────────────────────────
 
-    /// <summary>Written as the plugin's configuration is, so a snapshot holds what a save would.</summary>
-    private static readonly JsonSerializerSettings SnapshotJson = new()
-    {
-        TypeNameHandling = TypeNameHandling.Objects, TypeNameAssemblyFormatHandling = TypeNameAssemblyFormatHandling.Simple,
-    };
+    /// <summary>Without type names: in a game where the plugin was reloaded they can name the types of its unloaded copy, which don't read back.</summary>
+    private static readonly JsonSerializerSettings SnapshotJson = new();
 
     /// <summary>
     /// The draft as a save of <paramref name="items"/> would leave it in the settings, as text: every set-up kept (also
@@ -265,6 +269,33 @@ internal sealed class DraftStore : IPackStore
     /// The same draft always gives the same text.
     /// </summary>
     public string Snapshot(IReadOnlyList<PortItem> items, string modName, string modDescription)
+        => JsonConvert.SerializeObject(State(items, modName, modDescription), SnapshotJson);
+
+    /// <summary>A <see cref="Snapshot"/> to keep in a file (see <see cref="SavedPacks"/>): without the mod id, and without the type names a file could abuse.</summary>
+    public string SnapshotForFile(IReadOnlyList<PortItem> items, string modName, string modDescription)
+    {
+        var state = State(items, modName, modDescription);
+        state.ModId = null;
+        return JsonConvert.SerializeObject(state, FileJson);
+    }
+
+    /// <summary>What a <see cref="SnapshotForFile"/> holds, as a <see cref="Snapshot"/>; throws when it isn't one.</summary>
+    public string FromFile(string text)
+        => JsonConvert.SerializeObject(JsonConvert.DeserializeObject<DraftState>(text, FileJson) ?? throw new InvalidOperationException("The saved modpack is empty."), SnapshotJson);
+
+    private static readonly JsonSerializerSettings FileJson = new() { NullValueHandling = NullValueHandling.Ignore };
+
+    /// <summary>After a saved modpack was put in: its version and website, which a snapshot doesn't hold. It has not been built.</summary>
+    public void Opened(SavedPack pack)
+    {
+        if (pack.Version.Length > 0)
+            _settings.ModVersion = pack.Version;
+        _settings.ModWebsite = pack.Website;
+        _settings.Save();
+        _forgetReport();
+    }
+
+    private DraftState State(IReadOnlyList<PortItem> items, string modName, string modDescription)
     {
         var state = new DraftState
         {
@@ -275,12 +306,14 @@ internal sealed class DraftStore : IPackStore
             AnimationsByItem         = new(_settings.AnimationsByItem),
             ModpackItems             = Keys.ToList(),
             PackGroups               = Groups.ToList(),
+            PackExtras               = Extras,
+            ModTags                  = _settings.ModTags.ToList(),
             ModName                  = modName,
             ModDescription           = modDescription,
             ModId                    = _settings.ModId,
         };
         Put(items, state.ModelsByItem, state.MaterialsByItem, state.ModelMaterialSlotsByItem, state.MetaByItem, state.AnimationsByItem);
-        return JsonConvert.SerializeObject(state, SnapshotJson);
+        return state;
     }
 
     /// <summary>
@@ -300,6 +333,8 @@ internal sealed class DraftStore : IPackStore
         Keys.AddRange(state.ModpackItems);
         Groups.Clear();
         Groups.AddRange(state.PackGroups);
+        _settings.PackExtras     = state.PackExtras;
+        _settings.ModTags        = state.ModTags;
         _settings.ModName        = state.ModName;
         _settings.ModDescription = state.ModDescription;
         _settings.ModId          = state.ModId is { } id && _spentModIds.Contains(id) ? null : state.ModId;
@@ -322,6 +357,8 @@ internal sealed class DraftStore : IPackStore
         public SortedDictionary<uint, AnimationSetup> AnimationsByItem { get; set; } = new();
         public List<uint> ModpackItems { get; set; } = new();
         public List<PackGroup> PackGroups { get; set; } = new();
+        public PackExtras PackExtras { get; set; } = new();
+        public List<string> ModTags { get; set; } = new();
         public string ModName { get; set; } = string.Empty;
         public string ModDescription { get; set; } = string.Empty;
         public Guid? ModId { get; set; }

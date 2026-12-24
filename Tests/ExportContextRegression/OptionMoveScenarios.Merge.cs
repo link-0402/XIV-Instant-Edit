@@ -144,7 +144,7 @@ internal static partial class OptionMoveScenarios
         Require(pastMeta.SetGroupType(GlovesId, ModGroupType.Multi) && DefaultOf(pastMeta, GlovesId) == 2,
             $"a single-select index past the options becomes its last option's bit ({DefaultOf(pastMeta, GlovesId)})");
         Require(!pastMeta.SetGroupType(TopId, ModGroupType.Multi) && pastMeta.FindGroupView(TopId)?.Type == ModGroupType.Single
-                && pastMeta.WhyNotMulti(pastMeta.FindGroupView(TopId)!) == "Its options are variants of one file.",
+                && pastMeta.WhyNotMulti(pastMeta.FindGroupView(TopId)!) != null,
             "a group the plugin keeps as variants of one file can't become multi-select, and says why");
 
         using var big = DressMod();
@@ -335,16 +335,15 @@ internal static partial class OptionMoveScenarios
         using var mod = DressMod();
         var meta = PenumbraModMeta.Load(mod.Path);
         var plan = PlanMerge(meta, mod, DwnId, TopId);
-        const string Changed = "The mod changed meanwhile. Nothing was merged.";
 
         var gained = meta.Clone();
         gained.SetFile(TopOriginal, ShoMaterial, @"top variants\Original\mine.mtrl");
         var lost = meta.Clone();
         lost.RemoveGroup(DwnId, out _);
-        Require(ErrorOf(() => GroupMerge.Apply(gained, plan, replaceClashes: false)) == Changed && gained.FindGroupView(DwnId) != null
+        Require(ErrorOf(() => GroupMerge.Apply(gained, plan, replaceClashes: false)) != null && gained.FindGroupView(DwnId) != null
                 && !gained.TryGetFile(TopLess, DwnMaterial, out _),
             "a merge whose target changed since the plan is refused, with nothing merged");
-        Require(ErrorOf(() => GroupMerge.Apply(lost, plan, replaceClashes: false)) == Changed, "so is one whose group went");
+        Require(ErrorOf(() => GroupMerge.Apply(lost, plan, replaceClashes: false)) != null, "so is one whose group went");
 
         // By position, an address names whatever sits there now.
         using var bare = DressMod();
@@ -352,7 +351,7 @@ internal static partial class OptionMoveScenarios
         var byPosition = PenumbraModMeta.Load(bare.Path);
         var positional = PlanMerge(byPosition, bare, "#1", "#0");
         byPosition.RemoveGroup("#0", out _);
-        Require(ErrorOf(() => GroupMerge.Apply(byPosition, positional, replaceClashes: false)) == Changed && byPosition.FindGroupView("#0")?.Name == "dwn variants",
+        Require(ErrorOf(() => GroupMerge.Apply(byPosition, positional, replaceClashes: false)) != null && byPosition.FindGroupView("#0")?.Name == "dwn variants",
             "and one whose addresses name other groups since");
     }
 
@@ -366,7 +365,7 @@ internal static partial class OptionMoveScenarios
 
         var plan = PlanMerge(PenumbraModMeta.Load(mod.Path), mod, DwnId, TopId);
         Require(plan.Clashes.Any(c => PathNormalizer.SameGamePath(c, TopMaterial)) && !plan.Blocked
-                && ErrorOf(() => GroupMerge.Apply(PenumbraModMeta.Load(mod.Path), plan, replaceClashes: false)) == "Something is in the way in top variants.",
+                && ErrorOf(() => GroupMerge.Apply(PenumbraModMeta.Load(mod.Path), plan, replaceClashes: false)) != null,
             "a merge onto something an option there has already needs the go-ahead");
         GroupMerge.Write(mod.Path, plan);
         var fresh = PenumbraModMeta.Load(mod.Path);

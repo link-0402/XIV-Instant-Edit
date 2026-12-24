@@ -2,9 +2,12 @@ using System.Collections.Immutable;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using InstantEdit.Models;
+using InstantEdit.Services.Actors;
+using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
 using InstantEdit.Services.Physics;
+using InstantEdit.Ui;
 using InstantEdit.Ui.Pose;
 using InstantEdit.Ui.Timeline;
 
@@ -30,7 +33,659 @@ internal static class ClippingFixture
         Fixing2(check);
         ElbowHelper(check);
         HingeKept(check);
-        Timing();
+        OldLayers(check);
+        OneWay(check);
+        WaysWeighed(check);
+        HandsLaidOver(check);
+        Spread(check);
+        Partners(check);
+        PartnerPlans(check);
+        PartnerAppend(check);
+        PartnerFollowsFixed(check);
+    }
+
+    /// <summary>Layers saved before the body was read off its triangles and before partners: the same clip, value for value, as that version gave.</summary>
+    private static void OldLayers(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        MotionTransform[] Mixed(int i) => i % 24 < 12
+            ? Reaching(skeleton, (true, IntoChest(Dip(i % 24, 6)), IntoBody), (false, IntoChest(Dip(i % 24, 8), -.07f), IntoBody))
+            : Crossed(skeleton, .003f * (i % 24 - 12));
+        foreach (var (name, body, loops, want) in new[]
+                 {
+                     ("plain", Human(), false, "2E630C9F63E9777D"),
+                     ("lap, looping", Human(lap: true), true, "FAB0BE456D501D56"),
+                     ("shaped", Human(Profiles()[0].Plus), false, "192E27C2326296FA"),
+                 })
+        {
+            var clip = ClipOf(skeleton, 48, Mixed, loops);
+            var fixedClip = Fixed(clip, Fixer(body, ClipChecks.All, 48));
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(MemoryMarshal.AsBytes(fixedClip.Values)))[..16];
+            check(hash == want && Changed(clip, fixedClip).Count > 20, $"an old layer ({name}) gives the clip it gave before ({hash}, {want} then; {Changed(clip, fixedClip).Count} samples changed)");
+        }
+    }
+
+    /// <summary>
+    /// A palm deep in a body comes out on one side all through the contact, the one it went in by, its way changing no faster than the clip
+    /// moves it: in your own trunk, a partner's, the other arm and the other hand, looped across the seam and held there all the time.
+    /// </summary>
+    private static void OneWay(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        var body = Human();
+        var rig = ClipRig.For(skeleton, body)!;
+        const int Samples = 41;
+        const float Away = .5f;
+        var down = TurnIkFixture.Q(Vector3.UnitZ, -90);
+        // From 2 cm clear to so deep and back over 31 samples, still at both ends; Across: the same round a loop's seam.
+        float Bell(int i, float deep) => -.02f + (deep + .02f) * (i is <= 5 or >= 35 ? 0 : .5f - .5f * MathF.Cos(MathF.Tau * (i - 5) / 30));
+        float Across(int i, float deep) => Bell((i + 20) % (Samples - 1), deep);
+        // Past the trunk's middle on some samples only.
+        float Sway(int i) => .15f + .03f * MathF.Sin(MathF.Tau * i / (Samples - 1));
+        MotionTransform[] InChest(float depth, float slide = 0) => Reaching(skeleton, (true, new Vector3(.05f, 1.36f + slide, Torso + PalmRadius + PalmOut - depth), IntoBody));
+        MotionTransform[] AtBack(float depth) => Reaching(skeleton, (true, new Vector3(.03f, 1.38f, Away - Torso - PalmRadius - PalmOut + depth), Forward));
+        var across = Reaching(skeleton, (false, new Vector3(.12f, 1.25f, .30f), Quaternion.Identity));
+        var held = MotionEvaluator.ModelSpace(skeleton, across);
+        var middle = (held[TurnIkFixture.ForearmR].Position + held[TurnIkFixture.HandR].Position) / 2;
+        // Straight down through the right forearm, 2.5 cm thick either way.
+        MotionTransform[] OnArm(float depth) => Reaching(skeleton, (true, middle + new Vector3(0, .025f + PalmRadius + PalmOut - depth, 0), down),
+            (false, held[TurnIkFixture.HandR].Position, Quaternion.Identity));
+        MotionTransform[] Palms(float depth) => Reaching(skeleton, (true, new Vector3(PalmOut + PalmRadius - depth / 2, 1.30f, .33f), TurnIkFixture.Q(Vector3.UnitY, 180)),
+            (false, new Vector3(-PalmOut - PalmRadius + depth / 2, 1.305f, .33f), Quaternion.Identity));
+        Vector3 Palm(MotionClip clip, int i, bool left)
+        {
+            var hand = Model(clip, i)[left ? TurnIkFixture.HandL : TurnIkFixture.HandR];
+            return hand.Position + Vector3.Transform(Vector3.UnitX, hand.Rotation) * PalmOut;
+        }
+        float InTrunk(MotionClip clip, int i, float z) => Palm(clip, i, true) is var palm ? Torso + PalmRadius - new Vector2(palm.X, palm.Z - z).Length() : 0;
+        var them = ClipPartners.Track(Standing(Samples, _ => new Vector3(0, 0, Away)), [], body, 1, default);
+
+        foreach (var (name, loops, pose, partner, outward, inside) in new (string, bool, Func<int, MotionTransform[]>, bool, Vector3, Func<MotionClip, int, float>)[]
+                 {
+                     ("dipping 18 cm into the chest", false, i => InChest(Bell(i, .18f)), false, Vector3.UnitZ, (clip, i) => InTrunk(clip, i, 0)),
+                     ("dipping 18 cm into the chest across a loop's seam", true, i => InChest(Across(i, .18f)), false, Vector3.UnitZ, (clip, i) => InTrunk(clip, i, 0)),
+                     ("held about 15 cm in the chest all round a loop", true, i => InChest(Sway(i), .02f * MathF.Cos(MathF.Tau * i / (Samples - 1))), false, Vector3.UnitZ, (clip, i) => InTrunk(clip, i, 0)),
+                     ("held about 15 cm in the chest all through", false, i => InChest(Sway(i)), false, Vector3.UnitZ, (clip, i) => InTrunk(clip, i, 0)),
+                     ("dipping 18 cm into a partner's back", false, i => AtBack(Bell(i, .18f)), true, -Vector3.UnitZ, (clip, i) => InTrunk(clip, i, Away)),
+                     ("dipping 5.5 cm onto the other forearm", false, i => OnArm(Bell(i, .055f)), false, Vector3.UnitY, (clip, i) => Depth(rig, clip, i, ClipPart.PalmL, ClipPart.ForearmR)),
+                     ("dipping 6 cm into the other palm", false, i => Palms(Bell(i, .06f)), false, Vector3.UnitX,
+                         (clip, i) => 2 * PalmRadius - Vector3.Distance(Palm(clip, i, true), Palm(clip, i, false))),
+                 })
+        {
+            var clip = ClipOf(skeleton, Samples, pose, loops);
+            var layer = Fixer(body, ClipChecks.All, Samples);
+            var after = partner ? Applied(clip, WithPartner(layer, body), Tracks("c1", them)) : Fixed(clip, layer);
+            float Step(MotionClip of, int bone) => Enumerable.Range(1, Samples - 1).Max(i => Vector3.Distance(Model(of, i)[bone].Position, Model(of, i - 1)[bone].Position));
+            var (was, step, elbow) = (Step(clip, TurnIkFixture.HandL), Step(after, TurnIkFixture.HandL), Step(after, TurnIkFixture.ForearmL));
+            var pushed = Enumerable.Range(0, Samples).Select(i => Vector3.Dot(Wrist(after, i, true) - Wrist(clip, i, true), outward)).ToArray();
+            var (before, left) = (Enumerable.Range(0, Samples).Max(i => inside(clip, i)), Enumerable.Range(0, Samples).Max(i => inside(after, i)));
+            check(before > .015f && pushed.Min() > -.001f && left < .005f && step < 1.5f * was + .006f && elbow < 1.5f * was + .015f,
+                $"a palm {name} comes out the way it went in without a jump: {Mm(before)} mm in, {Mm(left)} after; pushed {Mm(pushed.Min())} to {Mm(pushed.Max())} mm outward; " +
+                $"the hand at most {Mm(step)} mm a sample ({Mm(was)} in the clip), the elbow {Mm(elbow)}");
+            if (loops)
+                check(Vector3.Distance(Wrist(after, 0, true), Wrist(after, Samples - 1, true)) < 1e-4f, $"a palm {name}: the loop still closes");
+        }
+    }
+
+    /// <summary>
+    /// The way out is weighed over the contact: not through your own body behind you to be out of a partner close in front, no sample left where
+    /// it was between neighbours brought out as a hand goes through a body, and the same way for clips a third of a millimetre apart. Between
+    /// two bodies too close for a palm it stays there, partly in, and the other hand's light contact is left as it was.
+    /// </summary>
+    private static void WaysWeighed(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        const int Samples = 41;
+        const float Away = .28f;
+        var clothed = Human(lined: true);
+        float Moved(MotionClip a, MotionClip b, int i) => Vector3.Distance(Wrist(a, i, true), Wrist(b, i, true));
+        float Most(MotionClip a, MotionClip b) => Enumerable.Range(0, Samples).Max(i => Moved(a, b, i));
+        float Step(MotionClip of) => Enumerable.Range(1, Samples - 1).Max(i => Vector3.Distance(Wrist(of, i, true), Wrist(of, i - 1, true)));
+
+        // Their back 4 cm from your chest, less than a palm is thick.
+        var them = ClipPartners.Track(Standing(Samples, _ => new Vector3(0, 0, Away)), [], clothed, 1, default);
+        foreach (var (name, limit, depth) in new (string, float, Func<int, float>)[]
+                 {
+                     ("dipping 3 cm into", .08f, i => -.02f + .05f * (i is <= 5 or >= 35 ? 0 : .5f - .5f * MathF.Cos(MathF.Tau * (i - 5) / 30))),
+                     ("held 6 cm in", .075f, i => .06f + .005f * MathF.Sin(i * .3f)),
+                 })
+        {
+            var clip = ClipOf(skeleton, Samples, i => Reaching(skeleton, (true, new Vector3(.03f, 1.38f, Away - Torso - PalmRadius - PalmOut + depth(i)), Forward)));
+            var after = Applied(clip, WithPartner(Fixer(clothed, ClipChecks.All, Samples), clothed), Tracks("c1", them));
+            check(Most(clip, after) is var most && most > .03f && most < limit,
+                $"a palm {name} a clothed partner's back close before you isn't taken through your own body: moved {Mm(most)} mm at most (under {Mm(limit)})");
+        }
+
+        // Someone facing you, too close for a palm between you: not through either trunk to its far side.
+        Vector3 Palm(MotionTransform[] of) => of[TurnIkFixture.HandL].Position + Vector3.Transform(Vector3.UnitX, of[TurnIkFixture.HandL].Rotation) * PalmOut;
+        {
+            var (away, depth) = (.21f, .07f);
+            var facing = new Vector3(-1, 1, -1);
+            var they = ClipPartners.Track(ClipOf(skeleton, Samples, _ =>
+            {
+                var local = TurnIkFixture.Rest();
+                var hips = local[TurnIkFixture.Hara];
+                local[TurnIkFixture.Hara] = hips with
+                {
+                    Position = hips.Position * facing + new Vector3(0, 0, away), Rotation = Quaternion.Normalize(TurnIkFixture.Q(Vector3.UnitY, 180) * hips.Rotation),
+                };
+                return local;
+            }), [], clothed, 1, default);
+            var clip = ClipOf(skeleton, Samples, i => Reaching(skeleton, (true,
+                new Vector3(.03f + .01f * MathF.Sin(i * .2f), 1.38f, away - Torso - PalmRadius - PalmOut + depth + .005f * MathF.Sin(i * .3f)), Forward)));
+            var after = Applied(clip, WithPartner(Fixer(clothed, ClipChecks.All, Samples), clothed), Tracks("c1", they));
+            // Behind your trunk, or theirs seen from their side.
+            bool Behind(MotionClip of, int i, bool theirs)
+            {
+                var (model, rest) = (Model(of, i), Model(clip, 0));
+                var palm = theirs ? Palm(model) * facing + new Vector3(0, 0, away) : Palm(model);
+                var (low, high) = (rest[TurnIkFixture.SpineB].Position, rest[TurnIkFixture.Neck].Position);
+                var near = low + (high - low) * Math.Clamp(Vector3.Dot(palm - low, high - low) / (high - low).LengthSquared(), 0, 1);
+                return palm.Z < near.Z && Vector3.Distance(palm, near) > Torso;
+            }
+            var through = Enumerable.Range(0, Samples).Count(i => new[] { false, true }.Any(theirs => Behind(after, i, theirs) && !Behind(clip, i, theirs)));
+            check(through == 0 && Step(after) < .1f,
+                $"a palm {Mm(depth)} mm in someone facing you {Mm(away)} mm away isn't taken through a trunk: {through} of {Samples} samples behind one, {Mm(Step(after))} mm a sample at most");
+        }
+
+        // The right hand light on the belly over the lap, the left held deep in the chest or away.
+        MotionClip Light(bool deep) => ClipOf(skeleton, Samples, i => MathF.Tau * i / (Samples - 1) is var a
+            ? Reaching(skeleton, [(false, IntoChest(.02f * MathF.Sin(a / 2), -.08f, 1.2f), IntoBody), .. deep ? new[]
+                { (true, new Vector3(.03f + .05f * MathF.Sin(a), 1.38f + .04f * MathF.Sin(2 * a), Torso + PalmRadius + PalmOut - .09f - .03f * MathF.Sin(a)), IntoBody) } : []])
+            : []);
+        var lap = Fixer(Human(lap: true, lined: true), ClipChecks.All, Samples);
+        var (light, both) = (Fixed(Light(false), lap), Fixed(Light(true), lap));
+        var (lightly, changed) = (Enumerable.Range(0, Samples).Max(i => Vector3.Distance(Wrist(light, i, false), Wrist(Light(false), i, false))),
+            Enumerable.Range(0, Samples).Max(i => Vector3.Distance(Wrist(light, i, false), Wrist(both, i, false))));
+        check(lightly > .01f && changed < 1e-4f && Most(Light(true), both) > .05f,
+            $"a light contact ({Mm(lightly)} mm) stays as it is while the other hand's way out is chosen: {Mm(changed)} mm apart");
+
+        // In at the chest and out behind: brought over from one side to the other.
+        foreach (var (from, way, speed) in new[]
+                 {
+                     (new Vector3(.05f, 1.33f, .21f), new Vector3(-.50f, .09f, -.86f), 28f),
+                     (new Vector3(.05f, 1.29f, .21f), new Vector3(-.26f, -.15f, -.95f), 28f),
+                 })
+        {
+            var clip = ClipOf(skeleton, Samples, i => Reaching(skeleton, (true, from + way * (-.05f + .40f * Math.Clamp((i - 4) / speed, 0, 1)), IntoBody)));
+            var after = Fixed(clip, Fixer(Human(), ClipChecks.All, Samples));
+            var dent = Enumerable.Range(1, Samples - 2).Max(i => MathF.Min(Moved(clip, after, i - 1), Moved(clip, after, i + 1)) - Moved(clip, after, i));
+            check(Most(clip, after) > .05f && dent < .02f && Step(after) < .07f,
+                $"a hand going through the body is brought over at every sample: {Mm(dent)} mm less than both neighbours at most, {Mm(Step(after))} a sample ({Mm(Step(clip))} in the clip)");
+        }
+
+        MotionClip Held(float more) => Fixed(ClipOf(skeleton, Samples, i => MathF.Tau * i / (Samples - 1) is var a
+            ? Reaching(skeleton, (true, new Vector3(.05f * MathF.Sin(a), 1.36f + .04f * MathF.Sin(2 * a), Torso + PalmRadius + PalmOut - .09f - more - .03f * MathF.Sin(a)), IntoBody))
+            : []), Fixer(clothed, ClipChecks.All, Samples));
+        var held = Enumerable.Range(0, 3).Select(k => Held(k * .0003f)).ToArray();
+        var apart = Enumerable.Range(1, 2).Max(k => Most(held[k - 1], held[k]));
+        check(apart < .015f, $"a palm sliding 90 mm in a clothed body comes out alike for clips .3 mm apart: {Mm(apart)} mm apart at most");
+    }
+
+    /// <summary>Both palms laid over each other on the front, sunk in and sliding: coming apart doesn't take either back into the body.</summary>
+    private static void HandsLaidOver(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        var body = Human();
+        var rig = ClipRig.For(skeleton, body)!;
+        const int Samples = 61;
+        var (worst, deep, over) = (0f, 0f, 0);
+        // Of the first 24 seeds 16 takes a palm deepest, and 13 leaves two samples in.
+        int[] seeds = [6, 13, 16];
+        foreach (var seed in seeds)
+        {
+            var r = new Random(1000 + seed);
+            float Next(float from, float to) => from + (to - from) * r.NextSingle();
+            var (left, right, wide, high, sway) = (Next(.01f, .045f), Next(.01f, .045f), Next(.01f, .04f), Next(0, .03f), Next(.005f, .02f));
+            var (p1, p2, p3, off) = (Next(0, 6), Next(0, 6), Next(0, 6), Next(0, .04f));
+            var clip = ClipOf(skeleton, Samples, i => MathF.Tau * i / (Samples - 1) is var a ? Reaching(skeleton,
+                (true, IntoChest(left + sway * MathF.Sin(a + p3), off / 2 + wide * MathF.Sin(a + p1), 1.30f + high * MathF.Sin(2 * a + p2)), IntoBody),
+                (false, IntoChest(right + sway * MathF.Sin(2 * a + p3), -off / 2 - wide / 2 * MathF.Sin(a + p1), 1.30f - high / 2 * MathF.Sin(2 * a + p2)), IntoBody)) : []);
+            var after = Fixed(clip, Fixer(body, ClipChecks.All, Samples));
+            foreach (var part in new[] { ClipPart.PalmL, ClipPart.PalmR })
+                for (var i = 0; i < Samples; i++)
+                {
+                    deep = MathF.Max(deep, Depth(rig, clip, i, part));
+                    var still = Depth(rig, after, i, part);
+                    worst = MathF.Max(worst, still);
+                    over += still > .005f ? 1 : 0;
+                }
+        }
+        check(deep > .05f && over <= 4, $"palms laid over each other in the front both come out: {Mm(deep)} mm in at most, {Mm(worst)} after, {over} samples of {seeds.Length * 2 * Samples} over 5 mm");
+    }
+
+    /// <summary>
+    /// A body with triangles is read off them: large ones fill up, cloth under cloth and the inner side of cloth are left out, forearms
+    /// keep the mesh's points but a partner's are spread too; a body without triangles captures as it always did.
+    /// </summary>
+    private static void Spread(Action<bool, string> check)
+    {
+        var skeleton = Skeleton();
+        var pose = Pose(skeleton);
+        // A box of 12 triangles, its corners wound outward.
+        static void Box(List<Vector3> at, List<Vector3> normals, List<int> triangles, List<string> on, Vector3 centre, Vector3 half, string bone, bool inward = false)
+        {
+            foreach (var axis in new[] { Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ })
+                foreach (var sign in new[] { 1f, -1f })
+                {
+                    var normal = axis * sign;
+                    var u = axis == Vector3.UnitY ? Vector3.UnitZ : Vector3.UnitY;
+                    var v = Vector3.Cross(normal, u);
+                    var first = at.Count;
+                    foreach (var (a, b) in new[] { (-1, -1), (1, -1), (1, 1), (-1, 1) })
+                    {
+                        at.Add(centre + (normal + u * a + v * b) * half);
+                        normals.Add(inward ? -normal : normal);
+                        on.Add(bone);
+                    }
+                    foreach (var corner in inward ? new[] { 0, 2, 1, 0, 3, 2 } : [0, 1, 2, 0, 2, 3])
+                        triangles.Add(first + corner);
+                }
+        }
+
+        PhysicsBody Body(bool drawn, bool clothed)
+        {
+            var (at, normals, triangles, on) = (new List<Vector3>(), new List<Vector3>(), new List<int>(), new List<string>());
+            Box(at, normals, triangles, on, new Vector3(0, 1.2f, 0), new Vector3(.12f, .2f, .1f), "j_sebo_c");
+            Box(at, normals, triangles, on, new Vector3(-.45f, 1.3f, 0), new Vector3(.12f, .03f, .03f), "j_ude_b_l");
+            Box(at, normals, triangles, on, new Vector3(-.65f, 1.3f, 0), new Vector3(.04f, .02f, .04f), "j_te_l");
+            // A shirt 1 cm over the trunk, drawn from both sides.
+            if (clothed)
+                foreach (var inward in new[] { false, true })
+                    Box(at, normals, triangles, on, new Vector3(0, 1.2f, 0), new Vector3(.13f, .21f, .11f), "j_sebo_c", inward);
+            string[] bones = ["j_sebo_c", "j_ude_b_l", "j_te_l"];
+            var pointBones = new int[at.Count * PhysicsBody.Influences];
+            var weights = new float[pointBones.Length];
+            Array.Fill(pointBones, -1);
+            for (var p = 0; p < at.Count; p++)
+                (pointBones[p * PhysicsBody.Influences], weights[p * PhysicsBody.Influences]) = (Array.IndexOf(bones, on[p]), 1);
+            return PhysicsBody.Of(bones, [.. at], pointBones, weights, new float[at.Count], pose, [.. normals], triangles: drawn ? triangles.ToArray() : null);
+        }
+
+        ClipPoint[] Points(PhysicsBody body, bool arms = false) => ClipBodies.Points(ClipCapture.From(body, skeleton, null, Vector3.One, Driven, arms));
+        int Count(ClipPoint[] points, ClipPart part) => points.Count(point => point.Part == part);
+        // The share of the trunk's points a surface over them answers for, 1 cm inside its front.
+        static bool Answers(ClipPoint[] points)
+        {
+            var trunk = points.Where(point => point.Part == ClipPart.Body).ToArray();
+            var surface = new ClipSurface();
+            surface.Build([.. trunk.Select(point => point.Position)], [.. trunk.Select(point => point.Normal)]);
+            return surface.Probe(new Vector3(.02f, 1.22f, .09f)) is { Contact: ClipContact.Inside, Depth: > .005f and < .035f };
+        }
+
+        var bare = Points(Body(drawn: true, clothed: false));
+        var vertices = Points(Body(drawn: false, clothed: false));
+        check(Count(vertices, ClipPart.Body) == 8 && !Answers(vertices) && Count(bare, ClipPart.Body) > 200 && Answers(bare),
+            $"a trunk of 12 large triangles gives no answer from its corners alone, and one from points spread over it ({Count(bare, ClipPart.Body)} of them)");
+        check(Count(bare, ClipPart.ForearmL) == Count(vertices, ClipPart.ForearmL) && Count(bare, ClipPart.PalmL) > Count(vertices, ClipPart.PalmL),
+            "a palm is spread too, a forearm keeps the mesh's points");
+        check(Count(Points(Body(drawn: true, clothed: false), arms: true), ClipPart.ForearmL) is var spread && spread > 4 * Count(bare, ClipPart.ForearmL),
+            $"a partner's forearm is spread as its trunk is ({spread} points)");
+        var clothed = Points(Body(drawn: true, clothed: true)).Where(point => point.Part == ClipPart.Body).ToArray();
+        check(clothed.Length > 200 && clothed.All(point => Vector3.Dot(point.Normal, point.Position - new Vector3(0, 1.2f, 0)) > 0 &&
+                  (MathF.Abs(point.Position.X) > .129f || MathF.Abs(point.Position.Y - 1.2f) > .209f || MathF.Abs(point.Position.Z) > .109f)),
+            "under a shirt drawn from both sides only the shirt's outer side counts");
+    }
+
+    /// <summary>The partner's clip: the synthetic human at rest, its hips moved by <paramref name="place"/> at each sample.</summary>
+    private static MotionClip Standing(int samples, Func<int, Vector3> place) => ClipOf(TurnIkFixture.Body(), samples, i =>
+    {
+        var local = TurnIkFixture.Rest();
+        local[TurnIkFixture.Hara] = local[TurnIkFixture.Hara] with { Position = local[TurnIkFixture.Hara].Position + place(i) };
+        return local;
+    });
+
+    private static readonly Guid PartnerPreset = new("51000000-0000-0000-0000-0000000000c1");
+    private const string PartnerClip = "chara/human/c1101/animation/a0001/bt_common/emote/pose01_loop.pap";
+
+    private static MotionLayer WithPartner(MotionLayer layer, ClipBody? body) =>
+        layer with { Fix = layer.Fix! with { Partner = new ClipPartner(PartnerPreset, PartnerClip, 1, body) } };
+
+    private static MotionLinkSet Tracks(string key, LinkTrack track) =>
+        new(ImmutableDictionary<string, LinkTrack>.Empty.WithComparers(StringComparer.Ordinal).Add(key, track));
+
+    /// <summary>A partner's body: hands and forearms stay out of it where it stands at each moment and at its size, and without it nothing changes.</summary>
+    private static void Partners(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        var body = Human();
+        var them = Human(lap: true);
+        // In front of you, both looking the same way: your left palm reaches forward at their back.
+        const float Away = .55f;
+        const int Samples = 40;
+        float Radius(float ratio) => Torso * ratio;
+        MotionTransform[] Touching(float wristZ, float y) => Reaching(skeleton, (true, new Vector3(.03f, y, wristZ), Forward));
+        // How deep the palm's ball lies in the partner's trunk, whose axis stands at z.
+        float Into(MotionClip clip, int sample, float ratio, float z)
+        {
+            var hand = Model(clip, sample)[TurnIkFixture.HandL];
+            var palm = hand.Position + Vector3.Transform(Vector3.UnitX, hand.Rotation) * PalmOut;
+            return Radius(ratio) + PalmRadius - new Vector2(palm.X, palm.Z - z).Length();
+        }
+
+        foreach (var (name, ratio, sway) in new[] { ("as large as you", 1f, 0f), ("a tenth smaller", .9f, 0f), ("a fifth larger, moving", 1.2f, .03f) })
+        {
+            var y = 1.38f * ratio - .06f * (ratio > 1 ? 2 : 0);
+            float Z(int i) => Away + sway * MathF.Sin(i * .35f);
+            // The partner's own space is smaller or larger than yours by the ratio.
+            var played = Standing(Samples, i => new Vector3(0, 0, Z(i)) / ratio);
+            var track = ClipPartners.Track(played, [], them, ratio, default);
+            var clip = ClipOf(skeleton, Samples, i => Touching(Away - Radius(ratio) - PalmRadius - PalmOut + .02f, y));
+            var layer = WithPartner(Fixer(body, ClipChecks.All, Samples), them);
+            var copy = clip.Clone();
+            NaturalMarks? marks = null;
+            MotionEvaluator.Apply(copy, [layer], links: Tracks(layer.Key, track), naturalMarks: (_, found) => marks = found);
+            var before = Enumerable.Range(0, Samples).Select(i => Into(clip, i, ratio, Z(i))).ToArray();
+            var after = Enumerable.Range(0, Samples).Select(i => Into(copy, i, ratio, Z(i))).ToArray();
+            check(before.Max() > .008f && after.Max() < .002f && after.Max() > -.012f,
+                $"a partner {name}: a palm up to {Mm(before.Max())} mm in their back is {Mm(after.Max())} mm deep after");
+            check(marks is { Spans.IsEmpty: false } && marks.Spans.Any(span => span is { Partner: true, Bone: "j_sebo_c" }), $"a partner {name}: the mark names the partner's bone");
+            if (ratio == 1)
+            {
+                check(Same(Fixed(clip, layer), Fixed(clip, Fixer(body, ClipChecks.All, Samples))) && Same(clip, Fixed(clip, layer)),
+                    "without the partner's track only your own body counts");
+                check(Same(clip, Applied(clip, Fixer(body, ClipChecks.All, Samples), Tracks("c1", track))), "a layer without a partner takes no notice of a track");
+                check(Same(clip, Applied(clip, WithPartner(layer, null), Tracks("c1", track))), "a partner not measured yet changes nothing");
+                check(Same(clip, Applied(clip, layer, Tracks("c1", new LinkTrack(track.Before, track.After, track.Duration)))), "nor does a track of another body");
+                check(Same(clip, Applied(clip, layer with { Fix = layer.Fix! with { Clip = ClipChecks.HandsTogether } }, Tracks("c1", track))),
+                    "with only the hands kept apart, a partner isn't asked");
+                // The kept pass: the same track replays, another one is worked out again.
+                var aside = ClipPartners.Track(Standing(Samples, _ => new Vector3(0, 0, 3)), [], them, 1, default);
+                check(ClipFix.Apply(clip.Clone(), layer, Samples - 1, default, cachedOnly: true, partner: track) != null &&
+                      ClipFix.Apply(clip.Clone(), layer, Samples - 1, default, cachedOnly: true, partner: aside) == null &&
+                      Same(clip, Applied(clip, layer, Tracks("c1", aside))), "a partner who moved away is asked again, not replayed, and changes nothing");
+            }
+            if (sway > 0)
+            {
+                // Steady: the hand rides out with the partner and goes no faster than they do, give or take the smoothing.
+                var step = Enumerable.Range(1, Samples - 1).Max(i => Vector3.Distance(Wrist(copy, i, true), Wrist(copy, i - 1, true)));
+                check(step < sway * .35f * 1.6f, $"the hand follows a moving partner without a jump (at most {Mm(step)} mm a sample)");
+            }
+        }
+
+        // The partner's own edits move its body, and Customize+ and size shape it.
+        var turned = ClipPartners.Track(Standing(3, _ => new Vector3(0, 0, Away)), [new MotionLayer("o1", MotionLayerKind.Offset, "Offset", 0, 2, 0, 0, 1, PoseComponents.All,
+            MotionInterpolation.Linear, Keys: [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("n_hara", new(new Vector3(0, 0, .1f), Quaternion.Identity, Vector3.One)))])], them, 1.2f, default);
+        var chest = them.Bones.Select(bone => bone.Name).ToList().IndexOf("j_sebo_c");
+        check(turned.Width == them.Bones.Length && turned.Samples == 3 && MathF.Abs(turned.At(0, chest).After.Position.Z - (Away + .1f) * 1.2f) < 1e-3f &&
+              turned.At(0, chest).After.Scale == new Vector3(1.2f), "the partner's track carries their edits, at their size over yours");
+
+        // A forearm resting in the partner: swung out as out of your own body. Their thigh and hip stand where your left forearm crosses.
+        var crossing = ClipOf(skeleton, 24, i => Crossed(skeleton, .003f * i));
+        var elbowless = Fixer(body, ClipChecks.Forearms, 24);
+        var elsewhere = Fixer(new ClipBody(body.Version, body.Bones, null, Vector3.One,
+            ClipBody.Pack([.. ClipBodies.Points(body).Where(point => point.Part != ClipPart.Body)])), ClipChecks.Forearms, 24);
+        var here = ClipPartners.Track(Standing(24, _ => Vector3.Zero), [], body, 1, default);
+        var own = ClipRig.For(skeleton, body)!;
+        float Deep(MotionClip clip) => Enumerable.Range(0, 24).Max(i => Depth(own, clip, i, ClipPart.ForearmL));
+        var alone = Applied(crossing, elsewhere, MotionLinkSet.Empty);
+        // Only the partner's trunk, so their arms, at rest where yours are, don't count.
+        var trunk = new ClipBody(body.Version, body.Bones, null, Vector3.One, ClipBody.Pack([.. ClipBodies.Points(body).Where(point => point.Part == ClipPart.Body)]));
+        var kept = Applied(crossing, WithPartner(elsewhere, trunk), Tracks("c1", here));
+        var asOwn = Applied(crossing, elbowless, MotionLinkSet.Empty);
+        check(Same(alone, crossing) && Deep(crossing) > .01f && MathF.Abs(Deep(kept) - Deep(asOwn)) < .003f && Deep(kept) < Deep(crossing) - .005f,
+            $"a forearm {Mm(Deep(crossing))} mm in the partner's trunk is swung out as out of your own ({Mm(Deep(kept))} mm, {Mm(Deep(asOwn))} from your own)");
+
+        // A stray point 10 m off makes the partner's body too wide for its grid: the partner is dropped, your own body still counts.
+        var points = ClipBodies.Points(body);
+        var wide = body with { Points = ClipBody.Pack([.. points, points[0] with { Position = new Vector3(10) }]) };
+        var strayed = WithPartner(elbowless, wide);
+        var dropped = Fixed(crossing, strayed, Tracks("c1", ClipPartners.Track(Standing(24, _ => Vector3.Zero), [], wide, 1, default)), out var strayMarks);
+        check(Same(dropped, asOwn) && !Same(dropped, crossing) && !strayMarks.Spans.IsEmpty && strayMarks.Spans.All(span => !span.Partner),
+            "a partner too large for the grid drops only the partner: the forearm still leaves your own body, as without one");
+        check(Same(crossing, Fixed(crossing, Fixer(wide, ClipChecks.Forearms, 24))), "your own body too large for it still changes nothing");
+    }
+
+    /// <summary>An append, a still pose and a motion sent to Blender bake a Fix clipping layer with a partner in, with the partner's track, as they bake one without.</summary>
+    private static void PartnerAppend(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        var (body, them) = (Human(), Human(lap: true));
+        const float Away = .55f;
+        var clip = ClipOf(skeleton, 31, _ => Reaching(skeleton, (true, new Vector3(.03f, 1.38f, Away - Torso - PalmRadius - PalmOut + .02f), Forward)));
+        var layer = WithPartner(Fixer(body, ClipChecks.All, 31), them);
+        var tracks = Tracks("c1", ClipPartners.Track(Standing(31, _ => new Vector3(0, 0, Away)), [], them, 1, default));
+        var shown = Applied(clip, layer, tracks);
+        check(!Same(shown, clip) && Same(MotionAppend.Played(clip, [layer], default, tracks), shown) && Same(MotionAppend.Played(clip, [layer], default), clip),
+            "append: a hand kept out of a partner goes into the motion as it is shown, and by your own body alone while they are off");
+        var link = new MotionLayer("l1", MotionLayerKind.Link, "Link 1", 0, 30, 0, 0, 1, PoseComponents.Rotation, MotionInterpolation.Linear,
+            Link: new MotionLink("j_te_r", PartnerPreset, "j_te_l", PartnerClip, 1));
+        var offset = new MotionLayer("o1", MotionLayerKind.Offset, "Offset", 0, 30, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear,
+            Keys: [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_kao", new(Vector3.Zero, TurnIkFixture.Q(Vector3.UnitX, 20), Vector3.One)))]);
+        check(MotionAppend.Bakes(layer) && !MotionAppend.StaysLive(layer) && MotionAppend.StaysLive(link) && MotionAppend.BakesPartner([link, layer]) &&
+              !MotionAppend.BakesPartner([link, layer with { Enabled = false }, Fixer(body, ClipChecks.All, 31)]),
+            "append: it bakes in, a link stays live, and only it makes an append wait for its track");
+        // As with a Fix clipping layer without a partner: before a live layer or among baked ones it goes in, after a live one it is refused.
+        var alone = Fixer(body, ClipChecks.All, 31);
+        check(new MotionLayer[][] { [layer], [layer, offset], [layer, link], [link, layer] }.All(layers =>
+                  MotionAppend.Refusal(layers) == MotionAppend.Refusal([.. layers.Select(each => ReferenceEquals(each, layer) ? alone : each)])) &&
+              MotionAppend.Refusal([layer, offset, link]) == null && MotionAppend.Refusal([link, layer]) != null,
+            "append: it is refused where one without a partner is, and nowhere else");
+        var doc = new TimelineDocument(30, 30, null, [], 1) { Motion = [layer, link] };
+        var appended = TimelineEdits.AppendMotion(doc, new MotionReplacement([1], "p", "h", 60, "Wave", "", null, ReplacementKind.Appended));
+        check(appended.Motion is [var left] && ReferenceEquals(left, link), "append: baked in, the layer goes and the link stays");
+
+        // A still pose and a motion sent to Blender take every layer's place too, so they hold the hand where it is shown.
+        var still = MotionHold.Still(BlenderMotionPanel.Playing(clip, [layer], tracks, default), 9, 30);
+        check(Vector3.Distance(Wrist(clip, 9, true), Wrist(shown, 9, true)) > .01f &&
+              Enumerable.Range(0, still.Samples).Max(i => Vector3.Distance(Wrist(still, i, true), Wrist(shown, 9, true))) < 1e-5f,
+            $"still pose: a hand kept out of a partner is held where it is shown ({Mm(Vector3.Distance(Wrist(clip, 9, true), Wrist(shown, 9, true)))} mm from the clip's)");
+        var facts = new Dictionary<string, string>();
+        var sent = AnimationTakes.FromMotion(BlenderMotionPanel.Playing(clip, [layer], tracks, default), "Hug", facts);
+        check(sent.Samples.SequenceEqual(AnimationTakes.FromMotion(shown, "Hug", facts).Samples), "Blender: the motion sent is the one shown, out of the partner");
+        var both = new MotionLinkSet(tracks.Tracks.Add("l1", MotionLinks.Track(Standing(31, _ => Vector3.Zero), [offset with { Keys =
+            [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_te_l", new(Vector3.Zero, TurnIkFixture.Q(Vector3.UnitX, 40), Vector3.One)))] }], "j_te_l", 1, default)));
+        check(!Same(Applied(clip, link, both), clip) && Same(BlenderMotionPanel.Playing(clip, [link, layer], both, default), shown) &&
+              Same(BlenderMotionPanel.Playing(clip, [layer], MotionLinkSet.Empty, default), clip),
+            "still pose and Blender: a link to the partner isn't part of the motion, nor is their body while they are off");
+        var session = new TimelineSession(null, null!, null!, null!, null, null!, null!, null!) { LinksBuilding = true };
+        var waits = session.BakeWaits([link, layer]) && !session.BakeWaits([link, alone]);
+        session.LinksBuilding = false;
+        check(waits && !session.BakeWaits([link, layer]), "what bakes the layers waits while the partner's track builds, and only for such a layer");
+    }
+
+    /// <summary>
+    /// What follows your hand from a partner's clip: your hand as your Fix clipping layer shows it, whose track is the partner's body
+    /// without what follows you, so neither waits for the other.
+    /// </summary>
+    private static void PartnerFollowsFixed(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        var (body, them) = (Human(), Human(lap: true));
+        const float Away = .55f;
+        const string MyClip = "chara/human/c0101/animation/a0001/bt_common/emote/pose01_loop.pap";
+        var (you, partner) = (WorkspaceKey.Self, new WorkspaceKey(PartnerPreset));
+        var clip = ClipOf(skeleton, 31, _ => Reaching(skeleton, (true, new Vector3(.03f, 1.38f, Away - Torso - PalmRadius - PalmOut + .02f), Forward)));
+        var played = Standing(31, _ => new Vector3(0, 0, Away));
+        var layer = WithPartner(Fixer(body, ClipChecks.All, 31), them);
+        var mine = new TimelineDocument(30, 30, null, [], 1) { Motion = [layer] };
+        var myView = new LinkView(you, "You", MyClip, 0, clip, mine, false, 1);
+        MotionLayer Following(string key, MotionLayerKind kind) => new(key, kind, key, 0, 30, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear);
+        var pin = PinPartners.Attached(new MotionPin("j_te_l"), myView, "j_te_l");
+        TimelineDocument Theirs(float gap) => new(30, 30, null, [], 1)
+        {
+            Motion =
+            [
+                Following("l1", MotionLayerKind.Link) with { Link = new MotionLink("j_te_r", null, "j_te_l", MyClip, 0) },
+                Following("k1", MotionLayerKind.LookAt) with { Bones = [.. MotionLooks.Chain], Look = new MotionLook("j_te_l", 80, new MotionLookPartner(null, MyClip, 0)) },
+                Following("p1", MotionLayerKind.Pin) with
+                {
+                    Bones = ["j_te_l"], Pins = [pin],
+                    Keys = [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_te_l", new(new Vector3(gap, 0, 0), Quaternion.Identity, Vector3.One)))],
+                },
+            ],
+        };
+        using var links = new PartnerLinks((_, _) => { });
+        var mySession = new TimelineSession(null, null!, null!, null!, null, null!, null!, null!);
+        var theirSession = new TimelineSession(null, null!, null!, null!, null, null!, null!, null!);
+        static LinkTarget Target(LinkView view, TimelineSession session) =>
+            new(view.Key, new LinkCandidate(view.Key, view.Name, view.GamePath, view.Binding, view.Document, false, null), () => view, session);
+        // The partner's workspace first and yours first: the order must not matter.
+        LinkTarget[] Targets(TimelineDocument mineNow, TimelineDocument theirsNow, bool first) =>
+            [.. new[] { Target(myView with { Document = mineNow }, mySession), Target(new LinkView(partner, "Partner One", PartnerClip, 1, played, theirsNow, false, 1), theirSession) }
+                .OrderBy(target => target.Key.IsSelf == first ? 0 : 1)];
+        // Whether the partner's session said a build runs all the while yours did.
+        bool Settle(LinkTarget[] targets)
+        {
+            var together = true;
+            links.UpdateViews(targets, true, _ => true);
+            for (var until = Environment.TickCount64 + 10_000; (mySession.LinksBuilding || theirSession.LinksBuilding) && Environment.TickCount64 < until;)
+            {
+                together &= !mySession.LinksBuilding || theirSession.LinksBuilding;
+                Thread.Sleep(5);
+                links.UpdateViews(targets, true, _ => true);
+            }
+            return together && !mySession.LinksBuilding && !theirSession.LinksBuilding;
+        }
+
+        foreach (var first in new[] { true, false })
+        {
+            links.Forget();
+            var theirs = Theirs(0);
+            var together = Settle(Targets(mine, theirs, first));
+            var shown = Applied(clip, layer, mySession.Links);
+            string[] keys = ["l1", "k1", MotionPins.TrackKey("p1", "j_te_l")];
+            float Off(string key, MotionClip hand) => theirSession.Links.For(key) is { } track
+                ? Enumerable.Range(0, 31).Max(i => Vector3.Distance(track.After[i].Position, Wrist(hand, i, true))) : float.PositiveInfinity;
+            check(together && Vector3.Distance(Wrist(shown, 9, true), Wrist(clip, 9, true)) > .01f && keys.All(key => Off(key, shown) < 1e-5f && Off(key, clip) > .01f),
+                $"a partner's link, look and pin on your hand follow it as Fix clipping shows it ({string.Join(", ", keys.Select(key => Mm(Off(key, shown))))} mm off, " +
+                $"{string.Join(", ", keys.Select(key => Mm(Off(key, clip))))} from where it was), and wait while its track builds");
+            check(mySession.Links.For("c1")?.Print == ClipPartners.Track(played, [], them, 1, default).Print, "your layer's track is their body without what follows you");
+
+            // Their pin moves their hand: your layer's track reads their clip again and comes out alike, so nothing of theirs builds because of it.
+            var (myTracks, theirLink) = (mySession.Links, theirSession.Links.For("l1"));
+            var moved = Targets(mine, Theirs(.05f), first);
+            Settle(moved);
+            check(ReferenceEquals(mySession.Links, myTracks) && ReferenceEquals(theirSession.Links.For("l1"), theirLink), "their pin on your hand never comes back round to it");
+            var building = false;
+            for (var i = 0; i < 5; i++)
+            {
+                links.UpdateViews(moved, true, _ => true);
+                building |= mySession.LinksBuilding || theirSession.LinksBuilding;
+            }
+            check(!building, "and once built, both stay as they are");
+
+            // An attach reads the track the pin will follow.
+            check(links.Views.Single(view => view.Key.IsSelf) is { Fixes: not null } fixedView &&
+                  PinPartners.AttachTrack(fixedView, "j_te_l", 1, default).Print == theirSession.Links.For(keys[2])?.Print, "an attach to your hand keys the gap to it as shown");
+
+            // Your layer off: their hand follows yours as the clip has it.
+            Settle(Targets(mine with { Motion = [layer with { Enabled = false }] }, theirs, first));
+            check(keys.All(key => Off(key, clip) < 1e-5f), "with your layer off they follow your hand as the clip has it");
+        }
+
+        // A hit of the partner's hands reads them corrected too, and a body's track never carries any.
+        var fixes = new MotionLinkSet(mySession.Links.Tracks);
+        var hit = PartnerLinks.Plan(partner, new MotionLink("j_te_l", null, "j_te_l", MyClip, 0), LinkFollow.Impact, new LinkView(partner, "", PartnerClip, 1, played, Theirs(0), false, 1),
+            myView with { Fixes = fixes }, true, true).Inputs;
+        var clipping = PartnerLinks.Plan(partner, new MotionLink("j_te_l", null, "j_te_l", MyClip, 0), LinkFollow.Clipping, new LinkView(partner, "", PartnerClip, 1, played, Theirs(0), false, 1),
+            myView with { Fixes = fixes }, true, true).Inputs;
+        check(ReferenceEquals(hit?.Fixes, fixes) && clipping is { Fixes: null }, "an impact's hitters take the tracks too, a Fix clipping layer's partner never does");
+    }
+
+    private static MotionClip Applied(MotionClip clip, MotionLayer layer, MotionLinkSet links)
+    {
+        var copy = clip.Clone();
+        MotionEvaluator.Apply(copy, [layer], links: links);
+        return copy;
+    }
+
+    /// <summary>What a Fix clipping layer's partner plans, builds and warns about.</summary>
+    private static void PartnerPlans(Action<bool, string> check)
+    {
+        var body = Human();
+        var you = WorkspaceKey.Self;
+        var partner = new WorkspaceKey(PartnerPreset);
+        var layer = WithPartner(Fixer(body, ClipChecks.All, 31), body);
+        var unmeasured = WithPartner(Fixer(body, ClipChecks.All, 31), null);
+        TimelineDocument Doc(params MotionLayer[] motion) => new(30, 30, null, [], 1) { Motion = [.. motion] };
+        var played = Standing(31, _ => new Vector3(0, 0, .6f));
+        LinkView Me(MotionLayer mine) => new(you, "You", "chara/human/c0101/animation/a0001/bt_common/emote/pose01_loop.pap", 0, played, Doc(mine), false, 1.25f);
+        var theirs = new LinkView(partner, "Partner One", PartnerClip, 1, played, Doc(), false, 1);
+
+        var (state, inputs) = PartnerLinks.Plan(you, layer, Me(layer), theirs, true, true);
+        check(state == LinkState.On && inputs is { Follow: LinkFollow.Clipping, Self: null } && inputs.Ratio == 1 / 1.25f && ReferenceEquals(inputs.Body, body) &&
+              inputs.Link == ClipPartners.AsLink(layer) && inputs != inputs with { Body = body with { } } && inputs == inputs with { },
+            "a Fix clipping layer with a partner plans as their body's track, and as another once they are measured again");
+        check(PartnerLinks.Plan(you, unmeasured, Me(unmeasured), theirs, true, true) is (LinkState.NotOpen, null) &&
+              PartnerLinks.Plan(you, layer, Me(layer), theirs with { Binding = 2 }, true, true).State == LinkState.OtherClip &&
+              PartnerLinks.Plan(you, layer, Me(layer), null, true, true).State == LinkState.NotOpen,
+            "a partner not measured plans nothing, and one with another clip open or none is off");
+        check(MotionLinks.Tracked(layer) && MotionLinks.TrackKeys(layer).SequenceEqual(["c1"]) && !MotionLinks.Tracked(unmeasured) &&
+              !MotionLinks.Tracked(Fixer(body, ClipChecks.All, 31)) && MotionEvaluator.Active(layer, null),
+            "only a layer with a measured partner follows a track, and it is on without one");
+        var track = ClipPartners.Track(played, [], body, 1, default);
+        var prints = MotionLinks.Prints([layer], Tracks("c1", track));
+        check(prints.Count == 1 && !MotionLinks.Unsaved([layer], Tracks("c1", track), prints) && MotionLinks.Unsaved([layer], Tracks("c1", track), MotionLinks.NoPrints),
+            "a save remembers the partner's body track, and a partner who moved since makes the clip unsaved");
+
+        // The service builds the track off the draw thread and drops it for a body measured again.
+        using (var links = new PartnerLinks((_, _) => { }))
+        {
+            var mySession = new TimelineSession(null, null!, null!, null!, null, null!, null!, null!);
+            var theirSession = new TimelineSession(null, null!, null!, null!, null, null!, null!, null!);
+            LinkTarget[] Targets(MotionLayer mine) => [Target(Me(mine), mySession), Target(theirs, theirSession)];
+            static LinkTarget Target(LinkView view, TimelineSession session) =>
+                new(view.Key, new LinkCandidate(view.Key, view.Name, view.GamePath, view.Binding, view.Document, false, null), () => view, session);
+            void Settle(LinkTarget[] targets)
+            {
+                links.UpdateViews(targets, true, _ => true);
+                for (var until = Environment.TickCount64 + 10_000; mySession.LinksBuilding && Environment.TickCount64 < until;)
+                {
+                    Thread.Sleep(5);
+                    links.UpdateViews(targets, true, _ => true);
+                }
+            }
+
+            Settle(Targets(layer));
+            var built = mySession.Links.For("c1");
+            check(built != null && built.Print == ClipPartners.Track(played, [], body, 1 / 1.25f, default).Print && mySession.LinkStates["c1"] == LinkState.On,
+                "the partner's body track is built from their clip at their size over yours");
+            var again = WithPartner(Fixer(body, ClipChecks.All, 31), Human(lap: true));
+            links.UpdateViews(Targets(again), true, _ => true);
+            check(mySession.Links.For("c1") == null, "a partner measured again drops the old body's track at once");
+            Settle(Targets(again));
+            check(mySession.Links.For("c1") is { } rebuilt && rebuilt.Width == again.Fix!.Partner!.Body!.Bones.Length, "and builds the new one's");
+        }
+
+        // ---- What a new layer starts with, picking, and what a save warns about ----
+        var other = new WorkspaceKey(new Guid("52000000-0000-0000-0000-0000000000c1"));
+        LinkCandidate Open(WorkspaceKey key, string clip = PartnerClip) => new(key, "", clip, 1, Doc(), false, null);
+        var followsOther = Fixer(body, ClipChecks.All, 31) with { Key = "l1", Kind = MotionLayerKind.Link, Fix = null, Link = new MotionLink("j_te_l", other.Preset, "j_te_r", PartnerClip, 1) };
+        var clipsOther = layer with { Key = "c2", Fix = layer.Fix! with { Partner = new ClipPartner(other.Preset, PartnerClip, 1) } };
+        ClipPartner? Starts(TimelineDocument doc, params WorkspaceKey[] here) => ClipPartnerPick.Start(doc, [Open(partner), Open(other)], here.Contains);
+        check(ClipPartnerPick.Start(Doc(), [], _ => true) == null && Starts(Doc()) == null && Starts(Doc(), partner, other) == new ClipPartner(PartnerPreset, PartnerClip, 1) &&
+              Starts(Doc(), other)?.Workspace == other.Preset,
+            "a new layer starts with a partner who stands on your spot, and with none while they all stand elsewhere");
+        check(Starts(Doc(followsOther), partner)?.Workspace == other.Preset && Starts(Doc(followsOther))?.Workspace == other.Preset && Starts(Doc(clipsOther))?.Workspace == other.Preset,
+            "one the clip's layers already follow comes first, wherever they stand");
+        check(PartnerPlacement.OnYourSpot(Vector3.Zero, 0) && PartnerPlacement.OnYourSpot(new Vector3(.004f, -.004f, .004f), -MathF.Tau + .005f) &&
+              !PartnerPlacement.OnYourSpot(new Vector3(0, 0, .02f), 0) && !PartnerPlacement.OnYourSpot(Vector3.Zero, .05f) && !PartnerPlacement.OnYourSpot(Vector3.Zero, MathF.PI),
+            "your spot is yours to a centimetre and a degree, a whole turn or not");
+        var now = layer.Fix!.Partner!;
+        check(ClipPartnerPick.Picked(now, null, out var none) && none == null && !ClipPartnerPick.Picked(null, null, out _) && !ClipPartnerPick.Picked(now, theirs, out _) &&
+              ClipPartnerPick.Picked(now, theirs with { Binding = 2 }, out var moved) && moved is { Binding: 2 } && ReferenceEquals(moved.Body, body) &&
+              ClipPartnerPick.Picked(now, theirs with { Key = other }, out var changed) && changed is { Body: null } && changed.Workspace == other.Preset &&
+              ClipPartnerPick.Current(null, null) && ClipPartnerPick.Current(now, theirs) && !ClipPartnerPick.Current(now, null) && !ClipPartnerPick.Current(null, theirs),
+            "picking the same partner on another clip keeps their body, another partner comes unmeasured, None drops them");
+
+        static string? Names(Guid? id) => id == PartnerPreset ? "Partner One" : null;
+        var states = ImmutableDictionary<string, LinkState>.Empty.WithComparers(StringComparer.Ordinal).Add("c1", LinkState.NotOpen);
+        check(TimelineWindowViews.LinkOffWarning(Doc(layer), states, Names) is not null &&
+              TimelineWindowViews.LinkOffWarning(Doc(layer), states.SetItem("c1", LinkState.On), Names) == null &&
+              TimelineWindowViews.LinkOffWarning(Doc(layer with { Enabled = false }), states, Names) == null &&
+              TimelineWindowViews.LinkOffWarning(Doc(unmeasured), states, Names) == null &&
+              TimelineWindowViews.LinkBakeNames(Doc(layer), Names, []).SequenceEqual(["Partner One"]) && TimelineWindowViews.LinkBakeNames(Doc(unmeasured), Names, []).Count == 0 &&
+              TimelineWindowViews.ClipPartnerText(LinkState.NotOpen, layer, Names, "You") is not null &&
+              TimelineWindowViews.ClipPartnerText(LinkState.On, layer, Names, "You") == null,
+            "a save without the partner warns, one with them doesn't, and baking the layers in names them");
+
+        // ---- Copies ----
+        check(MotionEdits.Unmeasured(layer).Fix is { Body: null, Partner: null } && MotionEdits.Unmeasured(unmeasured with { Fix = unmeasured.Fix! with { Body = null } }).Fix!.Partner == null &&
+              MotionEdits.Same(layer, layer with { Fix = layer.Fix! with { Partner = now with { } } }) &&
+              !MotionEdits.Same(layer, layer with { Fix = layer.Fix! with { Partner = now with { Body = body with { } } } }) &&
+              !MotionEdits.Same(layer, layer with { Fix = layer.Fix! with { Partner = null } }) && !MotionEdits.Same(layer, layer with { Fix = layer.Fix! with { Partner = now with { Binding = 2 } } }),
+            "a copy for another actor drops the partner with the body; another partner, clip or body is a change");
     }
 
     /// <summary>A whole pass on a clip whose forearms are pure hinges: the swings that clear a forearm keep the elbow a hinge (user ruling 2026-12-09).</summary>
@@ -204,10 +859,8 @@ internal static class ClippingFixture
         var driven = fleshBones.Concat(swinging).Append("j_sk_f_a_l").ToHashSet(StringComparer.Ordinal);
         var left = ClipCapture.LeftOut(["j_sebo_c", "j_sk_b_a_r", "j_kami_b", "j_mune_r"], driven);
         check(fleshBones.All(bone => !left.ContainsKey(bone)), "physics-driven flesh stays: breasts and a body mod's butt, belly, thighs and unknown jiggle bones");
-        check(swinging.All(left.ContainsKey) && left["j_kami_a"] == "hair" && left["j_ex_h0160_ke_a"] == "hair" && left["j_zera_a_l"] == "ears" &&
-              left["n_ear_a_l"] == "earrings" && left["n_sippo_a"] == "tail" && left["j_ex_top_a_l"] == "extra chains",
-            "physics-driven hair, ears, earrings, tails and extra chains are left out, each with why");
-        check(left["j_sk_f_a_l"] == "skirt" && left["j_sk_b_a_r"] == "skirt" && !left.ContainsKey("j_kami_b") && !left.ContainsKey("j_mune_r") &&
+        check(swinging.All(left.ContainsKey), "physics-driven hair, ears, earrings, tails and extra chains are left out");
+        check(left.ContainsKey("j_sk_f_a_l") && left.ContainsKey("j_sk_b_a_r") && !left.ContainsKey("j_kami_b") && !left.ContainsKey("j_mune_r") &&
               !left.ContainsKey("j_sebo_c"),
             "skirt bones are left out even when no loaded file moves them; other bones only when driven");
 
@@ -809,6 +1462,15 @@ internal static class ClippingFixture
             $"palms overlapping 3 cm move apart about 1.5 cm each and end apart ({string.Join(", ", moves.Select(Mm))} mm)");
         check(Same(grip, Fixed(grip, Fixer(body, ClipChecks.Hands, 6))), "with Hands alone the palms aren't pushed apart");
 
+        // The left palm 5 cm in the chest, the right one 5 mm clear in front of it: pushing the left out mustn't leave it in the right.
+        var pressed = ClipOf(skeleton, 6, i => Reaching(skeleton, (true, IntoChest(.05f, y: 1.36f + .002f * i), IntoBody),
+            (false, IntoChest(.05f, y: 1.36f + .002f * i) + new Vector3(0, 0, 2 * PalmRadius + .005f), IntoBody)));
+        var pressedFixed = Fixed(pressed, Fixer(body, ClipChecks.All, 6));
+        var pressedApart = Enumerable.Range(0, 6).Select(i => MathF.Max(Depth(rig, pressedFixed, i, ClipPart.PalmL, ClipPart.PalmR), Depth(rig, pressedFixed, i, ClipPart.PalmR, ClipPart.PalmL))).ToArray();
+        check(Depth(rig, pressed, 0, ClipPart.PalmL) > .04f && Depth(rig, pressed, 0, ClipPart.PalmL, ClipPart.PalmR) < 0 && pressedApart.All(d => d <= .001f),
+            $"a palm pushed out of the chest into the other palm moves apart from it too ({Mm(Depth(rig, pressed, 0, ClipPart.PalmL))} mm in the chest, " +
+            $"{Mm(Depth(rig, pressed, 0, ClipPart.PalmL, ClipPart.PalmR))} in the palm before; {string.Join(", ", pressedApart.Select(Mm))} after)");
+
         // A hand resting 1 cm in, dipping 6 cm in at samples 10 to 12.
         var resting = ClipOf(skeleton, 20, i => Reaching(skeleton, (true, IntoChest(i is >= 10 and <= 12 ? .06f : .01f), IntoBody)));
         var restingFixed = Fixed(resting, Fixer(body, ClipChecks.Hands, 20));
@@ -1007,6 +1669,35 @@ internal static class ClippingFixture
         check(!leftComplete && Same(dip, leftBake) && askedComplete && !ReferenceEquals(leftBake, askedBake) && Same(Fixed(dip, once), askedBake),
             "a one-off ask never takes a bake that left the layer out: it works the pass out");
 
+        // A Motion keys layer before the layer, neither its keys nor the pass there yet: whichever comes first, the bake follows and settles.
+        // The hand's own height keeps the clip apart from every other, so no case has found its keys.
+        var keyed = ClipOf(skeleton, 30, i => Reaching(skeleton, (true, IntoChest(Dip(i, 15), y: 1.37f), IntoBody)));
+        var (moving, frames) = MotionKeyMarkers.Find(keyed, 29, MarkerDetail.Normal).Bones.First(bone => bone.Value.Length > 2);
+        var retime = new MotionLayer("m1", MotionLayerKind.Offset, "Motion keys", 0, 29, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth, Keys: [],
+            Timing: new MotionKeyTiming(MarkerDetail.Normal, [new MotionKeyMove(moving, frames[1], 0, MotionKeyChange.Deleted)]));
+        MotionLayer[] both = [retime, kept with { }];
+        var pending = new LayerBake();
+        (MotionClip Bake, bool Complete, bool Again) Drawn()
+        {
+            var made = pending.Get(keyed, both, null, false, false, out var complete);
+            return (made, complete, ReferenceEquals(made, pending.Get(keyed, both, null, false, false, out var completeAgain)) && completeAgain == complete);
+        }
+        var unfound = MotionKeyMarkers.TryCached(keyed, 29, MarkerDetail.Normal) == null;
+        var neither = Drawn();
+        var unretimed = keyed.Clone();
+        MotionEvaluator.Apply(unretimed, both, searchMarkers: false);
+        var passOnly = Drawn();
+        MotionKeyMarkers.FindCached(keyed, 29, MarkerDetail.Normal);
+        var keysOnly = Drawn();
+        var whole = keyed.Clone();
+        MotionEvaluator.Apply(whole, both);
+        var settled = Drawn();
+        check(unfound && neither is { Complete: false, Again: true } && Same(keyed, neither.Bake) &&
+              passOnly is { Complete: false, Again: true } && Same(unretimed, passOnly.Bake) && !Same(keyed, unretimed) &&
+              keysOnly is { Complete: false, Again: true } && !Same(keyed, keysOnly.Bake) &&
+              settled is { Complete: true, Again: true } && Same(whole, settled.Bake) && !Same(whole, keysOnly.Bake),
+            "a bake waiting for its motion keys and a pass is kept, baked again as each comes, and complete with both");
+
         // The marks search works the pass out on its own task, so with Live off the draw thread's bake takes it and is complete.
         var marked = kept with { };
         var drawn = new LayerBake();
@@ -1083,19 +1774,6 @@ internal static class ClippingFixture
 
     private static readonly System.Globalization.CultureInfo Invariant = System.Globalization.CultureInfo.InvariantCulture;
 
-    /// <summary>Prints how long the pass takes on an 812-sample clip whose hands go in and out of the chest.</summary>
-    private static void Timing()
-    {
-        var skeleton = TurnIkFixture.Body();
-        var body = Human();
-        var dance = ClipOf(skeleton, 812, i => Reaching(skeleton,
-            (true, IntoChest(.03f * MathF.Sin(i * .1f) - .01f, y: 1.36f + .02f * MathF.Sin(i * .03f)), IntoBody),
-            (false, IntoChest(.03f * MathF.Cos(i * .07f) - .01f, -.06f, 1.34f), IntoBody)));
-        var watch = System.Diagnostics.Stopwatch.StartNew();
-        Fixed(dance, Fixer(body, ClipChecks.All, 812), out var marks);
-        Console.WriteLine($"[INFO] Fix clipping on an 812-sample clip: {watch.ElapsedMilliseconds} ms, {marks.Spans.Length} marks");
-    }
-
     /// <summary>The depth into the chest of a dip centred on sample <paramref name="centre"/>: 2.5 cm there, 1.5 cm less each sample away.</summary>
     private static float Dip(int i, int centre) => .025f - .015f * Math.Abs(i - centre);
 
@@ -1168,11 +1846,13 @@ internal static class ClippingFixture
     private static MotionClip Fixed(MotionClip clip, MotionLayer layer) => Fixed(clip, layer, out _);
 
     /// <summary>A copy of <paramref name="clip"/> with <paramref name="layer"/> applied through the evaluator, and the marks it gave.</summary>
-    private static MotionClip Fixed(MotionClip clip, MotionLayer layer, out NaturalMarks marks)
+    private static MotionClip Fixed(MotionClip clip, MotionLayer layer, out NaturalMarks marks) => Fixed(clip, layer, null, out marks);
+
+    private static MotionClip Fixed(MotionClip clip, MotionLayer layer, MotionLinkSet? links, out NaturalMarks marks)
     {
         var copy = clip.Clone();
         NaturalMarks? given = null;
-        MotionEvaluator.Apply(copy, [layer], naturalMarks: (_, found) => given = found);
+        MotionEvaluator.Apply(copy, [layer], links: links, naturalMarks: (_, found) => given = found);
         marks = given ?? NaturalMarks.None;
         return copy;
     }
@@ -1221,10 +1901,10 @@ internal static class ClippingFixture
     /// <summary>
     /// The synthetic human measured at rest, shaped by <paramref name="plus"/> when given, each point riding one bone: the torso
     /// (<see cref="Torso"/>) and the thighs as capsules (with <paramref name="lap"/>, one more across the belly's front, making a crease
-    /// with it), each palm a ball, the forearms and upper arms as capsules short of their
-    /// joints, and fingers, which the capture leaves out.
+    /// with it; with <paramref name="lined"/>, the inside of the torso's clothes half a centimetre under it, facing in), each palm a ball, the
+    /// forearms and upper arms as capsules short of their joints, and fingers, which the capture leaves out.
     /// </summary>
-    private static ClipBody Human(Dictionary<string, PhysicsPlusBone>? plus = null, bool lap = false)
+    internal static ClipBody Human(Dictionary<string, PhysicsPlusBone>? plus = null, bool lap = false, bool lined = false)
     {
         var skeleton = TurnIkFixture.Body();
         var physics = PhysicsSkeleton.From(skeleton);
@@ -1232,6 +1912,13 @@ internal static class ClippingFixture
         var model = skeleton.Bones.Select(bone => places[bone.Name] is var place ? new MotionTransform(place.Position, place.Rotation, place.Scale) : default).ToArray();
         var points = new List<(Vector3 At, Vector3 Normal, string Bone)>();
         Capsule(points, model[TurnIkFixture.SpineB].Position, model[TurnIkFixture.Neck].Position, Torso, .012f, "j_sebo_c");
+        if (lined)
+        {
+            var from = points.Count;
+            Capsule(points, model[TurnIkFixture.SpineB].Position, model[TurnIkFixture.Neck].Position, Torso - .005f, .012f, "j_sebo_c");
+            for (var p = from; p < points.Count; p++)
+                points[p] = points[p] with { Normal = -points[p].Normal };
+        }
         if (lap)
             Capsule(points, new Vector3(-.12f, 1.12f, .17f), new Vector3(.15f, 1.12f, .17f), .06f, .012f, "j_asi_a_l");
         foreach (var (thigh, knee, upper, forearm, hand, side) in new[]

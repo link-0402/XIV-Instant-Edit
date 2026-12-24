@@ -92,7 +92,7 @@ internal sealed class HairSkeletonService(
             if (measured.Note.Length > 0)
                 notes.Add(measured.Note);
             notes.AddRange(measured.Warnings);
-            return new HairPlayerBody(race.Value, measured.Body, measured.Skeleton);
+            return new HairPlayerBody(race.Value, measured.Body, measured.Skeleton, measured.Shape);
         }
         catch (Exception e)
         {

@@ -12,9 +12,11 @@ internal sealed class SkinToneComparison
 {
     /// <summary> A colour difference this big in any channel (5 of 255) shows as a seam. </summary>
     public const float ColourLimit = 0.02f;
-    /// <summary> Skin tone influence and mask differences this big show, as at the neck. </summary>
+    /// <summary> Mask differences this big show. </summary>
     public const float ChannelLimit = 0.03f;
-    /// <summary> Colour differences below a step of 255 aren't worth a fix. </summary>
+    /// <summary> A skin tone influence difference this big was seen at the neck on dark skin. </summary>
+    public const float InfluenceLimit = 0.007f;
+    /// <summary> Colour and skin tone influence differences below a step of 255 aren't worth a fix. </summary>
     private const float ColourFloor = 1f / 255f;
     /// <summary> Below this skin tone influence the detail tile doesn't show, so its settings don't matter. </summary>
     private const float TileVisible = 0.05f;
@@ -42,7 +44,7 @@ internal sealed class SkinToneComparison
         : new SkinToneComparison { Target = target, Base = @base, Points = 0, TargetSample = target.Whole, BaseSample = @base.Whole };
 
     public bool ColourDiffers => TargetSample.Colour is { } t && BaseSample.Colour is { } b && MaxAbs(t - b) > ColourFloor;
-    public bool InfluenceDiffers => TargetSample.Influence is { } t && BaseSample.Influence is { } b && MathF.Abs(t - b) > ChannelLimit;
+    public bool InfluenceDiffers => TargetSample.Influence is { } t && BaseSample.Influence is { } b && MathF.Abs(t - b) > ColourFloor;
     public bool ShineDiffers => MaskOffset != Vector3.Zero;
 
     /// <summary> What the mask's red, green and blue move by to reach the base's; channels within <see cref="ChannelLimit"/> stay. </summary>
@@ -149,8 +151,9 @@ internal sealed class SkinToneComparison
             findings.Add(new NeckSeamFinding("Colour multiplier", Join(kt), Join(kb), NeckSeamSeverity.Problem,
                 "Tints the diffuse texture (g_DiffuseColor). Different values cause a colour mismatch.", NeckSeamFixKind.Material));
         if (TargetSample.Influence is { } ti && BaseSample.Influence is { } bi)
-            findings.Add(new NeckSeamFinding("Skin tone influence", $"{ti:0.00}", $"{bi:0.00}", InfluenceDiffers ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
-                $"How much the character's skin colour tints the diffuse (normal map blue) {where}: the {t} takes {ti * 100:0}% of it, the {b} {bi * 100:0}%." +
+            findings.Add(new NeckSeamFinding("Skin tone influence", $"{ti:0.000}", $"{bi:0.000}",
+                MathF.Abs(ti - bi) > InfluenceLimit ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
+                $"How much the character's skin colour tints the diffuse (normal map blue) {where}: the {t} takes {ti * 100:0.#}% of it, the {b} {bi * 100:0.#}%." +
                 (InfluenceDiffers
                     ? " While they differ, the parts only match for one skin colour. The fix copies the base's value to the target."
                     : ""),

@@ -42,9 +42,10 @@ internal static class MotionSmoothing
         var step = clip.Frame(1) - clip.Frame(0);
         if (!(step > 0))
             return;
-        var reach = (int)MathF.Floor(layer.Window / 2f / step + 1e-4f);
         var wraps = MotionEvaluator.Wraps(layer, loop);
         var period = clip.Samples - 1;
+        // The most a window reaches round a loop of one frame or more; a shorter one would only average the same samples again.
+        var reach = (int)MathF.Floor(MathF.Min(layer.Window / 2f / step + 1e-4f, MaxWindow / 2f * period + 1));
         // Round a loop the samples carry on past both ends of the clip, so every window there is whole.
         var pad = wraps ? reach : 0;
         var count = clip.Samples + 2 * pad;
@@ -92,7 +93,7 @@ internal static class MotionSmoothing
                     continue;
                 // The tent of half-width r round e0 weighs sample e0 + k by r + 1 - |k|, (r + 1)² in all.
                 var e0 = i + pad;
-                double total = (r + 1) * (r + 1);
+                var total = (r + 1.0) * (r + 1);
                 for (var c = 0; c < Parts; c++)
                     sum[c] = (twice[(e0 + r + 2) * Parts + c] - 2 * twice[(e0 + 1) * Parts + c] + twice[(e0 - r) * Parts + c]) / total;
                 var value = clip.Get(i, b);

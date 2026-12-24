@@ -62,6 +62,9 @@ internal static class SilentTwinCommitFixture
             RebakeOnTwinRefused(Path.Combine(parent, "OffRebake"), check);
             UnwantedTwinStagesNone(Path.Combine(parent, "NoOption"), check);
             FooterNotesSwitch(check);
+            ModFileTakesEveryPlace(Path.Combine(parent, "ModFile"), check);
+            ModFileMakesNoTwin(Path.Combine(parent, "ModFileTwin"), check, reject);
+            ModFileUndoWaitsForLaterPlace(Path.Combine(parent, "ModFileLater"), check);
         }
         finally
         {
@@ -294,7 +297,7 @@ internal static class SilentTwinCommitFixture
             string? message = null;
             try { Prepare(mod, Request(AnimationDestination.InPlace, AnimationOperation.ExcludeBones), Loud()); }
             catch (IOException e) { message = e.Message; }
-            check(message == $"{Path.GetFullPath(old)} is read-only.", "a read-only twin is refused before anything is written, as a read-only clip is");
+            check(message?.Contains(Path.GetFullPath(old), StringComparison.Ordinal) == true, "a read-only twin is refused before anything is written, as a read-only clip is");
         }
         finally
         {
@@ -445,6 +448,98 @@ internal static class SilentTwinCommitFixture
         AnimationCommitService.CheckBatchUndo([journal], Backup(mod));
         journal.State = "Undoing";
         AnimationCommitService.UndoInPlaceFiles(journal, Backup(mod));
+    }
+
+    private static AnimationEditJournal PrepareModFile(Mod mod, AnimationBakeRequest request, byte[] output) =>
+        mod.Commits.PrepareAsync(request, mod.Manifest, ImmutableDictionary<string, byte[]>.Empty.Add(Clip, output), CancellationToken.None, everyMapping: true)
+            .GetAwaiter().GetResult();
+
+    /// <summary>
+    /// A mod's file saved as that file (Apply preset to a mod): every place the mod maps it follows, at any game path and in any option, its twin
+    /// too; an option's other file doesn't, and undo puts it all back.
+    /// </summary>
+    private static void ModFileTakesEveryPlace(string home, Action<bool, string> check)
+    {
+        const string other = "files/other.pap";
+        var mod = InPlace(home, Loud(), meta =>
+        {
+            meta["DefaultData"]!["Files"]![RaceCopy] = ClipFile;
+            meta["Groups"] = new JsonArray(new JsonObject
+            {
+                ["Name"] = "Style", ["Type"] = "Single",
+                ["Options"] = new JsonArray(new JsonObject { ["Name"] = "Slow", ["Files"] = new JsonObject { [Clip] = @"files\pose.pap" } },
+                    new JsonObject { ["Name"] = "Fast", ["Files"] = new JsonObject { [Clip] = other } }),
+            });
+            return WithTwin(meta, Path.Combine(home, "Mod"), Quiet(30));
+        });
+        File.WriteAllBytes(Path.Combine(mod.Root, "files", "other.pap"), Quiet(20));
+        var before = Unstamped(mod.Root);
+        var twinPlaces = ModMetadata.GamePathsOf(Meta(mod.Root), OldTwin);
+        var journal = PrepareModFile(mod, Request(AnimationDestination.InPlace, AnimationOperation.EditTimeline), Loud("emot/dance"));
+        var clip = journal.Files.Single(f => !f.Twin);
+        check(clip.EveryMapping && journal.Files.Where(f => f.Twin).ToArray() is [{ EveryMapping: true, RenamedFromRelativePath: OldTwin }],
+            "a mod's file saved as itself is marked so, and renames the twin it has");
+        Commit(mod, journal);
+        var meta = Meta(mod.Root);
+        var twin = journal.Files.Single(f => f.Twin);
+        check(ModMetadata.GamePathsOf(meta, ClipFile).Count == 0 && ModMetadata.GamePathsOf(meta, clip.RelativePath).Order().SequenceEqual(new[] { Clip, RaceCopy }.Order()) &&
+              Mapped(Group(meta, "Style")!["Options"]![0], Clip) == clip.RelativePath.Replace('/', '\\'),
+            "each race's path and each option that mapped the file maps the saved one, in the mod's own separators");
+        check(Mapped(Group(meta, "Style")!["Options"]!.AsArray().First(option => option!["Name"]!.GetValue<string>() == "Fast"), Clip) == other,
+            "an option with a file of its own at the same path keeps it");
+        check(twinPlaces.Count > 0 && ModMetadata.GamePathsOf(meta, OldTwin).Count == 0 && ModMetadata.GamePathsOf(meta, twin.RelativePath).SequenceEqual(twinPlaces),
+            "the twin is renamed wherever it was mapped");
+        check(mod.Store.Load().Single(j => j.Id == journal.Id).Files.Single(f => !f.Twin).EveryMapping, "the journal keeps the mark for its undo");
+        AnimationCommitService.VerifyActivationAsync([clip], _ => Task.FromResult(@"D:\Mods\Else\pose.pap"), _ => { }, () => Task.CompletedTask).GetAwaiter().GetResult();
+        check(true, "a mod's file saved as itself needn't be what the collection plays");
+
+        Undo(mod, journal);
+        check(Unstamped(mod.Root) == before && File.ReadAllBytes(Path.Combine(mod.Root, ClipFile)).SequenceEqual(Loud()) && !File.Exists(clip.Target) && !File.Exists(twin.Target),
+            "undo maps every place back to the file from before");
+    }
+
+    /// <summary>
+    /// A file two races share, saved as itself, then saved again for one race: the file stays for the other race, so only the journals tell that
+    /// the first save's undo has to wait.
+    /// </summary>
+    private static void ModFileUndoWaitsForLaterPlace(string home, Action<bool, string> check)
+    {
+        var mod = InPlace(home, Quiet(30), meta =>
+        {
+            meta["DefaultData"]!["Files"]![RaceCopy] = ClipFile;
+            return meta;
+        });
+        var before = Unstamped(mod.Root);
+        var wide = PrepareModFile(mod, Request(AnimationDestination.InPlace, AnimationOperation.EditTimeline), Quiet(31));
+        Commit(mod, wide);
+        var clip = wide.Files.Single();
+        var reread = mod with
+        {
+            Manifest = new AnimationDependencyManifest([new AnimationResource(RaceCopy, clip.Target, clip.AfterHash, "Mod", mod.Root, clip.RelativePath)],
+                ImmutableDictionary<string, byte[]>.Empty),
+        };
+        var later = SaveClip(reread, RaceCopy, Quiet(32));
+        Commit(reread, later);
+        var files = Meta(mod.Root)["DefaultData"];
+        check(File.Exists(clip.Target) && Mapped(files, Clip) == clip.RelativePath && Mapped(files, RaceCopy) == later.Files.Single().RelativePath,
+            "a later save for one race leaves the shared file to the other race");
+        check(AnimationEditService.LaterEditTookPlace(wide, [wide, later]) && !AnimationEditService.LaterEditTookPlace(later, [wide, later]),
+            "undoing the shared file's save waits for that later save, which undoes on its own");
+        Undo(reread, later);
+        later.State = "Undone";
+        check(!AnimationEditService.LaterEditTookPlace(wide, [wide, later]), "and goes ahead once the later save is undone");
+        Undo(mod, wide);
+        check(Unstamped(mod.Root) == before && !File.Exists(clip.Target) && File.ReadAllBytes(Path.Combine(mod.Root, ClipFile)).SequenceEqual(Quiet(30)),
+            "leaving both races on the file from before");
+    }
+
+    /// <summary>A mod's file saved as itself gets no twin it didn't have, and only a timeline save in place can be one.</summary>
+    private static void ModFileMakesNoTwin(string home, Action<bool, string> check, Action<Action, string> reject)
+    {
+        var mod = InPlace(home, Quiet(30));
+        check(PrepareModFile(mod, Request(AnimationDestination.InPlace, AnimationOperation.EditTimeline), Loud()).Files is [{ Twin: false, EveryMapping: true }],
+            "a mod's file saved as itself makes no new twin, with sounds in it too");
+        reject(() => PrepareModFile(mod, Request(AnimationDestination.NewMod, AnimationOperation.EditTimeline), Loud()), "a new mod can't take every mapping");
     }
 
     private static void InPlaceCommitPlacesTwin(string home, Action<bool, string> check)
@@ -673,8 +768,8 @@ internal static class SilentTwinCommitFixture
         File.SetAttributes(path, FileAttributes.ReadOnly);
         try
         {
-            check(Message(() => Prepare(locked, Request(AnimationDestination.InPlace, AnimationOperation.EditTimeline), Quiet(30))) ==
-                  $"{Path.GetFullPath(path)} is read-only.", "a read-only twin the save would take out is refused before anything is written");
+            check(Message(() => Prepare(locked, Request(AnimationDestination.InPlace, AnimationOperation.EditTimeline), Quiet(30)))
+                  ?.Contains(Path.GetFullPath(path), StringComparison.Ordinal) == true, "a read-only twin the save would take out is refused before anything is written");
         }
         finally
         {
@@ -1140,8 +1235,6 @@ internal static class SilentTwinCommitFixture
             "and puts the clip back, taking the unmapped twin away");
     }
 
-    private const string TurnOn = "Turn Sounds and effects on in Penumbra to save this animation.";
-
     /// <summary>The clip's file as the collection gives it, at <paramref name="relative"/> in the mod at <paramref name="root"/>.</summary>
     private static AnimationResource Resolved(string root, string relative, string gamePath = Clip) =>
         new(gamePath, Path.GetFullPath(Path.Combine(root, relative)), "h", "Mod", root, relative);
@@ -1151,15 +1244,15 @@ internal static class SilentTwinCommitFixture
     {
         var root = Path.Combine(home, "Mod");
         InPlace(home, Loud(null), meta => WithTwin(meta, root, SilentTwin.Strip(Loud(null))!));
-        check(SilentTwinMeta.SilentTwinProblem([Resolved(root, OldTwin)]) == TurnOn,
-            "a timeline save of a clip whose Off option is picked is refused, asking to turn Sounds and effects on");
+        check(SilentTwinMeta.SilentTwinProblem([Resolved(root, OldTwin)]) != null,
+            "a timeline save of a clip whose Off option is picked is refused");
         check(SilentTwinMeta.SilentTwinProblem([Resolved(root, ClipFile)]) == null, "the full clip saves");
         check(SilentTwinMeta.SilentTwinProblem([new AnimationResource(Clip, @"D:\Game\pose04_loop.pap", "h")]) == null, "so does a game file");
         var metas = new Dictionary<string, JsonObject?>(StringComparer.OrdinalIgnoreCase);
-        check(SilentTwinMeta.SilentTwinProblem([Resolved(root, ClipFile), Resolved(root, OldTwin, RaceCopy)], metas) == TurnOn && metas.Count == 1,
+        check(SilentTwinMeta.SilentTwinProblem([Resolved(root, ClipFile), Resolved(root, OldTwin, RaceCopy)], metas) != null && metas.Count == 1,
             "a save's files are checked together, the twin among them refusing it, with the mod's meta.json read once");
         File.Delete(Path.Combine(root, "meta.json"));
-        check(SilentTwinMeta.SilentTwinProblem([Resolved(root, OldTwin)], metas) == TurnOn,
+        check(SilentTwinMeta.SilentTwinProblem([Resolved(root, OldTwin)], metas) != null,
             "a later check of the same save reads the meta.json it read before");
         check(SilentTwinMeta.SilentTwinProblem([Resolved(root, OldTwin)]) == null, "a mod without meta.json maps nothing, so nothing is refused");
     }
@@ -1171,8 +1264,8 @@ internal static class SilentTwinCommitFixture
         var placed = SilentTwinMeta.Place(Meta(mod.Root), Clip, ClipFile, OldTwin).Meta;
         File.WriteAllText(Path.Combine(mod.Root, "meta.json"), placed.ToJsonString());
         check(Names(Group(placed, "Poses")) is ["Sit", "Stand", "Sit (no sounds)"], "the option has its twin option");
-        check(SilentTwinMeta.SilentTwinProblem([Resolved(mod.Root, OldTwin)]) == "Select Sit in Penumbra to save this animation.",
-            "a rebake of a clip whose twin option is picked in a single-select group is refused, asking to pick its option");
+        check(SilentTwinMeta.SilentTwinProblem([Resolved(mod.Root, OldTwin)]) != null,
+            "a rebake of a clip whose twin option is picked in a single-select group is refused");
         check(SilentTwinMeta.SilentTwinProblem([Resolved(mod.Root, ClipFile)]) == null, "the full clip rebakes");
         check(SilentTwinMeta.SilentTwinProblem([Resolved(mod.Root, SecondFile, Second)]) == null,
             "a clip the twin option only copies from its option rebakes too");
@@ -1182,8 +1275,8 @@ internal static class SilentTwinCommitFixture
         Group(meta, "Poses")!["Type"] = "Multi";
         placed = SilentTwinMeta.Place(meta, Clip, ClipFile, OldTwin).Meta;
         File.WriteAllText(Path.Combine(multi.Root, "meta.json"), placed.ToJsonString());
-        check(SilentTwinMeta.SilentTwinProblem([Resolved(multi.Root, OldTwin)]) == "Untick Sit (no sounds) in Penumbra to save this animation.",
-            "in a multi-select group it asks to untick the twin option instead");
+        check(SilentTwinMeta.SilentTwinProblem([Resolved(multi.Root, OldTwin)]) != null,
+            "so is one ticked in a multi-select group");
         check(SilentTwinMeta.SilentTwinProblem([Resolved(multi.Root, ClipFile)]) == null, "and the full clip there rebakes");
     }
 

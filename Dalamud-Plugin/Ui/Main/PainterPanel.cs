@@ -220,7 +220,7 @@ internal sealed class PainterPanel
                     using (ImRaii.Disabled())
                     {
                         var always = true;
-                        ImGui.Checkbox($"{draft.Main.Part}: {draft.Main.Model.FileName}##painter-main", ref always);
+                        Lu.Checkbox($"{draft.Main.Part}: {draft.Main.Model.FileName}##painter-main", ref always);
                     }
                     if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                         ImGui.SetTooltip("The torso is always part of the project.");
@@ -306,7 +306,7 @@ internal sealed class PainterPanel
             using var id = ImRaii.PushId($"{set.Name}|{texture.Texture.SamplerId:X8}|{texture.Texture.GamePath}");
             var selected = texture.Selected && texture.Editable;
             using (ImRaii.Disabled(!texture.Editable))
-                if (ImGui.Checkbox("##send", ref selected))
+                if (Lu.Checkbox("##send", ref selected))
                     texture.Selected = selected;
             ImGui.SameLine(0, Theme.Gap);
             Lu.Badge(texture.Role, RoleColour(texture.Texture.Usage));
@@ -331,7 +331,7 @@ internal sealed class PainterPanel
     {
         var selected = sibling.Selected;
         var label = sibling.Part.Length > 0 ? $"{sibling.Part}: {sibling.Model.FileName}" : sibling.Model.FileName;
-        if (ImGui.Checkbox($"{label}##sibling-{sibling.Model.SourcePath}", ref selected))
+        if (Lu.Checkbox($"{label}##sibling-{sibling.Model.SourcePath}", ref selected))
             sibling.Selected = selected;
         DrawPainterModelSets(sibling);
     }
@@ -373,7 +373,8 @@ internal sealed class PainterPanel
     {
         if (_painter is not { } painter || !Busy.TryEnter())
             return;
-        _feed.SetTextureStatus("Preparing the Painter project", FeedbackSeverity.Info);
+        // The dialog opens from On Screen and Quick Actions, never from the tab with the texture status.
+        _feed.SetStatus("Preparing the Painter project", FeedbackSeverity.Info);
         _ = Task.Run(async () =>
         {
             try
@@ -381,7 +382,7 @@ internal sealed class PainterPanel
                 var result = await painter.CreateAsync(draft, _lifetime).ConfigureAwait(false);
                 var severity = result.JobId is null ? FeedbackSeverity.Error : result.Warnings.Count > 0 ? FeedbackSeverity.Warning : FeedbackSeverity.Success;
                 var text = result.Warnings.Count == 0 ? result.Message : $"{result.Message} {string.Join(" ", result.Warnings.Take(3))}";
-                _feed.SetTextureStatus(text, severity);
+                _feed.SetStatus(text, severity);
                 if (result.JobId is not null)
                     _painterDraft = null;
             }
@@ -389,7 +390,7 @@ internal sealed class PainterPanel
             catch (Exception error)
             {
                 _log.Warning(error, "Could not open the model in Substance Painter.");
-                _feed.SetTextureStatus("Substance Painter: " + error.Message, FeedbackSeverity.Error);
+                _feed.SetStatus("Substance Painter: " + error.Message, FeedbackSeverity.Error);
             }
             finally { Busy.Exit(); }
         });

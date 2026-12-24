@@ -4,16 +4,50 @@ using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
 /// Copy, Cut and Paste in the modpack being built (<see cref="PortSession.Paste"/>): a copied group or option
-/// is pasted with its names and descriptions, empty; a cut option moves with what was put into it, and a
-/// group without an option of its name takes it as a new one, which a drag refuses.
+/// is pasted with its names and descriptions, empty; a cut option moves with what was put into it, as a drag moves it.
 /// </summary>
 internal static class PackClipScenarios
 {
     public static void Run()
     {
         ACopyTakesTheNamesOnly();
+        DefaultsAndPriorities();
         ACutOptionMovesWithWhatIsInIt();
+        DuplicatesAndPastesGoAfterTheRow();
         AClipThatWentPastesNothing();
+    }
+
+    private static void DuplicatesAndPastesGoAfterTheRow()
+    {
+        var session = Session();
+        var hats = session.AddGroup("Hats", multi: true);
+        var big = session.AddOption(hats, "Big")!;
+        big.Priority = 4;
+        var small = session.AddOption(hats, "Small")!;
+        var other = session.AddGroup("Other", multi: false);
+        var red = session.AddOption(other, "Red")!;
+        session.AddOption(other, "Blue");
+        var texture = Placed(session, PackPlace.Of(hats.Id, big.Id))[0];
+
+        session.Duplicate(hats, big);
+        session.Duplicate(hats);
+        Require(Describe(session) == "Hats: Big, Big (copy), Small; Hats (copy): Big, Big (copy), Small; Other: Red, Blue"
+                && Named(hats, "Big (copy)").Priority == 4 && texture.Option == PackPlace.Of(hats.Id, big.Id),
+            $"pack clip: a duplicate goes right after its original, which keeps what was put into it ({Describe(session)})");
+
+        session.CopyOption(hats, small);
+        Require(session.PasteAfter(other, red) && other.Options.Select(o => o.Name).SequenceEqual(["Red", "Small", "Blue"]),
+            $"pack clip: pasted on an option with the keys, a copied one goes right after it ({Describe(session)})");
+        session.CutOption(hats, big);
+        Require(session.PasteAfter(other, red) && other.Options.Select(o => o.Name).SequenceEqual(["Red", "Big", "Small", "Blue"])
+                && texture.Option == PackPlace.Of(other.Id, big.Id) && session.Clip == null,
+            $"pack clip: and a cut one moves there with what is in it ({Describe(session)}; {texture.Option})");
+        session.CopyGroup(hats);
+        Require(!session.PasteAfter(other, red), "pack clip: a copied group doesn't go beside an option");
+
+        session.CutOption(other, red);
+        Require(session.AskBeforePaste(PackPaste.IntoPlace(PlaceOf(other, "Blue"))) != null && session.AskBeforePaste(PackPaste.Into(hats.Id)) == null,
+            "pack clip: a paste that empties an option into another asks first, one that keeps it doesn't");
     }
 
     private static PortSession Session() => new(null!, new DraftStore(new StudioSettings(), () => { }));
@@ -32,6 +66,54 @@ internal static class PackClipScenarios
     private static PackOption Named(PackGroup group, string name) => group.Options.Single(o => o.Name == name);
 
     private static string PlaceOf(PackGroup group, string option) => PackPlace.Of(group.Id, Named(group, option).Id);
+
+    /// <summary>What a group starts with and its priorities: they follow reorders, switches, copies and "Let win", and are written as Penumbra reads them.</summary>
+    private static void DefaultsAndPriorities()
+    {
+        var session = Session();
+        var hats = session.AddGroup("Hats", multi: false);
+        PackOption big = session.AddOption(hats, "Big")!, small = session.AddOption(hats, "Small")!, red = session.AddOption(hats, "Red")!;
+        Require(hats.StartsOn(big) && hats.DefaultSettings() == 0, "pack defaults: a pick-one group starts on its first option");
+        session.SetOnByDefault(hats, small, true);
+        session.SetOnByDefault(hats, small, false);
+        Require(hats.StartsOn(small) && !hats.StartsOn(big) && hats.DefaultSettings() == 1, "pack defaults: another one can be picked, and it can't be turned off");
+        session.MoveOption(hats, 1, +1);
+        Require(hats.StartsOn(small) && hats.DefaultSettings() == 2, $"pack defaults: the pick follows a reorder ({hats.DefaultSettings()})");
+        session.SetMulti(hats, true);
+        Require(hats.DefaultSettings() == 0b100, "pack defaults: switched to pick any, the same option starts on");
+        session.SetOnByDefault(hats, big, true);
+        Require(hats.DefaultSettings() == 0b101, "pack defaults: any number can start on in a pick-any group");
+        session.SetMulti(hats, false);
+        Require(hats.DefaultSettings() == 0 && hats.StartsOn(big) && !hats.StartsOn(small), "pack defaults: back to pick one, the first of them");
+
+        session.SetMulti(hats, true);
+        small.Priority = 3;
+        hats.Priority = 2;
+        hats.Page = 1;
+        session.LetWin(PackPlace.Of(hats.Id, red.Id), PackPlace.Of(hats.Id, small.Id));
+        Require(red.Priority == 3 && hats.Options.IndexOf(red) < hats.Options.IndexOf(small), "pack priorities: let win takes the winner's higher priority");
+        var coats = session.AddGroup("Coats", multi: false);
+        session.AddOption(coats, "Long");
+        session.LetWin(PackPlace.Of(coats.Id, coats.Options[0].Id), PackPlace.Of(hats.Id, big.Id));
+        Require(coats.Priority == 2, "pack priorities: between groups too");
+
+        session.CopyGroup(hats);
+        session.Paste(PackPaste.NewGroup);
+        var copy = session.Groups[^1];
+        Require(copy.Priority == 2 && copy.Page == 1 && copy.DefaultSettings() == hats.DefaultSettings() && Named(copy, "Red").Priority == 3
+                && hats.Clone() is { Priority: 2, Page: 1 } clone && clone.DefaultSettings() == hats.DefaultSettings(),
+            "pack defaults: a copied group keeps its priority, page and default picks");
+
+        var output = new InstantEdit.Studio.Services.ModGroupOut
+        {
+            Id = hats.Id, Name = hats.Name, Multi = true, Priority = hats.Priority, Page = hats.Page, DefaultSettings = hats.DefaultSettings(),
+        };
+        output.Options.Add(new InstantEdit.Studio.Services.ModOptionOut { Id = red.Id, Name = red.Name, Priority = red.Priority });
+        output.Options.Add(new InstantEdit.Studio.Services.ModOptionOut { Id = big.Id, Name = big.Name });
+        var json = System.Text.Json.Nodes.JsonNode.Parse(InstantEdit.Studio.Services.ModMetaWriter.GroupJson(output))!;
+        Require((int)json["Priority"]! == 2 && (int)json["Page"]! == 1 && (int)json["Options"]![0]!["Priority"]! == 3 && json["Options"]![1]!["Priority"] == null,
+            $"pack priorities: written into meta.json ({json.ToJsonString()})");
+    }
 
     private static void ACopyTakesTheNamesOnly()
     {
@@ -62,8 +144,9 @@ internal static class PackClipScenarios
             "pack clip: a copy is empty, and what was put into the copied option stays there");
 
         session.CopyOption(hats, big);
-        Require(session.WhyNotPaste(PackPaste.NewGroup) != null && session.WhyNotPaste(PackPaste.IntoPlace(PlaceOf(pasted, "Small"))) != null,
-            "pack clip: a copied option goes into a group, not beside the groups or into another option");
+        Require(session.WhyNotPaste(PackPaste.NewGroup) != null && session.WhyNotPaste(PackPaste.IntoPlace(PlaceOf(pasted, "Small"))) == null
+                && session.WhyNotPaste(PackPaste.IntoPlace(bigPlace)) != null && session.WhyNotPaste(PackPaste.IntoPlace(PackPlace.Default)) != null,
+            "pack clip: a copied option goes into a group or an empty option, not beside the groups or into an option with something in it");
         session.Paste(PackPaste.Into(other.Id));
         session.Paste(PackPaste.Into(other.Id));
         session.Paste(PackPaste.Into(hats.Id));
@@ -84,11 +167,6 @@ internal static class PackClipScenarios
         var other = session.AddGroup("Other", multi: false);
         var otherBig = session.AddOption(other, "Big")!;
         var textures = Placed(session, PackPlace.Of(hats.Id, small.Id), PackPlace.Of(hats.Id, big.Id), PackPlace.Of(hats.Id, tall.Id));
-
-        var entry = new PackEntry(hats.Id, small.Id, "Small");
-        var onOther = new PackDrop(null, other.Id);
-        Require(session.WhyNotMove(entry, onOther) != null && session.WhyNotMove(entry, onOther, bring: true) == null,
-            "pack clip: a group without an option of that name refuses the drag and takes the paste");
 
         session.CutOption(hats, small);
         Require(session.Clip is { Cut: true } && session.WhyNotPaste(PackPaste.Into(hats.Id)) != null && session.WhyNotPaste(PackPaste.NewGroup) != null,

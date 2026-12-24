@@ -160,7 +160,8 @@ internal sealed class AnimationModService
         _ = LoadV4ModMetadata(root);
     }
 
-    /// <param name="saved">Saves the journal: called once a New option save recorded the collection's settings, before any change there.</param>
+    /// <param name="saved">Saves the journal: called once a New option save recorded the collection's settings, before any change there,
+    /// and again once it recorded what it left there.</param>
     internal async Task ActivateAnimationAsync(AnimationEditJournal journal, Action? saved = null)
     {
         if (journal.Request.Destination == AnimationDestination.NewMod)
@@ -190,6 +191,9 @@ internal sealed class AnimationModService
             await ModActivation.OneNewModAtATimeAsync(() => SettleAsync(journal, option));
         else
             await SettleAsync(journal, option);
+        // The redraw that comes next can crash the game: recovery then still knows whether the mod can be inherited again.
+        if (option != null)
+            saved?.Invoke();
     }
 
     /// <summary>
@@ -230,9 +234,9 @@ internal sealed class AnimationModService
             }
             if (option != null)
             {
-                ApplyOnFramework(journal.Request.Capture.CollectionId, journal.ModDirectory, option.Group, journal.CollectionSet!);
-                // Every group's picks as the save left them, so undo can tell whether anything changed there since; the commit
-                // saves the journal next (and a rollback uses it as it is in memory).
+                ApplyOnFramework(journal.Request.Capture.CollectionId, journal.ModDirectory, option.Group, journal.CollectionSet!,
+                    journal.Collection is { Inherited: true });
+                // Every group's picks as the save left them, so undo can tell whether anything changed there since.
                 journal.CollectionSet = journal.CollectionSet! with
                 {
                     Groups = SettingsOnFramework(journal.Request.Capture.CollectionId, journal.ModDirectory, option.Group).Settings?.Groups,
@@ -241,11 +245,13 @@ internal sealed class AnimationModService
         });
     }
 
-    /// <summary>Sets <paramref name="set"/> for the mod in <paramref name="collection"/>, <paramref name="group"/> being the option's multi-select group.</summary>
-    private void ApplyOnFramework(Guid collection, string modDirectory, string group, CollectionChange set) => OptionActivation.Apply(set,
+    /// <summary>Sets <paramref name="set"/> for the mod in <paramref name="collection"/>, <paramref name="group"/> being the option's multi-select group;
+    /// a mod that was <paramref name="inherited"/> is again when that fails.</summary>
+    private void ApplyOnFramework(Guid collection, string modDirectory, string group, CollectionChange set, bool inherited = false) => OptionActivation.Apply(set,
         options => _trySetModSettings.Invoke(collection, modDirectory, group, options, modDirectory),
         priority => _trySetModPriority.Invoke(collection, modDirectory, priority, modDirectory),
-        enabled => _trySetMod.Invoke(collection, modDirectory, enabled, modDirectory));
+        enabled => _trySetMod.Invoke(collection, modDirectory, enabled, modDirectory),
+        inherited ? () => _tryInheritMod.Invoke(collection, modDirectory, true, modDirectory) : null);
 
     /// <summary>
     /// The mod's settings in <paramref name="collection"/> as Penumbra has them now, with the options picked in <paramref name="group"/>;
@@ -375,10 +381,10 @@ internal sealed class AnimationModService
         if (_activation.RedrawPlayerOwnedEntitiesOnFramework(actor) is { } error) throw new IOException(error);
     });
 
-    internal Task ReloadAnimationSourcesAsync(IEnumerable<string> mods, ushort? actor = null) => _framework.RunOnFrameworkThread(() =>
+    internal Task ReloadAnimationSourcesAsync(IEnumerable<string> mods, ushort? actor = null, bool redraw = true) => _framework.RunOnFrameworkThread(() =>
     {
         foreach (var mod in mods.Distinct())
             if (_activation.ReloadModOnFramework(mod) is { Success: false } error) throw new IOException(error.Message);
-        if (_activation.RedrawPlayerOwnedEntitiesOnFramework(actor) is { } warning) throw new IOException(warning);
+        if (redraw && _activation.RedrawPlayerOwnedEntitiesOnFramework(actor) is { } warning) throw new IOException(warning);
     });
 }

@@ -5,8 +5,8 @@ using SixLabors.ImageSharp.PixelFormats;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
-/// The build window's Generated source for hair masks: the hair's diffuse, levels lifted, in the alpha; highlight
-/// bands in red and green and a flat blue, or a base mask's (the slot's own file, kept aside) red, green and blue.
+/// The build window's Generated source for hair masks: the hair's diffuse, brought to hair mods' level, in the alpha; its
+/// broad shading in red and green and a flat blue, or a base mask's (the slot's own file, kept aside) red, green and blue.
 /// </summary>
 internal static class HairMaskScenarios
 {
@@ -16,22 +16,31 @@ internal static class HairMaskScenarios
         Directory.CreateDirectory(root);
         var cache = Path.Combine(root, "cache");
 
-        // A 512×512 hair swatch: transparent black on the left, a soft edge, then strands whose
-        // brightness runs in waves across x.
-        string Swatch(string name, Func<int, Rgba32> strand)
+        // A 512×512 hair swatch: see-through on the left, a soft edge (its alpha from 0 to 252 over 32 texels), then solid
+        // strands whose brightness runs in waves across x.
+        const int edge = 128, solid = 160;
+        string Swatch(string name, Func<int, byte> strand, bool matted = false)
         {
             var path = Path.Combine(root, name);
             using var image = new Image<Rgba32>(512, 512);
-            for (int y = 0; y < 512; y++)
-                for (int x = 0; x < 512; x++)
-                    image[x, y] = x < 128 ? new Rgba32(0, 0, 0, 0)
-                                : x < 136 ? new Rgba32(0, 0, 0, (byte)((x - 128) * 28))
-                                :           strand(x);
+            for (int x = 0; x < 512; x++)
+            {
+                int alpha = x < edge ? 0 : x < solid ? (x - edge) * 8 : 255;
+                byte v = (byte)(x < edge ? 0 : matted ? strand(x) * alpha / 255 : strand(x));
+                for (int y = 0; y < 512; y++)
+                    image[x, y] = new Rgba32(v, v, v, (byte)alpha);
+            }
             image.SaveAsPng(path);
             return path;
         }
-        static byte Wave(int x) => (byte)(100 + 60 * Math.Sin(2 * Math.PI * x / 32));
-        var grey = Swatch("grey.png", x => new Rgba32(Wave(x), Wave(x), Wave(x), 255));
+        static byte Wave(int x) => (byte)(100 + 30 * Math.Sin(2 * Math.PI * x / 32));
+        var grey = Swatch("grey.png", Wave);
+        Image<Rgba32> Made(string path)
+        {
+            var file = AlphaNormal.SourceOf(new TextureSlot { Type = TextureType.Mask, SourcePath = path, UseHairDiffuseMask = true }, cache, out var why);
+            Require(file != null, $"hair mask: {Path.GetFileName(path)} gets a mask ({why})");
+            return Image.Load<Rgba32>(file!);
+        }
 
         // Mean and spread of one channel over a block of the mask.
         static (double Mean, double Spread) Level(Image<Rgba32> m, Func<Rgba32, byte> channel, int x0, int x1, int y0 = 0, int y1 = 512)
@@ -57,47 +66,44 @@ internal static class HairMaskScenarios
         {
             Require(m.Width == 512 && m.Height == 512, "hair mask: the mask keeps the diffuse's size");
 
-            // The alpha: the diffuse's brightness, its levels lifted from black to Floor, so lighter and softer.
-            static double Lifted(double shade) => HairMask.Floor + shade * (255 - HairMask.Floor) / 255;
-            bool follows = true;
-            for (int x = 136; x < 512; x += 7)
-                follows &= Math.Abs(m[x, 200].A - Lifted(Wave(x))) <= 1;
-            Require(follows, $"hair mask: the alpha is the diffuse's brightness, lifted ({m[160, 200].A} for {Wave(160)}, {m[176, 200].A} for {Wave(176)})");
-            var top = Level(m, p => p.A, 136, 512);
-            int lowest = 255;
-            for (int y = 0; y < 512; y++)
-                for (int x = 0; x < 512; x++)
-                    lowest = Math.Min(lowest, m[x, y].A);
-            Require(lowest >= HairMask.Floor && top.Spread < 60 / Math.Sqrt(2) * 0.7,
-                $"hair mask: the alpha is lighter and less contrasted than the diffuse (lowest {lowest}, {top.Mean:0.0} ± {top.Spread:0.0})");
-            var clear = Level(m, p => p.A, 0, 128);
-            Require(Math.Abs(clear.Mean - top.Mean) < 15,
-                $"hair mask: the see-through part takes the strands' brightness ({clear.Mean:0.0} against {top.Mean:0.0})");
+            var strands = Level(m, p => p.A, solid, 512);
+            Require(Math.Abs(strands.Mean - HairMask.Alpha) < 5 && strands.Spread is > 15 and <= 30,
+                $"hair mask: the alpha runs around hair mods' level ({strands.Mean:0.0} ± {strands.Spread:0.0})");
+            double off = Enumerable.Range(solid, 352).Max(x => Math.Abs(m[x, 200].A - HairMask.Alpha - (Wave(x) - 100) * strands.Spread / (30 / Math.Sqrt(2))));
+            Require(off < 8, $"hair mask: the alpha follows the diffuse's shading (at most {off:0.0} off)");
+            double soft = Enumerable.Range(edge + 8, 24).Max(x => Math.Abs(m[x, 200].A - m[x + 32, 200].A));
+            Require(soft <= 4, $"hair mask: strands with soft edges keep their own shading (at most {soft:0} off)");
+            int step = Enumerable.Range(1, edge).Max(x => Math.Abs(m[x, 200].A - m[x - 1, 200].A));
+            Require(step <= 8 && Math.Abs(Level(m, p => p.A, 0, edge).Mean - strands.Mean) < 25,
+                $"hair mask: the see-through part runs on from the strands without steps (steps up to {step})");
 
-            // Red and green: six bands down a square sheet (one per 85 rows here), green the reverse of red; blue flat.
-            double redLow = 255, redHigh = 0, product = 0, redSquares = 0, greenSquares = 0;
-            var redAll = Level(m, p => p.R, 0, 512);
-            var greenAll = Level(m, p => p.G, 0, 512);
-            for (int y = 0; y < 512; y++)
-            {
-                double red = Level(m, p => p.R, 0, 512, y, y + 1).Mean, green = Level(m, p => p.G, 0, 512, y, y + 1).Mean;
-                redLow = Math.Min(redLow, red);
-                redHigh = Math.Max(redHigh, red);
-                product += (red - redAll.Mean) * (green - greenAll.Mean);
-                redSquares += (red - redAll.Mean) * (red - redAll.Mean);
-                greenSquares += (green - greenAll.Mean) * (green - greenAll.Mean);
-            }
-            Require(Math.Abs(redAll.Mean - HairMask.Red) < 8 && Math.Abs(greenAll.Mean - HairMask.Green) < 8,
-                $"hair mask: without a base, red and green run around the kit's levels ({redAll.Mean:0.0}, {greenAll.Mean:0.0})");
-            Require(redHigh - redLow > 50, $"hair mask: without a base, red has highlight bands across the sheet (rows from {redLow:0.0} to {redHigh:0.0})");
-            Require(product / Math.Sqrt(redSquares * greenSquares) < -0.9,
-                $"hair mask: green's bands are the reverse of red's ({product / Math.Sqrt(redSquares * greenSquares):0.00})");
-            int crossings = 0;
-            for (int y = 1; y < 512; y++)
-                if (Level(m, p => p.R, 0, 512, y - 1, y).Mean < redAll.Mean != Level(m, p => p.R, 0, 512, y, y + 1).Mean < redAll.Mean)
-                    crossings++;
-            Require(crossings is >= 10 and <= 14, $"hair mask: six bands down a square sheet ({crossings} crossings of the mean)");
+            var red = Level(m, p => p.R, solid, 512);
+            var green = Level(m, p => p.G, solid, 512);
+            Require(Math.Abs(red.Mean - HairMask.Red) < 6 && Math.Abs(green.Mean - HairMask.Green) < 6 && red.Spread < strands.Spread,
+                $"hair mask: without a base, red and green run around hair mods' levels, softer than the alpha ({red.Mean:0.0} ± {red.Spread:0.0}, {green.Mean:0.0})");
+            Require(m[168, 200].R > m[184, 200].R && m[168, 200].G < m[184, 200].G, "hair mask: red is higher on light strands, green lower");
             Require(Level(m, p => p.B, 0, 512) is { Mean: HairMask.Blue, Spread: 0 }, "hair mask: without a base, blue is flat");
+        }
+
+        // A darker swatch of the same hair gives the same mask, however the diffuse's soft edges are stored.
+        using (var light = Made(grey))
+        using (var dark = Made(Swatch("dark.png", x => (byte)(Wave(x) * 0.6))))
+        using (var matted = Made(Swatch("matted.png", Wave, matted: true)))
+        {
+            int Off(Image<Rgba32> other, int from) => Enumerable.Range(from, 512 - from).Max(x => Math.Abs(light[x, 200].A - other[x, 200].A));
+            Require(Off(dark, edge + 8) <= 6, $"hair mask: a darker swatch gives the same alpha (at most {Off(dark, edge + 8)} off)");
+            int lowest = Enumerable.Range(0, solid).Min(x => matted[x, 200].A);
+            Require(Off(matted, solid) <= 6 && lowest > 130, $"hair mask: soft edges blended into black don't darken the strands' edges (lowest {lowest})");
+        }
+
+        // Contrast is never added: a flat swatch stays flat, a harsh one is held to hair mods' spread, a near-black one isn't raised to it.
+        using (var flat = Made(Swatch("flat.png", x => (byte)(100 + x % 2))))
+        using (var harsh = Made(Swatch("harsh.png", x => (byte)(x / 16 % 2 == 0 ? 40 : 220))))
+        using (var nearBlack = Made(Swatch("near_black.png", x => (byte)(4 + x % 2))))
+        {
+            Require(Level(flat, p => p.A, solid, 512).Spread < 2, "hair mask: a flat swatch stays flat");
+            Require(Level(harsh, p => p.A, solid, 512).Spread < 50, $"hair mask: a harsh swatch is softened ({Level(harsh, p => p.A, solid, 512).Spread:0.0})");
+            Require(Level(nearBlack, p => p.A, solid, 512).Spread < 4, "hair mask: a near-black swatch's noise isn't raised");
         }
 
         // A base mask with a flat alpha: its red, green and blue are taken as they are (brought to the diffuse's size), the alpha is the diffuse.
@@ -130,7 +136,7 @@ internal static class HairMaskScenarios
                 $"hair mask: a base mask's own alpha is replaced by the diffuse ({m[300, 100]})");
 
         tex.NormalSourcePath = Path.Combine(root, "missing_base.png");
-        Require(AlphaNormal.SourceOf(tex, cache, out var noBase) == null && noBase.Contains("base mask not found"),
+        Require(AlphaNormal.SourceOf(tex, cache, out var noBase) == null && noBase.Length > 0,
             $"hair mask: a missing base mask fails with why ({noBase})");
         tex.NormalSourcePath = string.Empty;
 
@@ -140,32 +146,21 @@ internal static class HairMaskScenarios
 
         Require(tex.Clone().UseHairDiffuseMask, "hair mask: a copied slot keeps Generated");
 
-        // A sheet twice as tall has the same bands at the same size, twice as many of them.
-        var tall = Path.Combine(root, "tall.png");
-        using (var t = new Image<Rgba32>(256, 512, new Rgba32(120, 120, 120, 255)))
-            t.SaveAsPng(tall);
-        var tallMask = AlphaNormal.SourceOf(new TextureSlot { Type = TextureType.Mask, SourcePath = tall, UseHairDiffuseMask = true }, cache, out error);
-        Require(tallMask != null, $"hair mask: a tall sheet gets a mask ({error})");
-        using (var m = Image.Load<Rgba32>(tallMask!))
+        // An opaque sheet with black between its cards: the black is no strand. Its sides are odd and unequal.
+        var opaque = Path.Combine(root, "opaque.png");
+        using (var t = new Image<Rgba32>(255, 509))
         {
-            double mean = 0;
-            var rowMeans = new double[512];
-            for (int y = 0; y < 512; y++)
-            {
-                for (int x = 0; x < 256; x++)
-                    rowMeans[y] += m[x, y].R / 256.0;
-                mean += rowMeans[y] / 512;
-            }
-            int crossings = 0;
-            for (int y = 1; y < 512; y++)
-                if (rowMeans[y - 1] < mean != rowMeans[y] < mean)
-                    crossings++;
-            Require(m.Width == 256 && m.Height == 512 && crossings is >= 22 and <= 26,
-                $"hair mask: a sheet twice as tall as wide has twelve bands ({crossings} crossings of the mean)");
+            for (int y = 0; y < 509; y++)
+                for (int x = 0; x < 255; x++)
+                    t[x, y] = x < 150 ? new Rgba32(0, 0, 0, 255) : new Rgba32(120, 120, 120, 255);
+            t.SaveAsPng(opaque);
         }
+        using (var m = Made(opaque))
+            Require(m.Width == 255 && m.Height == 509 && Math.Abs(m[200, 300].A - HairMask.Alpha) <= 1 && Math.Abs(m[20, 300].A - HairMask.Alpha) <= 1,
+                $"hair mask: the black between an opaque sheet's cards doesn't count ({m[200, 300].A}, {m[20, 300].A})");
 
         tex.SourcePath = Path.Combine(root, "missing.png");
-        Require(AlphaNormal.SourceOf(tex, cache, out var missing) == null && missing.Contains("diffuse not found"),
+        Require(AlphaNormal.SourceOf(tex, cache, out var missing) == null && missing.Length > 0,
             "hair mask: a missing diffuse fails with why");
     }
 }

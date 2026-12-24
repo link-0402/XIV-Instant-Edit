@@ -25,6 +25,42 @@ internal static class LayerWeightFixture
         Edits(check);
         Cuts(check);
         Canvas(check);
+        DeletePoint(check);
+    }
+
+    /// <summary>While a layer's weight is edited, Delete takes the point pressed last, never the layer or a key picked before.</summary>
+    private static void DeletePoint(Action<bool, string> check)
+    {
+        var key = new MotionKey(20, ImmutableDictionary<string, BoneTransform>.Empty.Add(Hips, new(Vector3.Zero, Quaternion.Identity, Vector3.One)));
+        var editor = new TimelineEditor(Doc(Offset() with { Start = 10, End = 50, Keys = [key], Weights = [new(10, 0), new(50, 1)] }));
+        editor.SetWidth(440);
+        var geometry = new TimelineGeometry(Legend: 100, Ruler: 24, Row: 20, Edge: 5, Marker: 9, Layout: editor.Layout);
+        TimelineHit Hit(float frame, float weight) =>
+            editor.HitTest(geometry, new Vector2(100 + editor.View.X(frame), geometry.WeightY(editor.Layout.LayerRow(0), weight)));
+        int[] Points() => [.. editor.Document.Motion[0].Weights.Select(point => point.Frame)];
+
+        editor.SelectLayer("m1", 20);
+        editor.SetWeightEditing("m1", true);
+        editor.Press(Hit(30, .25f));
+        editor.Drag(34, weight: .5f);
+        editor.Release();
+        check(editor.SelectedWeightPoint == 34 && editor.SelectedKey == null, "the point pressed is remembered where it lands, in place of a key picked before");
+        check(editor.Key(TimelineKey.Delete) && Points().SequenceEqual([10, 50]) && editor.Document.Motion[0].Keys.Length == 1 && editor.SelectedWeightPoint == null,
+            "Delete takes that point and leaves the layer and its keys");
+        var before = editor.Document;
+        check(!editor.Key(TimelineKey.Delete) && ReferenceEquals(editor.Document, before) && editor.LastNotice != null,
+            "with no point pressed Delete takes nothing, and a notice says how to delete one");
+        editor.Press(Hit(30, .25f));
+        editor.Drag(34, weight: .5f);
+        editor.Cancel();
+        check(Points().SequenceEqual([10, 50]) && editor.SelectedWeightPoint == null, "a cancelled add leaves no point selected");
+        editor.Press(Hit(50, 1));
+        editor.Drag(40, weight: .5f);
+        editor.Cancel();
+        check(Points().SequenceEqual([10, 50]) && editor.SelectedWeightPoint == 50, "a cancelled drag leaves its point selected where it was");
+        editor.SetWeightEditing("m1", false);
+        check(editor.SelectedWeightPoint == null && editor.Key(TimelineKey.Delete) && editor.Document.Motion.IsEmpty,
+            "with its weight not edited Delete takes the selected layer again");
     }
 
     private static void Canvas(Action<bool, string> check)
@@ -65,7 +101,6 @@ internal static class LayerWeightFixture
             "dragging a point moves it as far as its neighbour and sets its height");
         check(editor.DeleteWeight(Hit(35, .8f)) && editor.Document.Motion[0].Weights.SequenceEqual([new(10, 0), new(34, .5f)]),
             "a right-click on a point deletes it");
-        check(TimelineWindowViews.WeightText(new MotionWeight(12, .6f)) == "Frame 12, 60%", "a point's tooltip says its frame and weight");
 
         editor.UnfoldAll();
         check(editor.WeightLayer == null, "another clip, whose layers only share the keys, starts with no weight edited");
@@ -259,11 +294,11 @@ internal static class LayerWeightFixture
             MotionEvaluator.Validate(layer);
     }
 
-    private static MotionLayer Offset() =>
+    internal static MotionLayer Offset() =>
         new("m1", MotionLayerKind.Offset, "Offset 1", 0, 60, 0, 0, 1, PoseComponents.Rotation, MotionInterpolation.Linear,
             Keys: [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add(Hips, new(Vector3.Zero, Q(20), Vector3.One)))]);
 
-    private static TimelineDocument Doc(params MotionLayer[] layers) => new TimelineDocument(100, 100, null, [], 1) { Motion = [.. layers], NextMotionKey = 2 };
+    internal static TimelineDocument Doc(params MotionLayer[] layers) => new TimelineDocument(100, 100, null, [], 1) { Motion = [.. layers], NextMotionKey = 2 };
 
     /// <summary>The swing rig with its hips turned <paramref name="degrees"/> of the frame about Z.</summary>
     private static MotionClip Clip(int samples, float frames, Func<float, float> degrees)

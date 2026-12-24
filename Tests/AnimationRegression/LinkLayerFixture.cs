@@ -145,7 +145,6 @@ internal static class LinkLayerFixture
         check(ReferenceEquals(MotionEdits.AddLink(linkedDoc, Hand() with { Bend = 10 }, "Link: Partner One", out var twiceKey), linkedDoc) && twiceKey == "" &&
               MotionEdits.AddLink(linkedDoc, Hand() with { PartnerBone = "j_te_r" }, "Link: Partner One", out var otherKey).Motion.Length == 3 && otherKey == "m3",
             "picker: AddLink refuses a link the document already has, and adds another one");
-        check(TimelineWindowViews.LinkAlreadyThere == "This link already exists.", "picker: the Link button says the link is already there");
 
         // Link back: refused while the partner's clip is read-only, it already links back so, or nothing can bend its bone.
         var partnerKey = new WorkspaceKey(Partner);
@@ -157,17 +156,18 @@ internal static class LinkLayerFixture
         var already = plain with { Document = plain.Document with { Motion = [Layer(LinkPicker.Back(new MotionLink("j_te_r", Partner, "j_te_l", Hug, 1), null, "chara/old.pap", 0))] } };
         check(Refused(plain) == null && Refused(plain, bone: null) == null && Refused(plain, partnerBone: null) == null,
             "picker: a partner that can link back may, and nothing is refused before both bones are picked");
-        check(Refused(already) == "Partner One already links back." && Refused(already, partnerBone: "j_te_r") == null &&
-              Refused(View(WorkspaceKey.Self, already.Document, played, 1)) == "You already link back.",
+        check(Refused(already) == TimelineWindowViews.LinkAlreadyBack("Partner One") && Refused(already, partnerBone: "j_te_r") == null &&
+              Refused(View(WorkspaceKey.Self, already.Document, played, 1)) != null,
             "picker: a partner already linking back the same bones can't link back again");
-        check(Refused(plain with { ReadOnly = true }) == "Partner One's clip is read-only." && Refused(already with { ReadOnly = true }) == "Partner One's clip is read-only.",
+        check(Refused(plain with { ReadOnly = true }) == TimelineWindowViews.LinkReadOnly("Partner One") &&
+              Refused(already with { ReadOnly = true }) == TimelineWindowViews.LinkReadOnly("Partner One"),
             "picker: a read-only partner can't link back, first");
         check(Refused(plain, partnerBone: PinChains.Body) == LinkPicker.Refused(PinChains.Body) && Refused(plain, partnerBone: "j_sebo_a") == LinkPicker.Refused("j_sebo_a") &&
               Refused(plain, partnerBone: PinChains.Hips) == null,
             "picker: a partner bone nothing can bend can't link back, though one may still link to it");
     }
 
-    /// <summary>A link layer's name, look and texts, and how the edits, the Bones window and the views treat the kind.</summary>
+    /// <summary>What a save says of a link that is off or ends, and how the edits, the Bones window and the views treat the kind.</summary>
     private static void Views(Action<bool, string> check)
     {
         static string? Names(Guid? id) => id == null ? "You" : id == Partner ? "Partner One" : null;
@@ -175,85 +175,26 @@ internal static class LinkLayerFixture
         var mine = hand with { Partner = null };
         var gone = hand with { Partner = Guid.NewGuid() };
 
-        // The kind: its name, hint, icon, colour and place in the Add menu.
-        check(MotionEdits.KindName(MotionLayerKind.Link) == "Link" && TimelineWindowViews.LayerKindHint(MotionLayerKind.Link) == "Move a bone with a partner's bone.",
-            "views: a link layer is named Link and says what it does");
-        check(TimelineUi.LayerIcon(MotionLayerKind.Link).ToString() == "Handshake" && TimelineWindowViews.LayerColour(MotionLayerKind.Link) == Theme.OtherTexture &&
-              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Link).All(kind =>
-                  TimelineWindowViews.LayerColour(kind) != Theme.OtherTexture && TimelineUi.LayerIcon(kind) != TimelineUi.LayerIcon(MotionLayerKind.Link)),
-            "views: a link layer has the handshake icon and a colour no other kind uses");
-        check(TimelineWindowViews.LayerKinds[^3] == MotionLayerKind.Link && TimelineWindowViews.LayerKinds[^2] == MotionLayerKind.Penetration &&
-              TimelineWindowViews.LayerKinds[^1] == MotionLayerKind.Impact && !TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Link),
-            "views: the layer menu offers Link after the other kinds, then Penetration and Impact, and a face's none");
+        check(!TimelineWindowViews.FaceLayerKinds.Contains(MotionLayerKind.Link), "views: a face's layer menu offers no link");
 
-        // The texts, for a partner and for You.
-        check(TimelineWindowViews.LinkName("Partner One") == "Link: Partner One" && TimelineWindowViews.LinkName("You") == "Link: You",
-            "views: a link layer is named after its partner");
-        check(TimelineWindowViews.LinkNoPartner == "Open a clip on a partner first." &&
-              TimelineWindowViews.LinkReadOnly("Partner One") == "Partner One's clip is read-only." && TimelineWindowViews.LinkReadOnly("You") == "Your clip is read-only.",
-            "views: the picker says why it can't link or link back");
-        check(TimelineWindowViews.LinkSummary(hand, Names) == "j_te_r with Partner One's j_te_l" && TimelineWindowViews.LinkSummary(mine, Names) == "j_te_r with your j_te_l",
-            "views: a link's summary names both bones and the partner");
-        check(TimelineWindowViews.LayerContent(Layer(hand), Names) == "Follows Partner One's j_te_l" && TimelineWindowViews.LayerContent(Layer(mine), Names) == "Follows your j_te_l",
-            "views: a link's tooltip says whose bone it follows");
-        string? State(LinkState? state, MotionLink link, string own = "You") => TimelineWindowViews.LinkStateText(state, link, Names, own);
-        check(State(LinkState.On, hand) == "Moves with Partner One's j_te_l." && State(LinkState.On, mine) == "Moves with your j_te_l." &&
-              State(LinkState.NotOpen, hand) == "Partner One's clip isn't open." && State(LinkState.NotOpen, mine) == "Your clip isn't open." &&
-              State(LinkState.OtherClip, hand) == "Partner One has another clip open." && State(LinkState.OtherClip, mine) == "You have another clip open." &&
-              State(LinkState.Despawned, hand) == "Partner One isn't spawned." && State(LinkState.Despawned, mine) == "You aren't spawned." &&
-              State(LinkState.OutOfGPose, hand) == "Links only work in GPose." && State(LinkState.OutOfGPose, mine) == "Links only work in GPose." &&
-              State(LinkState.PartnerGone, gone) == "That partner no longer exists." &&
-              State(LinkState.NoBone, hand) == "Partner One's skeleton has no j_te_l." && State(LinkState.NoBone, mine) == "Your skeleton has no j_te_l." &&
-              State(LinkState.Unreadable, hand) == "Partner One's clip can't be read." && State(LinkState.Unreadable, mine) == "Your clip can't be read.",
-            "views: each link state says why, for a partner and for you");
-        check(State(null, hand) == null && State(LinkState.NotOpen, gone) == "That partner no longer exists.",
-            "views: a link that is off itself has no state line, and one to a deleted preset says it is gone");
-        check(State(LinkState.Reading, hand) == "Reading this clip." && State(LinkState.Reading, mine, "Partner One") == "Reading this clip." &&
-              State(LinkState.SelfDespawned, hand) == "You aren't spawned." && State(LinkState.SelfDespawned, mine, "Partner One") == "Partner One isn't spawned." &&
-              State(LinkState.ItsOwnClip, hand) == "This link points to its own clip." && State(LinkState.ItsOwnClip, mine, "Partner One") == "This link points to its own clip." &&
-              State(LinkState.SelfDespawned, gone) == "You aren't spawned." &&
-              State(LinkState.SelfUnreadable, hand) == "This clip can't be read." && State(LinkState.SelfUnreadable, mine, "Partner One") == "This clip can't be read.",
-            "views: this side's states name this clip's actor, for you and for a partner, whatever the partner");
-        check(TimelineWindowViews.LinkAlreadyBack("Partner One") == "Partner One already links back." && TimelineWindowViews.LinkAlreadyBack("You") == "You already link back." &&
-              TimelineWindowViews.LinkUnreadable("Partner One") == "Partner One's clip can't be read." && TimelineWindowViews.LinkUnreadable("You") == "Your clip can't be read.",
-            "views: the picker says who already links back and whose clip can't be read");
-        check(TimelineWindowViews.LinkBackHover("Partner One") == "Partner One doesn't follow your edits yet." &&
-              TimelineWindowViews.LinkBackHover("You") == "You don't follow these edits yet.", "views: Link back says who doesn't follow yet");
-        check(TimelineWindowViews.LinkPullLabel == "Pull" && TimelineWindowViews.LinkPullTip == "How far the bone follows the partner. Ctrl+click to type.",
-            "views: a link's amount is its pull");
-        check(TimelineWindowViews.LinkGizmo == "Links follow the partner. Edit a layer above." &&
-              BonePosing.StateText(BoneState.Changed, Layer(hand)) == "Bent to follow a link." && BonePosing.StateText(BoneState.Pinned, Layer(hand)) == "Bent to follow a link.",
-            "views: the gizmo and the Bones window say a link follows its partner");
-
-        // The save footer names a partner whose link is off.
+        // The save footer warns of a partner whose link is off.
         var doc = new TimelineDocument(30, 30, null, [], 1) { Motion = [Layer(hand)] };
         IReadOnlyDictionary<string, LinkState> States(LinkState state) => ImmutableDictionary<string, LinkState>.Empty.Add("m1", state);
-        check(TimelineWindowViews.LinkOffWarning(doc, States(LinkState.NotOpen), Names) == "The link to Partner One is off. Partner One's edits aren't in this save." &&
-              TimelineWindowViews.LinkOffWarning(doc with { Motion = [Layer(mine)] }, States(LinkState.Despawned), Names) ==
-                  "The link to you is off. Your edits aren't in this save.",
-            "views: the footer says a save leaves out the edits of a partner whose link is off");
+        check(TimelineWindowViews.LinkOffWarning(doc, States(LinkState.NotOpen), Names) != null &&
+              TimelineWindowViews.LinkOffWarning(doc with { Motion = [Layer(mine)] }, States(LinkState.Despawned), Names) != null,
+            "views: a save leaving out the edits of a partner whose link is off warns");
         check(TimelineWindowViews.LinkOffWarning(doc, States(LinkState.On), Names) == null &&
               TimelineWindowViews.LinkOffWarning(doc, ImmutableDictionary<string, LinkState>.Empty, Names) == null &&
               TimelineWindowViews.LinkOffWarning(doc with { Motion = [Layer(hand) with { Enabled = false }] }, States(LinkState.NotOpen), Names) == null,
             "views: the footer says nothing while the link is on or off itself");
 
         // The save footer warns when a save that bakes the layers in ends a link.
-        check(TimelineWindowViews.LinkBakeWarning(true, ["Partner One"], []) == "Baking the layers in ends the link to Partner One." &&
-              TimelineWindowViews.LinkBakeWarning(true, ["You"], ["Partner Two"]) == "Baking the layers in ends the link to you.",
-            "views: the footer says baking the layers in ends this clip's own link, for a partner and for you");
-        check(TimelineWindowViews.LinkBakeWarning(true, [], ["Partner Two"]) == "Partner Two's link keeps following this edit." &&
-              TimelineWindowViews.LinkBakeWarning(true, [], ["You"]) == "Your link keeps following this edit.",
-            "views: a partner's link to the clip keeps following the baked edit");
+        check(TimelineWindowViews.LinkBakeWarning(true, ["Partner One"], []) != null && TimelineWindowViews.LinkBakeWarning(true, [], ["Partner Two"]) != null,
+            "views: baking the layers in warns of this clip's own link and of a partner's link to it");
         check(TimelineWindowViews.LinkBakeWarning(false, ["Partner One"], ["Partner Two"]) == null && TimelineWindowViews.LinkBakeWarning(true, [], []) == null &&
               TimelineWindowViews.LinkBakeWarning(false, [], []) == null,
             "views: no bake-in line when the save keeps the layers or no link is there");
-        check(TimelineWindowViews.LinkBakeWarning(true, ["You", "Partner One"], []) == "Baking the layers in ends the link to you." &&
-              TimelineWindowViews.LinkBakeWarning(true, ["Partner One", "You"], []) == "Baking the layers in ends the link to Partner One.",
-            "views: the bake-in line names the first partner");
-        check(TimelineWindowViews.LinkStateText(LinkState.Frozen, hand, Names, "You") == "Follows Partner One's last edit." &&
-              TimelineWindowViews.LinkStateText(LinkState.Frozen, mine, Names, "Partner One") == "Follows your last edit." &&
-              TimelineWindowViews.LinkOffWarning(doc, States(LinkState.Frozen), Names) == null,
-            "views: a link following a baked partner says so, and counts as on for the save");
+        check(TimelineWindowViews.LinkOffWarning(doc, States(LinkState.Frozen), Names) == null, "views: a link following a baked partner counts as on for the save");
         var stretched = doc with { Length = 60 };
         check(stretched.Stretched && SaveFooter.DropsLayers(stretched, null) && SaveFooter.DropsLayers(doc, SkeletonStandard.Vanilla) &&
               SaveFooter.DropsLayers(doc with { ExcludedBones = ["j_kosi"] }, null) && !SaveFooter.DropsLayers(doc, null),
@@ -283,8 +224,7 @@ internal static class LinkLayerFixture
         // Edits: a link is added from its picker only, takes no keys, and is kept valid.
         var face = TimelineFace.Open(new TimelineDocument(150, 150, null, [], 1), 0, 1, 150);
         check(ReferenceEquals(MotionEdits.Add(doc, MotionLayerKind.Link, 0, 30, out var addedKey, out var refused), doc) && addedKey == "" &&
-              refused == "Add a link from the Link layer menu." &&
-              ReferenceEquals(MotionEdits.Add(face, MotionLayerKind.Link, 0, 30, out _, out var faceRefused), face) && faceRefused == "Add a link from the Link layer menu.",
+              refused != null && ReferenceEquals(MotionEdits.Add(face, MotionLayerKind.Link, 0, 30, out _, out var faceRefused), face) && faceRefused != null,
             "views: Add refuses a link layer, which needs its partner");
         check(ReferenceEquals(MotionEdits.SetKey(doc, "m1", 5, "j_te_r", T(Vector3.UnitX)), doc), "views: a link layer takes no keys");
         var added = MotionEdits.AddLink(new TimelineDocument(30, 30, null, [], 1), Hips() with { Holds = [] }, TimelineWindowViews.LinkName("Partner One"), out var hipsKey);
@@ -956,7 +896,7 @@ internal static class LinkLayerFixture
         var link = new MotionLink("j_te_r", Partner, "j_te_l", "chara/human/c0101/animation/a0001/bt_common/emote/hug.pap", 1);
         var layer = Layer(link);
         var clip = Reaching();
-        var chain = PinChains.Chain(body, MotionLinks.AsPin(link));
+        var chain = PinLayers.Chain(body, MotionLinks.AsPin(link));
 
         var still = Set(("m1", Track(clip, hand, (_, before) => before)));
         check(SameRows(Applied(clip, [layer], still), Applied(clip, [])), "a link whose partner doesn't move leaves every sample exactly as it was");

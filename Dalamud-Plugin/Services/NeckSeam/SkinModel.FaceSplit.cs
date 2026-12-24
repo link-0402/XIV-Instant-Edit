@@ -254,12 +254,6 @@ internal sealed partial class SkinModel
         // Every table lies before the face data, so field positions are the same in both files. A
         // position at an insertion point (the next stream, the index buffer) moves with it.
         long Map(long position) => position + ordered.Where(i => i.At <= position).Sum(i => (long)i.Data.Length);
-        void Remap(int at)
-        {
-            var value = U32(bytes, at);
-            if (value != 0)
-                BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(at), checked((uint)Map(value)));
-        }
         void Grow(int at, int delta) => BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(at), checked(U32(bytes, at) + (uint)delta));
 
         Grow(8, faceDataGrowth * FaceDataSize);
@@ -275,30 +269,12 @@ internal sealed partial class SkinModel
                 BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(mesh + 20 + stream * 4),
                     checked((uint)(Map(lodStart + U32(bytes, mesh + 20 + stream * 4)) - Map(lodStart))));
         }
-        // The header's vertex and index offsets of all three LODs: a model with fewer LODs can still hold
-        // non-zero ones for the rest (the end of LOD 0's index data), which must keep pointing there.
-        for (var lod = 0; lod < 3; lod++)
-        {
-            Remap(16 + lod * 4);
-            Remap(28 + lod * 4);
-        }
-        // LOD layout (lod.py): edge geometry offset at 32, vertex buffer size at 44, vertex and index data offsets at 52 and 56.
+        MdlOffsets.Move(result, _lodTable, offset => checked((uint)Map(offset)));
+        // LOD layout (lod.py): vertex buffer size at 44, as in the file header at 40.
         for (var lod = 0; lod < _lodCount; lod++)
         {
             Grow(40 + lod * 4, vertexGrowth[lod]);
-            var at = _lodTable + lod * LodSize;
-            Remap(at + 32);
-            Grow(at + 44, vertexGrowth[lod]);
-            Remap(at + 52);
-            Remap(at + 56);
-        }
-        // The LOD table always holds three: an unused one's non-zero offsets keep pointing where they did, as the header's do.
-        for (var lod = _lodCount; lod < 3; lod++)
-        {
-            var at = _lodTable + lod * LodSize;
-            Remap(at + 32);
-            Remap(at + 52);
-            Remap(at + 56);
+            Grow(_lodTable + lod * LodSize + 44, vertexGrowth[lod]);
         }
 
         foreach (var edit in edits)

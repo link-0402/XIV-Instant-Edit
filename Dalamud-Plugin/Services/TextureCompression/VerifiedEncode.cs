@@ -51,6 +51,9 @@ internal static class VerifiedEncode
         var mipMaps = (source[14] & 0x7F) > 1;
         var (cappedWidth, cappedHeight) = request.MaxSide is { } maxSide ? Restricted(info.Width, info.Height, Math.Max(MinSide, maxSide)) : (info.Width, info.Height);
         var resizing = cappedWidth != info.Width || cappedHeight != info.Height;
+        // Levels made for how the texture is read, where Penumbra would make new ones: it keeps a complete chain, which is the author's.
+        var ownChain = mipMaps && MipChain.HasOwnFilter(request.Uses) &&
+                       (resizing || info.Format != target && info.Mips < TextureFiles.FullMipCount(info.Width, info.Height));
         // An explicit target or a size cap is a request to encode; Auto alone only takes what block compression fits.
         var canEncodeNormally = resizing || request.Target is not null || CompressionCapture.Compressible(info);
 
@@ -80,15 +83,10 @@ internal static class VerifiedEncode
                 originalPixels = await OriginalPixelsAsync().ConfigureAwait(false);
             if (!resizing)
                 return reference = originalPixels;
-            var pixels = originalPixels.ToArray();
-            int width = info.Width, height = info.Height;
-            while (width > cappedWidth || height > cappedHeight)
-            {
-                pixels = Halve(pixels, width, height);
-                width = Math.Max(1, width / 2);
-                height = Math.Max(1, height / 2);
-            }
-            return reference = pixels;
+            var times = 0;
+            while (Math.Max(1, info.Width >> times) > cappedWidth || Math.Max(1, info.Height >> times) > cappedHeight)
+                times++;
+            return reference = MipChain.Halved(originalPixels, info.Width, info.Height, times, request.Uses);
         }
 
         (byte B, byte G, byte R, byte A)? color = null;
@@ -113,10 +111,13 @@ internal static class VerifiedEncode
                 await File.WriteAllBytesAsync(encode, SingleColor.Tex(one), token).ConfigureAwait(false);
                 outWidth = outHeight = SingleColor.Size;
             }
-            else if (resizing)
+            else if (resizing || ownChain)
             {
                 encode = Path.Combine(work, "resized.tex");
-                await File.WriteAllBytesAsync(encode, TextureFiles.BgraTex(await ReferenceAsync().ConfigureAwait(false), cappedWidth, cappedHeight), token).ConfigureAwait(false);
+                var pixels = await ReferenceAsync().ConfigureAwait(false);
+                await File.WriteAllBytesAsync(encode, ownChain
+                    ? TextureFiles.BgraTexWithMips(pixels, cappedWidth, cappedHeight, request.Uses)
+                    : TextureFiles.BgraTex(pixels, cappedWidth, cappedHeight), token).ConfigureAwait(false);
             }
             await convert(encode, output, TextureFiles.OutputType(target), mipMaps).ConfigureAwait(false);
             encoded = await File.ReadAllBytesAsync(output, token).ConfigureAwait(false);
@@ -155,22 +156,5 @@ internal static class VerifiedEncode
             height = Math.Max(1, height / 2);
         }
         return (width, height);
-    }
-
-    /// <summary>A BGRA32 image at half its size, each pixel the average of the 2 × 2 it covers.</summary>
-    public static byte[] Halve(ReadOnlySpan<byte> bgra, int width, int height)
-    {
-        int w = Math.Max(1, width / 2), h = Math.Max(1, height / 2);
-        var result = new byte[w * h * 4];
-        for (var y = 0; y < h; y++)
-        for (var x = 0; x < w; x++)
-        for (var c = 0; c < 4; c++)
-        {
-            int x0 = Math.Min(x * 2, width - 1), x1 = Math.Min(x * 2 + 1, width - 1);
-            int y0 = Math.Min(y * 2, height - 1), y1 = Math.Min(y * 2 + 1, height - 1);
-            var sum = bgra[(y0 * width + x0) * 4 + c] + bgra[(y0 * width + x1) * 4 + c] + bgra[(y1 * width + x0) * 4 + c] + bgra[(y1 * width + x1) * 4 + c];
-            result[(y * w + x) * 4 + c] = (byte)((sum + 2) / 4);
-        }
-        return result;
     }
 }

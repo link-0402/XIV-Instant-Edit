@@ -61,6 +61,9 @@ internal sealed class LiveCompileInputs
     /// <summary>The bundled preset a material is made from, null for none.</summary>
     public required Func<MaterialSetup, string?> PresetPath { get; init; }
 
+    /// <summary>The bundled preset a material is made from, read; null for none, or one that can't be read.</summary>
+    public Func<MaterialSetup, MtrlInfo?> PresetTemplate { get; init; } = _ => null;
+
     /// <summary>What a material's opacity in the normal's blue is multiplied by (see PresetChecks.OpacityScale).</summary>
     public Func<MaterialSetup, float> OpacityScale { get; init; } = _ => 1f;
 
@@ -110,7 +113,7 @@ internal static class LiveCompiler
         if (subject is AnimationSubject)
         {
             foreach (var plan in item.AnimationFiles ?? [])
-                Put(inputs.OptionOf(item.Option), plan.GamePath, new ResourceReplacement { SourcePath = plan.Source }, new Target(TargetKind.Item, subject.Key));
+                Put(inputs.OptionOf(plan.Place ?? item.Option), plan.GamePath, new ResourceReplacement { SourcePath = plan.Source }, new Target(TargetKind.Item, subject.Key));
             return compile;
         }
 
@@ -178,14 +181,14 @@ internal static class LiveCompiler
                     {
                         Kind          = GeneratedKind.DummyModel,
                         BaseModelPath = basePath,
-                        WrittenNames  = item.Materials.Select(m => $"{MaterialNaming.SanitizeFileName(subject.MaterialNameFor(m.Name, materialRace))}.mtrl").ToList(),
+                        WrittenNames  = DummyModelBuilder.MaterialNames(subject, item.Materials, materialRace),
                     },
                 }, modelTarget);
             }
             else if (model.UseVariants)
             {
                 var files = model.VariantPaths.Select((path, index) => (Path: path, Index: index)).Where(v => !string.IsNullOrWhiteSpace(v.Path)).ToList();
-                var placeOf = VariantPlaceOf(inputs, model.VariantGroup, files.Select(f => f.Path).ToList());
+                var placeOf = VariantPlaceOf(inputs, model.VariantGroup, files.Select(f => f.Path).ToList(), model.VariantNames);
                 foreach (var (path, index) in files)
                     made |= Put(placeOf(path), gamePath, ModelRecipe(item, path, model.VariantLinks(index), materialRace), modelTarget);
                 place = item.Option;   // some option of the group is always picked, so the claim goes where the item goes
@@ -240,9 +243,14 @@ internal static class LiveCompiler
                     pointed[t] = gamePath;
                     if (texHeld)
                         continue;
-                    var placeOf = VariantPlaceOf(inputs, tex.VariantGroup, images);
+                    var placeOf = VariantPlaceOf(inputs, tex.VariantGroup, images, tex.VariantNames);
                     foreach (var image in images)
-                        Put(placeOf(image), gamePath, new ResourceReplacement { SourcePath = image, Compression = tex.Compression }, texTarget);
+                        Put(placeOf(image), gamePath, new ResourceReplacement
+                        {
+                            SourcePath  = image,
+                            Compression = tex.Compression,
+                            Reading     = ReadingOf(mat, tex, !TextureSources.IsTex(image), inputs),
+                        }, texTarget);
                 }
                 else if (tex.UseWhiteDummy || tex.UseMadeMask && tex.Type == TextureType.Mask || !string.IsNullOrWhiteSpace(tex.SourcePath)
                          || makesIndex || shadesMask)
@@ -256,10 +264,13 @@ internal static class LiveCompiler
                         bool shaderMatters = ShaderMatters(slot) || takesOpacity;
                         var made = slot.Clone();
                         made.Changes.Clear();   // each option's change is a recipe of its own, so adding one leaves this one as it was
+                        made.VariantNames.Clear();   // no variants: they name nothing here
                         return new ResourceReplacement
                         {
                             SourcePath  = slot.SourcePath,
                             Compression = slot.Compression,
+                            // An index or mask made from the dyeable diffuse is written as made.
+                            Reading     = makesIndex || shadesMask ? null : ReadingOf(mat, slot, FromImage(slot) || takesOpacity, inputs),
                             Generated   = new GeneratedFile
                             {
                                 Kind         = GeneratedKind.Texture,
@@ -313,11 +324,11 @@ internal static class LiveCompiler
                     : race == null && mat.ModPaths.Count > 0 ? mat.ModPaths.Values.ToList()
                     : mat.ModPaths.TryGetValue(race?.RaceCode ?? string.Empty, out var ownPath) ? new List<string> { ownPath }
                     : new List<string>();
-                // Where each copy is written and the mod's copy it is made from: "" for the mod's own file there, null for none.
-                var copies = read.Select(path => (GamePath: renamed ? RenamedCopy(subject, path, effectiveName, race) : path, From: (string?)(renamed ? path : string.Empty))).ToList();
+                // Where each copy is written and the mod's copy it was read from, null for none.
+                var copies = read.Select(path => (GamePath: renamed ? RenamedCopy(subject, path, effectiveName, race) : path, Read: (string?)path)).ToList();
                 if (copies.Count == 0)
                     copies.Add((subject.MaterialGamePath(subject.MaterialNameFor(effectiveName, race), race), null));
-                foreach (var (gamePath, from) in copies)
+                foreach (var (gamePath, copy) in copies)
                 {
                     if (materialHeld)
                     {
@@ -343,13 +354,13 @@ internal static class LiveCompiler
                     if (mat.FromMod.Length > 0 && mat.ModShader == mat.ShaderType)
                     {
                         recipe.CloneModMaterial = true;
-                        recipe.TemplatePath = from ?? mat.FromMod;
+                        recipe.TemplatePath = Origin(mat, mat.FromMod, copy, renamed);
                         recipe.TemplateOption = mat.CopiedFrom != null ? inputs.OptionOf(mat.CopiedFrom)?.Serialize() : null;
                     }
                     else if (mat.FromGame.Length > 0 && mat.ModShader == mat.ShaderType)
                     {
                         recipe.CloneGameMaterial = true;
-                        recipe.TemplatePath = from ?? mat.FromGame;
+                        recipe.TemplatePath = Origin(mat, mat.FromGame, copy, renamed);
                     }
                     else if (inputs.PresetPath(mat) == null
                              && item.VanillaTemplates.TryGetValue(BuildRequest.TemplateKey(effectiveName, race), out var template) && template is { } found)
@@ -466,6 +477,16 @@ internal static class LiveCompiler
     }
 
     /// <summary>
+    /// The material a copy is made from: "" for the mod's own file at its path, else a game path. One made here from a material
+    /// somewhere else is made from that one again, however often it is renamed: the names in between are gone from the mod.
+    /// </summary>
+    private static string Origin(MaterialSetup mat, string readFrom, string? copy, bool renamed)
+        => copy == null ? readFrom
+            : mat.Origins.TryGetValue(copy, out var origin) ? origin
+            : !mat.ModPaths.Values.Any(path => PathNormalizer.SameGamePath(path, readFrom)) ? readFrom
+            : renamed ? copy : string.Empty;
+
+    /// <summary>
     /// Where a copy of a renamed material is written: in the folder the mod has the copy in (the IMC
     /// variant the game looks in stays the same), under the new name with the copy's own race code.
     /// </summary>
@@ -528,11 +549,29 @@ internal static class LiveCompiler
     /// </summary>
     private static bool ShaderMatters(TextureSlot tex)
     {
-        if (tex.UseWhiteDummy)
-            return false;
-        bool fromImage = tex.UseMadeMask && tex.Type == TextureType.Mask || tex.UseDiffuseNormal || tex.UseHairDiffuseMask || tex.UseAlphaOverlay
-                         || !TextureSources.IsTex(tex.SourcePath);
-        return fromImage && (tex.Compression == TextureCompression.Auto || tex.Type == TextureType.Normal);
+        return FromImage(tex) && (tex.Compression == TextureCompression.Auto || tex.Type == TextureType.Normal);
+    }
+
+    /// <summary>Whether a slot's texture is converted from an image: not a placeholder, nor a .tex taken as it is or at another format.</summary>
+    private static bool FromImage(TextureSlot tex)
+        => !tex.UseWhiteDummy && (tex.UseMadeMask && tex.Type == TextureType.Mask || tex.UseDiffuseNormal || tex.UseHairDiffuseMask || tex.UseAlphaOverlay
+                                  || !TextureSources.IsTex(tex.SourcePath));
+
+    /// <summary>Whether a texture's recipe converts an image (see <see cref="FromImage(TextureSlot)"/>), so how its material reads it always shapes the file.</summary>
+    internal static bool FromImage(ResourceReplacement recipe)
+        => recipe.Generated is { Slot: { } slot } generated ? generated.OpacityFrom.Length > 0 || FromImage(slot) : !TextureSources.IsTex(recipe.SourcePath);
+
+    /// <summary>
+    /// How a material reads a slot's texture, as a build takes it: from the preset the material is made from. Null where that
+    /// doesn't shape the file (only Auto's check and the mipmaps of a compressed normal or index map follow it), and for a
+    /// material copied from the mod's or the game's, whose own cutoff and transparency aren't the preset's.
+    /// </summary>
+    private static TextureReading? ReadingOf(MaterialSetup mat, TextureSlot tex, bool fromImage, LiveCompileInputs inputs)
+    {
+        bool shapes = tex.Compression == TextureCompression.Auto ? fromImage
+            : tex.Compression != TextureCompression.None && tex.Type is TextureType.Normal or TextureType.Index;
+        bool copied = (mat.FromMod.Length > 0 || mat.FromGame.Length > 0) && mat.ModShader == mat.ShaderType;
+        return shapes && !copied ? AutoCompression.ReadingOf(tex.Type, mat.ShaderType, inputs.PresetTemplate(mat), mat.Translucent) : null;
     }
 
     private static ResourceReplacement ModelRecipe(ItemBuildRequest item, string sourcePath, IReadOnlyList<int>? links, RaceGender materialRace)
@@ -555,10 +594,10 @@ internal static class LiveCompiler
     /// The option each file of a slot of variants goes into: the one the reader found it in, else the
     /// option of the slot's group made for its name, as a build places it.
     /// </summary>
-    private static Func<string, OptionRef?> VariantPlaceOf(LiveCompileInputs inputs, Guid? groupId, IReadOnlyList<string> files)
+    private static Func<string, OptionRef?> VariantPlaceOf(LiveCompileInputs inputs, Guid? groupId, IReadOnlyList<string> files, IReadOnlyList<VariantName> names)
     {
         var group = groupId is { } id ? inputs.Groups.FirstOrDefault(g => g.Id == id) : null;
-        var keys = PortSession.VariantKeys(files);
+        var keys = PortSession.VariantKeys(files, names);
         return file =>
         {
             if (inputs.VariantOptions.TryGetValue(file, out var read))

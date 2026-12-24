@@ -66,7 +66,7 @@ internal sealed partial class AnimationEditService
         if (Busy) return null;
         var id = Guid.NewGuid();
         instantStartups.TryAdd(id, 0);
-        Launch(async token =>
+        var started = Launch(async token =>
         {
             RequireRecovery();
             if (InstantStartupBlock(capture) is { } blocked) throw new InvalidOperationException(blocked);
@@ -128,7 +128,7 @@ internal sealed partial class AnimationEditService
             var journal = own
                 ? await commits.PrepareAsync(request, manifest, bytes, token)
                 : await commits.PrepareAsync(request, manifest, ImmutableDictionary<string, byte[]>.Empty, token, (loopPath, bytes, null, null, null));
-            recovery = recovery.Insert(0, journal);
+            AddRecovery(journal);
             await commits.CommitAsync(journal, manifest, async () =>
             {
                 await CheckActorAsync(capture, false);
@@ -152,7 +152,10 @@ internal sealed partial class AnimationEditService
             journal.Message = $"Wind-up saved to {loop.ModName ?? loop.ModDirectory}.";
             journals.Save(journal); Status = journal.Message;
         }, id, capture.Startup);
-        return id;
+        if (started != null) return id;
+        // Another job began in between: this one never runs.
+        instantStartups.TryRemove(id, out _);
+        return null;
     }
 
     /// <summary>

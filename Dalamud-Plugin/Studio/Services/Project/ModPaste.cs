@@ -65,6 +65,12 @@ internal sealed class PastePlan
     /// <summary>The new group's or option's name.</summary>
     public required string Name { get; init; }
 
+    /// <summary>The option, or the group, this duplicates: the copy goes right after it instead of last.</summary>
+    public OptionRef? AfterOption { get; set; }
+    public string? AfterGroup { get; set; }
+
+    public string Verb => AfterOption != null || AfterGroup != null ? "Duplicated" : "Pasted";
+
     public ModRetarget? Retarget { get; init; }
 
     /// <summary>The copy's meta.json part as it goes into the mod: game paths moved, each file pointed at its new place.</summary>
@@ -389,8 +395,15 @@ internal static class ModPaste
                 content["Name"] = name;
                 var id = Guid.NewGuid().ToString();
                 SetId(content, id);
+                var renewed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var option in (content["Options"] as JArray ?? []).OfType<JObject>())
-                    SetId(option, Guid.NewGuid().ToString());
+                {
+                    var now = Guid.NewGuid().ToString();
+                    if ((string?)option["Id"] is { } was)
+                        renewed.TryAdd(was, now);
+                    SetId(option, now);
+                }
+                PenumbraModMeta.RenewLinks(content, renewed);
 
                 // The options' names (a container's is the options it combines), as the mod window will show them.
                 var scratch = PenumbraModMeta.Parse("{}");
@@ -432,7 +445,7 @@ internal static class ModPaste
     }
 
     /// <summary>The file a meta.json value of the source mod points at, when it is there; null when not (or outside the mod).</summary>
-    private static string? SourceFile(string folder, string rel)
+    internal static string? SourceFile(string folder, string rel)
     {
         if (!PathNormalizer.IsSafeRel(rel))
             return null;

@@ -31,11 +31,11 @@ internal sealed class ModScanEntry
 internal static class LibraryScanCache
 {
     public const string FileName = "library-scans.json";
-    public const string TempFileName = FileName + ".tmp";
 
     // Raised when what a scan finds changes (a new tag kind, a new rule), so old results are read again.
     // 2: entries are stamped by their files (Content), not by the folder's write time.
-    private const int Version = 2;
+    // 3: NPC race codes are named after their race, and Penumbra's faces and hairstyles as those of the paths.
+    private const int Version = 3;
 
     private static readonly JsonSerializerSettings Settings = new()
     {
@@ -116,7 +116,7 @@ internal static class LibraryScanCache
             Tags      = entry.Tags?.Select(tag => new SavedTag { Kind = tag.Kind, Label = tag.Label, Search = tag.Search }).ToList(),
             PrintRead = entry.PrintRead,
             Print     = entry.Print is { } print
-                ? new SavedPrint { Name = print.Name, Structure = print.Structure, Files = print.Files.Select(f => new SavedFile { Rel = f.Rel, Size = f.Size, Sha256 = f.Sha256 }).ToList() }
+                ? new SavedPrint { Structure = print.Structure, Files = print.Files.Select(f => new SavedFile { Rel = f.Rel, Size = f.Size, Sha256 = f.Sha256 }).ToList() }
                 : null,
         };
 
@@ -128,7 +128,7 @@ internal static class LibraryScanCache
             Tags      = Tags?.Select(tag => new ChangeTag(tag.Kind, tag.Label ?? string.Empty, tag.Search ?? string.Empty)).ToArray(),
             PrintRead = PrintRead,
             Print     = Print is { } print
-                ? new ModFingerprint(print.Name ?? string.Empty, (print.Files ?? new()).Select(f => (f.Rel ?? string.Empty, f.Size, f.Sha256 ?? string.Empty)).ToArray(), print.Structure ?? string.Empty)
+                ? new ModFingerprint((print.Files ?? new()).Select(f => (f.Rel ?? string.Empty, f.Size, f.Sha256 ?? string.Empty)).ToArray(), print.Structure ?? string.Empty)
                 : null,
         };
     }
@@ -142,7 +142,6 @@ internal static class LibraryScanCache
 
     private sealed class SavedPrint
     {
-        public string? Name;
         public string? Structure;
         public List<SavedFile>? Files;
     }

@@ -105,7 +105,7 @@ internal static class PartsGroupPanel
         if (!refused || edits.InMod)
         {
             bool add = !view.LeftOut;
-            if (ImGui.Checkbox("Add this group to the mod##partsadd", ref add))
+            if (Lu.Checkbox("Add this group to the mod##partsadd", ref add))
                 edits.SetAdded(add);
         }
 
@@ -165,7 +165,7 @@ internal static class PartsGroupPanel
 
             ImGui.TableNextColumn();
             bool on = part.On;
-            if (ImGui.Checkbox("##parton", ref on))
+            if (Lu.Checkbox("##parton", ref on))
                 edits.SetPartOn(part.Letter, on);
             Lu.Tooltip("On by default");
 

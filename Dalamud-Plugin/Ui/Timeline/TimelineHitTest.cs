@@ -61,6 +61,10 @@ internal enum TimelinePart : byte
     MotionBand,
     /// <summary>A mouth shapes layer's key, a chip with its shape's letters on the bar.</summary>
     MouthKey,
+    /// <summary>The start of the looped section, on the lower half of the ruler.</summary>
+    LoopStart,
+    /// <summary>The end of the looped section, on the lower half of the ruler.</summary>
+    LoopEnd,
 }
 
 /// <param name="Frame">The fractional frame under the pointer; the editor rounds it.</param>
@@ -157,13 +161,15 @@ internal readonly record struct TimelineGeometry(float Legend, float Ruler, floa
     /// <paramref name="keys"/> (see <see cref="KeyFrames"/>). The row of <paramref name="weightLayer"/>,
     /// the layer whose weight is being edited, takes its weight points and the weight line instead (see <see cref="HitWeight"/>), and
     /// so do the bar of <paramref name="weightLips"/>, the lips whose weight is being edited (see <see cref="HitLipWeight"/>).
+    /// The looped <paramref name="section"/>'s ends are on the ruler's lower half, before the length handle, which keeps the upper half.
     /// </summary>
     public TimelineHit HitTest(TimelineDocument doc, TimelineLayout layout, TimelineView view, Vector2 point, bool loops = false,
-        MotionKeyPlan? keys = null, string? weightLayer = null, string? weightLips = null, Func<TimelineEvent, bool>? soundCuts = null)
+        MotionKeyPlan? keys = null, string? weightLayer = null, string? weightLips = null, Func<TimelineEvent, bool>? soundCuts = null,
+        (int From, int To)? section = null)
     {
         // Rows are placed by the layout tested against, so the rows hit are the rows drawn.
         if (!ReferenceEquals(Layout, layout))
-            return (this with { Layout = layout }).HitTest(doc, layout, view, point, loops, keys, weightLayer, weightLips, soundCuts);
+            return (this with { Layout = layout }).HitTest(doc, layout, view, point, loops, keys, weightLayer, weightLips, soundCuts, section);
         var x = point.X - Legend;
         var y = point.Y;
         var frame = view.FrameAt(x);
@@ -188,6 +194,12 @@ internal readonly record struct TimelineGeometry(float Legend, float Ruler, floa
             return new TimelineHit(TimelinePart.Legend, frame, lane, null, row, owner, Bone: motionRow?.Bone);
         }
 
+        if (section is { } looped && y >= Ruler / 2 && y < Ruler)
+        {
+            float toStart = MathF.Abs(x - view.X(looped.From)), toEnd = MathF.Abs(x - view.X(looped.To));
+            if (Math.Min(toStart, toEnd) <= Edge)
+                return new TimelineHit(toStart < toEnd ? TimelinePart.LoopStart : TimelinePart.LoopEnd, frame);
+        }
         if (MathF.Abs(x - view.X(doc.Length)) <= Edge && (y < Ruler || lane == TimelineLane.Motion))
             return new TimelineHit(TimelinePart.LengthHandle, frame, lane, null, row);
         if (y < Ruler)

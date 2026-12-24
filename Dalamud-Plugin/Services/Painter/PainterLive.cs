@@ -3,6 +3,7 @@ using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using FFXIVClientStructs.FFXIV.Shader;
 using InstantEdit.Services.Previews;
 
 namespace InstantEdit.Services.Painter;
@@ -88,7 +89,9 @@ internal sealed class PainterLiveReader(IFramework framework, IObjectTable objec
         var race = 0;
         if (drawObject->GetModelType() == CharacterBase.ModelType.Human)
         {
-            var buffer = ((Human*)drawObject)->CustomizeParameterTypedCBuffer.TryGetBuffer();
+            // Not CustomizeParameterTypedCBuffer: its TryGetBuffer returns nothing whenever the buffer exists (ClientStructs 7.58.1.9564).
+            var constants = ((Human*)drawObject)->CustomizeParameterCBuffer;
+            var buffer = constants == null ? default : constants->TryGetBuffer<CustomizeParameter>();
             if (buffer.Length > 0)
                 colors = new PainterCharacterColors(Display(buffer[0].MainColor), Display(buffer[0].MeshColor));
             race = ((Human*)drawObject)->RaceSexId;

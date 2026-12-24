@@ -27,6 +27,17 @@ internal static class DyeableColour
     /// <summary> The sRGB-encoded colour (0 to 1, clipped to the gamut) of an L*a*b* colour. </summary>
     public static Vector3 LabToSrgb(Vector3 lab)
     {
+        var linear = LabToLinear(lab);
+        return new Vector3(LinearToSrgb(linear.X), LinearToSrgb(linear.Y), LinearToSrgb(linear.Z));
+    }
+
+    /// <summary> L*a*b* of a linear colour. </summary>
+    public static Vector3 LinearToLab(Vector3 linear)
+        => SrgbToLab(new Vector3(LinearToSrgb(linear.X), LinearToSrgb(linear.Y), LinearToSrgb(linear.Z)));
+
+    /// <summary> The linear colour (clipped to 0 to 1) of an L*a*b* colour. </summary>
+    public static Vector3 LabToLinear(Vector3 lab)
+    {
         var fy = (lab.X + 16.0) / 116.0;
         var fx = fy + lab.Y / 500.0;
         var fz = fy - lab.Z / 200.0;
@@ -36,7 +47,7 @@ internal static class DyeableColour
         var r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
         var g = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z;
         var b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
-        return new Vector3(LinearToSrgb(r), LinearToSrgb(g), LinearToSrgb(b));
+        return Vector3.Clamp(new Vector3((float)r, (float)g, (float)b), Vector3.Zero, Vector3.One);
     }
 
     /// <summary> Rec. 709 luminance of the colour as the game lights it (<see cref="SrgbToRow"/>). </summary>

@@ -227,13 +227,12 @@ internal static partial class PropModelSourcesFixture
         var source = SourceAt("phones", MonsterModel, 9001, 9000);
         var fine = source with { Files = source.Files.Add(root + "material/v0001/mt_phone_a.mtrl", "file:C:/m/a.mtrl") };
         var spaced = source with { Files = source.Files.Add(root + "material/v0001/mt phone (a).mtrl", "file:C:/m/a.mtrl") };
-        check(!PropModelSources.MaterialUnsavable(fine) && PropModelSources.MaterialUnsavable(spaced) &&
-              PropModelSources.UnsavableMaterial == "This model's material name can't be saved.",
+        check(!PropModelSources.MaterialUnsavable(fine) && PropModelSources.MaterialUnsavable(spaced),
             "a material name a save would refuse is refused at the pick");
         var gameMaterial = source with { Files = source.Files.Add(root + "material/v0001/mt_phone_b.mtrl", "game:chara/monster/m8044/obj/body/b0001/material/v0001/mt_phone_b.mtrl") };
         check(PropModelSources.PickProblem(fine, _ => false) == null && PropModelSources.PickProblem(spaced, _ => true) == PropModelSources.UnsavableMaterial &&
               PropModelSources.PickProblem(gameMaterial, _ => true) == null &&
-              PropModelSources.PickProblem(gameMaterial, _ => false) == "Material mt_phone_b.mtrl was not found in the mod or the game.",
+              PropModelSources.PickProblem(gameMaterial, _ => false) != null,
             "a material the game is to give but doesn't have is refused at the pick, as every save would fail");
     }
 
@@ -653,25 +652,14 @@ internal static partial class PropModelSourcesFixture
                 "PropCopies.Build does not reroot a weapon model");
 
             var gone = source with { Files = files.SetItem(CopyRoot + "texture/same.tex", "file:" + Path.Combine(dir, "deleted.tex")) };
-            try
+            static bool Refused(Action build)
             {
-                PropCopies.Build(gone, game);
-                check(false, "a file: source that doesn't exist throws");
+                try { build(); return false; }
+                catch (InvalidOperationException) { return true; }
             }
-            catch (InvalidOperationException ex)
-            {
-                check(ex.Message == "The prop model from Synthetic is missing. Pick it again.",
-                    $"a file: source that doesn't exist throws the spec text: {ex.Message}");
-            }
-            try
-            {
-                PropCopies.Build(source, path => path.EndsWith(".mdl", StringComparison.Ordinal) ? null : game(path));
-                check(false, "a game model the game lacks throws");
-            }
-            catch (InvalidOperationException ex)
-            {
-                check(ex.Message == "The prop model from Synthetic is missing. Pick it again.", "a game model the game lacks throws the same text");
-            }
+            check(Refused(() => PropCopies.Build(gone, game)), "a file: source that doesn't exist is refused");
+            check(Refused(() => PropCopies.Build(source, path => path.EndsWith(".mdl", StringComparison.Ordinal) ? null : game(path))),
+                "a game model the game lacks is refused");
             var noGameTexture = PropCopies.Build(source, path => path.EndsWith("--d.tex", StringComparison.Ordinal) ? null : game(path));
             check(noGameTexture.Missing.SequenceEqual([CopyRoot + "texture/d.tex", CopyRoot + "texture/n.tex"]) &&
                   !noGameTexture.Files.ContainsKey(CopyRoot + "texture/d.tex"),

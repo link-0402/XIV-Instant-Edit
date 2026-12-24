@@ -22,7 +22,7 @@ namespace InstantEdit.Studio.Models;
 /// Every file the mod has is just a file of the mod here, however it was made: Build mode's ports
 /// leave nothing behind for this to read.
 /// </summary>
-internal sealed class ModSession : ISetUpSession, IItemShelf
+internal sealed partial class ModSession : ISetUpSession, IItemShelf
 {
     private static readonly TimeSpan SaveDelay = TimeSpan.FromMilliseconds(750);
     private static readonly TimeSpan StatusLifetime = TimeSpan.FromSeconds(10);
@@ -50,10 +50,12 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     public void Attach(ModProject project)
     {
         Project   = project;
+        project.Backup = label => BeginBackup(project, label);
         Selection = null;
         _reveal   = null;
         _dirty    = false;
         AddInto   = OptionRef.Default;
+        KeepReplacements();
         Revision++;
         SetUpRevision++;
     }
@@ -799,11 +801,16 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// it could not be written, or the edit itself failed: the open mod is left as it was, the user
     /// is told, and nothing is thrown at the window drawing it.
     /// </summary>
-    private bool TryEditStructure(ModProject project, Action<PenumbraModMeta> edit)
+    /// <param name="label">What the save history calls the change, so it can be undone; null when the caller keeps the backup.</param>
+    /// <param name="moved">The options the edit gave another address (see <see cref="ModProject.EditStructure"/>).</param>
+    private bool TryEditStructure(ModProject project, Action<PenumbraModMeta> edit, string? label = null,
+        Func<IReadOnlyDictionary<OptionRef, OptionRef>>? moved = null)
     {
+        if (RefusedWhileCopied())
+            return false;
         try
         {
-            project.EditStructure(edit);
+            project.EditStructure(edit, label, moved);
             return true;
         }
         catch (Exception ex)
@@ -816,6 +823,57 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             return false;
         }
     }
+
+    /// <summary>
+    /// Set while the items' own options and groups are saved: those edits wait for a copy or export on the page, and one saved all
+    /// the same (its window closes) only names or adds options in meta.json, so it isn't refused and lost.
+    /// </summary>
+    public bool SavingItems { get; set; }
+
+    /// <summary>Whether a change of the mod's structure is refused, as the mod is being copied or exported; the user is told then.</summary>
+    private bool RefusedWhileCopied()
+    {
+        if (SavingItems || !_editor.IsCopied)
+            return false;
+        Notify(ModJobs.BusyReason, Severity.Warning);
+        StructureFailed = true;
+        return true;
+    }
+
+    /// <summary>Keeps meta.json in the mod's backups before a change; null, with the user told, when it can't be: the change then can't be undone.</summary>
+    private Services.Backups.BackupOperation? BeginBackup(ModProject project, string label)
+    {
+        if (_host is null)
+            return null;
+        try
+        {
+            var cache = Services.Backups.BackupFolder.TryResolve(() => _host.CacheRoot, out var problem) ?? throw new IOException(problem);
+            var backup = _host.Backups.Begin(project.FolderPath, project.Meta.Identifier ?? Guid.Empty, label, cache);
+            return backup.OrEnd(() =>
+            {
+                backup.KeepMeta();
+                return backup;
+            });
+        }
+        catch (IOException ex)
+        {
+            StudioServices.Log.Warning(ex, "[Studio] Could not back up {0}", project.FolderPath);
+            Notify($"This change can't be undone: {ex.Message}", Severity.Warning);
+            return null;
+        }
+    }
+
+    /// <summary>Runs one labelled edit of meta.json; false when nothing changed or it couldn't be written.</summary>
+    private bool Edit(string label, Func<PenumbraModMeta, bool> edit)
+    {
+        bool done = false;
+        if (Project is not { } project || !TryEditStructure(project, meta => done = edit(meta), label) || !done)
+            return false;
+        Revision++;
+        return true;
+    }
+
+    private string GroupName(string groupId) => Project?.Meta.FindGroupView(groupId)?.Name ?? "group";
 
     /// <summary>Opens every option of a group, one after the other.</summary>
     public void FocusGroup(string groupId) => Focus(Target.ForRoot(ResourceGraph.GroupRootId(groupId)));
@@ -860,7 +918,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
                 if (meta.AddOption(into, name) is { } option)
                     list.Add(option);
             made = list;
-        });
+        }, newGroup is { } added ? $"Added the group {added.Name}" : names.Count == 1 ? $"Added {names[0]}" : $"Added {names.Count} options");
         if (!written)
             return null;
 
@@ -884,7 +942,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
                     meta.SetFile(option, node.GamePath, node.RelPath);
                 else if (meta.TryGetFile(option, node.GamePath, out var rel) && PathNormalizer.SameRel(rel, node.RelPath))
                     meta.RemoveFile(option, node.GamePath);
-            }))
+            }, $"{node.FileName} {(link ? "used in" : "taken out of")} {project.Meta.OptionName(option)}"))
             return;
         Revision++;
 
@@ -910,7 +968,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (Project is not { } project)
             return null;
         string? id = null;
-        if (!TryEditStructure(project, meta => id = meta.AddGroup(name, type)))
+        if (!TryEditStructure(project, meta => id = meta.AddGroup(name, type), $"Added the group {name}"))
             return null;
         Revision++;
         return id;
@@ -918,23 +976,28 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
 
     public void RenameGroup(string groupId, string name)
     {
-        if (Project is not { } project || name.Trim().Length == 0)
-            return;
-        if (TryEditStructure(project, meta => meta.RenameGroup(groupId, name.Trim())))
-            Revision++;
+        if (name.Trim().Length > 0)
+            Edit($"Renamed {GroupName(groupId)}", meta => meta.RenameGroup(groupId, name.Trim()));
     }
+
+    public void SetGroupDescription(string groupId, string description)
+        => Edit($"Description of {GroupName(groupId)}", meta => meta.SetGroupDescription(groupId, description));
+
+    /// <summary>Sets a group's priority: of two groups that change one file, the higher wins.</summary>
+    public void SetGroupPriority(string groupId, int priority)
+        => Edit($"Priority of {GroupName(groupId)}", meta => meta.SetGroupPriority(groupId, priority));
+
+    /// <summary>Sets the page (from 0) Penumbra lists a group on.</summary>
+    public void SetGroupPage(string groupId, int page)
+        => Edit($"Page of {GroupName(groupId)}", meta => meta.SetGroupPage(groupId, page));
+
+    /// <summary>Sets an option's priority inside its Multi group: of two options that change one file, the higher wins.</summary>
+    public void SetOptionPriority(OptionRef option, int priority)
+        => Edit($"Priority of {Project?.Meta.OptionName(option)}", meta => meta.SetOptionPriority(option, priority));
 
     /// <summary>Makes a Single group Multi or the other way round (see <see cref="PenumbraModMeta.SetGroupType"/>); false when nothing changed.</summary>
     public bool SetGroupType(string groupId, ModGroupType type)
-    {
-        if (Project is not { } project)
-            return false;
-        bool done = false;
-        if (!TryEditStructure(project, meta => done = meta.SetGroupType(groupId, type)) || !done)
-            return false;
-        Revision++;
-        return true;
-    }
+        => Edit($"Selection type of {GroupName(groupId)}", meta => meta.SetGroupType(groupId, type));
 
     /// <summary>
     /// Renames an option. Files written here for it before keep their folder in the mod (named after
@@ -942,39 +1005,47 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// </summary>
     public void RenameOption(OptionRef option, string name)
     {
-        if (Project is not { } project || name.Trim().Length == 0)
-            return;
-        if (TryEditStructure(project, meta => meta.RenameOption(option, name.Trim())))
-            Revision++;
+        if (name.Trim().Length > 0)
+            Edit($"Renamed {Project?.Meta.OptionName(option)}", meta => meta.RenameOption(option, name.Trim()));
     }
 
     public void SetOptionDescription(OptionRef option, string description)
-    {
-        if (Project is not { } project)
-            return;
-        if (TryEditStructure(project, meta => meta.SetOptionDescription(option, description)))
-            Revision++;
-    }
+        => Edit($"Description of {Project?.Meta.OptionName(option)}", meta => meta.SetOptionDescription(option, description));
 
     /// <summary>
     /// Takes an option out of the mod, with the replacements and items set up for it here; with
     /// <paramref name="deleteFiles"/>, its files leave the mod folder too (those nothing else uses).
+    /// Backed up first, as one operation (see <see cref="TryRemove"/>).
     /// </summary>
-    public void RemoveOption(OptionRef option, bool deleteFiles)
+    public void RemoveOption(OptionRef option, bool deleteFiles) => RemoveOptions([option], deleteFiles);
+
+    /// <summary><see cref="RemoveOption"/> for several options, as one operation.</summary>
+    public void RemoveOptions(IReadOnlyList<OptionRef> options, bool deleteFiles)
     {
-        if (Project is not { } project || option.IsDefault)
+        if (Project is not { } project || options.Count == 0 || options.Any(o => o.IsDefault))
             return;
-        var label = project.Meta.OptionLabel(option);
+        var label = options.Count == 1 ? project.Meta.OptionLabel(options[0]) : $"{options.Count} options";
         var moved = new Dictionary<OptionRef, OptionRef>();
-        var files = new List<string>();
-        bool removed = false;
-        if (!TryEditStructure(project, meta =>
+        var gone = new List<OptionRef>();
+        if (TryRemove(project, label, meta =>
             {
-                files = meta.FilesOf(option).Select(f => f.RelPath).ToList();
-                removed = meta.RemoveOption(option, out moved);
-            }) || !removed)
+                var files = new List<string>();
+                IReadOnlyDictionary<OptionRef, OptionRef> all = moved;
+                foreach (var option in options)
+                {
+                    var now = all.TryGetValue(option, out var address) ? address : option;
+                    var own = deleteFiles ? meta.FilesOf(now).Select(f => f.RelPath).ToList() : [];
+                    if (!meta.RemoveOption(now, out var step))
+                        continue;
+                    files.AddRange(own);
+                    gone.Add(option);
+                    all = OptionMove.Then(all, step);
+                }
+                moved = all.Where(m => !gone.Contains(m.Key)).ToDictionary(m => m.Key, m => m.Value);
+                return gone.Count > 0 ? files : null;
+            }) is not { } removal)
             return;
-        Forget(project, new[] { option }, moved, deleteFiles ? files : new List<string>(), label);
+        Forget(project, gone, moved, removal, label);
     }
 
     /// <summary>Takes a whole group out of the mod; see <see cref="RemoveOption"/>.</summary>
@@ -983,16 +1054,14 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (Project is not { } project || project.Meta.FindGroupView(groupId) is not { } view)
             return;
         var moved = new Dictionary<OptionRef, OptionRef>();
-        var files = new List<string>();
         var gone = view.FileSets.Select(o => o.Ref).ToList();
-        bool removed = false;
-        if (!TryEditStructure(project, meta =>
+        if (TryRemove(project, view.Name, meta =>
             {
-                files = gone.SelectMany(o => meta.FilesOf(o)).Select(f => f.RelPath).ToList();
-                removed = meta.RemoveGroup(groupId, out moved);
-            }) || !removed)
+                var files = deleteFiles ? gone.SelectMany(o => meta.FilesOf(o)).Select(f => f.RelPath).ToList() : [];
+                return meta.RemoveGroup(groupId, out moved) ? files : null;
+            }) is not { } removal)
             return;
-        Forget(project, gone, moved, deleteFiles ? files : new List<string>(), view.Name);
+        Forget(project, gone, moved, removal, view.Name);
 
         // A group made here (a Parts group) is no longer: otherwise the next update would write it back, or find it changed elsewhere.
         var sidecar = project.Sidecar;
@@ -1003,68 +1072,241 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         GroupsRemoved?.Invoke([view.Id]);
     }
 
+    /// <summary>A removal written into meta.json: its backup, not recorded yet, and the files kept in it that may go from the mod folder.</summary>
+    private sealed record Removal(Services.Backups.BackupOperation Backup, IReadOnlyList<string> Files);
+
+    /// <summary>
+    /// Runs a removal in one write of meta.json, with meta.json and the files that go with it backed up first as
+    /// "Remove {what}". <paramref name="remove"/> gives back those files, or null when there was nothing to remove; one
+    /// another entry still uses is left out. Null, with nothing changed and the user told, when the backup can't be made
+    /// or meta.json can't be written. <see cref="RecordRemoval"/> records it once its files are deleted.
+    /// </summary>
+    private Removal? TryRemove(ModProject project, string what, Func<PenumbraModMeta, IReadOnlyList<string>?> remove)
+    {
+        if (RefusedWhileCopied())
+            return null;
+        if (Services.Backups.BackupFolder.TryResolve(() => _host.CacheRoot, out var problem) is not { } cache)
+        {
+            Notify(problem, Severity.Error);
+            return null;
+        }
+
+        Removal? removal = null;
+        Services.Backups.BackupOperation? begun = null;
+        try
+        {
+            static int Drawn(PenumbraModMeta meta) => meta.AllFiles().Count(f => ResourceKinds.NeedsRedraw(f.GamePath));
+            bool redraw = false;
+            project.EditStructure(meta =>
+            {
+                int drawn = Drawn(meta);
+                // The file on disk is still as it was: only this copy of meta.json is edited until it is saved.
+                if (remove(meta) is not { } files)
+                    return;
+                redraw = Drawn(meta) < drawn;
+                var folder = project.FolderPath;
+                var referenced = meta.ReferencedRelKeys();
+                var kept = files.Where(rel => !PathNormalizer.IsAbsolute(rel) && PathNormalizer.IsSafeRel(rel) && !referenced.Contains(PathNormalizer.RelKey(rel))
+                        && File.Exists(PathNormalizer.ToDiskPath(folder, rel)))
+                    .DistinctBy(PathNormalizer.RelKey).ToList();
+                var backup = begun = _host.Backups.Begin(folder, Services.Backups.ModBackupStore.IdOf(folder), $"Remove {what}", cache);
+                backup.KeepMeta();
+                foreach (var rel in kept)
+                    backup.Keep(rel);
+                removal = new Removal(backup, kept);
+            });
+            if (redraw)
+                project.OweRedraw();
+            return removal;
+        }
+        catch (Exception ex)
+        {
+            begun?.Dispose();
+            StudioServices.Log.Warning(ex, "[Studio] Could not remove {0} from {1}", what, project.FolderPath);
+            Notify($"Nothing was removed: {ex.Message}", Severity.Error);
+            StructureFailed = true;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Records a removal's backup once its files were deleted: those still there leave it, but for one the next update
+    /// deletes. When it can't be recorded, the deleted files are put back; returns why then, else null.
+    /// </summary>
+    private static string? RecordRemoval(ModProject project, Removal removal)
+    {
+        string Disk(string rel) => PathNormalizer.ToDiskPath(project.FolderPath, rel);
+
+        var written = WrittenByUpdates(project);
+        foreach (var rel in removal.Files.Where(rel => File.Exists(Disk(rel))))
+        {
+            if (written.Contains(PathNormalizer.RelKey(rel)))
+                removal.Backup.Pending(rel);
+            else
+                removal.Backup.Forget(rel);
+        }
+        try
+        {
+            removal.Backup.Commit();
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StudioServices.Log.Warning(ex, "[Studio] Could not record the backup of a removal from {0}", project.FolderPath);
+            foreach (var rel in removal.Files.Where(rel => !File.Exists(Disk(rel))))
+            {
+                try
+                {
+                    File.Copy(removal.Backup.KeptPath(rel), Disk(rel));
+                    removal.Backup.Forget(rel);
+                }
+                catch (Exception copyError) when (copyError is IOException or UnauthorizedAccessException)
+                {
+                    StudioServices.Log.Warning(copyError, "[Studio] Could not put {0} back", rel);
+                }
+            }
+            removal.Backup.CommitDone();   // meta.json did change: this session can still undo that
+            return ex.Message;
+        }
+    }
+
+    /// <summary>The files an update wrote, as comparison keys: the next one deletes those no entry points at.</summary>
+    private static HashSet<string> WrittenByUpdates(ModProject project)
+        => project.Sidecar.Ledger.Files.Concat(StudioProjectStore.LoadLedger(project.FolderPath)?.Files ?? [])
+            .Select(f => PathNormalizer.RelKey(f.RelPath)).ToHashSet(StringComparer.Ordinal);
+
     /// <summary>Raised once meta.json is written after groups were taken out of the mod here, with their ids.</summary>
     public event Action<IReadOnlyCollection<string>>? GroupsRemoved;
 
     /// <summary>
-    /// Whether the option at <paramref name="index"/> of a Multi or Imc group is picked by default (see
+    /// Whether the option at <paramref name="index"/> of a group is picked by default (see
     /// <see cref="PenumbraModMeta.SetOptionDefault"/>); false when nothing changed.
     /// </summary>
     public bool SetOptionDefault(string groupId, int index, bool on)
-    {
-        if (Project is not { } project)
-            return false;
-        bool done = false;
-        if (!TryEditStructure(project, meta => done = meta.SetOptionDefault(groupId, index, on)) || !done)
-            return false;
-        Revision++;
-        return true;
-    }
+        => Edit($"Default of {GroupName(groupId)}", meta => meta.SetOptionDefault(groupId, index, on));
 
     /// <summary>
-    /// Moves an option one place up or down in its group, the order players see. On a mod whose
-    /// options are addressed by position, what is set up here for the two follows them. False when
+    /// Moves an option <paramref name="delta"/> places down (up when negative) in its group, the order players see. On a mod whose
+    /// options are addressed by position, what is set up here for those it passes follows them. False when
     /// nothing moved. Penumbra keeps picks by position: see <see cref="ModEditor.MoveOption"/>.
     /// </summary>
     public bool MoveOption(OptionRef option, int delta)
     {
         if (Project is not { } project || option.IsDefault)
             return false;
-        var moved = new Dictionary<OptionRef, OptionRef>();
+        IReadOnlyDictionary<OptionRef, OptionRef> moved = new Dictionary<OptionRef, OptionRef>();
         bool done = false;
-        if (!TryEditStructure(project, meta => done = meta.MoveOption(option, delta, out moved)) || !done)
+        if (!TryEditStructure(project, meta => done = Shift(meta, option, delta, ref moved) != null,
+                $"Reordered {project.Meta.OptionName(option)}", () => moved) || !done)
             return false;
         Readdress(project, moved, new Dictionary<string, string>());
         return true;
     }
 
-    /// <summary>Moves a group one place up or down among the mod's groups; see <see cref="MoveOption"/>.</summary>
+    /// <summary>Moves a group <paramref name="delta"/> places down (up when negative) among the mod's groups; see <see cref="MoveOption"/>.</summary>
     public bool MoveGroup(string groupId, int delta)
     {
         if (Project is not { } project)
             return false;
-        var moved = new Dictionary<OptionRef, OptionRef>();
+        IReadOnlyDictionary<OptionRef, OptionRef> moved = new Dictionary<OptionRef, OptionRef>();
         var groups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         bool done = false;
-        if (!TryEditStructure(project, meta =>
-            {
-                if (meta.FindGroupView(groupId) is not { } view)
-                    return;
-                var before = meta.Groups.ToDictionary(g => g.Index, g => g.Id);
-                done = meta.MoveGroup(groupId, delta, out moved);
-                if (!done)
-                    return;
-                // Two groups addressed by position trade addresses.
-                var after = meta.Groups.ToDictionary(g => g.Index, g => g.Id);
-                int to = view.Index + delta;
-                if (after.TryGetValue(to, out var now))
-                    groups[view.Id] = now;
-                if (before.TryGetValue(to, out var other) && after.TryGetValue(view.Index, out var otherNow))
-                    groups[other] = otherNow;
-            }) || !done)
+        if (!TryEditStructure(project, meta => done = ShiftGroup(meta, groupId, delta, ref moved, groups) != null,
+                $"Reordered {GroupName(groupId)}", () => moved) || !done)
             return false;
         Readdress(project, moved, groups);
         return true;
+    }
+
+    /// <summary>
+    /// Puts options, one after the other, at place <paramref name="at"/> of a group (counted with those of them already in it still where
+    /// they are). One of another group becomes an option of this one with everything in it; its files stay where they are. False when
+    /// nothing moved.
+    /// </summary>
+    public bool PlaceOptions(IReadOnlyList<OptionRef> options, string groupId, int at)
+    {
+        if (Project is not { } project || options.Count == 0 || project.Meta.FindGroupView(groupId) is not { } target)
+            return false;
+        IReadOnlyDictionary<OptionRef, OptionRef> moved = new Dictionary<OptionRef, OptionRef>();
+        OptionRef Now(OptionRef option) => moved.TryGetValue(option, out var now) ? now : option;
+        bool done = false;
+        int brought = options.Count(o => IndexOf(target, o) < 0);
+        if (brought > 0 && target.Options.Count + brought > PenumbraModMeta.MaxOptions(target.Type))
+        {
+            Notify($"{target.Name} has no room for {brought} more options.", Severity.Warning);
+            return false;
+        }
+        var name = options.Count == 1 ? project.Meta.OptionName(options[0]) : $"{options.Count} options";
+        if (!TryEditStructure(project, meta =>
+            {
+                var before = meta.Revision;
+                OptionRef? last = null;
+                foreach (var option in options)
+                {
+                    if (meta.FindGroupView(groupId) is not { } into)
+                        return;
+                    int insert = last is { } l ? IndexOf(into, Now(l)) + 1 : at;
+                    int own = IndexOf(into, Now(option));
+                    if (own < 0)
+                    {
+                        own = into.Options.Count;
+                        if (meta.MoveOptionInto(Now(option), groupId, out var step) == null)
+                            continue;
+                        moved = OptionMove.Then(moved, step);
+                    }
+                    Shift(meta, Now(option), DropPlaces.Delta(own, insert), ref moved);
+                    last = option;
+                }
+                done = meta.Revision != before;
+            }, brought > 0 ? $"Moved {name} into {target.Name}" : $"Reordered {name}", () => moved) || !done)
+            return false;
+        Readdress(project, moved, new Dictionary<string, string>());
+        if (brought > 0)
+        {
+            Notify($"Moved {name} into {target.Name}.", Severity.Info);
+            if (options.Count == 1)
+                FocusOption(Now(options[0]));
+        }
+        return true;
+    }
+
+    /// <summary>Moves an option in a mod being edited, adding where that puts others to <paramref name="moved"/>. Where it is now, or null when nothing moved.</summary>
+    private static OptionRef? Shift(PenumbraModMeta meta, OptionRef option, int delta, ref IReadOnlyDictionary<OptionRef, OptionRef> moved)
+    {
+        OptionRef? done = null;
+        for (int i = 0; i < Math.Abs(delta) && meta.MoveOption(option, Math.Sign(delta), out var step); i++)
+        {
+            moved = OptionMove.Then(moved, step);
+            option = step.TryGetValue(option, out var now) ? now : option;
+            done = option;
+        }
+        return done;
+    }
+
+    /// <summary><see cref="Shift"/> for a group; <paramref name="groups"/> gets the groups addressed by position whose address changed.</summary>
+    private static string? ShiftGroup(PenumbraModMeta meta, string groupId, int delta, ref IReadOnlyDictionary<OptionRef, OptionRef> moved, Dictionary<string, string> groups)
+    {
+        if (meta.FindGroupView(groupId) is not { } view)
+            return null;
+        var before = meta.Groups.ToDictionary(g => g.Index, g => g.Id);
+        int from = view.Index, at = from, sign = Math.Sign(delta);
+        string id = view.Id;
+        for (int i = 0; i < Math.Abs(delta) && meta.MoveGroup(id, sign, out var step); i++)
+        {
+            moved = OptionMove.Then(moved, step);
+            at += sign;
+            id = meta.Groups.First(g => g.Index == at).Id;
+        }
+        if (at == from)
+            return null;
+        var after = meta.Groups.ToDictionary(g => g.Index, g => g.Id);
+        foreach (var (index, was) in before)
+        {
+            int now = index == from ? at : from < at && index > from && index <= at ? index - 1 : from > at && index < from && index >= at ? index + 1 : index;
+            if (now != index && after.TryGetValue(now, out var address))
+                groups[was] = address;
+        }
+        return id;
     }
 
     /// <summary>
@@ -1078,6 +1320,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (Project is not { } project || mine.IsDefault || over.IsDefault || mine == over
             || project.Meta.FindGroupView(mine.Group) is not { } group || project.Meta.FindGroupView(over.Group) is not { } theirs)
             return false;
+        using var one = project.OneChange($"Let {project.Meta.OptionName(mine)} win");
         bool changed = false;
         ModGroupView? GroupAt(int index) => project.Meta.Groups.FirstOrDefault(g => g.Index == index);
         if (group.Index == theirs.Index)
@@ -1099,7 +1342,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
                 var (option, winner) = (after.Options[at].Ref, after.Options[winnerAt].Ref);
                 int priority = project.Meta.OptionPriority(winner);
                 if (priority > project.Meta.OptionPriority(option))
-                    changed |= TryEditStructure(project, meta => meta.SetOptionPriority(option, priority));
+                    changed |= TryEditStructure(project, meta => meta.SetOptionPriority(option, priority), "Priority");
             }
         }
         else
@@ -1117,7 +1360,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             {
                 int priority = project.Meta.GroupPriority(winner.Id);
                 if (priority > project.Meta.GroupPriority(mineNow.Id))
-                    changed |= TryEditStructure(project, meta => meta.SetGroupPriority(mineNow.Id, priority));
+                    changed |= TryEditStructure(project, meta => meta.SetGroupPriority(mineNow.Id, priority), "Priority");
             }
         }
         return Changed(changed);
@@ -1128,14 +1371,14 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
                 Revision++;
             return any;
         }
+    }
 
-        static int IndexOf(ModGroupView view, OptionRef option)
-        {
-            for (int i = 0; i < view.Options.Count; i++)
-                if (view.Options[i].Ref == option)
-                    return i;
-            return -1;
-        }
+    private static int IndexOf(ModGroupView view, OptionRef option)
+    {
+        for (int i = 0; i < view.Options.Count; i++)
+            if (view.Options[i].Ref == option)
+                return i;
+        return -1;
     }
 
     /// <summary>
@@ -1151,11 +1394,13 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// <summary>
     /// After options (<paramref name="moved"/>) and groups (<paramref name="groups"/>) changed address without
     /// leaving the mod (meta.json is written by now): the set-ups here, what is open and the option the
-    /// item browser adds into follow them.
+    /// item browser adds into follow them. Returns why the set-ups couldn't be saved (written with the next flush then), or null.
     /// </summary>
-    private void Readdress(ModProject project, IReadOnlyDictionary<OptionRef, OptionRef> moved, IReadOnlyDictionary<string, string> groups)
+    private string? Readdress(ModProject project, IReadOnlyDictionary<OptionRef, OptionRef> moved, IReadOnlyDictionary<string, string> groups)
     {
-        if (project.ReaddressOptions(moved) is { } error)
+        using var noStep = NoStep();
+        var error = project.ReaddressOptions(moved);
+        if (error != null)
             Notify($"{StudioProject.FileName} could not be saved ({error}).", Severity.Warning);
         Readdressed?.Invoke(Array.Empty<OptionRef>(), moved, NoneJoined);
 
@@ -1175,18 +1420,56 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (moved.TryGetValue(AddInto, out var into))
             AddInto = into;
         Revision++;
+        return error;
+    }
+
+    /// <summary>
+    /// After a restore put meta.json back with options at the addresses they had before a removal (<paramref name="back"/>, address now to
+    /// address restored): it is read again, and what is set up here follows them. Returns as <see cref="Readdress"/> does.
+    /// </summary>
+    public string? FollowRestore(IReadOnlyDictionary<OptionRef, OptionRef> back)
+    {
+        if (Project is not { } project)
+            return null;
+        project.RefreshFromDisk(force: true);
+        var groups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (now, restored) in back)
+            if (now.Group != restored.Group)
+                groups[now.Group] = restored.Group;
+        return Readdress(project, back, groups);
     }
 
     /// <summary>
     /// After options left the mod (meta.json is written by now): what was set up here for them goes
     /// too, and whatever was addressed by position follows the options that moved up (see
-    /// <see cref="ModProject.ForgetOptions"/>). <paramref name="deleteFiles"/> are the files they
-    /// carried, deleted from the mod folder unless something still needs them.
+    /// <see cref="ModProject.ForgetOptions"/>). The files of <paramref name="removal"/> are deleted from
+    /// the mod folder unless something still needs them, and its backup is recorded.
     /// </summary>
-    private void Forget(ModProject project, IReadOnlyCollection<OptionRef> gone, Dictionary<OptionRef, OptionRef> moved, List<string> deleteFiles, string label)
+    private void Forget(ModProject project, IReadOnlyCollection<OptionRef> gone, Dictionary<OptionRef, OptionRef> moved, Removal removal, string label)
     {
-        var result = project.ForgetOptions(gone, moved, deleteFiles,
+        using var noStep = NoStep();
+        var result = project.ForgetOptions(gone, moved, removal.Files,
             (rel, ex) => StudioServices.Log.Debug(ex, "[Studio] Could not delete {0}", rel));
+        removal.Backup.OptionsMoved(moved);
+        var backupError = RecordRemoval(project, removal);
+        FollowRemoval(gone, moved);
+
+        if (result.DroppedReplacements > 0)
+            MarkDirty();
+        else
+            Revision++;
+
+        if (result.SaveError is { } error)
+            Notify($"Removed {label} from the mod. No files were deleted because {StudioProject.FileName} could not be saved ({error}).", Severity.Warning);
+        else if (backupError != null)
+            Notify($"Removed {label} from the mod. No files were deleted because the backup could not be saved ({backupError}).", Severity.Warning);
+        else
+            Notify($"Removed {label} from the mod.", Severity.Info);
+    }
+
+    /// <summary>After options left the mod: what this window kept by option, what is open and the option the item browser adds into follow.</summary>
+    private void FollowRemoval(IReadOnlyCollection<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved)
+    {
         Readdressed?.Invoke(gone, moved, NoneJoined);
 
         // An option addressed by position now names the one that moved up into its place.
@@ -1197,16 +1480,6 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
                 || ResourceGraph.GroupOf(selected.Root) is { } group && gone.Concat(moved.Keys).Any(o => o.Group == group)))
             Selection = new Target(TargetKind.Project);
         AddInto = AfterRemoval(AddInto, gone, moved);
-
-        if (result.DroppedReplacements > 0)
-            MarkDirty();
-        else
-            Revision++;
-
-        if (result.SaveError is { } error)
-            Notify($"Removed {label} from the mod. No files were deleted because {StudioProject.FileName} could not be saved ({error}).", Severity.Warning);
-        else
-            Notify($"Removed {label} from the mod.", Severity.Info);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1330,6 +1603,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     {
         if (Project == null)
             return;
+        using var noStep = NoStep();   // the item isn't put back with its files
         var files = withFiles ? FilesAddedFor(item) : new List<ResourceReplacement>();
         Project.Sidecar.AddedItems.Remove(item);
         foreach (var replacement in files)
@@ -1348,10 +1622,11 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// False, with the user told, when nothing could be changed.
     /// </summary>
     public bool RemoveItemFiles(string itemName, IReadOnlyList<(OptionRef Option, string GamePath)> files,
-        IReadOnlyList<(OptionRef Option, string Identity)> manipulations, IReadOnlyList<string> groupIds, AddedItem? added)
+        IReadOnlyList<(OptionRef Option, string Identity)> manipulations, IReadOnlyList<string> groupIds, IReadOnlyCollection<AddedItem>? added)
     {
-        if (Project is not { } project)
+        if (Project is not { } project || RefusedWhileCopied())
             return false;
+        using var noStep = NoStep();
         if (Services.Backups.BackupFolder.TryResolve(() => _host.CacheRoot, out var problem) is not { } cache)
         {
             Notify($"Nothing was removed: could not create a backup ({problem}).", Severity.Error);
@@ -1371,9 +1646,11 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             return false;
         }
 
-        AddInto = AfterRemoval(AddInto, result.Gone, result.Moved);
+        FollowRemoval(result.Gone, result.Moved);
+        if (result.Groups > 0)
+            GroupsRemoved?.Invoke(groupIds);
         MarkDirty();
-        Notify($"Removed {itemName} from the mod.", Severity.Info);
+        NotifyDone(project, result.Unrecorded, $"Removed {itemName} from the mod.", Severity.Info);
         return true;
     }
 
@@ -1424,6 +1701,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     {
         if (Project is not { } project)
             return false;
+        using var noStep = NoStep();   // the items' save makes its own (see ModStore.Save)
         var replacements = project.Sidecar.Replacements;
         bool changed = false;
 
@@ -1504,36 +1782,62 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>
-    /// Takes a file out of an option of the mod right away (its meta.json entry; the file itself stays
-    /// in the folder unless <paramref name="deleteFile"/> and nothing else uses it). Penumbra reads the
-    /// mod again afterwards. <paramref name="expectedRel"/> is the file the user was asked about: meta.json
-    /// is read again first, and when the entry points somewhere else by then (an option moved up in
-    /// Penumbra, say), nothing is removed or deleted.
+    /// Takes a file out of an option of the mod right away: see the other overload.
     /// </summary>
     public bool RemoveModFile(string gamePath, OptionRef option, bool deleteFile, string expectedRel)
+        => RemoveModFile(gamePath, [option], deleteFile, expectedRel).Count > 0;
+
+    /// <summary>
+    /// Takes a file out of options of the mod right away, in one write (their meta.json entries; the file itself
+    /// stays in the folder unless <paramref name="deleteFile"/> and nothing else uses it), backed up first as one
+    /// operation (see <see cref="TryRemove"/>). Penumbra reads the mod again afterwards. <paramref name="expectedRel"/>
+    /// is the file the user was asked about: meta.json is read again first, and an entry that points somewhere else by
+    /// then (an option moved up in Penumbra, say) stays. Returns the options it went from.
+    /// </summary>
+    public IReadOnlyList<OptionRef> RemoveModFile(string gamePath, IReadOnlyList<OptionRef> options, bool deleteFile, string expectedRel)
     {
         if (Project is not { } project)
-            return false;
+            return [];
 
-        string? removedRel = null;
-        bool changed = false;
-        if (!TryEditStructure(project, meta => removedRel = RemoveFileIfStill(meta, option, gamePath, expectedRel, out changed)))
-            return false;
-        if (changed)
+        using var noStep = NoStep();   // the removal has its row in the save history
+        var fileName = Path.GetFileName(gamePath);
+        var done = new List<OptionRef>();
+        bool anyChanged = false;
+        var removal = TryRemove(project, fileName, meta =>
         {
-            Notify($"{Path.GetFileName(gamePath)} changed in the mod, so nothing was removed. Check it and try again.", Severity.Warning);
-            return false;
+            string? removedRel = null;
+            foreach (var option in options)
+            {
+                if (RemoveFileIfStill(meta, option, gamePath, expectedRel, out var changed) is { } rel)
+                {
+                    removedRel = rel;
+                    done.Add(option);
+                }
+                anyChanged |= changed;
+            }
+            if (removedRel == null)
+                return null;
+            // The next update deletes one an update wrote, whether that was asked for or not.
+            return deleteFile || WrittenByUpdates(project).Contains(PathNormalizer.RelKey(removedRel)) ? [removedRel] : [];
+        });
+        if (removal == null)
+        {
+            if (anyChanged && done.Count == 0)
+                Notify($"{fileName} changed in the mod, so nothing was removed. Check it and try again.", Severity.Warning);
+            return [];
         }
-        if (removedRel == null)
-            return false;
 
-        ClearReplacement(gamePath, option);
+        Notify($"Removed {fileName} from {string.Join(", ", done.Select(project.Meta.OptionLabel))}.", Severity.Info);
+        foreach (var option in done)
+            ClearReplacement(gamePath, option);
         // Kept while anything else needs it — another entry, or an entry repointed here that goes back to it.
         if (deleteFile)
-            project.DeleteUnused(new[] { removedRel },
+            project.DeleteUnused(removal.Files,
                 (_, ex) => Notify($"The entry was removed, but the file could not be deleted: {ex.Message}", Severity.Warning));
+        if (RecordRemoval(project, removal) is { } backupError)
+            Notify($"Removed {fileName}. No files were deleted because the backup could not be saved ({backupError}).", Severity.Warning);
         Revision++;
-        return true;
+        return done;
     }
 
     /// <summary>
@@ -1543,20 +1847,34 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// <paramref name="expectedRel"/>.
     /// </summary>
     public bool ChangeGamePath(OptionRef option, string from, string to, string expectedRel)
+        => ChangeGamePath([option], from, to, expectedRel);
+
+    /// <summary>
+    /// The same in each of <paramref name="options"/>, which have the same file at <paramref name="from"/>: one change of
+    /// the save history, made in all of them or, when one of them can't take it, in none.
+    /// </summary>
+    public bool ChangeGamePath(IReadOnlyList<OptionRef> options, string from, string to, string expectedRel)
     {
-        if (Project is not { } project)
+        if (Project is not { } project || options.Count == 0)
             return false;
         to = PathNormalizer.GamePath(to);
         if (PathNormalizer.SameGamePath(from, to))
             return false;
-        if (FindReplacement(from, option) != null || FindReplacement(to, option) != null)
+        if (options.Any(option => FindReplacement(from, option) != null || FindReplacement(to, option) != null))
         {
             Notify("A file of yours is still being written there. Try again once it is saved.", Severity.Warning);
             return false;
         }
 
         string? problem = null;
-        if (!TryEditStructure(project, meta => problem = MoveFileEntry(meta, option, from, to, expectedRel)))
+        if (!TryEditStructure(project, meta =>
+            {
+                problem = options.Select(option => MoveBlock(meta, option, from, to, expectedRel)).FirstOrDefault(why => why != null);
+                if (problem != null)
+                    return;
+                foreach (var option in options)
+                    MoveFileEntry(meta, option, from, to, expectedRel);
+            }, $"Game path of {Path.GetFileName(from)}"))
             return false;
         if (problem != null)
         {
@@ -1565,7 +1883,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         }
 
         // The next file put at the new path writes over the copy there, as it would have at the old one.
-        foreach (var copy in project.Sidecar.AdoptedCopies.Where(c => OptionRef.Parse(c.Option) == option && PathNormalizer.SameGamePath(c.GamePath, from)))
+        foreach (var copy in project.Sidecar.AdoptedCopies.Where(c => options.Contains(OptionRef.Parse(c.Option)) && PathNormalizer.SameGamePath(c.GamePath, from)))
         {
             copy.GamePath = to;
             project.MarkLedgerDirty();
@@ -1580,14 +1898,20 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// </summary>
     internal static string? MoveFileEntry(PenumbraModMeta meta, OptionRef option, string from, string to, string expectedRel)
     {
-        if (!meta.TryGetFile(option, from, out var rel) || !PathNormalizer.SameRel(rel, expectedRel))
-            return $"{Path.GetFileName(from)} changed in the mod, so its path stayed. Check it and try again.";
-        if (meta.TryGetFile(option, to, out _))
-            return "This option already has a file at that path.";
+        if (MoveBlock(meta, option, from, to, expectedRel) is { } why)
+            return why;
+        meta.TryGetFile(option, from, out var rel);
         meta.RemoveFile(option, from);
         meta.SetFile(option, to, rel);
         return null;
     }
+
+    /// <summary>Why <see cref="MoveFileEntry"/> would leave an option's entry where it is, or null.</summary>
+    private static string? MoveBlock(PenumbraModMeta meta, OptionRef option, string from, string to, string expectedRel)
+        => !meta.TryGetFile(option, from, out var rel) || !PathNormalizer.SameRel(rel, expectedRel)
+            ? $"{Path.GetFileName(from)} changed in the mod, so its path stayed. Check it and try again."
+         : meta.TryGetFile(option, to, out _) ? $"{meta.OptionLabel(option)} already has a file at that path."
+         : null;
 
     /// <summary>
     /// Puts a copy of files into <paramref name="option"/> as new files of the mod, with the option's
@@ -1605,7 +1929,8 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         }
 
         IReadOnlyList<ModHandoffCopiedFile> written = [];
-        if (!TryEditStructure(project, meta => written = ModHandoffCopies.Write(project.FolderPath, meta, option, files, project.RelKeysInUse(readDisk: true))))
+        if (!TryEditStructure(project, meta => written = ModHandoffCopies.Write(project.FolderPath, meta, option, files, project.RelKeysInUse(readDisk: true)),
+                $"Saved a copy of {Path.GetFileName(files[0].GamePath)}"))
         {
             ModHandoffCopies.Delete(written);
             error = Status?.Text ?? "Could not write the copy.";
@@ -1650,16 +1975,24 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             return null;
         }
         Revision++;
-        try
-        {
-            backup?.Commit();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            StudioServices.Log.Warning(ex, "[Studio] Could not record the backup of an item effect save into {0}", project.FolderPath);
-        }
-        Notify($"Saved the item effect into {ModHandoffCopies.Label(project.Meta, option)}.", Severity.Info);
+        var unrecorded = backup?.CommitDone();
+        NotifyDone(project, unrecorded, $"Saved the item effect into {ModHandoffCopies.Label(project.Meta, option)}.", Severity.Info);
         return written;
+    }
+
+    /// <summary>
+    /// Tells the user of a change that is in the mod. With <paramref name="unrecorded"/>, why its backup couldn't be saved in the list, that
+    /// is said too, as a warning.
+    /// </summary>
+    private void NotifyDone(ModProject project, Exception? unrecorded, string text, Severity severity)
+    {
+        if (unrecorded != null)
+        {
+            StudioServices.Log.Warning(unrecorded, "[Studio] Could not record the backup of a change to {0}", project.FolderPath);
+            text = $"{text.TrimEnd('.')}. {Services.Backups.ModBackupStore.NotSaved}";
+            severity = Severity.Warning;
+        }
+        Notify(text, severity);
     }
 
     /// <summary>
@@ -1679,7 +2012,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
 
         global::InstantEdit.Services.Materials.MaterialVariants.Written? written = null;
         if (!TryEditStructure(project, meta => written = global::InstantEdit.Services.Materials.MaterialVariants.Write(project.FolderPath, meta, name, files,
-                project.RelKeysInUse(readDisk: true))))
+                project.RelKeysInUse(readDisk: true)), $"Added the variant {name}"))
         {
             if (written != null)
                 ModHandoffCopies.Delete(written.Files);
@@ -1703,28 +2036,36 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (Project is not { } project)
         {
             ModPaste.Delete(written);
+            backup?.Dispose();
             return false;
         }
 
         PasteResult? result = null;
+        IReadOnlyDictionary<OptionRef, OptionRef> moved = new Dictionary<OptionRef, OptionRef>();
+        var groups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (!TryEditStructure(project, meta =>
             {
                 backup?.KeepMeta();   // the file as it is now, read again just before this edit
                 result = ModPaste.Apply(meta, plan);
+                // A duplicate goes from the end to right after what it copies.
+                if (plan.AfterOption is { } original && result.Option is { } copy && meta.FindGroupView(original.Group) is { } group
+                    && group.Options.FirstOrDefault(o => o.Ref == original) is { } beside)
+                    result = result with { Option = Shift(meta, copy, beside.Index + 2 - group.Options.Count, ref moved) ?? copy };
+                else if (plan.AfterGroup is { } first && result.GroupId is { } made && meta.FindGroupView(first) is { } firstNow && meta.FindGroupView(made) is { } last)
+                    result = result with { GroupId = ShiftGroup(meta, made, firstNow.Index + 1 - last.Index, ref moved, groups) ?? made };
             }) || result == null)
         {
             ModPaste.Delete(written);
+            backup?.Dispose();
             return false;
         }
         Revision++;
-        try
+        if (moved.Count > 0 || groups.Count > 0)
         {
-            backup?.Commit();
+            backup?.OptionsMoved(moved);
+            Readdress(project, moved, groups);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            StudioServices.Log.Warning(ex, "[Studio] Could not record the backup of a paste into {0}", project.FolderPath);
-        }
+        var unrecorded = backup?.CommitDone();
 
         var what = plan.Target.Kind switch
         {
@@ -1733,7 +2074,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             _                   => $"{plan.Clip.Name} into {project.Meta.OptionLabel(plan.Target.Option)}",
         };
         var missing = plan.Missing.Count > 0 ? $" Skipped {plan.Missing.Count} missing file(s) from {plan.Clip.SourceName}." : string.Empty;
-        Notify($"Pasted {what}.{missing}", plan.Missing.Count > 0 ? Severity.Warning : Severity.Info);
+        NotifyDone(project, unrecorded, $"{plan.Verb} {what}.{missing}", plan.Missing.Count > 0 ? Severity.Warning : Severity.Info);
 
         if (result.Option is { } option)
             FocusOption(option);
@@ -1755,29 +2096,21 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (Project is not { } project)
         {
             ModPaste.Delete(written);
+            backup.Dispose();
             return false;
         }
 
+        using var noStep = NoStep();
         // Read before the write. The picks stay, so what was in use from the source may need one now.
         bool wasOn = _editor.Settings.IsOn(plan.Source.Option) == true;
 
         MoveResult? result = null;
         var leftBehind = new List<string>();
-        string? sourceGroup = null;
-        bool lastOfGroup = false;
-        bool groupsAfter = false;
         try
         {
             project.EditStructure(meta =>
             {
                 leftBehind = MoveLeftBehind(meta, plan);
-                if (!plan.Source.Option.IsDefault && meta.FindGroupView(plan.Source.Option.Group) is { } view)
-                {
-                    sourceGroup = view.Name;
-                    lastOfGroup = view.Options.LastOrDefault()?.Ref == plan.Source.Option;
-                }
-                groupsAfter = plan.RemovesGroup is { } emptied && meta.Groups.LastOrDefault() is { } last
-                    && !string.Equals(last.Id, emptied, StringComparison.OrdinalIgnoreCase);
                 result = OptionMove.Apply(meta, plan, replaceClashes);
             });
         }
@@ -1793,6 +2126,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (result == null)
         {
             ModPaste.Delete(written);
+            backup.Dispose();
             return false;
         }
         Revision++;
@@ -1820,23 +2154,17 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             project.DeleteUnused(leftBehind.Where(rel => kept.Contains(PathNormalizer.RelKey(rel))),
                 (rel, ex) => StudioServices.Log.Debug(ex, "[Studio] Could not delete {0}", rel));
         }
-        backup.Commit();
+        var unrecorded = backup.CommitDone();
 
         var meta = project.Meta;
         var text = $"Moved {plan.Name} into {meta.OptionLabel(result.Target)}.";
         if (result.RemovedGroupName is { } removed)
-        {
             text += $" {removed} was removed from the mod.";
-            // Penumbra keeps the picks of a mod's groups by their place: those after the one that went moved up.
-            if (groupsAfter)
-                text += $" Selected options in groups after {removed} may have shifted. Check them in Penumbra.";
-        }
-        // Penumbra keeps a Single group's pick as an index and a Multi group's as a bitmask: the options after the one that went moved up.
-        if (sourceGroup != null && !lastOfGroup && result.RemovedGroupName == null && result.Gone.Contains(plan.Source.Option))
-            text += $" Picks in {sourceGroup} may have shifted. Check them in Penumbra.";
+        if (PicksMayShift(plan, result, _host.PenumbraIpc.IsAvailable))
+            text += " Selected options may have shifted. Check them in Penumbra.";
         if (saveError != null)
             text += $" No files were deleted because {StudioProject.FileName} could not be saved ({saveError}).";
-        Notify(text, saveError != null ? Severity.Warning : Severity.Info);
+        NotifyDone(project, unrecorded, text, saveError != null ? Severity.Warning : Severity.Info);
         // Whether the target is picked is known once Penumbra read the mod again (this frame) and is asked again (the next).
         if (wasOn)
         {
@@ -1851,6 +2179,13 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>
+    /// Whether a move can leave other options picked: Penumbra keeps picks by position, and the reload that puts them back by
+    /// name (<c>GroupShrinkReload</c>) doesn't run while it isn't there.
+    /// </summary>
+    internal static bool PicksMayShift(MovePlan plan, MoveResult result, bool penumbraAvailable)
+        => !penumbraAvailable && result.Gone.Contains(plan.Source.Option);
+
+    /// <summary>
     /// Puts a group's merge into the mod (its files copied by now, <paramref name="written"/>, see <see cref="ModEditor.Merge"/>)
     /// in one write of meta.json, and points the set-ups here at where each option went (<see cref="GroupMerge.Retarget"/>).
     /// Then, as <see cref="ApplyMove"/> does, the files it left behind go, <paramref name="backup"/> is recorded
@@ -1862,9 +2197,11 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (Project is not { } project)
         {
             ModPaste.Delete(written);
+            backup.Dispose();
             return false;
         }
 
+        using var noStep = NoStep();
         GroupMergeResult? result = null;
         try
         {
@@ -1882,6 +2219,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (result == null)
         {
             ModPaste.Delete(written);
+            backup.Dispose();
             return false;
         }
         Revision++;
@@ -1916,12 +2254,12 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             project.DeleteUnused(plan.LeftBehind.Where(rel => kept.Contains(PathNormalizer.RelKey(rel))),
                 (rel, ex) => StudioServices.Log.Debug(ex, "[Studio] Could not delete {0}", rel));
         }
-        backup.Commit();
+        var unrecorded = backup.CommitDone();
 
         var text = $"{plan.FromName} merged into {plan.IntoName}.";
         if (saveError != null)
             text += $" No file was deleted: {StudioProject.FileName} could not be saved ({saveError}).";
-        Notify(text, saveError != null ? Severity.Warning : Severity.Info);
+        NotifyDone(project, unrecorded, text, saveError != null ? Severity.Warning : Severity.Info);
 
         AddInto = GroupMerge.Follow(AddInto, result);
         _editor.Settings.Refresh();
@@ -1970,8 +2308,8 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// <summary>Copies a local file into the mod once, for the file several options have at the game path (see <see cref="ModEditor.ReplaceFile(string, IReadOnlyList{OptionRef}, string)"/>).</summary>
     public void ReplaceFile(string gamePath, IReadOnlyList<OptionRef> options, string source) => _editor.ReplaceFile(gamePath, options, source);
 
-    /// <summary>Whether a move between the mod's options runs (see <see cref="ModEditor.Move"/>): options and groups stay as they are meanwhile.</summary>
-    public bool IsMoving => _editor.IsMoving;
+    /// <summary>Why the mod's options, groups and entries stay as they are just now (see <see cref="ModEditor.EntriesBlock"/>); null when they can change.</summary>
+    public string? EntriesBlock => _editor.EntriesBlock;
 
     /// <summary>
     /// Finishes a file copied into the mod: an added one gets its entry in one write of meta.json,
@@ -1983,9 +2321,12 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         if (Project is not { } project)
         {
             if (done.Target.Adds)
+            {
                 ModPaste.Delete(new[] { done.FullPath });
+                done.Backup?.Dispose();
+            }
             else
-                done.Backup?.Commit();
+                done.Backup?.CommitDone();
             return false;
         }
         if (done.Target.Adds)
@@ -1999,12 +2340,14 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
                 }))
             {
                 ModPaste.Delete(new[] { done.FullPath });
+                done.Backup?.Dispose();
                 return false;
             }
             Revision++;
         }
-        done.Backup?.Commit();
+        var unrecorded = done.Backup?.CommitDone();
 
+        using var noStep = NoStep();   // the file has its row in the save history
         // A set-up still at that path is made again from the new file: a link to a local file set up
         // before goes (the mod's own file has the copy now), materials reassigned stay.
         foreach (var option in done.Entries)
@@ -2016,7 +2359,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             else
                 TouchReplacements();
         }
-        Notify(done.Unique ? $"Made {Path.GetFileName(done.GamePath)} unique in {project.Meta.OptionLabel(done.Option)}."
+        NotifyDone(project, unrecorded, done.Unique ? $"Made {Path.GetFileName(done.GamePath)} unique in {project.Meta.OptionLabel(done.Option)}."
              : done.Options is { Count: > 1 } several
                 ? $"{Path.GetFileName(done.GamePath)} ← {Path.GetFileName(done.Source)} in {string.Join(", ", several.Select(project.Meta.OptionLabel))}"
                 : $"{Path.GetFileName(done.GamePath)} ← {Path.GetFileName(done.Source)}", Severity.Info);
@@ -2059,6 +2402,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     {
         if (Project is not { } project)
             return Array.Empty<string>();
+        using var noStep = NoStep();   // the write has its row in the save history
         var keys = SourceLinks.AdoptWritten(project.Sidecar, project.FolderPath, written);
         if (keys.Count == 0)
             return keys;
@@ -2113,6 +2457,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         Revision++;
         SetUpRevision++;
         _sinceSetUpChange.Restart();
+        _editedAt = DateTimeOffset.UtcNow;
         _dirty = true;
         _sinceDirty.Restart();
     }
@@ -2137,6 +2482,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             return;
         }
 
+        SettleStep();
         if (_dirty)
         {
             _dirty = false;

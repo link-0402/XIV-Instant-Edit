@@ -25,6 +25,10 @@ internal sealed class BuildView
     private readonly BuildController _builds;
     private bool _problemsOnly;
 
+    private const string ConfirmBuildId = "Build anyway?##StudioConfirmBuild";
+    private bool _openAsk;
+    private bool _askAgain;
+
     public BuildView(StudioHost host, PortSession session, BuildController builds)
     {
         _host  = host;
@@ -38,11 +42,16 @@ internal sealed class BuildView
 
     public void DrawCanvas()
     {
-        if (_session.Items.Count == 0)
+        if (_session.IsBlank)
         {
             Lu.Icon(FontAwesomeIcon.ArrowLeft, Theme.Muted);
             ImGui.SameLine();
-            Lu.HintWrapped("Add an item first with \"Add from the game\".");
+            Lu.HintWrapped("Add an item with \"Add from game\", or name the mod to build it empty.");
+            if (Lu.IconTextButton(FontAwesomeIcon.Tshirt, "Add from game"))
+                _session.GoToStage(StageId.Browse);
+            ImGui.SameLine();
+            if (Lu.IconTextButton(FontAwesomeIcon.Pen, "Name the mod"))
+                _session.GoToStage(StageId.ModInfo);
             return;
         }
 
@@ -76,7 +85,8 @@ internal sealed class BuildView
         {
             Id          = "target",
             Title       = name,
-            Subtitle    = $"{_session.Items.Count} item(s): {string.Join(", ", _session.Items.Select(i => i.Subject.DisplayName))}",
+            Subtitle    = _session.Items.Count == 0 ? "No items: builds a mod to fill later."
+                        : $"{_session.Items.Count} item(s): {string.Join(", ", _session.Items.Select(i => i.Subject.DisplayName))}",
             Detail      = known ? Path.Combine(root!, name) : "Penumbra is not available, so the mod folder is unknown.",
             DetailColor = known ? null : Theme.Bad,
             Icon        = FontAwesomeIcon.BoxOpen,
@@ -103,18 +113,21 @@ internal sealed class BuildView
             return;
         }
 
-        bool can = _builds.CanBuild(out var reason);
-        using (Lu.Disabled(!can))
+        var block = _builds.Blocked(out var reason);
+        using (Lu.Disabled(block != BuildBlock.None))
         {
             if (Lu.PrimaryButton("Build mod", FontAwesomeIcon.Hammer, width: Theme.S(160)))
-                _builds.Start();
+                AskBuild();
         }
-        if (!can)
+        if (block != BuildBlock.None)
         {
             // A reason can be a sentence long (the folder this one would build into is already there).
             ImGui.PushStyleColor(ImGuiCol.Text, Theme.Warn);
             ImGui.TextWrapped(reason);
             ImGui.PopStyleColor();
+            ImGui.PushID("block");
+            DrawWayOn(block);
+            ImGui.PopID();
             return;
         }
 
@@ -125,6 +138,87 @@ internal sealed class BuildView
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Bad, $"{errors} problem(s) will break the build. See the checklist.");
         }
+    }
+
+    /// <summary>The buttons under a refusal: what to do about it.</summary>
+    private void DrawWayOn(BuildBlock block)
+    {
+        switch (block)
+        {
+            case BuildBlock.NothingSetUp when _session.Items.Count > 0:
+                if (Lu.IconTextButton(FontAwesomeIcon.Sitemap, "Open the set-up"))
+                    _session.Focus(new Target(TargetKind.Item, _session.Items[0].Key));
+                break;
+            case BuildBlock.BuiltHere:
+                if (Lu.IconTextButton(FontAwesomeIcon.Edit, "Edit built mod", "Opens the built mod in its own window to edit its files."))
+                    _builds.OpenFolderMod();
+                // Only while the mod is as this modpack's last build left it: a build never replaces anything else.
+                if (_builds.BuiltUnchanged)
+                {
+                    ImGui.SameLine();
+                    var why = _host.PenumbraIpc.GetModDirectory() is { Length: > 0 } root ? _host.WhyNotReplace(Path.Combine(root, _builds.FolderName)) : null;
+                    using (Lu.Disabled(why != null))
+                    {
+                        if (Lu.IconTextButton(FontAwesomeIcon.Hammer, "Build again"))
+                            AskBuild(again: true);
+                    }
+                    Lu.Tooltip(why ?? "Replaces the built mod with a new build.");
+                }
+                ImGui.SameLine();
+                DrawFreeName();
+                break;
+            case BuildBlock.NameTaken:
+                if (Lu.IconTextButton(FontAwesomeIcon.Edit, "Open that mod", "Opens the mod with this name in its own window."))
+                    _builds.OpenFolderMod();
+                ImGui.SameLine();
+                if (Lu.IconTextButton(FontAwesomeIcon.Pen, "Rename this mod", "Opens the Overview, where the name is."))
+                    _session.GoToStage(StageId.ModInfo);
+                ImGui.SameLine();
+                DrawFreeName();
+                break;
+        }
+    }
+
+    private void DrawFreeName()
+    {
+        if (Lu.IconTextButton(FontAwesomeIcon.Magic, "Use a free name", "Adds a number to this mod's name."))
+            _builds.UseFreeName();
+    }
+
+    /// <summary>Starts a build, or, while the checklist has errors, asks first. <paramref name="again"/> replaces the mod built before.</summary>
+    public void AskBuild(bool again = false)
+    {
+        _askAgain = again;
+        if (PortValidator.Count(_session.Issues, Severity.Error) > 0)
+            _openAsk = true;
+        else
+            StartBuild();
+    }
+
+    private void StartBuild()
+    {
+        if (_askAgain) _builds.BuildAgain();
+        else           _builds.Start();
+    }
+
+    /// <summary>Draws the question before a build with errors; called once per frame at the window root.</summary>
+    public void DrawPopups()
+    {
+        if (_openAsk)
+        {
+            _openAsk = false;
+            ImGui.OpenPopup(ConfirmBuildId);
+        }
+
+        Confirm.Modal(ConfirmBuildId, () =>
+        {
+            ImGui.TextUnformatted($"{PortValidator.Count(_session.Issues, Severity.Error)} problem(s) will break parts of the mod.");
+            if (Lu.IconTextButton(FontAwesomeIcon.ListUl, "Show problems", "Opens the checklist in the Build view."))
+            {
+                _session.GoToStage(StageId.Build);
+                ImGui.CloseCurrentPopup();
+            }
+        }, "Build anyway", StartBuild);
     }
 
     private void DrawReport(BuildReport report)
@@ -145,12 +239,35 @@ internal sealed class BuildView
         if (report.AddModResult != null)
         {
             if (report.RegisteredWithPenumbra)
-                ImGui.TextColored(Theme.Muted, "Added to Penumbra. Enable it in your collection and redraw.");
+                ImGui.TextColored(Theme.Muted, report.Replaced ? "Replaced in Penumbra. Redraw to see it." : "Added to Penumbra. Turn it on and redraw to see it.");
             else
                 ImGui.TextColored(Theme.Warn, $"Penumbra did not add it ({report.AddModResult}). Rediscover mods in Penumbra.");
         }
 
         ImGui.Spacing();
+        bool built = report.FatalError == null && !report.Cancelled && Directory.Exists(report.ModPath);
+        var whyTurn = built ? _host.Jobs.WhyNotTurn(report.ModPath) : "There is no built mod.";
+        using (Lu.Disabled(whyTurn != null))
+            if (Lu.IconTextButton(FontAwesomeIcon.PowerOff, "Turn on"))
+                _host.Jobs.SetOn(report.ModPath, true);
+        Lu.Tooltip(whyTurn ?? $"Turns the mod on in {_host.Library.PlayerCollection()?.Name}, your character's collection.");
+        ImGui.SameLine();
+        using (Lu.Disabled(!built))
+        {
+            if (Lu.IconTextButton(FontAwesomeIcon.Edit, "Edit built mod",
+                    "Opens the built mod in its own window to edit its files."))
+            {
+                if (!_host.OpenMod(report.ModPath, out var error))
+                    _session.Notify($"Could not open the mod: {error}", Severity.Error);
+            }
+        }
+        ImGui.SameLine();
+        var whyExport = built ? _host.Jobs.WhyNotRead(report.ModPath) : "There is no built mod.";
+        using (Lu.Disabled(whyExport != null))
+            if (Lu.IconTextButton(FontAwesomeIcon.FileExport, "Export as .pmp"))
+                _host.Jobs.AskExport(report.ModPath, report.ModName);
+        Lu.Tooltip(whyExport ?? "Saves the mod as one file to share.");
+
         if (Lu.IconTextButton(FontAwesomeIcon.Clipboard, "Copy report"))
         {
             ImGui.SetClipboardText(report.ToClipboardText());
@@ -163,18 +280,8 @@ internal sealed class BuildView
                 OpenFolder(report.ModPath);
         }
         ImGui.SameLine();
-        using (Lu.Disabled(report.FatalError != null || report.Cancelled || !Directory.Exists(report.ModPath)))
-        {
-            if (Lu.IconTextButton(FontAwesomeIcon.Edit, "Edit built mod",
-                    "Opens the built mod in its own window to edit its files."))
-            {
-                if (!_host.OpenMod(report.ModPath, out var error))
-                    _session.Notify($"Could not open the mod: {error}", Severity.Error);
-            }
-        }
-        ImGui.SameLine();
         Lu.AlignRight(ImGui.GetFrameHeight() + ImGui.CalcTextSize("Problems only").X + ImGui.GetStyle().ItemInnerSpacing.X);
-        ImGui.Checkbox("Problems only", ref _problemsOnly);
+        Lu.Checkbox("Problems only", ref _problemsOnly);
 
         ImGui.Spacing();
         var entries = _problemsOnly ? report.Entries.Where(e => e.Outcome != BuildOutcome.Ok).ToList() : report.Entries;
@@ -241,13 +348,8 @@ internal sealed class BuildView
                 IconColor     = tint,
                 Tooltip       = (e.GamePath ?? e.Label) + (e.Source != null ? "\n\nClick to open its set-up." : string.Empty),
             }, new Vector2(width, tileH));
-            if (result.Clicked)
-            {
-                if (e.Source != null)
-                    _session.Focus(e.Source.Value);
-                else if (e.SubjectKey != 0)
-                    _session.Focus(new Target(TargetKind.Item, e.SubjectKey));
-            }
+            if (result.Clicked && _builds.TargetOf(e) is { } target)
+                _session.Focus(target);
         });
         ImGui.EndChild();
     }
@@ -260,6 +362,7 @@ internal sealed class BuildView
         BuildCategory.Material  => "Materials",
         BuildCategory.Animation => "Animations",
         BuildCategory.Effect    => "Effects",
+        BuildCategory.File      => "Files and swaps",
         _                       => "Mod metadata",
     };
 
@@ -307,10 +410,10 @@ internal sealed class BuildView
         Row(FontAwesomeIcon.Cube,    $"{models} race model(s)");
         Row(FontAwesomeIcon.Palette, $"{mtrls} material file(s) from {materials} material(s)");
         Row(FontAwesomeIcon.Image,   $"{textures} texture slot(s){(variants > 0 ? $", {variants} with variants" : "")}");
-        var groups = _session.Groups.Where(g => g.Options.Count > 0).ToList();
+        var groups = _session.Groups.Where(g => PortSession.PickNames(g).Any()).ToList();
         Row(FontAwesomeIcon.ListUl,  groups.Count == 0
             ? "Default files only, no option groups"
-            : $"{groups.Count} group(s) with {groups.Sum(g => g.Options.Count)} option(s): {string.Join(", ", groups.Select(g => g.Name))}");
+            : $"{groups.Count} group(s) with {groups.Sum(g => PortSession.PickNames(g).Count())} option(s): {string.Join(", ", groups.Select(g => g.Name))}");
     }
 
     private static void Row(FontAwesomeIcon icon, string text)

@@ -82,7 +82,7 @@ internal sealed class BuildWindow : LinkUi.ToolWindow, IDisposable
     private static string Title(ModEditor? editor, string windowId)
         => editor == null ? $"{DraftTitle}###ie-build" : $"{editor.Name}###ie-mod:{windowId}";
 
-    public void Dispose() { }
+    public void Dispose() => _page.Release();
 
     public override void OnClose()
     {
@@ -120,6 +120,12 @@ internal sealed class BuildWindow : LinkUi.ToolWindow, IDisposable
     {
         if (_editor is { Session.Project: null })
             return;
+        // Nothing here may change a mod whose folder is on its way out.
+        if (_editor is { } deleting && _host.Jobs.Deletes(deleting.Project.FolderPath))
+        {
+            ImGui.TextUnformatted("Deleting the mod.");
+            return;
+        }
 
         // The whole window, not the content below the header.
         var window   = ImGuiP.GetCurrentWindow().RootWindow;
@@ -129,9 +135,10 @@ internal sealed class BuildWindow : LinkUi.ToolWindow, IDisposable
         Theme.TileScale = Math.Clamp(_host.Configuration.TileScale, 0.75f, 1.6f);
         FileDrop.BeginExternalSource();
         _screen.Draw();
-        // Escape answers the Fit to model popup and drops a wire held on a node view; it must not also close the window,
+        // Escape answers a dialog or the Fit to model popup and drops a wire held on a node view; it must not also close the window,
         // also once the popup has closed on that press: the close key stays off until Escape is let go.
-        if (_page is DraftPage { Session.PendingDyeableFit: not null } || Nodes.NodeCanvas.WireHeldFrame == ImGui.GetFrameCount())
+        if (_page is DraftPage { Session.PendingDyeableFit: not null } || Nodes.NodeCanvas.WireHeldFrame == ImGui.GetFrameCount()
+            || Confirm.KeysFrame == ImGui.GetFrameCount())
             _fitHoldsEscape = true;
         else if (!ImGui.IsKeyDown(ImGuiKey.Escape))
             _fitHoldsEscape = false;

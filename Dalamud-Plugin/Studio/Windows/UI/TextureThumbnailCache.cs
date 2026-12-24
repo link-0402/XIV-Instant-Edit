@@ -137,14 +137,15 @@ internal sealed class TextureThumbnailCache : IDisposable
         {
             var diffusePath = tex.SourcePath;
             var strength = tex.DiffuseNormalStrength;
-            // A hair's opacity comes from its alpha map when it has one (DiffuseNormal.SourceOf), so the key has both.
-            var alphaPath = hair && File.Exists(tex.AlphaSourcePath) ? tex.AlphaSourcePath : null;
+            // The opacity comes from the slot's alpha map when it has one (DiffuseNormal.SourceOf), so the key has both.
+            var alphaPath = File.Exists(tex.AlphaSourcePath) ? tex.AlphaSourcePath : null;
             var basePath = hair && File.Exists(tex.NormalSourcePath) ? tex.NormalSourcePath : null;
-            var key = $"{AlphaPrefix}diffuse|{TextureCache.KeyFor(diffusePath)}|{strength:0.00}"
-                    + (hair ? $"|hair|{(alphaPath == null ? string.Empty : TextureCache.KeyFor(alphaPath))}|{(basePath == null ? string.Empty : TextureCache.KeyFor(basePath))}" : string.Empty);
+            var key = $"{AlphaPrefix}diffuse|{TextureCache.KeyFor(diffusePath)}|{strength:0.00}|{(alphaPath == null ? string.Empty : TextureCache.KeyFor(alphaPath))}"
+                    + (hair ? $"|hair|{(basePath == null ? string.Empty : TextureCache.KeyFor(basePath))}" : string.Empty);
             DrawLoaded(Get(key, () => DiffuseNormalPng(diffusePath, strength, hair, alphaPath, basePath), checkStamp: false), side,
                 basePath != null
                     ? $"{Path.GetFileName(basePath)} with alpha from {Path.GetFileName(alphaPath ?? diffusePath)}"
+                    : !hair && alphaPath != null && strength == 0 ? $"Flat normal with the opacity of {Path.GetFileName(alphaPath)}"
                     : $"Normal made from {Path.GetFileName(diffusePath)} (strength {strength:0.00})");
             return;
         }

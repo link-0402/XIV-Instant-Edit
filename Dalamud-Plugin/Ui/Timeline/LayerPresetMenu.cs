@@ -25,7 +25,7 @@ internal sealed class LayerPresetMenu(TimelineSession session)
 
     private LayerPresetLibrary? Library => session.Animations?.LayerPresets;
 
-    /// <summary>The bone lane's items: Save layers as preset, Load preset and Delete preset.</summary>
+    /// <summary>The bone lane's items: Save layers as preset, Load preset, Apply preset to a mod and Delete preset.</summary>
     public void DrawLaneItems(TimelineEditor current, bool readOnly)
     {
         if (Library is not { } library)
@@ -34,6 +34,12 @@ internal sealed class LayerPresetMenu(TimelineSession session)
             AskSave(null, string.Empty);
         TimelineUi.Tip("Save these bone layers to add to any animation.");
         DrawLoadMenu(current, library, readOnly);
+        if (session.ApplyPresetToMod is { } apply)
+        {
+            if (ImGui.MenuItem("Apply preset to a mod"))
+                apply();
+            TimelineUi.Tip("Add a preset's layers to several animations of a mod at once.");
+        }
         ImGui.Separator();
         DrawDeleteMenu(library);
     }

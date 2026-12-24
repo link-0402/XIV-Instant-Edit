@@ -94,6 +94,13 @@ internal static class PinFingersFixture
         check(Degrees(held.Get(0, b0).Rotation, source.Get(0, b0).Rotation) < .05f && Degrees(held.Get(60, b0).Rotation, source.Get(60, b0).Rotation) < .05f &&
               Degrees(held.Get(30, b0).Rotation, halfway) < 1 && Degrees(held.Get(30, b0).Rotation, source.Get(30, b0).Rotation) > 5,
             "fingers eval: a keyed hand holds the fingers as they are at its keys, eased between them");
+        // The fingers curl one way all along, so between keys that flow they go on curling through the middle one.
+        float Through(MotionInterpolation ease)
+        {
+            var keyed = Applied(source, PinLayer([new(Hand, Fingers: true)], [Key(0), Key(20), Key(45)], end: 60) with { Interpolation = ease });
+            return Degrees(keyed.Get(19, b0).Rotation, keyed.Get(21, b0).Rotation);
+        }
+        check(Through(MotionInterpolation.Flow) > .8f && Through(MotionInterpolation.Smooth) < .3f, "fingers eval: keys that flow don't stop the fingers either");
     }
 
     private static void Partner(Action<bool, string> check)
@@ -183,8 +190,8 @@ internal static class PinFingersFixture
         check(PinFingers.Bones(arm, new MotionPin(Hand)).IsEmpty, "fingers: off holds none");
         check(PinFingers.Bones(arm, new MotionPin(PinChains.FootL, Fingers: true)).IsEmpty, "fingers: a foot pin with Fingers holds none");
         check(PinFingers.Bones(Arm(fingers: false), new MotionPin(Hand, Fingers: true)).IsEmpty, "fingers: a hand without finger bones holds none");
-        var changed = PinChains.Changed(arm, new MotionPin(Hand, Fingers: true)).ToHashSet();
-        check(bones.All(changed.Contains) && !PinChains.Changed(arm, new MotionPin(Hand)).Any(bones.Contains),
+        var changed = PinLayers.Changed(arm, new MotionPin(Hand, Fingers: true)).ToHashSet();
+        check(bones.All(changed.Contains) && !PinLayers.Changed(arm, new MotionPin(Hand)).Any(bones.Contains),
             "fingers: the bones a pin changes include its held fingers");
     }
 

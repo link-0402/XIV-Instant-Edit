@@ -50,10 +50,6 @@ internal static class NoTargetPairFixture
               NoTargetPairs.PairPath("chara/human/c0101/animation/f0001/nonresident/emote_sp/sp90.pap", Keys.Contains) == null &&
               NoTargetPairs.PairPath("chara/monster/m0001/animation/a0001/bt_common/emote_sp/sp90.pap", Keys.Contains) == null,
             "only a character's bt_common clips pair");
-        string? Names(string key) => key == "emote_sp/sp90" ? "Fond Wave" : null;
-        check(NoTargetPairs.Name("emote_sp/sp90_no_target", Names) == "Fond Wave (no target)" && NoTargetPairs.Name("emote_sp/sp90", Names) == "Fond Wave" &&
-              NoTargetPairs.Name("emote_sp/sp90_no_target", _ => null) == NoTargetPairs.NoTargetName(AnimationLibrary.TimelineName("emote_sp/sp90")),
-            "the pair is named after the emote it stands in for, else after its key");
 
         // The load table gives a c0801 actor borrowing c0101's sp90 its own no-target file, or c0101's when it has none.
         const string Own = "chara/human/c0801/animation/a0001/bt_common/emote_sp/sp90_no_target.pap";

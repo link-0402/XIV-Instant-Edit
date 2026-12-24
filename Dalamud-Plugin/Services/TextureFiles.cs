@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text.Json;
 using InstantEdit.Services.PenumbraMods;
+using InstantEdit.Services.TextureCompression;
 using Lumina.Data.Files;
 using Penumbra.Api.Enums;
 using InstantEdit.Models;
@@ -25,6 +26,7 @@ internal static class TextureFiles
     {
         "imports", "exports", "backups", "texture-edits", "AnimationEdits", "skeleton-library", "Contexts", "painter", "game-exports",
         "texture-backups", "animation-preview", "physics-preview", "mod-backups", "package-imports", "face-libraries", "history-kept", "item-effect-preview",
+        "material-preview", "head-tracking-preview", "texture-projects",
     };
     private static readonly HashSet<string> OwnedRootFiles = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -34,8 +36,8 @@ internal static class TextureFiles
         "History.json", "History.json.tmp",
     };
     private static readonly System.Text.RegularExpressions.Regex OwnedRootTemporary = new(
-        // The second form is a copy CacheMove hasn't checked yet; it removes leftovers itself. The third is the save history's
-        // atomic write cut off. The fourth is a list that couldn't be read, set aside by ModBackupStore, TextureBackupStore or HistoryLog.
+        // The second form is a copy CacheMove hasn't checked yet, or a marker not in place yet; CacheMove removes leftovers itself.
+        // The third is the save history's atomic write cut off. The fourth is a list that couldn't be read, set aside by ModBackupStore, TextureBackupStore or HistoryLog.
         @"^((\.pending-context-revocations\.json|\.cache-move|History\.json)\.[0-9a-f]{32}\.tmp|(ModBackups|CompressedTextures|History)\.json\.unreadable-\d{8}T\d{6})$",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     public const int MaxBytes = 512 * 1024 * 1024;
@@ -87,26 +89,41 @@ internal static class TextureFiles
         EnsureLocalPath(root);
         Directory.CreateDirectory(root);
         var marker = Path.Combine(root, CacheMarker);
-        if (File.Exists(marker))
+        if (!HasMarker(marker))
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(marker));
+            // Temp cleaners delete the marker once it is old, while newer cache files
+            // survive. A folder holding only entries this cache creates is still ours.
+            if (Directory.EnumerateFileSystemEntries(root).Any(entry => !IsOwnedRootEntry(entry) &&
+                    !Path.GetFileName(entry).Equals(CacheMarker, StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("The cache folder must be empty or already used by Instant Edit.");
+            // Under a temporary name the cache owns until it is whole, so a crash can't leave half a marker.
+            var temporary = Path.Combine(root, $".cache-move.{Guid.NewGuid():N}.tmp");
+            DurableFile.WriteAllText(temporary, "{\"schema\":\"instant-edit.cache\",\"version\":1}");
+            File.Move(temporary, marker, true);
+        }
+        foreach (var folder in new[] { "imports", "exports", "backups" })
+            Directory.CreateDirectory(Path.Combine(root, folder));
+    }
+
+    /// <summary>Whether the cache has its marker. An empty or cut-off one, which a crash can leave, counts as missing; a marker of something else is refused.</summary>
+    private static bool HasMarker(string marker)
+    {
+        if (!File.Exists(marker))
+            return false;
+        JsonDocument document;
+        try { document = JsonDocument.Parse(File.ReadAllText(marker)); }
+        catch (JsonException) { return false; }
+        using (document)
             if (!document.RootElement.TryGetProperty("schema", out var schema) ||
                 schema.GetString() != CacheSchema ||
                 !document.RootElement.TryGetProperty("version", out var version) ||
                 version.GetInt32() != CacheVersion)
                 throw new IOException("The cache folder's marker file is invalid.");
-        }
-        else
-        {
-            // Temp cleaners delete the marker once it is old, while newer cache files
-            // survive. A folder holding only entries this cache creates is still ours.
-            if (Directory.EnumerateFileSystemEntries(root).Any(entry => !IsOwnedRootEntry(entry)))
-                throw new IOException("The cache folder must be empty or already used by Instant Edit.");
-            File.WriteAllText(marker, "{\"schema\":\"instant-edit.cache\",\"version\":1}");
-        }
-        foreach (var folder in new[] { "imports", "exports", "backups" })
-            Directory.CreateDirectory(Path.Combine(root, folder));
+        return true;
     }
+
+    /// <summary>Whether a folder of this name in the cache root is one the plugin or the Blender add-on keeps files in.</summary>
+    internal static bool IsOwnedRootDirectory(string name) => OwnedRootDirectories.Contains(name);
 
     internal static bool IsOwnedRootEntry(string path)
     {
@@ -204,6 +221,24 @@ internal static class TextureFiles
         return normalized;
     }
 
+    /// <summary>A TEX without its mipmaps, whatever its format; null when the bytes aren't a TEX that has some.</summary>
+    public static byte[]? WithoutMips(byte[] bytes)
+    {
+        const int lodTable = 16;
+        const int offsetTable = 28;
+        // Penumbra counts mipmaps by the offsets, whatever the header says.
+        if (bytes.Length < 80 || (BinaryPrimitives.ReadUInt32LittleEndian(bytes) & 0x13C00000) != 0x00800000 ||
+            (bytes[14] & 0x7F) <= 1 && BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(offsetTable + 4)) == 0)
+            return null;
+        var normalized = NormalizeMipOffsets(bytes);
+        var next = (normalized[14] & 0x7F) > 1 ? BinaryPrimitives.ReadUInt32LittleEndian(normalized.AsSpan(offsetTable + 4)) : (uint)normalized.Length;
+        var single = normalized[..(int)Math.Clamp(next, 80, normalized.Length)];
+        single[14] = (byte)((single[14] & 0x80) | 1);
+        single.AsSpan(lodTable, 12).Clear();
+        single.AsSpan(offsetTable + 4, 12 * 4).Clear();
+        return single;
+    }
+
     public static TextureHeader ReadTex(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length < 80 || bytes.Length > MaxBytes) throw new InvalidDataException("The TEX file is incomplete or too large.");
@@ -237,6 +272,15 @@ internal static class TextureFiles
         if (bgra.Length < size)
             throw new ArgumentException("The pixels don't fill the texture.", nameof(bgra));
         var bytes = new byte[80 + size];
+        BgraTexHeader(width, height).CopyTo(bytes, 0);
+        bgra[..size].CopyTo(bytes.AsSpan(80));
+        return bytes;
+    }
+
+    /// <summary>What <see cref="BgraTex"/> puts before the pixels.</summary>
+    public static byte[] BgraTexHeader(int width, int height)
+    {
+        var bytes = new byte[80];
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x00800000);
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), Uncompressed);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(8), checked((ushort)width));
@@ -244,46 +288,27 @@ internal static class TextureFiles
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(12), 1);
         bytes[14] = 1;
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(28), 80);
-        bgra[..size].CopyTo(bytes.AsSpan(80));
         return bytes;
     }
 
     /// <summary>A BGRA32 TEX of the given pixels with a full mip chain, each level the 2 × 2 average of the one above.</summary>
-    public static byte[] BgraTexWithMips(byte[] bgra, int width, int height)
+    public static byte[] BgraTexWithMips(ReadOnlySpan<byte> bgra, int width, int height) => BgraTexWithMips(bgra, width, height, []);
+
+    /// <summary>A BGRA32 TEX of the given pixels with a full mip chain, its levels made for how the texture is read (see <see cref="MipChain"/>).</summary>
+    public static byte[] BgraTexWithMips(ReadOnlySpan<byte> bgra, int width, int height, IReadOnlyList<TextureUse> uses)
     {
-        var levels = new List<(byte[] Pixels, int Width, int Height)> { (bgra, width, height) };
         var mips = FullMipCount(width, height);
-        while (levels.Count < mips)
-        {
-            var (above, w, h) = levels[^1];
-            var (nw, nh) = (Math.Max(1, w / 2), Math.Max(1, h / 2));
-            var next = new byte[nw * nh * 4];
-            for (var y = 0; y < nh; y++)
-                for (var x = 0; x < nw; x++)
-                {
-                    int x0 = Math.Min(2 * x, w - 1), x1 = Math.Min(2 * x + 1, w - 1), y0 = Math.Min(2 * y, h - 1), y1 = Math.Min(2 * y + 1, h - 1);
-                    for (var c = 0; c < 4; c++)
-                    {
-                        var sum = above[(y0 * w + x0) * 4 + c] + above[(y0 * w + x1) * 4 + c] + above[(y1 * w + x0) * 4 + c] + above[(y1 * w + x1) * 4 + c];
-                        next[(y * nw + x) * 4 + c] = (byte)((sum + 2) / 4);
-                    }
-                }
-            levels.Add((next, nw, nh));
-        }
-        var bytes = new byte[80 + levels.Sum(level => level.Pixels.Length)];
+        var bytes = new byte[80 + MipChain.SizeOf(width, height, mips)];
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x00800000);
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), Uncompressed);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(8), checked((ushort)width));
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(10), checked((ushort)height));
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(12), 1);
-        bytes[14] = (byte)levels.Count;
-        var offset = 80;
-        for (var mip = 0; mip < levels.Count; mip++)
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(28 + mip * 4), (uint)offset);
-            levels[mip].Pixels.CopyTo(bytes, offset);
-            offset += levels[mip].Pixels.Length;
-        }
+        bytes[14] = (byte)mips;
+        for (var mip = 0; mip < mips; mip++)
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(28 + mip * 4), (uint)(80 + (mip == 0 ? 0 : MipChain.SizeOf(width, height, mip))));
+        bgra[..MipChain.SizeOf(width, height, 1)].CopyTo(bytes.AsSpan(80));
+        MipChain.Fill(bytes, 80, width, height, mips, uses);
         return bytes;
     }
 
@@ -354,7 +379,8 @@ internal static class TextureFiles
 
     /// <summary>
     /// Puts the original's data back into the part of a wider re-encode that copies it unchanged,
-    /// starting <paramref name="offsetX"/> full-size pixels from the left. For each mip level both
+    /// starting <paramref name="offsetX"/> full-size pixels from the left. Its first column of blocks keeps the
+    /// re-encode on every level: the original's column 0 can hold junk the re-encode leaves out. For each mip level both
     /// files hold, the original level's rows of blocks are copied in when its width and the offset at
     /// that level fall on block edges (4 pixels, or 1 for uncompressed data) and it is at least one
     /// block tall; other levels keep the re-encode. Returns <paramref name="encoded"/> unchanged
@@ -384,8 +410,8 @@ internal static class TextureFiles
             var sourceOffset = (int)BinaryPrimitives.ReadUInt32LittleEndian(source.AsSpan(28 + mip * 4));
             var targetOffset = (int)BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(28 + mip * 4));
             for (var by = 0; by < blocksY; by++)
-                source.AsSpan(sourceOffset + by * blocksX * blockBytes, blocksX * blockBytes)
-                    .CopyTo(result.AsSpan(targetOffset + (by * targetBlocksX + offset / blockPixels) * blockBytes));
+                source.AsSpan(sourceOffset + (by * blocksX + 1) * blockBytes, (blocksX - 1) * blockBytes)
+                    .CopyTo(result.AsSpan(targetOffset + (by * targetBlocksX + offset / blockPixels + 1) * blockBytes));
         }
         return result;
     }
@@ -483,9 +509,23 @@ internal static class TextureFiles
         var current = Path.GetFullPath(path);
         while (!string.IsNullOrEmpty(current))
         {
-            if ((File.Exists(current) || Directory.Exists(current)) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            if (IsLink(current))
                 throw new IOException("Linked files and folders can't be used for texture editing.");
             current = Path.GetDirectoryName(current);
+        }
+    }
+
+    /// <summary>One lookup, as saves check hundreds of paths folder by folder. What isn't there or can't be looked up is no link.</summary>
+    private static bool IsLink(string path)
+    {
+        try
+        {
+            var attributes = new FileInfo(path).Attributes;
+            return attributes != (FileAttributes)(-1) && (attributes & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 

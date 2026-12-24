@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
+using InstantEdit.Studio.Models;
 
 namespace InstantEdit.Studio.Services;
 
@@ -34,6 +36,10 @@ public static class DummyModelBuilder
     private const int SubmeshStructSize = 16;
     private const int BoneTableStructSize = 132;
     private const int BoundingBoxStructSize = 32;
+
+    /// <summary>The material each mesh of an item's dummy model names for <paramref name="race"/>: once each, as an option's own copy has its original's name.</summary>
+    internal static List<string> MaterialNames(PortSubject subject, IEnumerable<MaterialSetup> materials, RaceGender race)
+        => materials.Select(m => $"{MaterialNaming.SanitizeFileName(subject.MaterialNameFor(m.Name, race))}.mtrl").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
     public static byte[] Build(VanillaModelInfo vanilla, IReadOnlyList<string> materialNames)
     {

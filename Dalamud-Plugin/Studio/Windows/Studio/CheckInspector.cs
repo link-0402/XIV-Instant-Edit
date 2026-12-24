@@ -94,8 +94,12 @@ internal sealed class CheckInspector
         ImGui.Separator();
         ImGui.Spacing();
         Lu.LabeledValue("Mod path", texture.RelPath);
-        Lu.LabeledValue("Size", $"{texture.Info.Width}×{texture.Info.Height}, {texture.Info.Mips} mip level{(texture.Info.Mips == 1 ? string.Empty : "s")}");
-        Lu.LabeledValue("Format", InstantEdit.Services.TextureCompression.TextureCost.FormatName(texture.Info.Format));
+        if (texture.Unreadable is null)
+        {
+            Lu.LabeledValue("Size", $"{texture.Info.Width}×{texture.Info.Height}, {texture.Info.Mips} mip level{(texture.Info.Mips == 1 ? string.Empty : "s")}");
+            Lu.LabeledValue("Format", InstantEdit.Services.TextureCompression.TextureCost.FormatName(texture.Info.Format));
+        }
+        Lu.LabeledValue("File size", CheckView.Size(texture.Length));
         if (texture.Note is { } note)
         {
             ImGui.Spacing();
@@ -125,8 +129,8 @@ internal sealed class CheckInspector
         Lu.LabeledValue("Warnings", report.Count(Services.Severity.Warning).ToString());
         Lu.LabeledValue("Notes", report.Count(Services.Severity.Info).ToString());
         Lu.LabeledValue("Available fixes", report.Repairs.Count.ToString());
-        if (report.Collection is { } collection)
-            Lu.LabeledValue("Collection", collection.ModEnabled == false ? $"{collection.Name} (mod disabled)" : collection.Name);
+        Lu.LabeledValue("Collection", report.Collection?.Describe() ?? "Not checked");
+        Lu.LabeledValue("Your character", report.PlayerRace is { } race ? Models.RaceInfo.NameOf(race) : "Not loaded");
         ImGui.Spacing();
         Lu.HintWrapped("Pick a problem to see it in full.");
     }

@@ -161,6 +161,12 @@ internal interface ITimelineHost
     /// </summary>
     Guid? PartnerProfile(WorkspaceKey key);
 
+    /// <summary>
+    /// Whether <paramref name="key"/>'s spawned partner stands on your spot in the scene, facing your way
+    /// (<see cref="Services.Actors.PartnerPlacement.OnYourSpot"/>); null for You and one that isn't spawned or drawn. Framework thread.
+    /// </summary>
+    bool? OnYourSpot(WorkspaceKey key);
+
     /// <summary>Whether another workspace has an editable body clip to link to, for the Add menu; reads no motion.</summary>
     bool HasLinkPartner(WorkspaceKey self);
 
@@ -189,6 +195,15 @@ internal interface ITimelineHost
 
     /// <summary>Every workspace, the asking one too.</summary>
     IEnumerable<TimelineWorkspace> Workspaces { get; }
+
+    /// <summary>The other actors in the scene with a body clip open, for Mirror animation.</summary>
+    IReadOnlyList<MirrorSide> MirrorWith(WorkspaceKey self);
+
+    /// <summary>Makes the clips of <paramref name="keys"/> mirrored or not (<see cref="MirrorControl.Set"/>), each through its own editor as one undo step.</summary>
+    void Mirror(IReadOnlyList<WorkspaceKey> keys, bool mirrored);
+
+    /// <summary>Opens Apply preset to a mod, on <paramref name="modDirectory"/>: the open clip's mod, null for a clip of the game.</summary>
+    void ApplyPresetToMod(string? modDirectory);
 
     /// <summary>Opens Save every actor's popup for the Save pressed in <paramref name="pressed"/>'s workspace.</summary>
     void SaveEveryActor(WorkspaceKey pressed);
@@ -230,6 +245,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     private readonly BonesPanel bonesPanel;
     private readonly TimelineTexts texts;
     private readonly TimelineClipBand clipBand;
+    private readonly MirrorControl mirror;
     // The view of one of the open clip's bending props, shown in place of the clip's own timeline (session.Prop).
     private readonly PropView propView;
     private readonly KeyMarkers keyMarkers;
@@ -330,8 +346,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         propView = new PropView(session, decode);
         session.Prop = propView;
         texts = new TimelineTexts(session);
-        blenderMotion = new BlenderMotionPanel(session, decode);
-        clipBand = new TimelineClipBand(session, decode, blenderMotion);
+        blenderMotion = new BlenderMotionPanel(session, decode) { Appended = PlayFromStart };
+        mirror = new MirrorControl(session, decode, blenderMotion, host, key, () => BodyEditor, summon => editor is { } current ? AttachOf(current, summon) : null);
+        clipBand = new TimelineClipBand(session, decode, blenderMotion, mirror, host, key);
         keyMarkers = new KeyMarkers(session, decode);
         naturalMarkers = new NaturalMarkers(session, decode);
         cutPanel = new CutPanel(session, decode, clipBand);
@@ -349,6 +366,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         // The Add menus open the link picker, and link texts name partners, through the session.
         session.PartnerName = host.ActorName;
         session.LinkedBy = () => host.LinkedBy(key);
+        session.ApplyPresetToMod = () => host.ApplyPresetToMod(session.Source?.Resource.ModDirectory);
         strokeHits = new StrokeHitBuilds((error, text) => session.Log.Warning(error, text));
         session.HitsWait = () => BodyEditor is { } body && strokeHits.Waits(body.Document, StrokePlayed(body), session.Links, session.LinkStates);
         session.StrokeHitsOf = layerKey => (strokeHits.State(layerKey), strokeHits.Count(layerKey));
@@ -358,14 +376,17 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         session.PenetrationPicker = penetrationPicker = new PenetrationPicker(session, host, key);
         session.ImpactPicker = new ImpactPicker(session, host, key);
         session.ImpactRead = ImpactRead;
+        session.ClipPartnerRead = preset => host.Workspaces.FirstOrDefault(workspace => workspace.Key == new WorkspaceKey(preset))?.ClipBodyRead();
+        session.NewClipPartner = doc => session.OwnBody ? ClipPartnerPick.Start(doc, host.LinkCandidates(Key), other => host.OnYourSpot(other) == true) : null;
+        session.PartnerElsewhere = preset => host.OnYourSpot(new WorkspaceKey(preset)) == false;
         session.LayerShare = new LayerShare(host, key);
         boneEditor = new BoneEditor(session, decode, posing, this);
         var poseOptions = new PoseKeyOptions(posing);
-        poseBrowser = new PoseBrowser(session, decode, posing, poseOptions, host.Thumbnails);
+        poseBrowser = new PoseBrowser(session, decode, posing, poseOptions, host.Thumbnails, timelinePreview.PauseForStep);
         poseSources = new PoseSourcePanel(session, decode, posing, services.Recorder, poseOptions, poseBrowserWindow);
-        layerPanel = new LayerPanel(session, decode, posing, bonesWindow);
-        canvas = new TimelineCanvas(session, posing, clipBand, pickers, soundFiles, texts, keys, layerMenu);
-        curveView = new CurveView(session, decode, posing, host.Layout);
+        layerPanel = new LayerPanel(session, decode, posing, bonesWindow, timelinePreview.PauseForStep);
+        canvas = new TimelineCanvas(session, posing, clipBand, pickers, soundFiles, texts, keys, layerMenu, timelinePreview.PauseForStep);
+        curveView = new CurveView(session, decode, posing, host.Layout, timelinePreview.PauseForStep);
         properties = new PropertiesPanel(session, effectPlace, propPlace, effectLooks, soundInspector, cutPanel, layerPanel, texts, pickers)
             { OpenFace = OpenFace };
         soundSave = new SoundSaveCheck(session, soundFiles);
@@ -395,7 +416,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         saveFooter.BatchUndoBlock = recentEdits.BatchUndoBlock;
         saveFooter.UndoBatch = recentEdits.UndoBatch;
         // The loader's play is an outside play: a Live here that would come back after a save ends with it too, and is forgotten (F2).
-        loader = new TimelineLoader(session, timelinePreview, host.Layout, Open, wasLive =>
+        loader = new TimelineLoader(session, timelinePreview, host.Layout, blenderMotion, Pick, wasLive =>
         {
             var ended = WorkspaceChoice.EndedByOutsidePlay(wasLive, false, LiveResumes, LiveKeptBySave);
             saveFooter.ForgetLive();
@@ -405,7 +426,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         // The animation service is every workspace's: a job another workspace's save row or preview build started reports there.
         dock = new TimelineDock(session, host.Layout, host, loader, blenderMotion, () => sidePanel.Recorder,
             job => host.Workspaces.Any(workspace => workspace.Footer.OwnsJob(job) || workspace.Preview.OwnsJob(job)));
-        toolbar = new TimelineToolbar(session, pickers, loader, livePose, texts, saveFooter, bonesWindow, blenderMotion, playBar, host.FreeCamera, curveView,
+        toolbar = new TimelineToolbar(session, pickers, loader, livePose, texts, saveFooter, bonesWindow, blenderMotion, mirror, playBar, host.FreeCamera, curveView,
             () => host.Slappy);
         lengthPopup = new LengthPopup(session, blenderMotion);
         bonesKept = new BonesKeptPage(session, timelinePreview);
@@ -555,6 +576,23 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     /// <summary>The open clip's title, for the Bones window's title; null with no editable clip open.</summary>
     internal string? ClipTitle => source?.Document != null && editor != null ? title : null;
 
+    // ---- What the guided tours read (Ui/Tours/TourSeams) ----
+
+    /// <summary>The clip band's menu, the sound picker or the add-layer menu drew this frame or the last.</summary>
+    internal bool ClipMenuShown => clipBand.MenuShown;
+    internal bool SoundPickerShown => pickers.SoundPickerShown;
+    internal bool AddLayerMenuShown => canvas.AddLayerMenuShown;
+
+    /// <summary>The length popup drew this frame or the last.</summary>
+    internal bool LengthPopupShown => ImGui.GetFrameCount() - lengthShownFrame <= 1;
+    private int lengthShownFrame = -10;
+
+    /// <summary>Scrolls the lanes back to the top.</summary>
+    internal void ResetCanvasScroll() => canvas.ResetScroll();
+
+    /// <summary>The bone picked first in the Bones window and the lanes; null for none.</summary>
+    internal string? PrimaryBone => posing.Selection.Primary;
+
     /// <summary>The Bones window's whole content; called from its draw.</summary>
     internal void DrawBones() => bonesPanel.Draw();
 
@@ -575,6 +613,22 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
 
     /// <summary>Measures your character's body for Fix clipping layers; the plugin sets it once the physics builder exists.</summary>
     internal Func<CancellationToken, Task<ClipBodyMeasure>>? MeasureClipBody { get => session.MeasureClipBody; set => session.MeasureClipBody = value; }
+
+    /// <summary>Measures a GPose actor's body for a Fix clipping layer's partner; the plugin sets it once the physics builder exists.</summary>
+    internal Func<ushort, Guid?, CancellationToken, Task<ClipBodyMeasure>>? MeasureClipPartner
+    {
+        get => session.MeasureClipPartner;
+        set => session.MeasureClipPartner = value;
+    }
+
+    /// <summary>The measure of this actor's body as it is drawn now, for another actor's Fix clipping layer: null without a game or an actor.</summary>
+    private Func<CancellationToken, Task<ClipBodyMeasure>>? ClipBodyRead()
+    {
+        if (session.MeasureClipPartner is not { } read || playback.ActorIndex() is not { } actor)
+            return null;
+        var profile = host.PartnerProfile(Key);
+        return token => read(actor, profile, token);
+    }
 
     /// <summary>Reads a GPose actor's skin openings for penetration layers; the plugin sets it once the physics builder exists.</summary>
     internal Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<BodyOpenings>>? ReadOpenings
@@ -674,6 +728,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     /// <summary>Each planned link layer's state, by layer key.</summary>
     internal ImmutableDictionary<string, LinkState> LinkStates => session.LinkStates;
 
+    /// <summary>Mirror animation on the open body clip.</summary>
+    internal MirrorControl Mirror => mirror;
+
     /// <summary>The editor of the open body clip (not a face or an expression on its own); null without one.</summary>
     internal TimelineEditor? BodyEditor =>
         animations != null && source is { Document: not null } loaded && editor != null && editor.Document.Face == null &&
@@ -731,7 +788,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             return (null, false);
         }
         void Warn(Exception error) =>
-            session.Log.Warning(error, $"Couldn't read {(session.IsSelf ? "your" : session.ActorName() + "'s")} body for a Penetration layer.");
+            session.Log.Warning(error, $"Couldn't read {(session.IsSelf ? "your" : "another actor's")} body for a Penetration layer.");
         if (playback.ActorIndex() is not { } actor || playback.ActorDrawObject() is var drawn && drawn == 0)
         {
             measure.Poll(Warn);
@@ -911,11 +968,29 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             timelinePreview.QueuePreview(editor!, source!, saveFooter.RepairTarget);
     }
 
+    /// <summary>
+    /// Another motion went in: with Live on, Live shows it and plays on from the start, nothing stopped; otherwise its preview builds and
+    /// plays from the start.
+    /// </summary>
+    internal void PlayFromStart()
+    {
+        if (!OnTransport)
+            return;
+        editor!.Playhead = 0;
+        if (LiveOn)
+            timelinePreview.Replay(editor, play: true);
+        else
+            StartPreview();
+    }
+
     /// <summary>A preview or Live is shown here.</summary>
     internal bool PreviewShown => timelinePreview.Fingerprint != null;
 
     /// <summary>The clip plays here now.</summary>
     internal bool Playing => playback.Active && !playback.Paused;
+
+    /// <summary>The clip plays here and is paused.</summary>
+    internal bool Paused => playback.Active && playback.Paused;
 
     /// <summary>Something here that Stop ends: a preview, Live, a build or a clip playing.</summary>
     internal bool PlaybackActive => PreviewShown || playback.Active || session.Preview.Active || timelinePreview.Building || LiveOn;
@@ -936,6 +1011,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             timelinePreview.Replay(editor);
     }
 
+    /// <summary>Playing alone on the shared playhead's frame <paramref name="frame"/>, or paused there: Back to the start while a section loops.</summary>
+    internal void PlayheadTo(int frame) => editor?.MoveTo(frame);
+
     /// <summary>Ends the preview and Live here and puts the actor back.</summary>
     internal void StopPlayback()
     {
@@ -953,6 +1031,10 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     // The edits of the timeline Edit face left count too: opening another clip would lose them. So does a partner that changed
     // what a link layer follows since the last save.
     internal bool HasUnsavedChanges => (editor is { Dirty: true } || session.LinksUnsaved) && source?.Document != null || parkedEdits != null;
+
+    /// <summary>The files of the clips with unsaved edits here: the open one's, and the one Edit face left.</summary>
+    internal IEnumerable<AnimationResource> UnsavedFiles => !HasUnsavedChanges ? []
+        : (source is { } open ? [open.Resource] : Enumerable.Empty<AnimationResource>()).Concat(parkedClip is { } parked ? parked.Capture.Sources : []);
 
     /// <summary>
     /// Edit face: opens face <paramref name="motion"/> in <paramref name="gamePath"/> on its own, for the open clip's
@@ -991,6 +1073,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         title = TimelineCatalogBuilder.Readable(motion);
         saveFooter.ForgetMotion();
         blenderMotion.Forget();
+        mirror.Forget();
         session.LoopPose.Drop();
         session.ClipMeasure.Drop();
         session.ImpactMeasure.Drop();
@@ -1052,6 +1135,19 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             current.Commit(TimelineEdits.UseLibraryFace(current.Document, ev, use.Motion, use.Pack, use.Frames,
                 current.ChoosePack([use.Pack], ev.Key), current.MotionFrames));
         saveFooter.UsedLibraryFace(use, ev != null);
+    }
+
+    /// <summary>How many clips the user picked here (<see cref="Pick"/>).</summary>
+    internal int ClipPicks { get; private set; }
+
+    /// <summary>Whether it asks to discard unsaved edits before another clip opens.</summary>
+    internal bool AsksDiscard => pending != PendingAction.None;
+
+    /// <summary><see cref="Open"/> for a clip the user clicked, which the guided tours count.</summary>
+    internal void Pick(AnimationCapture capture, bool startup)
+    {
+        ClipPicks++;
+        Open(capture, startup);
     }
 
     /// <summary>
@@ -1245,6 +1341,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         timelinePreview.WindowClosed();
         saveFooter.ForgetLive();
         blenderMotion.Forget();
+        mirror.Forget();
         decode.Forget();
         curveView.Forget();
         poseSources.Drop();
@@ -1295,6 +1392,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         if (source != null || autosaver.Parked != null)
             autosaver.Flush(editor);
         pickers.CancelLink();
+        propView.Leave();
+        layerPanel.CancelReads();
         readAsCancel?.Cancel();
         reader.Dispose();
         decode.Forget();
@@ -1508,6 +1607,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             // Another clip, or this one opened afresh: its own file is the motion to edit.
             saveFooter.ForgetMotion();
             blenderMotion.Forget();
+            mirror.Forget();
             session.LoopPose.Drop();
             session.ClipMeasure.Drop();
             session.ImpactMeasure.Drop();
@@ -1724,6 +1824,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         if (editor == null)
         {
             editor = new TimelineEditor(doc);
+            if (session.Group is { } group)
+                editor.Section = group.Section;
             editor.VisibleLength = pickers.VisibleFrames;
             editor.History.SoundFrames = pickers.LipFrames;
             editor.SoundCutOf = soundFiles.SoundCutOf;
@@ -1741,7 +1843,12 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         {
             editor.Reset(doc);
             if (!sameClip)
+            {
                 editor.UnfoldAll();
+                // Its frames were another clip's. Every actor shares the section, so only the one on screen ends it.
+                if (session.Group == null || host.IsShown(Key))
+                    editor.Section.Clear();
+            }
         }
         // Lips made from sounds aren't in the file either: their library says which sound made each (PollLipRelink).
         StartLipRelink(loaded, doc);
@@ -1862,8 +1969,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         livePose.Poll(editor, source);
         // A finished face hold or Blender read goes in here, also while another workspace shows.
         blenderMotion.Poll(editor);
+        mirror.Poll();
         session.LoopPose.Poll(editor);
-        session.ClipMeasure.Poll(editor, TimelineSession.ClipKey(source), session.ReadOnly, e => session.Log.Warning(e, "Couldn't measure your body for Fix clipping."));
+        session.ClipMeasure.Poll(editor, TimelineSession.ClipKey(source), session.ReadOnly, e => session.Log.Warning(e, "Couldn't measure a body for Fix clipping."));
         session.ImpactMeasure.Poll(editor, TimelineSession.ClipKey(source), session.ReadOnly, e => session.Log.Warning(e, "Couldn't read the body for an Impact layer."));
         PollLipRelink();
         // A penetration layer's stroke hits follow its strokes, and an impact layer's its hits, found on a worker and placed with no undo step.
@@ -2296,6 +2404,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         var (enabled, hint, tip) = TimelineWindowViews.PreviewSwitch(refused, blocked, wanted, timelinePreview.Job, timelinePreview.Waiting, built);
         var at = ImGui.GetCursorScreenPos();
         var clicked = ImGui.InvisibleButton("##timeline-preview", size) && enabled;
+        Tours.TourTargets.Mark(Tours.TourTargetIds.HeaderPreview);
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (hovered)
             ImGui.SetTooltip(tip);
@@ -2338,6 +2447,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         var enabled = (on || blocked == null) && !session.ReadOnly;
         var at = ImGui.GetCursorScreenPos();
         var clicked = ImGui.InvisibleButton("##timeline-live", size) && enabled;
+        Tours.TourTargets.Mark(Tours.TourTargetIds.HeaderLive);
         var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
         if (hovered)
             ImGui.SetTooltip(TimelineWindowViews.LiveTip(on, transport.LiveActors, blocked));
@@ -2384,6 +2494,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         ImGui.SetCursorPos(new Vector2(left, top));
         if (ImGui.InvisibleButton("##timeline-time", new Vector2(width, height)))
             ImGui.OpenPopup("##timeline-length");
+        Tours.TourTargets.Mark(Tours.TourTargetIds.HeaderTime);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(current.FixedLength ? "An expression's timeline has a fixed length."
                 : current.Document.LengthChanged ? TimelineWindowViews.NewLengthTip(current.PlayOnLength && current.Document.HasClip)
@@ -2399,7 +2510,10 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         using (var popup = ImRaii.Popup("##timeline-length"))
         {
             if (popup.Success)
+            {
+                lengthShownFrame = ImGui.GetFrameCount();
                 lengthPopup.Draw(current);
+            }
         }
         return left;
     }
@@ -2411,7 +2525,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     /// </summary>
     private float DrawReplacement(TimelineEditor current, float top, float height, float right)
     {
-        var replacement = current.Document.Replacement!;
+        var replacement = current.Document.Replacement!.Origin!;
         var (title, detail) = TimelineWindowViews.ReplacementBadge(replacement);
         string glyph;
         float glyphWidth, glyphHeight;
@@ -2420,6 +2534,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             glyph = (replacement.Kind switch
             {
                 ReplacementKind.Still => FontAwesomeIcon.Pause,
+                ReplacementKind.Appended => FontAwesomeIcon.Plus,
                 _ => FontAwesomeIcon.Download,
             }).ToIconString();
             glyphWidth = ImGui.CalcTextSize(glyph).X;
@@ -2462,11 +2577,12 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
                 Lu.Hint(TimelineWindowViews.ReplacementRemoveHint);
                 ImGui.Spacing();
                 bool remove;
-                using (ImRaii.Disabled(session.ReadOnly))
+                // A mirrored motion's layers are mirrored back with it, which takes the skeleton.
+                using (ImRaii.Disabled(session.ReadOnly || MirrorEdits.On(current.Document) && mirror.FlipNow() == null))
                     remove = ImGui.Button("Remove");
                 if (remove)
                 {
-                    current.DropReplacement();
+                    current.DropReplacement(mirror.FlipNow());
                     ImGui.CloseCurrentPopup();
                 }
                 ImGui.SameLine();

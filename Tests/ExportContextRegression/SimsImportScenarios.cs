@@ -275,6 +275,11 @@ internal static class SimsImportScenarios
         RequireCheapRejection(() => SimsTextureDecoder.Decode(SimsResourceType.Rle2, Rle2(8, 8, 2 << 2)),
             "an RLE2 whose commands cover 2 of its 4 blocks");
 
+        // One whole block whose last stream starts so far out that its end wraps past int.MaxValue.
+        var farOut = Rle2(4, 4, 1 << 2 | 1).Concat(new byte[16]).ToArray();
+        BitConverter.TryWriteBytes(farOut.AsSpan(32, 4), int.MaxValue - 1);
+        RequireCheapRejection(() => SimsTextureDecoder.Decode(SimsResourceType.Rle2, farOut), "an RLE2 stream offset near int.MaxValue");
+
         var transparent = SimsTextureDecoder.Decode(SimsResourceType.Rle2, Rle2(8, 8, 4 << 2));
         Require(transparent.Width == 8 && transparent.Height == 8 && transparent.Rgba.Length == 256,
             "an RLE2 whose commands cover every block still decodes");

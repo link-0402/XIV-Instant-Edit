@@ -6,6 +6,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Nodes;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Studio.Windows.Build;
 
@@ -89,6 +90,7 @@ internal sealed class BuildScreen
         if (ImGui.BeginChild("##Left", new Vector2(leftW, height), true))
             _page.DrawLeft();
         ImGui.EndChild();
+        TourMark(TourTargetIds.BuildLeft);
 
         // While a divider is dragged its width is written through every frame (the next frame
         // reads it back from the config) and saved once the drag ends. Only while dragging:
@@ -108,6 +110,8 @@ internal sealed class BuildScreen
             _page.DrawCanvas();
         ImGui.EndChild();
         ImGui.EndGroup();
+        // With the views above it, which the tour names.
+        TourMark(TourTargetIds.BuildCanvas);
 
         ImGui.SameLine(0, 0);
         // Saved only when the divider really moved: a click on it while the inspector is shown
@@ -123,6 +127,7 @@ internal sealed class BuildScreen
         if (ImGui.BeginChild("##Inspector", new Vector2(inspectorW, height), true))
             _page.DrawInspector();
         ImGui.EndChild();
+        TourMark(TourTargetIds.BuildInspector);
     }
 
     /// <summary>The view switcher above the centre, as a segmented strip so a view can carry an issue count.</summary>
@@ -156,6 +161,13 @@ internal sealed class BuildScreen
             _page.DrawViewBadge(view.Id);
         }
         ImGui.PopStyleVar();
+    }
+
+    /// <summary>Marks the item just drawn for the tours, in the draft's window only: the tour lives there.</summary>
+    private void TourMark(string id)
+    {
+        if (_page is DraftPage)
+            TourTargets.Mark(id);
     }
 
     /// <summary>A small count bubble in the top-right corner of the button just drawn: its errors, else its warnings.</summary>
@@ -200,8 +212,9 @@ internal sealed class BuildScreen
         int errors   = PortValidator.Count(_page.Issues, Severity.Error);
         int warnings = PortValidator.Count(_page.Issues, Severity.Warning);
 
-        var issueColor = errors > 0 ? Theme.Bad : warnings > 0 ? Theme.Warn : Theme.Good;
-        var issueIcon  = errors > 0 ? FontAwesomeIcon.TimesCircle : warnings > 0 ? FontAwesomeIcon.ExclamationTriangle : FontAwesomeIcon.CheckCircle;
+        var issueColor = errors > 0 ? Theme.Bad : warnings > 0 ? Theme.Warn : _page.NotReady ? Theme.Muted : Theme.Good;
+        var issueIcon  = errors > 0 ? FontAwesomeIcon.TimesCircle : warnings > 0 ? FontAwesomeIcon.ExclamationTriangle
+                       : _page.NotReady ? FontAwesomeIcon.InfoCircle : FontAwesomeIcon.CheckCircle;
 
         ImGui.PushStyleColor(ImGuiCol.Text, issueColor);
         ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);

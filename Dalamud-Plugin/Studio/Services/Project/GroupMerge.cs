@@ -66,6 +66,8 @@ internal static class GroupMerge
             return "That group is no longer in the mod.";
         if (from.Index == into.Index)
             return "It is here already.";
+        if (drop.At != DropAt.Into)
+            return null;   // only the order changes, which any kind of group takes
         if (!OptionMove.TakesMoves(meta, from.Id) || !OptionMove.TakesMoves(meta, into.Id))
             return OptionMove.CantTake;
         // Two of one name would both join one option there, the second over the first.

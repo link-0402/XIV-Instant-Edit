@@ -187,7 +187,8 @@ internal static class PoseEdits
     /// chain ends up depends only on the aim, and turns can't build up in its bones over a long drag.
     /// It may also pass <paramref name="limb"/>, <see cref="Limb"/> for <paramref name="bone"/>, so its frames don't
     /// find the chain and its rest again. A limb's knee or elbow goes the way the limb naturally bends for the line to the aim, near
-    /// the start's own spot the way the start has it (<see cref="PinSolver.Reach"/>).
+    /// the start's own spot the way the start has it (<see cref="PinSolver.Reach"/>). From <paramref name="start"/> a nearly straight limb's end
+    /// comes in a few millimetres behind the aim at first, so its knee or elbow doesn't shoot out (<see cref="PinSolver.DragAim"/>).
     /// <paramref name="bend"/> turns a limb about the line from its upper bone to the aim, in degrees, as a pin's Bend does.
     /// </summary>
     public static TimelineDocument Reach(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
@@ -199,7 +200,7 @@ internal static class PoseEdits
             return doc;
         var local = start?.ToArray() ?? through.ToArray();
         var model = MotionEvaluator.ModelSpace(skeleton, local);
-        PinSolver.Reach(skeleton, local, model, chain, aim, rest, 1, bend);
+        PinSolver.Reach(skeleton, local, model, chain, start != null ? PinSolver.DragAim(model, chain, aim) : aim, rest, 1, bend);
         return KeyTurns(doc, layer, frame, skeleton, before, through, local, chain.Bones, weight, loop);
     }
 
@@ -433,30 +434,11 @@ internal static class PoseEdits
     /// <paramref name="hand"/> turns from <paramref name="from"/> to <paramref name="to"/> (both local, under the forearm). The forearm's
     /// axis is the hand's rest offset from it.
     /// </summary>
-    internal static Quaternion HelperTurn(SkeletonDescription skeleton, int hand, Quaternion from, Quaternion to, Quaternion helper)
-    {
-        var axis = skeleton.Bones[hand].Reference.Position;
-        if (axis.Length() < 1e-6f)
-            return helper;
-        axis = Vector3.Normalize(axis);
-        var change = Quaternion.Normalize(Quaternion.Normalize(to) * Quaternion.Inverse(Quaternion.Normalize(from)));
-        if (change.W < 0)
-            change = -change;
-        // The change's twist about the forearm: its part along the axis.
-        var along = Vector3.Dot(new Vector3(change.X, change.Y, change.Z), axis);
-        var length = MathF.Sqrt(along * along + change.W * change.W);
-        if (length < 1e-6f)
-            return helper;
-        var roll = new Quaternion(axis * (along / length), change.W / length);
-        return Quaternion.Normalize(MotionEvaluator.Pow(roll, .5f) * Quaternion.Normalize(helper));
-    }
+    internal static Quaternion HelperTurn(SkeletonDescription skeleton, int hand, Quaternion from, Quaternion to, Quaternion helper) =>
+        MotionMath.HelperTurn(skeleton, hand, from, to, helper);
 
-    /// <summary>The chain <see cref="Reach"/> bends to move <paramref name="bone"/> (<see cref="PinChains.DragChain"/>), and its limb's rest (<see cref="PinSolver.Rest"/>).</summary>
-    public static (PinChain Chain, LimbRest LimbRest) Limb(SkeletonDescription skeleton, string bone)
-    {
-        var chain = PinChains.DragChain(skeleton, MotionEvaluator.Index(skeleton), bone);
-        return (chain, PinSolver.Rest(skeleton, chain));
-    }
+    /// <summary>The chain <see cref="Reach"/> bends to move <paramref name="bone"/> (<see cref="PinChains.DragChain"/>), and its limb's rest for a drag (<see cref="PinSolver.Limb"/>).</summary>
+    public static (PinChain Chain, LimbRest LimbRest) Limb(SkeletonDescription skeleton, string bone) => PinSolver.Limb(skeleton, bone);
 
     /// <summary>The least weight a layer needs at the playhead for the gizmo to change its keys: below it the bone barely moves.</summary>
     public const float MinFollowWeight = .05f;
@@ -549,10 +531,11 @@ internal static class PoseEdits
     /// before and after (<see cref="MotionBreakdown"/>), into the key there or a new one with the layer's ease. Bones
     /// missing a key either side are skipped, and for Push / pull and Relax bones not keyed at the playhead too, as
     /// nothing would change. A pose's position changes only where both keys either side set it (and for Push / pull and
-    /// Relax the key at the playhead too); its key then sets it. <paramref name="status"/> says why nothing changed.
+    /// Relax the key at the playhead too); its key then sets it. <paramref name="status"/> says why nothing changed;
+    /// <paramref name="loop"/> is the clip's loop length, 0 for one that plays once.
     /// </summary>
     public static TimelineDocument Breakdown(TimelineDocument doc, string layerKey, int frame, IEnumerable<string> bones, BreakdownMode mode,
-        float amount, out string? status)
+        float amount, out string? status, float loop = 0)
     {
         status = null;
         if (MotionEdits.Find(doc, layerKey) is not { Kind: MotionLayerKind.Offset or MotionLayerKind.Pose } layer)
@@ -563,7 +546,7 @@ internal static class PoseEdits
         var written = false;
         foreach (var bone in bones)
         {
-            if (MotionBreakdown.Span(layer, bone, frame) is not { } span)
+            if (MotionBreakdown.Span(layer, bone, frame, loop) is not { } span)
                 continue;
             spanned = true;
             var inter = MotionBreakdown.Inter(span, frame);

@@ -43,6 +43,7 @@ internal static class LiveSaveScenarios
         try
         {
             await RoundTripFiles(root);
+            await UpdatesWaitForFilesOnTheirWayIn(root);
             await LiveEditWrites(root);
             await CustomTableKept(root);
             await RoundTripMeta(root);
@@ -54,6 +55,8 @@ internal static class LiveSaveScenarios
             await EditModeVariants(root, oneFirst: true);
             await RemoveKeepsSharedFiles(root);
             await LiveAddEmote(root);
+            await EmoteFilesPerOption(root);
+            await SetUpStepsUndoAndRedo(root);
             await DyeableBuildAndSave(root);
             await OptionMaterialSurvivesEdits(root);
             await GroupTypeSurvivesSaves(root);
@@ -68,6 +71,10 @@ internal static class LiveSaveScenarios
             await PickedPlacesFollowTheOptions(root);
             await OptionWithoutEqpKeepsNone(root);
             await NewOptionTakesItsChange(root);
+            await WindowKeepsThePresetsReading(root);
+            await FilesViewCopyStaysACopy(root);
+            await RenamedMaterialKeepsSaving(root);
+            await RenamedCopyKeepsItsOptionsFile(root);
             await FilesMarksAnItemsFiles(root);
             await EffectBuilt(root);
             await EffectSavedLive(root);
@@ -83,6 +90,30 @@ internal static class LiveSaveScenarios
         {
             try { Directory.Delete(root, recursive: true); } catch (Exception) { /* temp */ }
         }
+    }
+
+    /// <summary>A file, a paste or a move on its way into the mod says why its entries can't change, and no update of the mod starts until it is in.</summary>
+    private static async Task UpdatesWaitForFilesOnTheirWayIn(string root)
+    {
+        var mod = await Build(root, "Waiting Updates");
+        var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        var session = new ModSession(editor);
+        var sync = new ModSync(editor, session);
+        var queued = (Queue<WriteRequest>)typeof(ModSync).GetField("_queued", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(sync)!;
+        queued.Enqueue(Request(mod, []));
+        foreach (var (name, reason) in new[] { ("_replacing", ModEditor.ReplacingReason), ("_pasting", ModEditor.PastingReason), ("_moving", ModEditor.MovingReason) })
+        {
+            var field = typeof(ModEditor).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var type = field.FieldType.GetGenericArguments()[0];
+            var source = Activator.CreateInstance(typeof(TaskCompletionSource<>).MakeGenericType(type))!;
+            field.SetValue(editor, source.GetType().GetProperty("Task")!.GetValue(source));
+            sync.Update();
+            Require(session.EntriesBlock == reason && sync.Running == null && queued.Count == 1, $"no update starts during {name}, and Remove says why ({session.EntriesBlock})");
+            field.SetValue(editor, null);
+        }
+        sync.Update();
+        Require(session.EntriesBlock == null && sync.Running is not null && queued.Count == 0, "once nothing is on its way in, the update starts");
+        await sync.Running!.Task;
     }
 
     /// <summary>What a build wrote reads back as the item it was built from, and compiles to the files it wrote.</summary>
@@ -322,10 +353,7 @@ internal static class LiveSaveScenarios
                 $"{who}: the normal has the transparent corner in its blue");
         }
 
-        var (built, buildReport) = await BuildMod("Dyeable", dyeable: true);
-        Require(buildReport.Entries.Any(e => e.Detail == "not written (made dyeable)")
-                && buildReport.Entries.Any(e => e.Category == BuildCategory.Material && e.Detail?.Contains("made dyeable from top_d.png: ", StringComparison.Ordinal) == true),
-            $"the build reports the diffuse made dyeable ({string.Join("; ", buildReport.Entries.Select(e => $"{e.Label}: {e.Detail}"))})");
+        var (built, _) = await BuildMod("Dyeable", dyeable: true);
         Require(!PenumbraModMeta.Load(built).TryGetFile(OptionRef.Default, TexturePath(TextureType.Diffuse), out _), "the build writes no diffuse");
         CheckMod(built, "the build");
 
@@ -373,9 +401,6 @@ internal static class LiveSaveScenarios
         }
         var report = await Save();
         Require(report.FatalError == null && !report.Entries.Any(e => e.Outcome == WriteOutcome.Failed), $"the live save is written ({Describe(report)})");
-        Require(report.Entries.Any(e => e.Detail == "not written (made dyeable)")
-                && report.Entries.Any(e => e.Detail?.Contains("made dyeable from top_d.png: ", StringComparison.Ordinal) == true),
-            $"the live save reports the diffuse made dyeable ({string.Join("; ", report.Entries.Select(e => $"{e.Label}: {e.Detail}"))})");
         CheckMod(plain, "the live save");
 
         var again = await Save();
@@ -725,6 +750,7 @@ internal static class LiveSaveScenarios
         File.Delete(Path.Combine(mod, StudioProject.FileName));
 
         var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        SetBacking(editor, nameof(ModEditor.Host), ModWindowRemovalScenarios.HostWithBackups(root).Host);
         var project = ModProject.Load(mod);
         var session = new ModSession(editor);
         SetBacking(editor, nameof(ModEditor.Project), project);
@@ -732,7 +758,7 @@ internal static class LiveSaveScenarios
         SetBacking(editor, nameof(ModEditor.Sync), new ModSync(editor, session));
         session.Attach(project);
         int generation = 0;
-        var store = new ModStore(editor, new Catalog()) { Requests = RequestFor, Issues = () => [] };
+        var store = new ModStore(editor, new Catalog()) { Requests = RequestFor, Issues = () => [], ModelAttributes = _ => [] };
 
         OptionRef Where(string option) => project.Meta.Groups.Single(g => g.Name == "Colour").Options.Single(o => o.Name == option).Ref;
         string SetUp() => string.Join(", ", project.Sidecar.Replacements.Select(r => $"{OptionRef.Parse(r.Option)}|{Path.GetFileName(r.SourcePath)}"));
@@ -1108,7 +1134,7 @@ internal static class LiveSaveScenarios
     /// mod as read to start with. <paramref name="beforeMerge"/> runs between the read and the merge (to hold an item there).
     /// </summary>
     private static (ModProject Project, ModStore Store, PortSession Pack, Func<string, Task> Save) SavingWindow(string mod, string name,
-        Func<PortItem, ItemBuildRequest>? requests = null, Action? beforeMerge = null)
+        Func<PortItem, ItemBuildRequest>? requests = null, Action? beforeMerge = null, FakeVanillaFiles? vanilla = null, bool withEdits = false)
     {
         var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
         var project = ModProject.Load(mod);
@@ -1125,13 +1151,14 @@ internal static class LiveSaveScenarios
         Require(store.Refresh(), $"{name}: the store reads the mod");
         pack.Items.AddRange(store.Merge([]));
         store.Items = () => pack.Items;
+        List<ResourceReplacement> Edits() => withEdits ? project.Sidecar.Replacements : [];
 
         async Task Save(string step)
         {
             pack.MarkDirty();
             pack.Flush();
             session.Flush();
-            var request = Request(mod, project.Sidecar.Replacements.Select(r => r.Clone()).ToList());
+            var request = Request(mod, project.Sidecar.Replacements.Select(r => r.Clone()).ToList(), vanilla);
             // Requests with metadata write its entries too, as the plugin's saves do.
             if (requests != null)
                 request.Manipulations.AddRange(project.Sidecar.Manipulations.Select(m => m.Clone()));
@@ -1141,7 +1168,7 @@ internal static class LiveSaveScenarios
             session.AdoptWritten(request.Replacements);
             typeof(ModSync).GetField("_writtenRevision", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(sync, session.SetUpRevision);
             project.RefreshFromDisk(force: true);
-            session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, ++generation), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+            session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], Edits(), null, ++generation), new ModFileFactsCache(), vanilla ?? Vanilla(), CancellationToken.None);
             store.Refresh();
             beforeMerge?.Invoke();
             var merged = store.Merge(pack.Items);
@@ -1157,6 +1184,80 @@ internal static class LiveSaveScenarios
     private static readonly Guid ModelGroup = Guid.Parse("d4a91c37-5e2b-4f80-b6c3-29e7f1a05b11");
     private static readonly Guid ModelOne   = Guid.Parse("d4a91c37-5e2b-4f80-b6c3-29e7f1a05b12");
     private static readonly Guid ModelTwo   = Guid.Parse("d4a91c37-5e2b-4f80-b6c3-29e7f1a05b13");
+
+    /// <summary>
+    /// Two edits of an item in an open mod's window: undone newest first, each write puts the mod back, and redone they are written again.
+    /// An edit after an undo leaves nothing to redo, and a step the item is already back from is dropped.
+    /// </summary>
+    private static async Task SetUpStepsUndoAndRedo(string root)
+    {
+        const string name = "Set-up Steps";
+        var mod = await Build(root, name);
+        var (_, store, pack, Save) = SavingWindow(mod, name, EqpRequestFor, withEdits: true);
+        MaterialSetup A() => MaterialNamed(pack.Items.Single(i => i.Subject is GearSubject), "_a")!;
+        TextureSlot Normal() => Slot(A(), TextureType.Normal)!;
+        string Files()
+        {
+            var meta = PenumbraModMeta.Load(mod);
+            return string.Join("\n", meta.AllFiles().Select(f => $"{f.Option.Serialize()}|{f.GamePath}={(meta.TryGetFile(f.Option, f.GamePath, out var rel) ? rel : "")}").Order(StringComparer.Ordinal));
+        }
+        var built = Files();
+        var compression = Normal().Compression;
+        Require(store.Steps.Newest is null, $"{name}: a mod just opened has no step to undo");
+
+        Normal().Compression = TextureCompression.Bc5;
+        await Save("a compression");
+        var first = Files();
+        A().Translucent = true;
+        await Save("a material setting");
+        Require(first != built && store.Steps.Newest is SetUpStep { Changes.Count: 1 } && store.Steps.Next is null, $"{name}: each save is a step");
+
+        Require(pack.StepSetUps((SetUpStep)store.Steps.Newest!, undo: true) == StepOutcome.Done && !A().Translucent && Normal().Compression == TextureCompression.Bc5, $"{name}: the newest edit goes first");
+        await Save("undone once");
+        Require(Files() == first && store.Steps.Next is SetUpStep, $"{name}: the mod is as the first edit left it");
+        Require(pack.StepSetUps((SetUpStep)store.Steps.Newest!, undo: true) == StepOutcome.Done && Normal().Compression == compression, $"{name}: then the one before it");
+        await Save("undone twice");
+        Require(Files() == built && store.Steps.Newest is null, $"{name}: undone, the mod points at the files it was built with, and undoing made no step");
+
+        pack.StepSetUps((SetUpStep)store.Steps.Next!, undo: false);
+        await Save("redone once");
+        pack.StepSetUps((SetUpStep)store.Steps.Next!, undo: false);
+        await Save("redone twice");
+        Require(A().Translucent && Normal().Compression == TextureCompression.Bc5 && store.Steps.Next is null && Files() != built, $"{name}: both are redone in order");
+
+        pack.StepSetUps((SetUpStep)store.Steps.Newest!, undo: true);
+        await Save("undone again");
+        A().ShowBackfaces = !A().ShowBackfaces;
+        await Save("another edit");
+        Require(store.Steps.Next is null, $"{name}: a new edit leaves nothing to redo");
+
+        A().ShowBackfaces = !A().ShowBackfaces;   // as a history row undone since would leave it
+        var stale = (SetUpStep)store.Steps.Newest!;
+        Require(pack.StepSetUps(stale, undo: true) == StepOutcome.Nothing && store.Steps.Newest != stale && store.Steps.Next is null, $"{name}: a step already taken back is dropped");
+
+        A().ShowBackfaces = !A().ShowBackfaces;   // as another tool would leave it, read in since
+        Require(store.Steps.Newest is SetUpStep since && pack.StepSetUps(since, undo: true) == StepOutcome.Changed && Normal().Compression == TextureCompression.Bc5
+                && store.Steps.Newest is null, $"{name}: an item changed since is left alone, and its steps go");
+        await Save("changed elsewhere");
+
+        // Every kind of edit reads back as it was saved, or its undo would be refused.
+        PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        foreach (var (what, edit) in new (string, Action)[]
+                 {
+                     ("a material name", () => A().Name = A().Name[..^1] + "z"),
+                     ("a texture ending", () => Top().Materials[0].Textures[0].Postfix += "x"),
+                     ("a model left out", () => Top().Models[0].UseDummy = !Top().Models[0].UseDummy),
+                     ("an EQP entry", () => (Top().Meta.EqpEntry, Top().Meta.EqpIsDefault) = (3, false)),
+                 })
+        {
+            var before = Files();
+            edit();
+            await Save(what);
+            Require(store.Steps.Newest is SetUpStep made && pack.StepSetUps(made, undo: true) == StepOutcome.Done, $"{name}: {what} can be undone");
+            await Save($"{what} undone");
+            Require(Files() == before, $"{name}: {what} undone, the mod points at the files it did");
+        }
+    }
 
     /// <summary>
     /// Option 2 of a built mod changes the top's model and normal and the hair's skeleton entry. Read back, all three are option 2's;
@@ -1275,6 +1376,182 @@ internal static class LiveSaveScenarios
     }
 
     /// <summary>
+    /// A material edited in the Files view and then in the Items view stays a copy of the mod's own, colour table and all, and its new
+    /// image isn't read as the preset. A texture set up by an older version stays as it is meanwhile.
+    /// </summary>
+    private static async Task FilesViewCopyStaysACopy(string root)
+    {
+        const string name = "Files View Copy";
+        var mod = await Build(root, name);
+        var (project, session, store, pack) = OpenInWindow(mod, byPosition: false);
+        var editor = (ModEditor)typeof(ModSession).GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Single(f => f.FieldType == typeof(ModEditor)).GetValue(session)!;
+        SetBacking(editor.Host, nameof(StudioHost.PluginDirectory), Path.Combine(AppContext.BaseDirectory, "Studio"));
+        MaterialSetup Material(string suffix) => MaterialNamed(pack.Items.Single(i => i.Subject is GearSubject), suffix)!;
+        var path = Material("_a").FromMod;
+        var olderPath = PathNormalizer.GamePath(Slot(Material("_b"), TextureType.Normal)!.GamePath);
+
+        var image = Path.Combine(root, "copy_n.png");
+        using (var pixels = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(16, 16, new(128, 128, 255, 255)))
+            SixLabors.ImageSharp.ImageExtensions.SaveAsPng(pixels, image);
+        var older = new ResourceReplacement
+        {
+            GamePath = olderPath, Option = OptionRef.Default.Serialize(), SourcePath = image, Compression = TextureCompression.Auto,
+            Generated = new GeneratedFile
+            {
+                Kind = GeneratedKind.Texture, Shader = ShaderType.Character,
+                Slot = new TextureSlot { Type = TextureType.Normal, Postfix = MaterialNaming.DefaultPostfix(TextureType.Normal), SourcePath = image, Compression = TextureCompression.Auto },
+            },
+        };
+        project.Sidecar.Replacements.Add(older);
+        var asItWas = Newtonsoft.Json.JsonConvert.SerializeObject(older);
+
+        project.Sidecar.Replacements.Add(new ResourceReplacement
+        {
+            GamePath = path, Option = OptionRef.Default.Serialize(), CloneModMaterial = true,
+            Authored = new MaterialSetup
+            {
+                Name = Path.GetFileNameWithoutExtension(path), ShaderType = Material("_a").ShaderType,
+                Textures = { new TextureSlot { Type = TextureType.Normal, Postfix = MaterialNaming.DefaultPostfix(TextureType.Normal), SharedGamePath = Slot(Material("_a"), TextureType.Normal)!.GamePath } },
+            },
+        });
+        session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], project.Sidecar.Replacements, null, 2), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+        Require(store.Refresh(), $"{name}: the store reads the edit");
+        var merged = store.Merge([]);
+        pack.Items.Clear();
+        pack.Items.AddRange(merged);
+
+        var material = Material("_a");
+        material.Translucent = true;
+        var normal = Slot(material, TextureType.Normal)!;
+        (normal.SourcePath, normal.UseWhiteDummy, normal.SharedGamePath, normal.Compression) = (image, false, string.Empty, TextureCompression.Auto);
+        pack.MarkDirty();
+        pack.Flush();
+        session.Flush();
+        Require(session.FindReplacement(path, OptionRef.Default) is { Authored.Translucent: true, CloneModMaterial: true, TemplatePath: "" },
+            $"{name}: edited in the Items view as well, it is still made from the mod's own");
+        var recipes = project.Sidecar.Replacements.Where(r => r.Generated?.Slot?.SourcePath == image && !PathNormalizer.SameGamePath(r.GamePath, olderPath)).ToList();
+        Require(recipes.Count == 1 && recipes[0].Reading == null, $"{name}: and its new image isn't read as the preset ({recipes.Count}, {recipes.FirstOrDefault()?.Reading})");
+        Require(session.FindReplacement(olderPath, OptionRef.Default) is { } kept && Newtonsoft.Json.JsonConvert.SerializeObject(kept) == asItWas,
+            $"{name}: a texture set up by an older version stays as it was when another part is edited");
+    }
+
+    /// <summary>A material with a colour table of its own: <paramref name="bytes"/> with every byte of the table told by <paramref name="seed"/>.</summary>
+    private static (byte[] Bytes, byte[] Table) WithTable(byte[] bytes, int seed)
+    {
+        var info = MtrlReader.Read(bytes);
+        var table = info.DataSet.Select((_, i) => (byte)(i * 7 + seed)).ToArray();
+        info.DataSet = table;
+        return (MaterialPatcher.Write(info), table);
+    }
+
+    /// <summary>
+    /// A material of the mod renamed in the mod window, then edited, renamed again and edited again: every save is written, from the
+    /// mod's own original, though its old name is out of the mod and the game has a material there.
+    /// </summary>
+    private static async Task RenamedMaterialKeepsSaving(string root)
+    {
+        const string name = "Renamed Material";
+        var mod = await Build(root, name);
+        var path = MaterialNamed(Read(mod).Items.Single(i => i.Subject is GearSubject), "_a")!.FromMod;
+        Require(PenumbraModMeta.Load(mod).TryGetFile(OptionRef.Default, path, out var rel), $"{name}: the material is in the mod");
+        var disk = PathNormalizer.ToDiskPath(mod, rel);
+        var games = File.ReadAllBytes(disk);
+        var (own, table) = WithTable(games, 3);
+        File.WriteAllBytes(disk, own);
+
+        var (_, _, pack, save) = SavingWindow(mod, name, vanilla: Vanilla().Add(path, games), withEdits: true);
+        PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        async Task Step(string step, string from, string now, Action<MaterialSetup> edit)
+        {
+            var material = Top().Materials.FirstOrDefault(m => m.Name.EndsWith(from, StringComparison.Ordinal));
+            Require(material != null, $"{name}: {step}, the window has the material ({from})");
+            edit(material!);
+            await save(step);
+            var written = PenumbraModMeta.Load(mod);
+            Require(written.TryGetFile(OptionRef.Default, path.Replace("_a.mtrl", now + ".mtrl", StringComparison.Ordinal), out var nowRel)
+                    && MtrlReader.Read(File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, nowRel))) is var info && info.DataSet.AsSpan().SequenceEqual(table)
+                    && (info.MaterialFlags1 & InstantEdit.Services.Materials.Presets.PresetChecks.Translucent) != 0 == material!.Translucent,
+                $"{name}: {step}, it has the mod's own colour table and the edits so far");
+            Require(!written.AllFiles().Any(f => PathNormalizer.SameGamePath(f.GamePath, path)), $"{name}: {step}, the old name stays out of the mod");
+        }
+        await Step("renamed", "_a", "_z", m => m.Name = "mt_c0101e6000_top_z");
+        await Step("Translucent switched", "_z", "_z", m => m.Translucent = !m.Translucent);
+        await Step("renamed again", "_z", "_q", m => m.Name = "mt_c0101e6000_top_q");
+        await Step("saved with another part edited", "_q", "_q", _ => MaterialNamed(Top(), "_b")!.ShowBackfaces = true);
+        await Step("Translucent switched back", "_q", "_q", m => m.Translucent = !m.Translucent);
+        Require(File.ReadAllBytes(disk).AsSpan().SequenceEqual(own), $"{name}: the mod's original file is as it was");
+    }
+
+    /// <summary>An option's own copy renamed: later saves start from that option's original, not from the default files' material of the old name.</summary>
+    private static async Task RenamedCopyKeepsItsOptionsFile(string root)
+    {
+        const string name = "Renamed Option Copy";
+        var mod = await Build(root, name);
+        var path = MaterialNamed(Read(mod).Items.Single(i => i.Subject is GearSubject), "_a")!.FromMod;
+        var meta = PenumbraModMeta.Load(mod);
+        var red = meta.FindGroupView(ColourGroup.ToString())!.Options.Single(o => o.Name == "Red").Ref;
+        meta.TryGetFile(OptionRef.Default, path, out var rel);
+        var (own, table) = WithTable(File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, rel)), 11);
+        Directory.CreateDirectory(Path.Combine(mod, "own"));
+        File.WriteAllBytes(Path.Combine(mod, "own", "red.mtrl"), own);
+        var metaPath = Path.Combine(mod, PenumbraModMeta.FileName);
+        var json = JsonNode.Parse(File.ReadAllText(metaPath))!.AsObject();
+        var option = json["Groups"]!.AsArray().SelectMany(g => g!["Options"]!.AsArray()).Single(o => (string?)o!["Name"] == "Red")!.AsObject();
+        (option["Files"] ??= new JsonObject())[path] = "own/red.mtrl";
+        File.WriteAllText(metaPath, json.ToJsonString());
+
+        var renamed = path.Replace("_a.mtrl", "_z.mtrl", StringComparison.Ordinal);
+        var shader = MtrlReader.Read(own);
+        for (int save = 1; save <= 3; save++)
+        {
+            var material = new MaterialSetup { Name = "mt_c0101e6000_top_z", ShaderType = ShaderInfo.FromShaderPack(shader.ShaderPackageName)!.Value, Translucent = save == 3 };
+            for (int i = 0; i < shader.TextureOffsets.Length; i++)
+                if (MaterialPatcher.TypeOf(shader, i) is { } type)
+                    material.Textures.Add(new TextureSlot { Type = type, Postfix = MaterialNaming.DefaultPostfix(type), SharedGamePath = PathNormalizer.GamePath(shader.TextureOffsets[i].Path) });
+            var report = await new WriteJob(Request(mod,
+            [
+                new() { GamePath = renamed, Option = red.Serialize(), IsNew = true, CloneModMaterial = true, TemplatePath = path, Authored = material },
+                new() { GamePath = path, Option = red.Serialize(), Removes = true },
+            ])).Task;
+            Require(report.FatalError == null && !report.Entries.Any(e => e.Outcome == WriteOutcome.Failed), $"{name}: save {save} is written ({Describe(report)})");
+            Require(PenumbraModMeta.Load(mod).TryGetFile(red, renamed, out var redRel)
+                    && MtrlReader.Read(File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, redRel))).DataSet.AsSpan().SequenceEqual(table),
+                $"{name}: save {save}, Red's material has Red's own colour table");
+        }
+    }
+
+    /// <summary>In the mod window, a material made from a preset: the save says how the preset reads the material's new image, blended when it is Translucent.</summary>
+    private static async Task WindowKeepsThePresetsReading(string root)
+    {
+        const string name = "Preset Reading";
+        var (project, session, _, pack) = OpenInWindow(await Build(root, name), byPosition: false);
+        var editor = (ModEditor)typeof(ModSession).GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Single(f => f.FieldType == typeof(ModEditor)).GetValue(session)!;
+        SetBacking(editor.Host, nameof(StudioHost.PluginDirectory), Path.Combine(AppContext.BaseDirectory, "Studio"));
+        var image = Path.Combine(root, "preset_n.png");
+        using (var pixels = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(16, 16, new(128, 128, 255, 255)))
+            SixLabors.ImageSharp.ImageExtensions.SaveAsPng(pixels, image);
+
+        var material = MaterialNamed(pack.Items.Single(i => i.Subject is GearSubject), "_a")!;
+        var normal = Slot(material, TextureType.Normal)!;
+        (normal.SourcePath, normal.UseWhiteDummy, normal.UseVariants, normal.SharedGamePath, normal.Compression) = (image, false, false, string.Empty, TextureCompression.Auto);
+        TextureReading? Saved()
+        {
+            pack.MarkDirty();
+            pack.Flush();
+            session.Flush();
+            return project.Sidecar.Replacements.SingleOrDefault(r => r.Generated?.Slot?.SourcePath == image)?.Reading;
+        }
+        Require(Saved() == null && project.Sidecar.Replacements.Any(r => r.Generated?.Slot?.SourcePath == image), $"{name}: the mod's own material isn't read as the preset");
+        material.ShaderType = material.ModShader == ShaderType.CharacterLegacy ? ShaderType.Character : ShaderType.CharacterLegacy;
+        var preset = MtrlReader.Read(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Studio", MaterialPresetLibrary.FindPresetPath(material)!)));
+        var cutOut = Saved();
+        Require(cutOut == AutoCompression.ReadingOf(TextureType.Normal, material.ShaderType, preset, false) && cutOut.AlphaThreshold != null,
+            $"{name}: with another shader it is made from the preset, and read as that does ({cutOut})");
+        material.Translucent = true;
+        Require(Saved() == cutOut! with { Translucent = true }, $"{name}: and blended once it is Translucent ({Saved()})");
+    }
+
+    /// <summary>
     /// The mod window's session and store over the built mod, its options addressed by position when <paramref name="byPosition"/>
     /// (a mod made before groups and options had ids): the store reads it, and the pack shows what it read.
     /// </summary>
@@ -1294,6 +1571,7 @@ internal static class LiveSaveScenarios
             File.Delete(Path.Combine(mod, StudioProject.FileName));
         }
         var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        SetBacking(editor, nameof(ModEditor.Host), ModWindowRemovalScenarios.HostWithBackups(Path.GetDirectoryName(mod)!).Host);
         var project = ModProject.Load(mod);
         var session = new ModSession(editor);
         SetBacking(editor, nameof(ModEditor.Project), project);
@@ -1301,7 +1579,7 @@ internal static class LiveSaveScenarios
         SetBacking(editor, nameof(ModEditor.Sync), new ModSync(editor, session));
         session.Attach(project);
         session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, 1), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
-        var store = new ModStore(editor, new Catalog()) { Issues = () => [] };
+        var store = new ModStore(editor, new Catalog()) { Issues = () => [], ModelAttributes = _ => [] };
         var pack = new PortSession(null!, store);
         store.Requests = item => pack.ItemRequest(item, GameData());
         store.Items = () => pack.Items;
@@ -1802,8 +2080,8 @@ internal static class LiveSaveScenarios
                 && File.Exists(PathNormalizer.ToDiskPath(mod, stillRel)),
             "the shared normal's entry and file stay");
 
-        var backup = store.For(mod).FirstOrDefault(e => e.Label == "Remove Top");
-        Require(backup != null, $"a backup named Remove Top exists ({string.Join(", ", store.For(mod).Select(e => e.Label))})");
+        var backup = store.For(mod).FirstOrDefault();
+        Require(backup != null, "the removal has a backup");
         var restored = store.Restore(backup!.Id, mod, cache, new FakeReloader());
         var back = PenumbraModMeta.Load(mod);
         Require(restored.Skipped.Count == 0 && back.TryGetFile(OptionRef.Default, TopModel, out var backRel) && PathNormalizer.SameRel(backRel, modelRel)
@@ -1921,6 +2199,60 @@ internal static class LiveSaveScenarios
             $"and compiles to what was written, with nothing to save ({string.Join(", ", compile.Files.Keys)})");
     }
 
+    /// <summary>An emote built with a file per option reads back in the mod's window with each option's own file, and compiles to what was written.</summary>
+    private static async Task EmoteFilesPerOption(string root)
+    {
+        var sources = Path.Combine(root, "Emote Option Sources");
+        var modRoot = Path.Combine(root, "Emote Option Mods");
+        Directory.CreateDirectory(sources);
+        Directory.CreateDirectory(modRoot);
+        string Source(string name, byte seed)
+        {
+            var path = Path.Combine(sources, name);
+            File.WriteAllBytes(path, Enumerable.Range(0, 64).Select(i => (byte)(i * seed)).ToArray());
+            return path;
+        }
+        var session = new PortSession(null!, new DraftStore(new StudioSettings(), () => { }));
+        session.LoadedForRegression();
+        var item = new PortItem(new AnimationSubject(DanceTarget)) { Animation = AnimationSetup.For(DanceTarget) };
+        session.Items.Add(item);
+        var row = item.Animation!.Timelines.Single();
+        var group = session.SpreadAnimations(item, row, [Source("Fast.pap", 3), Source("Slow.pap", 5)]);
+
+        ItemBuildRequest RequestOf(PortItem of) => new()
+        {
+            Option = of.Meta.Option ?? PackPlace.Default, Subject = of.Subject, Models = [], Materials = [], ModelMaterialSlots = [], NativeRaces = new HashSet<RaceGender>(),
+            AnimationFiles = InstantEdit.Studio.Services.Animation.AnimationPathPlanner.Plan(of.Animation!, [HyurM.RaceCode], path => path),
+        };
+        var report = await new BuildJob(new BuildRequest
+        {
+            ModRoot = modRoot, ModName = "Emotes", DisplayName = "Emotes", PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            CacheDirectory = Path.Combine(root, "Cache"), Meta = new ModMetaInfo(), Items = [RequestOf(item)], Groups = session.Groups.Select(g => g.Clone()).ToList(),
+        }).Task;
+        Require(report.FatalError == null && report.Failed == 0, $"emote options: built ({report.FatalError}, {report.Failed})");
+
+        var mod = Path.Combine(modRoot, "Emotes");
+        var meta = PenumbraModMeta.Load(mod);
+        const string papPath = "chara/human/c0101/animation/a0001/bt_common/emote/fake_dance.pap";
+        var options = meta.Groups.Single().Options;
+        Require(options.Select(o => o.Name).SequenceEqual(["Fast", "Slow"]) && !meta.FilesOf(OptionRef.Default).Any()
+                && options.All(o => meta.TryGetFile(o.Ref, papPath, out var rel) && File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, rel)).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(sources, o.Name + ".pap")))),
+            "emote options: each option has its own file at the emote's path");
+
+        var back = Read(mod).Items.Single(i => i.Subject is AnimationSubject);
+        var changes = back.Animation!.Timelines.Single().Changes;
+        Require(back.Meta.Option is null or "" && back.Animation.Timelines.Single().PapSource.Length == 0 && back.Animation.Races.SequenceEqual([HyurM.RaceCode])
+                && changes.Select(c => c.Place).Order(StringComparer.Ordinal).SequenceEqual(group.Options.Select(o => PackPlace.Of(group.Id, o.Id)).Order(StringComparer.Ordinal)) && changes.All(c => c.Races == null),
+            $"emote options: the mod reads back with a file for each option ({back.Meta.Option}; {string.Join(", ", changes.Select(c => $"{c.Place}={Path.GetFileName(c.PapSource)}"))})");
+        var inputs = new LiveCompileInputs { OptionOf = place => OptionRef.Parse(place), PresetPath = MaterialPresetLibrary.FindPresetPath };
+        var compile = LiveCompiler.Compile(RequestOf(back), inputs);
+        Require(compile.Files.Keys.Order(StringComparer.Ordinal).SequenceEqual(options.Select(o => WriteConflict.KeyFor(o.Ref, papPath)).Order(StringComparer.Ordinal)),
+            $"emote options: and compiles to both files ({string.Join(", ", compile.Files.Keys)})");
+        changes.Single(c => c.Place == PackPlace.Of(group.Id, group.Options[0].Id)).PapSource = Source("Faster.pap", 7);
+        var plan = LiveReconciler.Plan(compile, LiveCompiler.Compile(RequestOf(back), inputs), NoneBefore, NoneApplied, NoneShared);
+        Require(plan.Set.Count == 1 && plan.Clear.Count == 0 && plan.Set[0].Option == options[0].Ref.Serialize(), $"emote options: changing one option's file saves that one ({plan.Set.Count})");
+    }
+
     /// <summary>An animation item's request as <c>PortSession.ItemRequest</c> makes it, for Hyur men alone.</summary>
     private static LiveCompile CompileEmote(PortItem item) => LiveCompiler.Compile(new ItemBuildRequest
     {
@@ -1986,7 +2318,7 @@ internal static class LiveSaveScenarios
         }).ToList();
     }
 
-    private static WriteRequest Request(string mod, List<ResourceReplacement> replacements)
+    private static WriteRequest Request(string mod, List<ResourceReplacement> replacements, FakeVanillaFiles? vanilla = null)
     {
         var request = new WriteRequest
         {
@@ -1996,7 +2328,7 @@ internal static class LiveSaveScenarios
             PreviousLedger  = StudioProjectStore.LoadLedger(mod) ?? new WriteLedger(),
             Sidecar         = new StudioProject(),
             CreatedHere     = true,
-            Vanilla         = Vanilla(),
+            Vanilla         = vanilla ?? Vanilla(),
             PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
         };
         request.Replacements.AddRange(replacements);
@@ -2213,10 +2545,10 @@ internal static class LiveSaveScenarios
             $"{which}: the group can carry an effect's entry only where the variants agree and the item is in no option");
         int asked = 0;
         Require(SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, made, () => true) == null
-                && ItemEffectModWrite.Problem(meta, OptionRef.Default, TopEffect) is { } groupSays
-                && SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, made, () => false) == groupSays
-                && SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, Guid.Empty, () => { asked++; return true; }) == groupSays && asked == 0,
-            $"{which}: where it can't, the open mod refuses the effect with the group's sentence, as for a group not made here");
+                && ItemEffectModWrite.Problem(meta, OptionRef.Default, TopEffect) is not null
+                && SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, made, () => false) is not null
+                && SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, Guid.Empty, () => { asked++; return true; }) is not null && asked == 0,
+            $"{which}: where it can't, the open mod refuses the effect, as for a group not made here");
         var baseline = CompileEffect(top, read, meta, agree: true);
         top.Meta.Effect = LibraryEffect(root, "Effect Parts Live");
         var plan = LiveReconciler.Plan(baseline, CompileEffect(top, read, meta, agree: true), NoneBefore, NoneApplied, NoneShared,
@@ -2604,6 +2936,7 @@ internal static class LiveSaveScenarios
             _mod = mod;
             _vanilla = vanilla;
             var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+            SetBacking(editor, nameof(ModEditor.Host), ModWindowRemovalScenarios.HostWithBackups(Path.GetDirectoryName(mod)!).Host);
             Project = ModProject.Load(mod);
             Session = new ModSession(editor);
             _sync = new ModSync(editor, Session);

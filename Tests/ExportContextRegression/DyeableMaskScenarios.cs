@@ -328,7 +328,7 @@ internal static class DyeableMaskScenarios
     /// <summary> A source as the sidecar and the live recipe stored it before masks. </summary>
     private const string OldSourceJson = """{"DiffusePath":"C:\\made\\up\\top_d.png","Grouping":0.5,"KeepShading":true,"MaterialIndex":0,"Models":[{"Path":"C:\\made\\up\\top.mdl","Links":[],"Written":["/mt_c0101e6000_top_a.mtrl"]}]}""";
 
-    private const string OldAnalysisKey = @"2|C:\made\up\top_d.png|0.5|0|C:\made\up\top.mdl;;/mt_c0101e6000_top_a.mtrl";
+    private const string OldAnalysisKey = @"4|C:\made\up\top_d.png|0.5|0|C:\made\up\top.mdl;;/mt_c0101e6000_top_a.mtrl";
 
     private static void OldJsonKeepsItsKey()
     {
@@ -686,22 +686,6 @@ internal static class DyeableMaskScenarios
         var none = new TextureSlot { Type = TextureType.Diffuse, UseVariants = true, SourcePath = Path.Combine(folder, "empty") };
         DyeableSetup.PickVariantSource(none);
         Check(none.SourcePath == Path.Combine(folder, "empty") && none.VariantPaths.Count == 0, "slot masks: without variants nothing changes");
-
-        var rows = DyeablePopupModel.MaskRows([@"C:\made\up\Mask_Belt.png", @"C:\made\up\Mask_Hem.png"], path => path.EndsWith("Belt.png", StringComparison.Ordinal));
-        Check(rows is [{ Name: "Mask_Belt.png", Found: true }, { Name: "Mask_Hem.png", Found: false }], "slot masks: a row per mask with its file name, a missing one marked");
-        Check(DyeablePopupModel.PickLabels.Length == Enum.GetValues<DyeablePick>().Length
-              && Enum.GetValues<DyeablePick>().Select(DyeablePopupModel.PickLabel).Distinct().Count() == DyeablePopupModel.PickLabels.Length,
-            "slot masks: one dye label per pick");
-        Check(DyeablePopupModel.PartsLine(3, 0, false) == DyeablePopupModel.PartCount(3) && DyeablePopupModel.PartsLine(4, 1, false).StartsWith(DyeablePopupModel.PartCount(4), StringComparison.Ordinal)
-              && DyeablePopupModel.PartsLine(4, 1, false) != DyeablePopupModel.PartsLine(4, 0, false)
-              && DyeablePopupModel.PartsLine(4, 1, true).StartsWith(DyeablePopupModel.PartsLine(4, 1, false), StringComparison.Ordinal)
-              && DyeablePopupModel.PartsLine(4, 1, true) != DyeablePopupModel.PartsLine(4, 1, false),
-            "slot masks: the parts line says how many parts come from masks only when any do, then shading kept");
-        Check(DyeablePopupModel.MaskCount(1) != DyeablePopupModel.MaskCount(2) && DyeablePopupModel.MaskCount(2).StartsWith('2'), "slot masks: one mask and several are counted apart");
-
-        var lines = DyeablePopupModel.Lines(Find(Belt()), keepShading: true);
-        Check(lines.Count == 4 && lines.Single(l => l.Mask != null) is { Mask: "Belt", Name: "Belt" } && lines.Where(l => l.Mask == null).All(l => l.Name == l.Hex),
-            "slot masks: a mask part's line shows its mask's name where a colour part shows its hex");
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────

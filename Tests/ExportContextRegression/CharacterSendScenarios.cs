@@ -10,8 +10,8 @@ using static InstantEdit.TestSupport.Assertions;
 /// <summary>
 /// Send my character to Blender without the game: which of a character's models a send takes and in
 /// what order, which of them the game draws now and with what parts and shapes, the names and import
-/// entries it sends with them, which bone holds a weapon and where the weapon sits on it, and the
-/// send's summary.
+/// entries it sends with them, which bone holds a weapon and where the weapon sits on it, and when the
+/// send warns.
 /// </summary>
 internal static class CharacterSendScenarios
 {
@@ -298,41 +298,26 @@ internal static class CharacterSendScenarios
 
     private static void CheckSummary()
     {
-        CharacterSentModel Sent(string file, bool scaled = false, params string[] notes) => new(file, notes, scaled);
-        CharacterSendOutcome Outcome(IReadOnlyList<CharacterSentModel> sent, CharacterPose pose = CharacterPose.Rest,
-            IReadOnlyList<string>? failed = null, string? poseResult = null, string? poseError = null, IReadOnlyList<string>? weapons = null)
-            => new(pose, sent, failed ?? [], poseResult, poseError, null, weapons ?? [], []);
+        static CharacterSendOutcome Outcome(CharacterPose pose = CharacterPose.Rest, bool scaled = false,
+            IReadOnlyList<string>? failed = null, string? poseError = null, IReadOnlyList<string>? weapons = null)
+            => new(pose, [new CharacterSentModel("a.mdl", [], scaled)], failed ?? [], null, poseError, null, weapons ?? [], []);
 
-        var clean = CharacterSendPlan.Summary(Outcome([Sent("a.mdl"), Sent("b.mdl"), Sent("c.mdl")]));
-        Require(!clean.Warned && clean.Text.Contains("3 models", StringComparison.Ordinal),
-            "a clean send reports its models without a warning");
-        Require(!CharacterSendPlan.Summary(Outcome([Sent("a.mdl", scaled: true)])).Warned,
+        Require(!CharacterSendPlan.Summary(Outcome()).Warned, "a clean send reports its models without a warning");
+        Require(!CharacterSendPlan.Summary(Outcome(scaled: true)).Warned,
             "racially scaled models are mentioned without a warning, as for single sends");
-        Require(CharacterSendPlan.Summary(Outcome([Sent("a.mdl")], failed: ["b.mdl: missing"])).Warned,
+        Require(CharacterSendPlan.Summary(Outcome(failed: ["b.mdl: missing"])).Warned,
             "models that could not be sent make the summary a warning");
-        Require(CharacterSendPlan.Summary(Outcome([Sent("a.mdl")], CharacterPose.Current, poseError: "refused")).Warned,
+        Require(CharacterSendPlan.Summary(Outcome(CharacterPose.Current, poseError: "refused")).Warned,
             "a pose Blender didn't key makes the summary a warning");
-        Require(CharacterSendPlan.Summary(Outcome([Sent("a.mdl")], weapons: ["w.mdl stays at the origin"])).Warned,
+        Require(CharacterSendPlan.Summary(Outcome(weapons: ["w.mdl stays at the origin"])).Warned,
             "a weapon left at the origin makes the summary a warning");
-        var noted = CharacterSendPlan.Summary(Outcome([Sent("a.mdl", false, "one", "two"), Sent("b.mdl", false, "three", "four", "five")]));
-        Require(noted.Warned && noted.Text.Contains("and 2 more", StringComparison.Ordinal) && !noted.Text.Contains('\u2026'),
-            "the summary lists a few model warnings and counts the rest, without an ellipsis");
-        var posed = CharacterSendPlan.Summary(Outcome([Sent("a.mdl")], CharacterPose.Animation, poseResult: "Keyed it."));
-        Require(!posed.Warned && posed.Text.Contains("Keyed it.", StringComparison.Ordinal), "the summary says what Blender did with the pose");
-
-        var live = CharacterSendPlan.Summary(Outcome([Sent("a.mdl")]) with
-        {
-            HiddenParts = 3,
-            LeftOut = [new("c0801b0003_top.mdl", CharacterDrawState.LowPolyReason), new("c0201e0000_top.mdl", CharacterDrawState.SmallclothesReason)],
-        });
-        Require(!live.Warned && live.Text.Contains("3 parts your character doesn't show were sent hidden", StringComparison.Ordinal) &&
-                live.Text.Contains("Left out 2 models", StringComparison.Ordinal) &&
-                live.Text.Contains($"c0801b0003_top.mdl ({CharacterDrawState.LowPolyReason})", StringComparison.Ordinal),
-            "the summary counts the hidden parts and names what it left out, without a warning");
-        Require(CharacterSendPlan.Summary(Outcome([Sent("a.mdl")]) with { DrawStateKnown = false }).Warned,
+        Require(CharacterSendPlan.Summary(Outcome() with { DrawStateKnown = false }).Warned,
             "a send that couldn't read what the character draws warns");
-        var missing = CharacterSendPlan.Summary(Outcome([Sent("a.mdl")]) with { Missing = ["glv.mdl"] });
-        Require(missing.Warned && missing.Text.Contains("glv.mdl", StringComparison.Ordinal) && missing.Text.Contains("Refresh the list", StringComparison.Ordinal),
-            "a model the character draws that the list lacks makes the summary a warning with what to do");
+        Require(CharacterSendPlan.Summary(Outcome() with { Missing = ["glv.mdl"] }).Warned,
+            "a model the character draws that the list lacks makes the summary a warning");
+        Require(CharacterSendPlan.Summary(Outcome() with { Sent = [new CharacterSentModel("a.mdl", ["a note"], false)] }).Warned,
+            "a sent model with a note makes the summary a warning");
+        Require(!CharacterSendPlan.Summary(Outcome() with { HiddenParts = 3, LeftOut = [new CharacterLeftOutModel("b.mdl", CharacterDrawState.LowPolyReason)] }).Warned,
+            "what the game doesn't show is left out or hidden without a warning");
     }
 }

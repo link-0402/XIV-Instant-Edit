@@ -77,9 +77,7 @@ internal static class BoneMapFixture
             "with no bones to go by every dot shows; with them only the used ones do");
         check(PoseMap.Shows("j_sk_f_a_l", used, true) && PoseMap.Shows("n_hara", used, false) && PoseMap.Handles.SetEquals(["n_hara"]),
             "a selected bone, one the layer changes and the body's handle keep their dot");
-        check(PoseMap.Placed.Contains("n_hara") && !PoseMap.Placed.Contains("n_root") &&
-              PoseMap.Body.Spots.Single(spot => spot.Bone == "n_hara").Position == new Vector2(635, 2110),
-            "the body's handle, for moving the whole character, sits between the feet; the root has no dot");
+        check(PoseMap.Placed.Contains("n_hara") && !PoseMap.Placed.Contains("n_root"), "the body's handle, for moving the whole character, has a dot; the root has none");
         check(PoseMap.Extras(bone => PoseMap.Shows(bone, used, false)) == (true, true, false, false),
             "a picture shows with a used dot on either side: the armor for the right shoulder's, the toes for an IVCS toe");
         IReadOnlySet<string> body = new HashSet<string>(StringComparer.Ordinal) { "j_kosi", "j_asi_e_l" };

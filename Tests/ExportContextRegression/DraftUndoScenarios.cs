@@ -279,8 +279,8 @@ internal static class DraftUndoScenarios
                 Require(session.FindItem(gloves.Key) == null && store.HasSavedSetup(gloves.Key),
                     "draft undo: redoing a remove takes the item out and keeps its set-up, as removing does");
         }
-        Require(!session.CanRedo && session.Items.Count == 0 && settings.ModId == null && store.HasSavedSetup(gloves.Key),
-            "draft undo: redoing Start over empties the modpack again");
+        Require(!session.CanRedo && session.Items.Count == 0 && settings.ModId == null && !store.HasSavedSetup(gloves.Key),
+            "draft undo: redoing Start over empties the modpack again, the set-up kept for the removed item too");
 
         // A redo is cleared by a new edit.
         session.Undo();

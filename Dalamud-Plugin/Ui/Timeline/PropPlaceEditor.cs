@@ -135,7 +135,7 @@ internal sealed class PropPlaceEditor(TimelineSession session)
             if (place is { State: 0 or 1, OwnState: false })
                 Lu.HintWrapped(SharedHint);
             var own = place.OwnState;
-            var changed = ImGui.Checkbox("Only this animation", ref own);
+            var changed = Lu.Checkbox("Only this animation", ref own);
             TimelineUi.TrackField(current, changed, changed ? Placed(current, summon, place with { OwnState = own }) : null);
             Lu.HintWrapped(OwnHint);
             if (!stateOnly)
@@ -282,7 +282,8 @@ internal sealed class PropPlaceEditor(TimelineSession session)
     private ushort? Race() =>
         session.Source?.Clip.Resolution?.ActorModel is ['c', .. var digits] && ushort.TryParse(digits, out var race) ? race : session.CatalogKey?.Race;
 
-    private static bool IsSummon(TimelineEvent e) => e.Magic is "C198" or "C043" && Value(e, "Model") > 0;
+    /// <summary> Whether <paramref name="e"/> summons a prop itself, not one of its controls. </summary>
+    internal static bool IsSummon(TimelineEvent e) => e.Magic is "C198" or "C043" && Value(e, "Model") > 0;
 
     /// <summary> A summon's slot: a C198's SummonId; a C043 is always slot 0. </summary>
     private static int Slot(TimelineEvent e) => e.Magic == "C198" ? (int)Value(e, "SummonId") : 0;

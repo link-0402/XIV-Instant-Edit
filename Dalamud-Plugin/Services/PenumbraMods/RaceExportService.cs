@@ -404,6 +404,9 @@ internal sealed class RaceExportService
                 resolved.Target.FilePath, plan, targetFile, exportedFile, estState, out var restorePoint, out var raceWritten);
             if (backupError is not null)
                 return new ExportResult(false, ResultCode.WriteFailed, backupError);
+            var names = ModelBackupStore.NamesOf(sourceModDirectory, resolved.Target.Directory, resolved.Target.Folder);
+            _backups.Share(names, resolved.Target.RelativePath);
+            _backups.Share(names, plan.RelativePath);
             // The restore point already backed up the race's file, so the writer takes no backup of its own.
             var writeError = _writer.WriteModelToOriginalLocation(resolved.Target.Folder, targetFile, exportedFile);
             if (writeError is not null)
@@ -430,20 +433,17 @@ internal sealed class RaceExportService
             }
 
             // Without tags, this only takes the model's share out of the item's groups.
+            IReadOnlyList<(string Group, string Option)> turnOn = [];
             if (createAttributeGroups && attributeTags is not null)
-            {
-                var attributeError = _attributes.WriteAttributeGroups(
+                turnOn = _attributes.WriteExportGroups(
                     resolved.Target.Folder, resolvedGamePath, attributeTags, attributeMasks,
-                    sourceManipulations);
-                if (attributeError is not null)
-                    warnings.Add($"Penumbra attribute group setup failed: {AttributeGroupErrorMessage(attributeError)}");
-            }
+                    sourceManipulations, warnings);
 
             warnings.AddRange(_est.TryUpdateEstEntries(
                 resolved.Target.Folder, resolved.Target.Directory, plan.RelativePath, estEntries));
 
             var reloadError = await _framework.RunOnFrameworkThread(
-                () => _activation.ReloadModOnFramework(resolved.Target.Directory)).ConfigureAwait(false);
+                () => _activation.ReloadModOnFramework(resolved.Target.Directory, turnOn)).ConfigureAwait(false);
             if (reloadError is not null)
                 warnings.Add(reloadError.Message);
             else

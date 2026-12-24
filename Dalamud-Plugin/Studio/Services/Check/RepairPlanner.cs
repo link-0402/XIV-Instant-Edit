@@ -45,8 +45,29 @@ internal sealed partial class ModCheck
 
         var findings = _findings.OrderByDescending(finding => finding.Severity).ThenBy(finding => finding.Category).ToArray();
         return new ModCheckReport(_input.Folder, fingerprint, DateTime.UtcNow, findings, _repairs, BuildVariantTables(),
-            RaceTableViews(), _input.Collection?.Context, _input.PlayerRace, _notes);
+            RaceTableViews(), _input.Collection?.Context, _input.PlayerRace, _notes.Distinct().ToArray())
+        {
+            CollectionMissing = _input is not { CollectionWanted: true, Collection: null } ? null
+                : !_input.PenumbraAvailable ? "Penumbra is not available, so your collection was not checked."
+                : _input.PlayerRace is null ? "No character is loaded, so your collection was not checked."
+                : "Penumbra has no collection for your character, so none was checked.",
+            MappedFiles = MappedFiles(),
+        };
     }
+
+    /// <summary>What the mod's redirections point at, without the files something else keeps: a skipped redirection, an image, this plugin's ledger.</summary>
+    private Dictionary<string, MappedFile> MappedFiles()
+    {
+        var kept = _model.SkippedMappings.Select(skipped => skipped.RelPath).Concat(_model.AuxiliaryPaths).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return _model.Mappings.GroupBy(mapping => mapping.RelPath, StringComparer.OrdinalIgnoreCase)
+            .Where(group => State(group.Key).Exists && !kept.Contains(group.Key) && !_input.LedgerRelKeys.Contains(PathNormalizer.RelKey(group.Key)))
+            .ToDictionary(group => group.Key, group => new MappedFile(State(group.Key).Size, group.Count()), StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>What a missing file's text says about other mods when the player's collection was not checked.</summary>
+    private string CollectionHint => _input.Collection is not null ? string.Empty
+        : _input.CollectionWanted ? " Your collection was not checked."
+        : " \"Use my collection\" looks in your other mods.";
 
     // ── Structure and files ──────────────────────────────────────────────────
 
@@ -56,15 +77,26 @@ internal sealed partial class ModCheck
         {
             var (code, title) = issue.Kind switch
             {
+                MetaIssueKind.UnreadableFile   => ("S001", "Option file can't be read"),
+                MetaIssueKind.NotMergedFile    => ("S001", "Option file isn't part of the mod"),
                 MetaIssueKind.NonStringMapping => ("S002", "Redirection doesn't point at a file"),
                 MetaIssueKind.EscapingPath     => ("S003", "Redirection points outside the mod folder"),
                 MetaIssueKind.InvalidGamePath  => ("S004", "Redirection has an invalid game path"),
                 MetaIssueKind.BadGroup         => ("S007", "Option group is broken"),
                 _                              => ("S008", "Manipulation is broken"),
             };
-            AddFinding($"{code}:{issue.Location}", code, CheckCategory.Structure, Severity.Error, title,
-                $"{issue.Message} ({PenumbraModMeta.FileName}{(issue.Location.Length > 0 ? $", {issue.Location}" : string.Empty)})",
-                issue.GamePath, manual: "Penumbra skips this entry. Fix or remove it in Penumbra's Edit Mod tab.");
+            if (issue.Kind == MetaIssueKind.UnreadableFile)
+                AddFinding($"{code}:{issue.File}", code, CheckCategory.Structure, Severity.Error, title,
+                    $"{issue.Message} Its files and options are left out, so no fixes are applied while it can't be read.",
+                    manual: "Fix, restore or delete the file, then check the mod again.");
+            else if (issue.Kind == MetaIssueKind.NotMergedFile)
+                AddFinding($"{code}:{issue.File}", code, CheckCategory.Structure, Severity.Error, title,
+                    $"{issue.Message} No fixes are applied while it is there, because its files look unused.",
+                    manual: "Add its options to the mod again or delete the file, then check the mod again.");
+            else
+                AddFinding($"{code}:{issue.File}:{issue.Location}", code, CheckCategory.Structure, Severity.Error, title,
+                    $"{issue.Message} ({issue.File}{(issue.Location.Length > 0 ? $", {issue.Location}" : string.Empty)})",
+                    issue.GamePath, manual: "Penumbra skips this entry. Fix or remove it in Penumbra's Edit Mod tab.");
         }
     }
 
@@ -189,7 +221,7 @@ internal sealed partial class ModCheck
                         exclusive ? $"{what} only exists in an option that can't be active" : $"{what} is missing",
                         exclusive
                             ? $"{requesters} needs {request.Path}, but only {string.Join(", ", providers)} provide{(providers.Count == 1 ? "s" : string.Empty)} it, and those options are never active together with {roots}."
-                            : $"{requesters} needs {request.Path}, which is {detail}{(_input.Collection is null ? string.Empty : " and no mod in your collection provides it")}. The {(request.Kind == RequestKind.Material ? "model" : "material")} fails to load, so the item is invisible.",
+                            : $"{requesters} needs {request.Path}, which is {detail}{(_input.Collection is null ? string.Empty : " and no mod in your collection provides it")}. The {(request.Kind == RequestKind.Material ? "model" : "material")} fails to load, so the item is invisible.{(exclusive ? string.Empty : CollectionHint)}",
                         request.Path, request.Root,
                         request.Kind == RequestKind.Texture
                             ? "Add the texture to the mod, or change the path in Penumbra's material editor."
@@ -360,10 +392,11 @@ internal sealed partial class ModCheck
             found.Add((file, sameName.Count == 1 ? RepairConfidence.Medium : RepairConfidence.Low, "A file with the same name", null));
 
         var extension = Path.GetExtension(path);
-        foreach (var file in AllFiles().Where(f => f.EndsWith(extension, StringComparison.OrdinalIgnoreCase)).Take(60))
+        var role = RoleOf(path);
+        foreach (var file in AllFiles().Where(f => f.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+                     .OrderByDescending(f => role >= 0 && RoleOf(f) == role).Take(60))
             found.Add((file, RepairConfidence.Low, "Choose manually", null));
 
-        var role = RoleOf(path);
         var merged = found.GroupBy(c => c.RelPath, StringComparer.OrdinalIgnoreCase)
             .Select(g =>
             {

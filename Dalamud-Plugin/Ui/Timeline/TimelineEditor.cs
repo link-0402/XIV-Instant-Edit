@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
+using InstantEdit.Services.Animations.Preview;
 using InstantEdit.Services.Animations.Timeline;
 
 namespace InstantEdit.Ui.Timeline;
@@ -80,6 +81,12 @@ internal enum TimelineGesture : byte
     SoundCutEnd,
     /// <summary>Moves one key of a mouth shapes layer by its chip.</summary>
     MouthKey,
+    /// <summary>Marks the section that loops (Shift on the ruler); never edits.</summary>
+    LoopNew,
+    /// <summary>Moves the looped section's start; never edits.</summary>
+    LoopStart,
+    /// <summary>Moves the looped section's end; never edits.</summary>
+    LoopEnd,
 }
 
 /// <summary>
@@ -101,6 +108,8 @@ internal sealed partial class TimelineEditor
     private static string? clipboardPack;
     // The imported files the copied events play, from the copying workspace's Imports: a paste adds those its workspace lacks.
     private static ImmutableArray<TimelineImport> clipboardImports = [];
+    // The unsaved changes to the sounds the copied events play: a paste into another document brings those it can (PasteSounds).
+    private static ImmutableDictionary<TimelineSoundKey, TimelineSoundEdit> clipboardSounds = ImmutableDictionary<TimelineSoundKey, TimelineSoundEdit>.Empty;
     // The document as it was loaded: length changes follow and restore from it, and a copy keeps
     // naming the loaded entry it copies only while the same document is loaded.
     private TimelineDocument loaded;
@@ -114,6 +123,8 @@ internal sealed partial class TimelineEditor
     private float pressFrame;
     private string? pressKey;
     private int playheadAtPress;
+    // The looped section before the drag on it, which Escape goes back to.
+    private ((int From, int To)? Span, bool On) sectionAtPress;
     private bool dragged;
     private bool collapseOnClick;
     private ImmutableArray<string> gestureKeys = [];
@@ -351,6 +362,7 @@ internal sealed partial class TimelineEditor
     /// <summary>Turns editing the weight of the layer <paramref name="key"/> on its row on or off; on moves it off any other layer.</summary>
     public void SetWeightEditing(string key, bool on)
     {
+        SelectedWeightPoint = null;
         if (on && MotionEdits.Find(Document, key) is { } layer && MotionEdits.TakesWeights(layer))
         {
             WeightLayer = key;
@@ -369,6 +381,7 @@ internal sealed partial class TimelineEditor
     /// <summary>Turns editing the weight of the lips <paramref name="key"/> on their bar on or off; on stops editing any layer's.</summary>
     public void SetLipWeightEditing(string key, bool on)
     {
+        SelectedWeightPoint = null;
         if (on && TimelineEdits.Find(Document, key) is { LipsOf: not null, Access: TimelineAccess.Editable })
         {
             WeightLayer = null;
@@ -394,6 +407,7 @@ internal sealed partial class TimelineEditor
     /// <summary>Shows every layer's bone rows again and stops editing a weight, for another clip whose layers only share the keys.</summary>
     public void UnfoldAll()
     {
+        SelectedWeightPoint = null;
         WeightLayer = null;
         SetWeightLips(null);
         if (folded.Count == 0)
@@ -431,6 +445,12 @@ internal sealed partial class TimelineEditor
 
     /// <summary>The frame of the selected mouth shapes layer's selected key, or null. One at a time; it never joins the key picks.</summary>
     public int? SelectedMouthKey { get; private set; }
+
+    /// <summary>
+    /// The frame of the weight point last pressed or added on <see cref="WeightLayer"/> or <see cref="WeightLips"/> (from the lips' start),
+    /// which Delete deletes; null when none is.
+    /// </summary>
+    public int? SelectedWeightPoint { get; private set; }
 
     private readonly HashSet<KeyPick> keyPicks = [];
 
@@ -600,7 +620,34 @@ internal sealed partial class TimelineEditor
     public bool CanPaste => !clipboard.IsEmpty;
 
     public TimelineHit HitTest(TimelineGeometry geometry, Vector2 point) => geometry.HitTest(Document, Layout, View, point, Loops, KeyPlan, WeightLayer, WeightLips,
-        SoundCutOf is { } cutOf ? ev => cutOf(ev) != null : null);
+        SoundCutOf is { } cutOf ? ev => cutOf(ev) != null : null, Section.Span);
+
+    /// <summary>The section that loops while it plays, the play group's one for every actor; an editor without a game has its own.</summary>
+    public SectionLoop Section { get; set; } = new();
+
+    // As far as a section goes: this clip, or the longer one playing with it.
+    private int SectionLength => Math.Max(Document.Length, GroupEnd ?? 0);
+
+    /// <summary>Starts the looped section at the playhead, or at <paramref name="frame"/> (I).</summary>
+    public void LoopFrom(int? frame = null) => Section.SetFrom(frame ?? GroupFrame ?? Playhead, SectionLength);
+
+    /// <summary>Ends the looped section at the playhead, or at <paramref name="frame"/> (O).</summary>
+    public void LoopTo(int? frame = null) => Section.SetTo(frame ?? GroupFrame ?? Playhead, SectionLength);
+
+    /// <summary>The selected layer's frames inside the timeline, for Loop selected layer; null with none selected or too short a one.</summary>
+    public (int From, int To)? SelectedLayerSpan =>
+        MotionEdits.Find(Document, SelectedLayer) is { } layer && MotionEdits.Shown(layer, Document.Length) is var shown &&
+        Math.Max(0, shown.Start) is var from && Math.Min(Document.Length, shown.End) is var to && to - from >= SectionLoop.MinFrames ? (from, to) : null;
+
+    /// <summary>Loops the selected layer's frames.</summary>
+    public void LoopSelectedLayer()
+    {
+        if (SelectedLayerSpan is { } span)
+            Section.Set(span.From, span.To, SectionLength);
+    }
+
+    /// <summary>Loop section on or off; with none set yet, the selected layer's frames or about a second round the playhead.</summary>
+    public void ToggleLoop() => Section.Toggle(SectionLength, GroupFrame ?? Playhead, SelectedLayerSpan);
 
     /// <summary>
     /// For a sound event whose sound can be cut (see <see cref="SoundCutEdits"/>), what its bar's edges drag from; null for any other.
@@ -619,7 +666,7 @@ internal sealed partial class TimelineEditor
     /// The mouse went down on <paramref name="hit"/>. Events: a click selects (Ctrl toggles, Shift
     /// selects the range from the primary by start), a body starts a move of the selection and an edge
     /// a resize (with Ctrl or Shift an edge selects like the body). The length handle starts a length
-    /// drag, the ruler scrubs, empty space clears the selection unless Ctrl or Shift is held. Alt
+    /// drag, the ruler scrubs (Shift marks the section that loops, whose ends drag too), empty space clears the selection unless Ctrl or Shift is held. Alt
     /// turns the magnet off.
     /// </summary>
     public void Press(TimelineHit hit, bool ctrl = false, bool shift = false, bool alt = false)
@@ -656,6 +703,17 @@ internal sealed partial class TimelineEditor
                     TimelineSnap.Targets(doc, playhead, followers, length: false, sourceLength: true));
                 break;
             }
+            case TimelinePart.LoopStart or TimelinePart.LoopEnd:
+            case TimelinePart.Ruler when shift:
+                gesture = hit.Part switch
+                {
+                    TimelinePart.LoopStart => TimelineGesture.LoopStart,
+                    TimelinePart.LoopEnd => TimelineGesture.LoopEnd,
+                    _ => TimelineGesture.LoopNew,
+                };
+                sectionAtPress = (Section.Span, Section.On);
+                targets = TimelineSnap.Targets(doc, playhead);
+                break;
             case TimelinePart.Ruler:
                 gesture = TimelineGesture.Scrub;
                 targets = TimelineSnap.Targets(doc, null);
@@ -1003,13 +1061,14 @@ internal sealed partial class TimelineEditor
     /// </summary>
     private void PressWeight(TimelineHit hit, string key, MotionLayer layer, TimelineDocument doc, bool alt)
     {
-        if (SelectedLayer != key)
-            SelectLayer(key);
+        // A key picked before goes, so Delete takes the point.
+        SelectLayer(key);
         var snap = TimelineSnap.Targets(doc, playhead, motion: true);
         gestureLayer = key;
         if (hit.Part == TimelinePart.WeightPoint && MotionEdits.WeightIndex(layer, hit.KeyFrame) >= 0)
         {
             gestureKeyFrame = hit.KeyFrame;
+            SelectedWeightPoint = hit.KeyFrame;
             BeginEdit(TimelineGesture.WeightPoint, [], [hit.KeyFrame], snap);
             return;
         }
@@ -1023,6 +1082,7 @@ internal sealed partial class TimelineEditor
             return;
         }
         gestureKeyFrame = frame;
+        SelectedWeightPoint = frame;
         BeginEdit(TimelineGesture.WeightPoint, [], [frame], snap);
         origin = added;
         History.Preview(added);
@@ -1040,6 +1100,7 @@ internal sealed partial class TimelineEditor
         if (hit.Part == TimelinePart.WeightPoint && LipWeights.Index(lips, hit.KeyFrame) >= 0)
         {
             gestureKeyFrame = hit.KeyFrame;
+            SelectedWeightPoint = hit.KeyFrame;
             BeginEdit(TimelineGesture.LipWeightPoint, [key], [lips.Start + hit.KeyFrame], snap);
             return;
         }
@@ -1052,6 +1113,7 @@ internal sealed partial class TimelineEditor
             return;
         }
         gestureKeyFrame = frame;
+        SelectedWeightPoint = frame;
         BeginEdit(TimelineGesture.LipWeightPoint, [key], [lips.Start + frame], snap);
         origin = added;
         History.Preview(added);
@@ -1095,6 +1157,24 @@ internal sealed partial class TimelineEditor
         hit.Part == TimelinePart.WeightPoint && (hit.Layer is { } key ? Commit(MotionEdits.DeleteWeight(Document, key, hit.KeyFrame))
             : hit.Key is { } lips && Commit(LipWeights.Delete(Document, lips, hit.KeyFrame)));
 
+    /// <summary>Whether Delete means a weight point: only the layer or lips whose weight is edited are selected, with no key of the layer's.</summary>
+    private bool DeletesWeight => WeightLayer != null ? SelectedLayer == WeightLayer && keyPicks.Count == 0 && SelectedMouthKey == null
+        : WeightLips != null && selected.Count == 1 && selected.Contains(WeightLips);
+
+    /// <summary>Deletes <see cref="SelectedWeightPoint"/> as one undo step; without one nothing goes, and <see cref="LastNotice"/> says how to delete one.</summary>
+    private bool DeleteSelectedWeight()
+    {
+        if (SelectedWeightPoint is { } frame)
+            return Commit(WeightLayer is { } layer ? MotionEdits.DeleteWeight(Document, layer, frame) : LipWeights.Delete(Document, WeightLips!, frame));
+        LastNotice = "Right-click a point to delete it.";
+        return false;
+    }
+
+    /// <summary>Whether the layer or lips whose weight is edited have a point at <paramref name="frame"/> in <paramref name="doc"/>.</summary>
+    private bool HasWeightPoint(TimelineDocument doc, int frame) =>
+        MotionEdits.Find(doc, WeightLayer) is { } layer ? MotionEdits.WeightIndex(layer, frame) >= 0
+        : TimelineEdits.Find(doc, WeightLips) is { } lips && LipWeights.Index(lips, frame) >= 0;
+
     /// <summary>
     /// The mouse moved to <paramref name="frameAtMouse"/> while held. Edits are computed from the
     /// document at the press plus a whole-frame offset, so a long drag never drifts. A weight point's drag
@@ -1128,6 +1208,11 @@ internal sealed partial class TimelineEditor
         if (gesture == TimelineGesture.Scrub)
         {
             Scrub(frameAtMouse, alt);
+            return;
+        }
+        if (gesture is TimelineGesture.LoopNew or TimelineGesture.LoopStart or TimelineGesture.LoopEnd)
+        {
+            DragSection(frameAtMouse, magnet);
             return;
         }
         if (origin is not { } start)
@@ -1197,12 +1282,13 @@ internal sealed partial class TimelineEditor
                 break;
             case TimelineGesture.WeightPoint when gestureLayer is { } weightKey:
                 next = MotionEdits.MoveWeight(start, weightKey, gestureKeyFrame, delta, float.IsFinite(weight) ? weight : null, out landed);
+                SelectedWeightPoint = landed;
                 break;
             case TimelineGesture.MouthKey when gestureLayer is { } mouthKey && MotionEdits.Find(start, mouthKey) is { } mouthLayer:
             {
                 // Back on its own frame (a drag past the layer's end clamps there too) it is where it was; onto another key's frame the move
                 // is refused and the key stays where the last step put it.
-                var to = Math.Clamp(gestureKeyFrame + delta, mouthLayer.Start, mouthLayer.End);
+                var to = Math.Clamp(MotionEdits.KeyFrame(start, gestureKeyFrame + delta), mouthLayer.Start, mouthLayer.End);
                 next = to == gestureKeyFrame ? start : MotionEdits.MoveMouthKey(start, mouthKey, gestureKeyFrame, to, out landed);
                 if (to != gestureKeyFrame && ReferenceEquals(next, start))
                     return;
@@ -1212,6 +1298,7 @@ internal sealed partial class TimelineEditor
             }
             case TimelineGesture.LipWeightPoint when gestureKeys.Length == 1 && TimelineEdits.Find(start, gestureKeys[0]) is { } weightedLips:
                 next = LipWeights.Move(start, gestureKeys[0], gestureKeyFrame, delta, float.IsFinite(weight) ? weight : null, out var lipLanded);
+                SelectedWeightPoint = lipLanded;
                 landed = weightedLips.Start + lipLanded;
                 break;
             case TimelineGesture.TrimLeft or TimelineGesture.TrimRight:
@@ -1344,7 +1431,8 @@ internal sealed partial class TimelineEditor
     }
 
     /// <summary>Whether <paramref name="kind"/> edits the document, so it is one undo step.</summary>
-    private static bool Edits(TimelineGesture kind) => kind is not (TimelineGesture.None or TimelineGesture.Select or TimelineGesture.Scrub or TimelineGesture.KeyBox);
+    private static bool Edits(TimelineGesture kind) => kind is not (TimelineGesture.None or TimelineGesture.Select or TimelineGesture.Scrub or TimelineGesture.KeyBox or
+        TimelineGesture.LoopNew or TimelineGesture.LoopStart or TimelineGesture.LoopEnd);
 
     /// <summary>The mouse was released: a drag becomes one undo step; a click without a drag only selects.</summary>
     public void Release()
@@ -1355,6 +1443,9 @@ internal sealed partial class TimelineEditor
             SelectOnly(pressKey);
         if (!dragged && collapseToPick is { } narrowed && SelectedLayer is { } layerKey)
             SelectLayer(layerKey, narrowed.Frame, narrowed.Bone);
+        // Shift+click on the ruler marks nothing: the playhead goes there, as with a plain click.
+        if (!dragged && gesture == TimelineGesture.LoopNew)
+            Scrub(pressFrame, false);
         EndGesture();
         ClampView();
     }
@@ -1377,6 +1468,11 @@ internal sealed partial class TimelineEditor
             SelectedCut = new TimelineCutSelection(TimelineCutTarget.Part, gesturePart);
         if (gesture == TimelineGesture.MouthKey)
             SelectedMouthKey = gestureKeyFrame;
+        // A point the press added is gone again.
+        if (gesture is TimelineGesture.WeightPoint or TimelineGesture.LipWeightPoint)
+            SelectedWeightPoint = HasWeightPoint(Document, gestureKeyFrame) ? gestureKeyFrame : null;
+        if (gesture is TimelineGesture.LoopNew or TimelineGesture.LoopStart or TimelineGesture.LoopEnd)
+            Section.Restore(sectionAtPress.Span, sectionAtPress.On);
         if (gesture == TimelineGesture.KeyBox && boxBefore.Layer is { } boxLayer)
         {
             if (SelectedLayer != boxLayer)
@@ -1414,6 +1510,7 @@ internal sealed partial class TimelineEditor
             case TimelineKey.Undo: return Undo();
             case TimelineKey.Redo: return Redo();
             case TimelineKey.Delete when SelectedCut is { Target: TimelineCutTarget.Part }: return RemoveSelectedPart();
+            case TimelineKey.Delete when DeletesWeight: return DeleteSelectedWeight();
             case TimelineKey.Delete when SelectedLayer is { } mouthLayer && SelectedMouthKey is { } mouthFrame:
                 return Commit(MotionEdits.DeleteMouthKey(Document, mouthLayer, mouthFrame));
             case TimelineKey.Delete: return SelectedLayer != null ? DeleteLayerSelection() : DeleteSelection();
@@ -1428,7 +1525,7 @@ internal sealed partial class TimelineEditor
             case TimelineKey.Paste: return SelectedLayer != null && CanPasteKeys ? PasteKeys() : Paste();
             case TimelineKey.SelectAll:
                 SelectAll();
-                return selected.Count > 0;
+                return selected.Count > 0 || keyPicks.Count > 0;
             case TimelineKey.Left or TimelineKey.Right:
                 var step = (shift ? 10 : 1) * (key == TimelineKey.Left ? -1 : 1);
                 if (alt && SelectedLayer is { } nudged)
@@ -1587,6 +1684,15 @@ internal sealed partial class TimelineEditor
     public bool ReplaceMotion(MotionReplacement replacement) =>
         !FixedLength && Document.Face == null && Commit(TimelineEdits.ReplaceMotion(Document, replacement, ScaleEvents, loaded));
 
+    /// <summary>A clip appended to the timeline (<see cref="TimelineEdits.AppendMotion"/>), as one undo step: events stay put. The blend before it, if any, is selected.</summary>
+    public bool AppendMotion(MotionReplacement replacement, AppendedBlend? blend = null)
+    {
+        if (FixedLength || Document.Face != null || !Commit(TimelineEdits.AppendMotion(Document, replacement, loaded, blend)))
+            return false;
+        if (blend != null && Document.Cuts is { Parts.Length: > 1 })
+            SelectCut(new TimelineCutSelection(TimelineCutTarget.Part, 1));
+        return true;
+    }
 
     /// <summary>A moving face's new length, as one undo step; a still face gets one only through a hold (<see cref="HoldFace"/>).</summary>
     public bool SetFaceLength(int frames) =>
@@ -1639,8 +1745,19 @@ internal sealed partial class TimelineEditor
         return true;
     }
 
-    /// <summary>Goes back to the clip's own motion, as one undo step.</summary>
-    public bool DropReplacement() => !FixedLength && Document.Face == null && Commit(TimelineEdits.DropReplacement(Document, ScaleEvents, loaded));
+    /// <summary>Goes back to the clip's own motion, as one undo step; a mirrored one through <paramref name="flip"/>, its layers mirrored back.</summary>
+    public bool DropReplacement(MotionFlip? flip = null) => !FixedLength && Document.Face == null &&
+        Commit(TimelineEdits.DropReplacement(flip != null ? MirrorEdits.Unmirror(Document, flip) : Document, ScaleEvents, loaded));
+
+    /// <summary>Plays the clip mirrored, its bone layers changed to match, as one undo step (<see cref="MirrorEdits.Mirror"/>).</summary>
+    public bool Mirror(MotionReplacement mirrored, MotionFlip flip) =>
+        !FixedLength && Document.Face == null && Commit(MirrorEdits.Mirror(Document, mirrored, flip));
+
+    /// <summary>Plays the clip as it was before <see cref="Mirror"/>, with the edits made since, as one undo step.</summary>
+    public bool Unmirror(MotionFlip flip) => Commit(MirrorEdits.Unmirror(Document, flip));
+
+    /// <summary>Moves <paramref name="props"/> of a mirrored clip to the other hand, as one undo step.</summary>
+    public bool MirrorProps(IReadOnlyList<StayedProp> props) => Commit(MirrorEdits.MoveProps(Document, props));
 
     // Cuts.
 
@@ -1714,17 +1831,25 @@ internal sealed partial class TimelineEditor
         return Carry(Document, next, (_, doc, keys) => new(CutEdits.SetBlend(doc, part, blend, out var cut, keys), cut), () => Commit(next));
     }
 
+    /// <summary>How blend part <paramref name="part"/> goes from pose to pose, as one undo step (see <see cref="CutEdits.SetTransition"/>).</summary>
+    public bool SetTransition(int part, bool natural, FirstStep first)
+    {
+        LastNotice = null;
+        var next = CutEdits.SetTransition(Document, part, natural, first);
+        return Carry(Document, next, (_, doc, _) => new(CutEdits.SetTransition(doc, part, natural, first)), () => Commit(next));
+    }
+
     /// <summary>
     /// Makes blend part <paramref name="part"/> <paramref name="frames"/> frames long, moving what follows: live during a field edit,
     /// else one undo step. A field edit sets it from the document the edit began on, so a shorter number typed on the way doesn't
-    /// remove the events and keys it passes over.
+    /// remove the events and keys it passes over. With <paramref name="atLeast"/> it never comes out shorter (see <see cref="CutEdits.SetBlendLength"/>).
     /// </summary>
-    public bool SetBlendLength(int part, int frames)
+    public bool SetBlendLength(int part, int frames, bool atLeast = false)
     {
         LastNotice = null;
         var from = History.GestureStart ?? Document;
-        var next = Waited(CutEdits.SetBlendLength(from, part, frames, out var removed, CutKeys(from)), removed.Refused);
-        return Carry(from, next, (_, doc, keys) => new(CutEdits.SetBlendLength(doc, part, frames, out var cut, keys), cut), () => Stretching(next, removed));
+        var next = Waited(CutEdits.SetBlendLength(from, part, frames, out var removed, CutKeys(from), atLeast), removed.Refused);
+        return Carry(from, next, (_, doc, keys) => new(CutEdits.SetBlendLength(doc, part, frames, out var cut, keys, atLeast), cut), () => Stretching(next, removed));
     }
 
     /// <summary>
@@ -1930,9 +2055,13 @@ internal sealed partial class TimelineEditor
         return true;
     }
 
-    /// <summary>Copies the selected editable events right after themselves and selects the copies. Lips made from a sound don't copy.</summary>
+    /// <summary>
+    /// Copies the selected editable events right after themselves, or as late as the clip lets them start, and selects the copies; when that
+    /// is where they already are, nothing changes and <see cref="LastNotice"/> says so. Lips made from a sound don't copy.
+    /// </summary>
     public bool DuplicateSelection()
     {
+        LastNotice = null;
         var doc = Document;
         var rows = Layout;
         int first = int.MaxValue, end = int.MinValue;
@@ -1946,6 +2075,11 @@ internal sealed partial class TimelineEditor
         if (first == int.MaxValue)
             return false;
         var next = TimelineEdits.Duplicate(doc, selected, end - first, out var created);
+        if (Events(next).Where(ev => created.Contains(ev.Key)).Min(ev => ev.Start) == first)
+        {
+            LastNotice = "No room after it.";
+            return false;
+        }
         if (Slotted(doc, next) is not { } slotted || !Commit(slotted))
             return false;
         SelectKeys(created);
@@ -1968,10 +2102,13 @@ internal sealed partial class TimelineEditor
         keyClipboard = null;
         clipboard = [.. copied.Select(ev => ev with { Start = ev.Start - first })];
         clipboardLoaded = loaded;
-        clipboardPack = copied.Any(ev => ev.Lane == TimelineLane.Expression) ? Document.FacePack : null;
+        // Lips from a library need it as a face does; those the face always has loaded don't.
+        clipboardPack = copied.Any(ev => ev.Lane == TimelineLane.Expression || TimelineEdits.FromPack(Document, ev, ResidentMotions)) ? Document.FacePack : null;
         clipboardImports = Imports is { } imports
             ? [.. copied.Select(ev => ev.Path).Distinct(StringComparer.OrdinalIgnoreCase).Select(path => imports.GetValueOrDefault(path)).OfType<TimelineImport>()]
             : [];
+        var sounds = copied.Select(TimelineSoundKey.Of).ToHashSet();
+        clipboardSounds = Document.SoundEdits.Where(pair => sounds.Contains(pair.Key)).ToImmutableDictionary();
         return true;
     }
 
@@ -1998,7 +2135,33 @@ internal sealed partial class TimelineEditor
         if (Imports is { } imports)
             foreach (var import in clipboardImports)
                 imports.TryAdd(import.GamePath, import);
+        if (!same)
+            PasteSounds(doc);
         return true;
+    }
+
+    /// <summary>
+    /// After a paste into <paramref name="before"/>, another document than the one copied from: the copied sounds' changes come along in the
+    /// paste's undo step where nothing in it played or changed that sound. Changes that add or replace sounds stay behind, as their files
+    /// aren't copied. <see cref="LastNotice"/> says when some stayed.
+    /// </summary>
+    private void PasteSounds(TimelineDocument before)
+    {
+        var edits = Document.SoundEdits;
+        var left = false;
+        foreach (var (key, edit) in clipboardSounds)
+        {
+            if (before.SoundEdits.TryGetValue(key, out var own))
+                left |= !own.Equals(edit);
+            else if (Events(before).Any(ev => TimelineSoundKey.Of(ev) == key) || edit.Alternatives.IsDefault || edit.Alternatives.Any(a => a.Import != null))
+                left = true;
+            else
+                edits = edits.Add(key, edit);
+        }
+        if (edits != Document.SoundEdits)
+            Amend(Document with { SoundEdits = edits });
+        if (left)
+            LastNotice = "The sound's changes weren't pasted.";
     }
 
     /// <summary>
@@ -2246,6 +2409,16 @@ internal sealed partial class TimelineEditor
         else
             History.Commit(next, pendingLink);
         return true;
+    }
+
+    /// <summary>
+    /// Changes the layer <paramref name="key"/> with <paramref name="with"/>: live during a field edit, else one undo step. A field edit
+    /// changes the layer it began on, so a shorter number typed on the way doesn't trim the fades, weight points or repeat blend for good.
+    /// </summary>
+    public bool SetLayer(string key, Func<MotionLayer, MotionLayer> with)
+    {
+        var from = FieldStart;
+        return MotionEdits.Find(from, key) is { } layer && Change(MotionEdits.Replace(from, with(layer)));
     }
 
     /// <summary>Adds a bone layer of <paramref name="kind"/> from <paramref name="start"/> to <paramref name="end"/> and selects it.</summary>
@@ -2573,6 +2746,7 @@ internal sealed partial class TimelineEditor
         SelectedKey = boneKeyed || keyFrame is { } whole && HasKey(doc, layer, whole, null) ? keyFrame : null;
         SelectedBone = boneKeyed ? bone : null;
         SelectedMouthKey = null;
+        SelectedWeightPoint = null;
         keyPicks.Clear();
         picked = null;
         if (SelectedKey is { } first)
@@ -2642,12 +2816,33 @@ internal sealed partial class TimelineEditor
         SetPicks(picks, primary);
     }
 
+    /// <summary>
+    /// The keys of <paramref name="layer"/> an ease chosen on <paramref name="key"/> goes to: every picked one when it is one of them, else it
+    /// alone. A bone's picked value counts as its key: they share the ease. The two ends of a looping Motion keys layer, which one click picks
+    /// together, each keep their own.
+    /// </summary>
+    public ImmutableArray<MotionKey> EaseKeys(MotionLayer layer, MotionKey key)
+    {
+        var (picks, frames) = PickedKeys;
+        if (SelectedLayer != layer.Key || !frames.Contains(key.Frame) ||
+            picks.Length == 2 && LoopTwin(new KeyPick(key.Frame)) is { } twin && picks.Contains(twin) && picks.Contains(new KeyPick(key.Frame)))
+            return [key];
+        return [.. layer.Keys.Where(item => frames.Contains(item.Frame))];
+    }
+
+    /// <summary>Sets how <see cref="EaseKeys"/> go to their next keys (<see cref="MotionEdits.SetEase(TimelineDocument, string, IEnumerable{int}, MotionInterpolation?)"/>) as one undo step.</summary>
+    public bool SetKeyEase(MotionLayer layer, MotionKey key, MotionInterpolation? ease) =>
+        Commit(MotionEdits.SetEase(Document, layer.Key, EaseKeys(layer, key).Select(item => item.Frame), ease));
+
     // Static so keys carry to another animation, as copied layers do; an event copy clears them and they clear it, so Ctrl+V pastes the last copy.
     private static KeyCopy? keyClipboard;
 
     public static bool CanPasteKeys => keyClipboard != null;
 
-    /// <summary>Keeps the picked keys and bone values for <see cref="PasteKeys"/>; the Motion keys layer's through its plan (<see cref="MotionKeyEdits.Copy"/>).</summary>
+    /// <summary>
+    /// Keeps the picked keys and bone values for <see cref="PasteKeys"/>; the Motion keys layer's through its plan
+    /// (<see cref="MotionKeyEdits.Copy"/>). With none picked the last copy stays, and <see cref="LastNotice"/> says so.
+    /// </summary>
     public bool CopyKeys()
     {
         LastNotice = null;
@@ -2657,10 +2852,14 @@ internal sealed partial class TimelineEditor
             : KeysFor(Document) is { } plan ? MotionKeyEdits.Copy(Document, key, plan, PickedKeys.Picks)
             : null;
         if (copied is not { } copy)
+        {
+            LastNotice ??= "Nothing copied. Select keys first.";
             return false;
+        }
         keyClipboard = copy;
         clipboard = [];
         clipboardImports = [];
+        clipboardSounds = clipboardSounds.Clear();
         return true;
     }
 
@@ -2670,11 +2869,13 @@ internal sealed partial class TimelineEditor
         keyClipboard = copy;
         clipboard = [];
         clipboardImports = [];
+        clipboardSounds = clipboardSounds.Clear();
     }
 
     /// <summary>
     /// Keys the copied keys from the playhead on in the selected layer, which must be of the kind they came from, and picks them; in
-    /// the Motion keys layer through its plan (<see cref="MotionKeyEdits.Paste"/>).
+    /// the Motion keys layer through its plan (<see cref="MotionKeyEdits.Paste"/>). Keys that don't fit are left out, and
+    /// <see cref="LastNotice"/> says how many.
     /// </summary>
     public bool PasteKeys()
     {
@@ -2687,19 +2888,26 @@ internal sealed partial class TimelineEditor
             if (KeysFor(Document) is not { } plan)
                 return false;
             var keyed = MotionKeyEdits.Paste(Document, layer.Key, plan, playhead, copy, out var keyedAt, out var refused);
-            return CommitKeys(keyed, keyedAt, keyedAt, null, refused);
+            if (!CommitKeys(keyed, keyedAt, keyedAt, null, refused))
+                return false;
+            LastNotice = LeftOut(copy.Keys.Count(item => playhead + item.Frame > plan.Length));
+            return true;
         }
         if (layer.Kind != copy.Kind)
         {
             LastError = $"Paste these keys into a {MotionEdits.KindName(copy.Kind)} layer.";
             return false;
         }
-        var next = MotionEdits.PasteKeys(Document, layer.Key, playhead, copy, out var pasted);
+        var next = MotionEdits.PasteKeys(Document, layer.Key, playhead, copy, out var pasted, out var left);
         if (!Commit(next))
             return false;
         SetPicks(pasted, pasted.IsEmpty ? null : pasted[0]);
+        LastNotice = LeftOut(left);
         return true;
     }
+
+    private static string? LeftOut(int keys) =>
+        keys == 0 ? null : keys == 1 ? "1 key didn't fit and was left out." : $"{keys} keys didn't fit and were left out.";
 
     // The document and picks a field edit of Spread over began with.
     private TimelineDocument? spreadFrom;
@@ -3027,7 +3235,7 @@ internal sealed partial class TimelineEditor
 
     /// <summary>Moves the selection so the primary event starts at <paramref name="frame"/>.</summary>
     public bool MoveSelectionTo(int frame) =>
-        PrimaryEvent is { } primary && Commit(TimelineEdits.Move(Document, selected, frame - primary.Start));
+        PrimaryEvent is { } primary && Slotted(Document, TimelineEdits.Move(Document, selected, frame - primary.Start)) is { } next && Commit(next);
 
     // Selection.
 
@@ -3044,8 +3252,15 @@ internal sealed partial class TimelineEditor
             SelectOnly(key);
     }
 
+    /// <summary>Picks every key of the selected layer; with them all picked already, or no layer with keys selected, selects every event instead.</summary>
     public void SelectAll()
     {
+        if (SelectedLayerValue is { } layer && PicksOf(Document, layer, RowKeys(Document, layer, null).Select(frame => new KeyPick(frame))) is { IsEmpty: false } all &&
+            !keyPicks.SetEquals(all))
+        {
+            SetPicks(all, SelectedKey is { } frame ? new KeyPick(frame) : null);
+            return;
+        }
         ClearLayerSelection();
         foreach (var ev in Events(Document))
             selected.Add(ev.Key);
@@ -3068,6 +3283,7 @@ internal sealed partial class TimelineEditor
         SelectedKey = null;
         SelectedBone = null;
         SelectedMouthKey = null;
+        SelectedWeightPoint = null;
         keyPicks.Clear();
         picked = null;
         SelectedCut = null;
@@ -3213,6 +3429,26 @@ internal sealed partial class TimelineEditor
         boxFrame = float.NaN;
     }
 
+    // The looped section marked or stretched to the pointer. The end that isn't dragged stays; dragged past it, the dragged one stops beside it.
+    private void DragSection(float frameAtMouse, bool magnet)
+    {
+        var frame = TimelineSnap.Snap(frameAtMouse, targets, SnapTolerance, View.Scale, magnet, out var guide);
+        SnapGuide = guide;
+        if (gesture == TimelineGesture.LoopNew)
+        {
+            Section.Set(TimelineSnap.Snap(pressFrame, targets, SnapTolerance, View.Scale, magnet, out _), frame, SectionLength);
+            return;
+        }
+        if (sectionAtPress.Span is not { } span)
+            return;
+        if (gesture == TimelineGesture.LoopStart)
+            Section.Set(Math.Min(frame, span.To - SectionLoop.MinFrames), span.To, SectionLength);
+        else
+            Section.Set(span.From, Math.Max(frame, span.From + SectionLoop.MinFrames), SectionLength);
+        // An end dragged while the loop is off moves it without turning it on.
+        Section.Restore(Section.Span, sectionAtPress.On);
+    }
+
     private void Scrub(float frame, bool alt)
     {
         var snapped = TimelineSnap.Snap(frame, targets, SnapTolerance, View.Scale, Snap && !alt, out var guide);
@@ -3313,6 +3549,9 @@ internal sealed partial class TimelineEditor
             WeightLayer = null;
         if (WeightLips != null && TimelineEdits.Find(doc, WeightLips) is not { LipsOf: not null })
             SetWeightLips(null);
+        // A drag sets the point it moves; a delete or an undo can take it away.
+        if (SelectedWeightPoint is { } point && gesture is not (TimelineGesture.WeightPoint or TimelineGesture.LipWeightPoint) && !HasWeightPoint(doc, point))
+            SelectedWeightPoint = null;
         if (selected.Count > 0)
         {
             var keys = Events(doc).Select(ev => ev.Key).ToHashSet(StringComparer.Ordinal);

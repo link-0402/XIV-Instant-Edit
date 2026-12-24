@@ -27,6 +27,20 @@ internal static class MsAdpcm
     /// <summary>Samples per channel in a block of the given size, as a decoder derives it.</summary>
     public static int SamplesIn(int blockAlign, int channels) => (blockAlign - HeaderBytes * channels) * 2 / channels + 2;
 
+    /// <summary>Samples per channel <see cref="Decode"/> makes of <paramref name="bytes"/> bytes, its trailing partial block included.</summary>
+    public static long FramesIn(int bytes, int channels, int blockAlign)
+    {
+        CheckLayout(channels, blockAlign);
+        var rest = bytes % blockAlign;
+        return (long)(bytes / blockAlign) * SamplesIn(blockAlign, channels) + (rest >= HeaderBytes * channels ? SamplesIn(rest, channels) : 0);
+    }
+
+    private static void CheckLayout(int channels, int blockAlign)
+    {
+        if (channels is not (1 or 2) || blockAlign < HeaderBytes * channels + channels)
+            throw new InvalidDataException("The MS-ADPCM layout is invalid.");
+    }
+
     /// <summary>The WAVEFORMATEX with the ADPCM extension that an SCD entry's sub-info carries.</summary>
     public static byte[] FormatHeader(int channels, int sampleRate)
     {
@@ -170,8 +184,7 @@ internal static class MsAdpcm
     /// </summary>
     public static short[] Decode(ReadOnlySpan<byte> data, int channels, int blockAlign)
     {
-        if (channels is not (1 or 2) || blockAlign < HeaderBytes * channels + channels)
-            throw new InvalidDataException("The MS-ADPCM layout is invalid.");
+        CheckLayout(channels, blockAlign);
         var perBlock = SamplesIn(blockAlign, channels);
         var output = new List<short>(data.Length / blockAlign * perBlock * channels + perBlock * channels);
         Span<int> delta = stackalloc int[channels], sample1 = stackalloc int[channels], sample2 = stackalloc int[channels];

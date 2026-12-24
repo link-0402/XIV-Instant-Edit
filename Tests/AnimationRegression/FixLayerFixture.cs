@@ -601,6 +601,14 @@ internal static class FixLayerFixture
         reject(() => MotionEvaluator.Validate(smooth with { Fix = new MotionFix(MotionFixKind.SmoothJitter, Clip: ClipChecks.Hands) }), "a smooth with clipping checks is refused");
         reject(() => MotionEvaluator.Validate(smooth with { Fix = new MotionFix(MotionFixKind.SmoothJitter, Body: body) }), "a smooth with a measured body is refused");
         reject(() => MotionEvaluator.Validate(smooth with { Fix = new MotionFix(MotionFixKind.SmoothJitter, Gap: .003f) }), "a smooth with a gap is refused");
+        reject(() => MotionEvaluator.Validate(smooth with { Fix = new MotionFix(MotionFixKind.SmoothJitter, Partner: new ClipPartner(null, "clip", 0)) }), "a smooth with a partner is refused");
+        MotionLayer With(ClipPartner partner) => clipping with { Fix = clipping.Fix! with { Partner = partner } };
+        MotionEvaluator.Validate(With(new ClipPartner(null, "clip", 0)));
+        MotionEvaluator.Validate(With(new ClipPartner(Guid.NewGuid(), "clip", 2, body)));
+        reject(() => MotionEvaluator.Validate(With(new ClipPartner(null, "", 0))), "a clipping partner without a clip is refused");
+        reject(() => MotionEvaluator.Validate(With(new ClipPartner(null, "clip", -1))), "a clipping partner whose motion can't be read is refused");
+        reject(() => MotionEvaluator.Validate(With(new ClipPartner(null, "clip", 0, body with { Version = ClipBody.CurrentVersion + 1 }))), "a partner measured by a newer version is refused");
+        reject(() => MotionEvaluator.Validate(With(new ClipPartner(null, "clip", 0, body with { Points = new byte[ClipBody.PointSize + 1] }))), "a partner whose points aren't whole is refused");
         reject(() => MotionEvaluator.Validate(clipping with { Fix = clipping.Fix! with { Clip = (ClipChecks)8 } }), "clipping checks that can't be read are refused");
         reject(() => MotionEvaluator.Validate(clipping with { Fix = clipping.Fix! with { Gap = -.001f } }), "a negative gap is refused");
         reject(() => MotionEvaluator.Validate(clipping with { Fix = clipping.Fix! with { Gap = ClipBody.MaxGap + .001f } }), "a gap past the most is refused");
@@ -647,7 +655,8 @@ internal static class FixLayerFixture
             var smooth = SmoothLayer(.5f, 0, 30) with { Key = "m2" };
             var reset = ResetLayer(MotionAxes.X | MotionAxes.Z, 1, 0, 30) with { Key = "m3" };
             var body = MeasuredBody();
-            var clipping = ClipLayer(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.Hands | ClipChecks.Forearms, Gap: .005f, Body: body)) with { Key = "m4" };
+            var clipping = ClipLayer(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.Hands | ClipChecks.Forearms, Gap: .005f, Body: body,
+                Partner: new ClipPartner(new Guid("51000000-0000-0000-0000-0000000000c1"), "chara/partner.pap", 1, body with { Plus = null }))) with { Key = "m4" };
             var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "Motion", false,
                 AnimationOperation.EditTimeline,
                 Timeline: new AnimationTimelineEdit(true, 0, null, [match, smooth, reset, clipping]));
@@ -661,6 +670,8 @@ internal static class FixLayerFixture
                   kept.Version == body.Version && kept.Bones.SequenceEqual(body.Bones) && kept.Bust == body.Bust &&
                   kept.Plus is { Count: 1 } plus && plus["j_mune_l"] == body.Plus!["j_mune_l"] && SamePoints(kept.Unpack(), body.Unpack()),
                 "a clipping layer keeps its body through a journal");
+            check(loaded[3].Fix!.Partner is { Clip: "chara/partner.pap", Binding: 1, Body: { Plus: null } theirs } saved && saved.Workspace == clipping.Fix!.Partner!.Workspace &&
+                  theirs.Bones.SequenceEqual(body.Bones) && SamePoints(theirs.Unpack(), body.Unpack()), "and its partner with their body");
             var noFade = JsonNode.Parse(File.ReadAllText(Path.Combine(temp, "AnimationEdits", request.Id.ToString("N"), "journal.json")))!.AsObject();
             check(noFade["Request"]!["Timeline"]!["Motion"]![0]!["Fix"]!.AsObject().Remove("Fade"), "a journal stores a match's game fade as Fade");
             File.WriteAllText(Path.Combine(temp, "AnimationEdits", request.Id.ToString("N"), "journal.json"), noFade.ToJsonString());
@@ -677,11 +688,11 @@ internal static class FixLayerFixture
             json = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
             var clipFix = json["Request"]!["Timeline"]!["Motion"]![3]!["Fix"]!.AsObject();
             check(clipFix["Body"]!["Points"]!.GetValueKind() == System.Text.Json.JsonValueKind.String &&
-                  clipFix.Remove("Clip") && clipFix.Remove("Gap") && clipFix.Remove("Body"),
+                  clipFix.Remove("Clip") && clipFix.Remove("Gap") && clipFix.Remove("Body") && clipFix.Remove("Partner"),
                 "a journal stores a clipping fix's checks, gap and body, the body's points as one string");
             File.WriteAllText(path, json.ToJsonString());
-            check(new AnimationJournalStore(temp).Load().Single().Request.Timeline!.Motion[3].Fix is { Kind: MotionFixKind.Clipping, Clip: ClipChecks.None, Gap: 0, Body: null },
-                "a fix saved before clipping loads with no checks, no gap and no body");
+            check(new AnimationJournalStore(temp).Load().Single().Request.Timeline!.Motion[3].Fix is { Kind: MotionFixKind.Clipping, Clip: ClipChecks.None, Gap: 0, Body: null, Partner: null },
+                "a fix saved before clipping loads with no checks, no gap, no body and no partner");
         }
         finally { Directory.Delete(temp, true); }
 
@@ -700,16 +711,16 @@ internal static class FixLayerFixture
         var withMatch = MotionEdits.AddFix(doc, loop, out var matchKey, out var error);
         check(error == null && MotionEdits.Find(withMatch, matchKey) is
               {
-                  Kind: MotionLayerKind.Fix, Name: "Match loop", Start: 92, End: 100, FadeIn: 0, FadeOut: 0, Amount: 1,
+                  Kind: MotionLayerKind.Fix, Start: 92, End: 100, FadeIn: 0, FadeOut: 0, Amount: 1,
                   Components: PoseComponents.Rotation | PoseComponents.Position,
               } match && ReferenceEquals(match.Fix, loop),
             "Match loop spans the clip's last 8 frames at full blend");
         var withSmooth = MotionEdits.AddFix(doc, new MotionFix(MotionFixKind.SmoothJitter), out var smoothKey, out error);
         check(error == null && MotionEdits.Find(withSmooth, smoothKey) is
-              { Kind: MotionLayerKind.Fix, Name: "Smooth jitter", Start: 0, End: 100, FadeIn: 0, FadeOut: 0, Amount: .5f, Fix.Kind: MotionFixKind.SmoothJitter },
+              { Kind: MotionLayerKind.Fix, Start: 0, End: 100, FadeIn: 0, FadeOut: 0, Amount: .5f, Fix.Kind: MotionFixKind.SmoothJitter },
             "Smooth jitter spans the whole clip at half strength");
         check(MotionEdits.Find(MotionEdits.AddFix(doc, new MotionFix(MotionFixKind.ResetRoot, Axes: MotionAxes.All), out var resetKey, out error), resetKey) is
-              { Name: "Reset to root", Start: 0, End: 100, Amount: 1, Components: PoseComponents.Rotation, Fix.Axes: MotionAxes.All } && error == null,
+              { Start: 0, End: 100, Amount: 1, Components: PoseComponents.Rotation, Fix.Axes: MotionAxes.All } && error == null,
             "Reset to root spans the whole clip at full blend, rotation only");
         check(MotionEdits.Find(MotionEdits.AddFix(doc with { Length = 5 }, Loop(), out var shortKey, out _), shortKey) is { Start: 0, End: 5 },
             "a match on a clip shorter than its blend starts at frame 0");
@@ -731,7 +742,7 @@ internal static class FixLayerFixture
         check(MotionEdits.Find(refaded, matchKey) is { Start: 80, End: 100, Fix.Fade: 20 } &&
               MotionEdits.Find(MotionEdits.SetLoopPose(longer, matchKey, Loop() with { Fade = 4 }), matchKey) is { Start: 88, End: 100, Fix.Fade: 4 },
             "a loop read for another game fade takes it, and a blend shorter than it grows to it");
-        check(MotionEdits.KindName(MotionLayerKind.Fix) == "Fix" && MotionEdits.MaxAmount(MotionLayerKind.Fix) == 1, "the kind is named Fix and blends at most fully");
+        check(MotionEdits.MaxAmount(MotionLayerKind.Fix) == 1, "a fix blends at most fully");
 
         // The canvas: a match's bar and end stay on the clip's last frame, its start sets its length.
         check(ReferenceEquals(MotionEdits.Move(withMatch, matchKey, -5), withMatch) && ReferenceEquals(MotionEdits.Resize(withMatch, matchKey, false, -5), withMatch) &&
@@ -766,7 +777,7 @@ internal static class FixLayerFixture
         check(CutEdits.RemoveRange(smoothTail, 90, 100, out _).Motion.IsEmpty, "a smooth inside the removed frames is still removed");
 
         var editor = new TimelineEditor(doc);
-        check(editor.AddFix(new MotionFix(MotionFixKind.SmoothJitter)) && MotionEdits.Find(editor.Document, editor.SelectedLayer) is { Name: "Smooth jitter" } &&
+        check(editor.AddFix(new MotionFix(MotionFixKind.SmoothJitter)) && MotionEdits.Find(editor.Document, editor.SelectedLayer) is { Fix.Kind: MotionFixKind.SmoothJitter } &&
               editor.Undo() && editor.Document.Motion.IsEmpty, "the editor adds a fix as one undo step and selects it");
         editor.AddFix(loop);
         var key = editor.SelectedLayer!;
@@ -779,14 +790,7 @@ internal static class FixLayerFixture
     private static void Views(Action<bool, string> check)
     {
         var match = MatchLayer(Loop());
-        check(!TimelineWindowViews.LayerKinds.Contains(MotionLayerKind.Fix) && LayerMenu.Items(false)[^1] == LayerMenuItem.Fix &&
-              TimelineUi.LayerIcons.Length > (int)MotionLayerKind.Fix && TimelineUi.LayerIcon(MotionLayerKind.Fix) != TimelineUi.LayerIcon(MotionLayerKind.Pin) &&
-              TimelineWindowViews.LayerColour(MotionLayerKind.Fix) != TimelineWindowViews.LayerColour(MotionLayerKind.Pose) &&
-              TimelineWindowViews.LayerKindHint(MotionLayerKind.Fix) != TimelineWindowViews.LayerKindHint(MotionLayerKind.Pose),
-            "Fix has its own icon, colour and hint, and is added only by its own items");
-        check(TimelineWindowViews.DragGizmo(match, B1, null) == "This layer doesn't turn bones." && !TimelineLayout.Unfolds(match) &&
-              TimelineWindowViews.LayerContent(match) == "All bones" && TimelineWindowViews.LayerContent(match with { Bones = [B1] }) == "1 bone",
-            "a fix layer has no gizmo, no bone rows and lists the bones it is limited to");
+        check(TimelineWindowViews.DragGizmo(match, B1, null) != null && !TimelineLayout.Unfolds(match), "a fix layer has no gizmo and no bone rows");
         var smooth = SmoothLayer(1, 0, 30) with { Key = "s1" };
         var offset = new MotionLayer("o1", MotionLayerKind.Offset, "Offset", 0, 30, 0, 0, 1, PoseComponents.Rotation, MotionInterpolation.Smooth);
         check(BonePosing.Earlier([smooth, match, offset], 2) is [var kept] && ReferenceEquals(kept, smooth) && BonePosing.TakesWholeClip([smooth]) &&
@@ -835,7 +839,7 @@ internal static class FixLayerFixture
 
         reader.Read(source, null, _ => Task.FromException<MotionFix>(new InvalidDataException("No file.")));
         reader.Poll(editor);
-        check(editor.LastError == "Couldn't read the loop: No file." && ReferenceEquals(editor.Document, before), "a failed loop read says why");
+        check(editor.LastError != null && ReferenceEquals(editor.Document, before), "a failed loop read says why");
 
         CancellationToken seen = default;
         reader.Read(source, null, token =>

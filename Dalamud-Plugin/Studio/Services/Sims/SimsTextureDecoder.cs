@@ -259,7 +259,7 @@ public static class SimsTextureDecoder
     /// <summary>Guards a stream read, so a truncated resource fails with a clear message.</summary>
     private static void Require(byte[] data, int offset, int length)
     {
-        if (offset < 0 || offset + length > data.Length)
+        if (offset < 0 || offset > data.Length - length)
             throw new InvalidDataException("RLE stream runs past the end of the resource.");
     }
 

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using InstantEdit.Studio.Services;
 
 namespace InstantEdit.Services.Animations.Motion;
 
@@ -6,7 +7,17 @@ namespace InstantEdit.Services.Animations.Motion;
 /// <param name="Own">Its own picture: a folder's (<see cref="PoseLibrary.FolderPreview"/>), or the image named like a pose beside it.</param>
 /// <param name="Shared">For a pose, its folder's picture, shown when it has none of its own (it may hold one, see <see cref="PoseLibrary.EmbeddedImage"/>).</param>
 /// <param name="Added">When it came into its folder: the later of when it was made and last written (UTC), as a copy keeps its old write time.</param>
-internal sealed record PoseLibraryEntry(string Path, string Name, bool Folder, string? Own, string? Shared, DateTime Added);
+internal sealed record PoseLibraryEntry(string Path, string Name, bool Folder, string? Own, string? Shared, DateTime Added)
+{
+    /// <summary>
+    /// What goes to the Recycle Bin with a pose: its file, then the picture named like it, unless that is named like the folder too and so
+    /// is the other poses' picture.
+    /// </summary>
+    public IReadOnlyList<string> Files =>
+        Own is { } own && !Folder && !string.Equals(Name, System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(Path)), StringComparison.OrdinalIgnoreCase)
+            ? [Path, own]
+            : [Path];
+}
 
 /// <summary>
 /// Reads pose folders for the pose browser: a folder's subfolders, then its .pose files, each in name
@@ -95,6 +106,14 @@ internal static class PoseLibrary
         return entries;
     }
 
+    /// <summary>
+    /// <see cref="Search"/> in every folder of <paramref name="roots"/> that is there, at most <paramref name="limit"/> together; what a folder
+    /// inside another one finds again counts once.
+    /// </summary>
+    public static List<PoseLibraryEntry> SearchAll(IEnumerable<string> roots, string text, int limit, CancellationToken token) =>
+        [.. roots.Where(Directory.Exists).SelectMany(root => Search(root, text, limit, token))
+            .DistinctBy(entry => entry.Path, StringComparer.OrdinalIgnoreCase).Take(limit)];
+
     /// <summary>Adds the poses of one folder, <paramref name="folder"/>, in name order.</summary>
     private static void AddPoses(List<PoseLibraryEntry> entries, string folder, IEnumerable<FileInfo> poses, CancellationToken token)
     {
@@ -125,6 +144,26 @@ internal static class PoseLibrary
     /// <summary>A pose's own picture: the image of the same name beside it.</summary>
     public static string? PosePreview(string pose, IReadOnlyList<string> images) =>
         images.FirstOrDefault(image => string.Equals(System.IO.Path.GetFileNameWithoutExtension(image), pose, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The most pixels a side of a picture that is shown.</summary>
+    public const int MaximumImageSide = 8192;
+
+    /// <summary>
+    /// Whether an image is over <see cref="MaximumImageSide"/> a side by its header, before anything decodes it: a small file can hold
+    /// a picture of gigabytes. True too when its size can't be read.
+    /// </summary>
+    public static bool TooLarge(byte[] image)
+    {
+        try
+        {
+            var info = SixLabors.ImageSharp.Image.Identify(StudioImages.Decoder, image);
+            return info.Width > MaximumImageSide || info.Height > MaximumImageSide;
+        }
+        catch (SixLabors.ImageSharp.ImageFormatException)
+        {
+            return true;
+        }
+    }
 
     /// <summary>The picture a pose file holds itself (Brio saves one as Base64Image), or null.</summary>
     public static byte[]? EmbeddedImage(byte[] pose)

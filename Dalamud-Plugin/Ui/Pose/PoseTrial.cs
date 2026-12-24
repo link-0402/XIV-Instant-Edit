@@ -1,4 +1,6 @@
+using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
+using InstantEdit.Ui.Timeline;
 
 namespace InstantEdit.Ui.Pose;
 
@@ -28,4 +30,12 @@ internal sealed class PoseTrial
         last = (before, after, layer, frame, path);
 
     public void Forget() => last = null;
+
+    /// <summary>
+    /// The pose layer and frame a pick keys: where it was <paramref name="clicked"/>, else the selected layer at the playhead. Null when
+    /// that is no pose layer, or gone.
+    /// </summary>
+    public static (MotionLayer Layer, int Frame)? Place(TimelineEditor current, (string Layer, int Frame)? clicked) =>
+        (clicked is { } at ? MotionEdits.Find(current.Document, at.Layer) : current.SelectedLayerValue) is { Kind: MotionLayerKind.Pose } layer
+            ? (layer, clicked?.Frame ?? current.Playhead) : null;
 }

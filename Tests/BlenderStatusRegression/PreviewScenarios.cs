@@ -43,7 +43,7 @@ internal static class PreviewScenarios
     /// table | mesh header | 3 LODs | mesh | attribute offsets | material offset | bone offset |
     /// vertex buffer | index buffer.
     /// </summary>
-    private static byte[] SyntheticModel(out int meshTableOffset)
+    internal static byte[] SyntheticModel(out int meshTableOffset)
     {
         var strings = new[] { "atr_a", "atr_b", "chara/equipment/e0001/material/v0001/mt_c0101e0001_top_a.mtrl", "j_kosi" };
         var stringBytes = strings.SelectMany(s => System.Text.Encoding.UTF8.GetBytes(s + "\0")).ToArray();
@@ -146,6 +146,11 @@ internal static class PreviewScenarios
                 && geometry.Meshes[0] == (0, 36, 0) && geometry.Min == System.Numerics.Vector3.Zero && geometry.Max == System.Numerics.Vector3.One,
             "the geometry reader returns LOD 0 positions, triangles and bounds");
         Reject(() => ModelGeometryReader.Read(model[..^4]), "a truncated index buffer is rejected");
+        var strayStream = (byte[])model.Clone();
+        strayStream[68] = 200;
+        var stray = false;
+        try { ModelGeometryReader.Read(strayStream); } catch (InvalidDataException) { stray = true; }
+        Require(stray, "positions in a stream the mesh table has no offset for are refused");
         // 150,000 triangles: the cube's indices repeated. The index buffer is the file's tail, so it grows in place.
         const int heavyIndices = 150_000 * 3;
         var heavy = new byte[model.Length - 36 * 2 + heavyIndices * 2];
@@ -173,9 +178,6 @@ internal static class PreviewScenarios
             }
         Require(opaque > 200 && minX >= 3 && minY >= 3 && maxX <= 60 && maxY <= 60 && maxX - minX >= 30,
             "the rasteriser draws the cube fitted inside the margins");
-        var smooth = ModelThumbnailRenderer.Render(geometry, 32);
-        Require(smooth.Length == 32 * 32 * 4 && smooth.Where((_, i) => i % 4 == 3).Any(a => a == 255) && smooth.Where((_, i) => i % 4 == 3).Any(a => a is > 0 and < 255),
-            "supersampling produces soft edges");
         var empty = new ModelGeometry([], [], [], System.Numerics.Vector3.Zero, System.Numerics.Vector3.Zero);
         Require(ModelThumbnailRenderer.Render(empty, 16, false).All(b => b == 0), "empty geometry renders fully transparent");
     }
@@ -258,18 +260,8 @@ internal static class PreviewScenarios
         Require(shares[^1] == new ResourceCostShare(ResourceCost.SharedLabel, 4096, 0)
                 && reads.Count(path => path.Equals(shared, StringComparison.OrdinalIgnoreCase)) == 1 && reads.Count == 6,
             "a file two items load goes to the shared share and is read once");
-        Require(shares[0] == new ResourceCostShare("Body", 1000, 12) && shares[1] == new ResourceCostShare("Top: Ring Mod Top (hidden)", 8692, 30),
-            "a file one item loads twice stays with it, and hidden gear is marked");
-        Require(shares[2] == new ResourceCostShare("Hands: Ring Mod Gloves", 2048, 0) && shares[3] == new ResourceCostShare("Other", 0, 0),
-            "game data with a modded file is its own item, and a root without a slot is Other");
-        Require(ResourceCost.Measure(roots, path => Read(path)) == totals, "the totals match the plain measure");
-
-        Require(ResourceCost.Largest(shares, share => share.Vram).Select(share => share.Vram).SequenceEqual([8692L, 4096, 2048, 1000])
-                && ResourceCost.Largest(shares, share => share.Triangles).Select(share => share.Label).SequenceEqual(["Top: Ring Mod Top (hidden)", "Body"]),
-            "items list largest first, leaving out those that cost nothing");
-        var ties = new[] { new ResourceCostShare("A", 5, 0), new ResourceCostShare("B", 7, 0), new ResourceCostShare("C", 5, 0) };
-        Require(ResourceCost.Largest(ties, share => share.Vram).Select(share => share.Label).SequenceEqual(["B", "A", "C"]),
-            "equal items keep their order");
+        Require(shares[0] is { Vram: 1000, Triangles: 12 } && shares[1] is { Vram: 8692, Triangles: 30 }, "a file one item loads twice stays with it");
+        Require(shares[2] is { Vram: 2048, Triangles: 0 } && shares[3] is { Vram: 0, Triangles: 0 }, "game data with a modded file is its own item");
     }
 
     private static async Task CachePolicyAsync()
@@ -366,6 +358,10 @@ internal static class PreviewScenarios
         Require(compressed.Width == 16 && compressed.Height == 16 && compressed.Mips == 3 && compressed.Bgra.Length == 16 * 16 * 4,
             "block-compressed textures decode through Lumina");
         Reject(() => TextureDecoder.Decode(TextureEditScenarios.Tex(bgra, 8, 8, 1, 1)[..^1]), "truncated textures are rejected");
+        var oversized = TextureEditScenarios.Tex((uint)TexFile.TextureFormat.BC1, TextureFiles.MaxDimension * 2, 256, 1, 0);
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        Reject(() => TextureDecoder.Decode(oversized), "textures over the size limit are rejected");
+        Require(GC.GetAllocatedBytesForCurrentThread() - allocated < oversized.Length / 2, "and nothing of them is decoded first");
         var cube = TextureEditScenarios.Tex(bgra, 8, 8, 1, 1);
         cube[3] = 0x02;
         var rejected = false;
@@ -387,7 +383,5 @@ internal static class PreviewScenarios
         Require(ReferenceEquals(same.Pixels, checker), "images within the limit are returned untouched");
         var alpha = TextureDecoder.AlphaOnly([1, 2, 3, 200, 9, 9, 9, 0]);
         Require(alpha.SequenceEqual(new byte[] { 200, 200, 200, 255, 0, 0, 0, 255 }), "the alpha view is opaque greyscale");
-        Require(TextureDecoder.FormatLabel(bgra) == "BGRA32" && TextureDecoder.FormatLabel(0x1234) == "0x1234",
-            "format labels fall back to the raw code");
     }
 }

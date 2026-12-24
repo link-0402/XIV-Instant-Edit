@@ -27,7 +27,7 @@ public static class MaterialPresetLibrary
     public static string? FindPresetPath(ShaderType shaderType, IReadOnlyCollection<TextureType> configuredTypes, string template = "")
         => shaderType switch
         {
-            ShaderType.Character        => Combine("character", template == MaterialPresets.MetalTemplate ? template : "Default Equipment - Mask.mtrl"),
+            ShaderType.Character        => Combine("character", template is MaterialPresets.MetalTemplate or MaterialPresets.WhiteMetalTemplate ? template : "Default Equipment - Mask.mtrl"),
             ShaderType.CharacterLegacy   => Combine("characterlegacy", PickLegacyVariant(configuredTypes)),
             ShaderType.CharacterGlass    => Combine("characterglass", "Glasses.mtrl"),
             ShaderType.CharacterTattoo   => Combine("charactertattoo", "Default Face Tattoo.mtrl"),

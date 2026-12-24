@@ -53,16 +53,22 @@ internal sealed class TileSpec
     public FileDropRule? Drop { get; init; }
 
     /// <summary>An option or a file of the mod dropped onto the tile to move it there: why it can't go here, or null when it can.</summary>
-    public Func<ModEntry, string?>? MoveReject { get; init; }
+    public Func<ModEntry, DropAt, string?>? MoveReject { get; init; }
 
     /// <summary>The tooltip while an option or a file the tile takes is held over it.</summary>
-    public Func<ModEntry, string>? MoveHint { get; init; }
+    public Func<ModEntry, DropAt, string>? MoveHint { get; init; }
+
+    /// <summary>What the tile's upper and lower edge take a place before and after it for; null for nothing.</summary>
+    public Func<ModEntry, bool>? MoveEdges { get; init; }
 
     /// <summary>An option or a group of the modpack dropped onto the tile to move it there: why it can't go here, or null when it can.</summary>
-    public Func<PackEntry, string?>? PackMoveReject { get; init; }
+    public Func<PackEntry, DropAt, string?>? PackMoveReject { get; init; }
 
     /// <summary>The tooltip while an option or a group of the modpack the tile takes is held over it.</summary>
-    public Func<PackEntry, string>? PackMoveHint { get; init; }
+    public Func<PackEntry, DropAt, string>? PackMoveHint { get; init; }
+
+    /// <summary><see cref="MoveEdges"/> for an option or a group of the modpack.</summary>
+    public Func<PackEntry, bool>? PackMoveEdges { get; init; }
 
     /// <summary>Called right after the tile's button, while it is still the last item: a drag source goes here.</summary>
     public Action? AfterButton { get; init; }
@@ -79,8 +85,8 @@ internal struct TileResult
     public bool Toggled;
     public bool Hovered;
     public DroppedPaths? Dropped;
-    public ModEntry? Moved;
-    public PackEntry? PackMoved;
+    public (ModEntry Entry, DropAt At)? Moved;
+    public (PackEntry Entry, DropAt At)? PackMoved;
 }
 
 /// <summary>
@@ -128,9 +134,9 @@ internal static class Tile
             result.Dropped = dropped;
         // Its own target, after the file one: ImGui targets don't nest.
         if (spec.MoveReject != null)
-            result.Moved = ModEntryDrop.Target(spec.MoveReject, spec.MoveHint);
+            result.Moved = ModEntryDrop.Target(spec.MoveReject, spec.MoveHint, spec.MoveEdges);
         if (spec.PackMoveReject != null)
-            result.PackMoved = PackEntryDrop.Target(spec.PackMoveReject, spec.PackMoveHint);
+            result.PackMoved = PackEntryDrop.Target(spec.PackMoveReject, spec.PackMoveHint, spec.PackMoveEdges);
 
         bool cardHot = result.Hovered || (actionsWidth > 0 && ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(min, max));
         var bg = spec.Selected ? Theme.TileSelected : cardHot ? Theme.TileHovered : Theme.Tile;

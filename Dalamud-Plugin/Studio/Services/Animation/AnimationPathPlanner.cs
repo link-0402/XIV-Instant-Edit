@@ -10,6 +10,9 @@ internal sealed record AnimationFilePlan(string Source, string GamePath, IReadOn
 {
     /// <summary>Races not ticked whose game loads this same file (the PAP load table sends them here), so they play it too.</summary>
     public IReadOnlyList<string> AlsoServes { get; init; } = Array.Empty<string>();
+
+    /// <summary>The place that writes this file as its own (see <see cref="AnimationChange"/>); null for one that goes where the item goes.</summary>
+    public string? Place { get; init; }
 }
 
 /// <summary>
@@ -35,27 +38,34 @@ internal static class AnimationPathPlanner
             if (string.IsNullOrWhiteSpace(timeline.Key) || !InstantEdit.Services.Animations.AnimationDependencies.SafeGamePath(PapPath("0101", timeline.Key)))
                 continue;
             var races = timeline.Races ?? (setup.Races.Count == 0 ? allRaceCodes.ToList() : setup.Races);
+            Add(timeline.Key, timeline.PapSource, timeline.TmbSource, races, null);
+            foreach (var change in timeline.Changes)
+                Add(timeline.Key, change.PapSource, change.TmbSource, change.Races ?? races, change.Place);
+        }
+        return plans.OrderBy(p => p.GamePath, StringComparer.Ordinal).ToList();
 
-            if (!string.IsNullOrWhiteSpace(timeline.PapSource))
+        void Add(string key, string pap, string tmb, List<string> races, string? place)
+        {
+            if (!string.IsNullOrWhiteSpace(pap))
             {
                 // Every race the game sends to a path, ticked or not: an unticked race whose copy is
                 // borrowed from a ticked race's path plays the new file too.
                 var servedBy = allRaceCodes.Concat(races).Distinct(StringComparer.Ordinal)
-                    .ToLookup(race => resolve(PapPath(race, timeline.Key)), StringComparer.OrdinalIgnoreCase);
+                    .ToLookup(race => resolve(PapPath(race, key)), StringComparer.OrdinalIgnoreCase);
                 foreach (var group in races.Distinct(StringComparer.Ordinal)
-                             .GroupBy(race => resolve(PapPath(race, timeline.Key)), StringComparer.OrdinalIgnoreCase))
+                             .GroupBy(race => resolve(PapPath(race, key)), StringComparer.OrdinalIgnoreCase))
                 {
                     var ticked = group.ToList();
-                    plans.Add(new AnimationFilePlan(timeline.PapSource, group.Key, ticked)
+                    plans.Add(new AnimationFilePlan(pap, group.Key, ticked)
                     {
+                        Place = place,
                         AlsoServes = servedBy[group.Key].Where(r => !ticked.Contains(r, StringComparer.Ordinal)).ToList(),
                     });
                 }
             }
-            if (!string.IsNullOrWhiteSpace(timeline.TmbSource))
-                plans.Add(new AnimationFilePlan(timeline.TmbSource, TmbPath(timeline.Key), races.ToList()));
+            if (!string.IsNullOrWhiteSpace(tmb))
+                plans.Add(new AnimationFilePlan(tmb, TmbPath(key), races.ToList()) { Place = place });
         }
-        return plans.OrderBy(p => p.GamePath, StringComparer.Ordinal).ToList();
     }
 
     /// <summary>

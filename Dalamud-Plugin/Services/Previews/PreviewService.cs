@@ -21,7 +21,9 @@ public enum PreviewLayer
 /// <summary> A texture ready to draw: the opaque colour image and, once requested, the colour with alpha applied and the alpha channel. </summary>
 public sealed class TexturePreview : IDisposable
 {
+    private readonly object _lock = new();
     private int _alphaRequested;
+    private bool _disposed;
 
     public TexturePreview(IDalamudTextureWrap colour, DecodedTexture info)
     {
@@ -30,8 +32,8 @@ public sealed class TexturePreview : IDisposable
     }
 
     public IDalamudTextureWrap Colour { get; }
-    public IDalamudTextureWrap? WithAlpha { get; internal set; }
-    public IDalamudTextureWrap? Alpha { get; internal set; }
+    public IDalamudTextureWrap? WithAlpha { get; private set; }
+    public IDalamudTextureWrap? Alpha { get; private set; }
     public DecodedTexture Info { get; }
 
     /// <summary> The layer's image, or the opaque colour while the alpha images are still being built. </summary>
@@ -45,13 +47,30 @@ public sealed class TexturePreview : IDisposable
 
     internal bool ClaimAlphaBuild() => Interlocked.CompareExchange(ref _alphaRequested, 1, 0) == 0;
 
+    /// <summary> Takes over the alpha images, built on a worker thread; false once disposed, when they stay the caller's. </summary>
+    internal bool TryAttachAlpha(IDalamudTextureWrap withAlpha, IDalamudTextureWrap alpha)
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+                return false;
+            WithAlpha = withAlpha;
+            Alpha = alpha;
+            return true;
+        }
+    }
+
     public void Dispose()
     {
-        Colour.Dispose();
-        WithAlpha?.Dispose();
-        WithAlpha = null;
-        Alpha?.Dispose();
-        Alpha = null;
+        lock (_lock)
+        {
+            _disposed = true;
+            Colour.Dispose();
+            WithAlpha?.Dispose();
+            WithAlpha = null;
+            Alpha?.Dispose();
+            Alpha = null;
+        }
     }
 }
 
@@ -169,12 +188,7 @@ public sealed class PreviewService : IDisposable
                 withAlpha = await _textures.CreateFromRawAsync(specification, preview.Info.Bgra, "InstantEdit.Preview.WithAlpha").ConfigureAwait(false);
                 var alpha = await _textures.CreateFromRawAsync(specification, TextureDecoder.AlphaOnly(preview.Info.Bgra),
                     "InstantEdit.Preview.Alpha").ConfigureAwait(false);
-                if (entry.State == PreviewState.Ready && ReferenceEquals(entry.Value, preview))
-                {
-                    preview.WithAlpha = withAlpha;
-                    preview.Alpha = alpha;
-                }
-                else
+                if (!preview.TryAttachAlpha(withAlpha, alpha))
                 {
                     withAlpha.Dispose();
                     alpha.Dispose();

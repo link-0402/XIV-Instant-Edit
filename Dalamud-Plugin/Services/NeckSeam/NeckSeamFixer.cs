@@ -4,7 +4,9 @@ namespace InstantEdit.Services.NeckSeam;
 
 /// <summary> Which parts of the fix to build, and how far above the seam the face textures are blended. </summary>
 /// <param name="Meet">Where the skin settings meet: 0 keeps the face's (only the body material changes), 1 takes the body's (only the face material changes).</param>
-internal sealed record NeckSeamFixOptions(bool NeckMorph, bool Material, bool Textures, float BandMetres = NeckSeamFixer.DefaultBand, float Meet = 0.5f);
+/// <param name="MuscleTone">Takes the muscle tone off a face that lost its vertex colours.</param>
+internal sealed record NeckSeamFixOptions(bool NeckMorph, bool Material, bool Textures, float BandMetres = NeckSeamFixer.DefaultBand, float Meet = 0.5f,
+    bool MuscleTone = false);
 
 /// <summary> A changed face texture: the path the face material requests, the original file and the new pixels. </summary>
 internal sealed record NeckSeamTextureOutput(uint Sampler, string GamePath, byte[] Original, SeamImage Image);
@@ -47,6 +49,11 @@ internal static class NeckSeamFixer
         {
             model = SkinModel.Read(report.FaceModelBytes).WithNeckMorphs(report.NeckMorphs);
             changes.Add($"Face model: add {report.NeckMorphs.Count} neck connection vertices");
+        }
+        if (options.MuscleTone && report.MuscleToneLost)
+        {
+            model = SkinModel.Read(model ?? report.FaceModelBytes).WithoutLostMuscleTone(report.FaceSide.Mesh.Material);
+            changes.Add("Face model: match the body's muscle tone");
         }
         byte[]? material = null, bodyMaterial = null;
         if (options.Material && report.Material.Any)
@@ -105,7 +112,7 @@ internal static class NeckSeamFixer
     private static Dictionary<uint, SeamImage> Blend(NeckSeamReport report, bool snapped, float band, out int changed)
     {
         var seam = report.Seam;
-        var face = report.FaceImages;
+        var face = report.FaceImages.ToDictionary(p => p.Key, p => report.TexturesToBlend.Contains(p.Key) ? p.Value.EnlargedForBlend() : p.Value);
         var body = report.BodyImages;
         var result = new Dictionary<uint, SeamImage>();
         changed = 0;

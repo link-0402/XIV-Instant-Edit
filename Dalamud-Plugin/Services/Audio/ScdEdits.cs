@@ -200,7 +200,8 @@ internal static partial class ScdEdits
     /// MS-ADPCM samples), as <c>TimelineEffectFiles.WithLoopPoints</c> does, and the track of each entry
     /// whose audio plays the loop shape looping files have (<see cref="LoopTrack"/>): the attribute alone
     /// plays a one-shot track once. Turning it off takes the loop off those tracks (<see cref="UnloopTracks"/>);
-    /// the loop points stay.
+    /// the loop points stay. Audio another sound plays too is copied before it gets loop points: they would keep that sound
+    /// from being cut (<see cref="ScdAudioCut.Apply"/>).
     /// </summary>
     public static void SetLoop(ScdModel m, int sound, bool on)
     {
@@ -213,11 +214,16 @@ internal static partial class ScdEdits
             UnloopTracks(m, sound);
             return;
         }
-        foreach (var index in target.Entries.Select(e => e.Audio).Where(a => a >= 0 && a < m.Audio.Count).Distinct())
+        foreach (var index in target.Entries.Select(e => e.Audio).Where(a => a >= 0 && a < m.Audio.Count).Distinct().ToArray())
         {
             var audio = m.Audio[index];
             if (audio.Codec is not (ScdCodec.Vorbis or ScdCodec.MsAdpcm) || audio.Data.Length == 0 || audio.LoopEnd > audio.LoopStart)
                 continue;
+            if (m.Sounds.Where((_, i) => i != sound).Any(s => s.Entries.Any(e => e.Audio == index)))
+            {
+                m.Audio.Add(audio = Fresh(audio));
+                target.Entries = [.. target.Entries.Select(e => e.Audio == index ? e with { Audio = m.Audio.Count - 1 } : e)];
+            }
             audio.LoopStart = 0;
             audio.LoopEnd = audio.Codec == ScdCodec.Vorbis ? audio.Data.Length : checked((int)Math.Round(audio.Seconds * audio.SampleRate));
         }

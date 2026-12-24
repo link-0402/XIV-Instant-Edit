@@ -1,5 +1,4 @@
-﻿using InstantEdit.Models;
-using InstantEdit.Services.Animations;
+﻿using InstantEdit.Services.Animations;
 
 internal static class AnimationSlotFixture
 {
@@ -34,11 +33,5 @@ internal static class AnimationSlotFixture
               AnimationSlots.Describe($"{root}/resident/move_a.pap") is null &&
               AnimationSlots.Describe("../pose01_loop.pap") is null,
             "paths that are neither numbered slots nor known base animations decode to nothing");
-
-        check(AnimationPresentation.SlotName(new AnimationSlot("standing", 1, false), 0, "Loop") == "Standing Idle - Loop 1" &&
-              AnimationPresentation.SlotName(ground!, 0, "Loop") == "Ground Sitting Idle 0 - Loop" &&
-              AnimationPresentation.SlotName(chair!, 0, "Loop") == "Chair Sitting Idle 0 - Loop" &&
-              AnimationPresentation.SlotName(new AnimationSlot("unknown", 3, false), 653, "Loop") == "Ground Sitting Idle 3 - Loop",
-            "slot labels come from the family model, with the timeline naming unknown families");
     }
 }

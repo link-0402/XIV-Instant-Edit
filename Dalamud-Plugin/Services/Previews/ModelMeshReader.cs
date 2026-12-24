@@ -91,7 +91,7 @@ public static class ModelMeshReader
     /// file may declare 256 meshes that all read the same vertex stream, so the file's size alone does not
     /// bound what is decoded; the game's own models have a few hundred thousand at the very most.
     /// </summary>
-    private const long MaxModelVertices = 2_000_000;
+    internal const long MaxModelVertices = 2_000_000;
 
     /// <param name="shapes">Also read the shapes and their LOD-0 index replacements.</param>
     /// <param name="skin">Also read each vertex's bones and weights, and the model's bone names.</param>
@@ -285,12 +285,17 @@ public static class ModelMeshReader
         var names = ReadNames(bytes, boneNameTable, boneCount, stringBlock, stringSize);
         var tablesAt = boneNameTable + boneCount * 4;
         var tables = new int[boneTableCount][];
+        // Tables may overlap in a corrupt or hostile file (65535 tables over the same bytes); apart they can't hold more than the file.
+        long entries = 0, entryBudget = bytes.Length + 65536L;
         for (var t = 0; t < boneTableCount; t++)
         {
             var header = tablesAt + t * 4;
             int offset = U16(bytes, header), count = U16(bytes, header + 2);
             var start = header + offset * 4;
             Require(start + count * 2 <= bytes.Length, "bone table");
+            entries += count;
+            if (entries > entryBudget)
+                throw new InvalidDataException("The bone tables hold too many bones.");
             tables[t] = new int[count];
             for (var i = 0; i < count; i++)
                 if ((tables[t][i] = U16(bytes, start + i * 2)) >= boneCount)
@@ -352,6 +357,11 @@ public static class ModelMeshReader
         var shapeValueTable = checked(shapeMeshTable + shapeMeshCount * ShapeMeshSize);
         Require(shapeValueTable + shapeValueCount * 4 <= bytes.Length, "shape table");
 
+        // As the submeshes above: shapes split the shape meshes, the values and the names, so a file whose shapes keep reading the same ones is refused.
+        long names = 0, visited = 0, values = 0;
+        var nameBudget = 4L * stringSize + 65536;
+        var visitBudget = 4L * shapeMeshCount + 65536;
+        var valueBudget = 4L * shapeValueCount + 65536;
         var shapes = new List<ModelShape>(shapeCount);
         for (var s = 0; s < shapeCount; s++)
         {
@@ -367,6 +377,10 @@ public static class ModelMeshReader
             int first = U16(bytes, shape + 4);
             int count = U16(bytes, shape + 10);
             Require(first + count <= shapeMeshCount, "shape mesh range");
+            names += nameEnd - stringBlock - (int)nameOffset;
+            visited += count;
+            if (names > nameBudget || visited > visitBudget)
+                throw new InvalidDataException("The shapes reference the shape tables too many times.");
             var meshes = new List<ModelShapeMesh>();
             for (var sm = first; sm < first + count; sm++)
             {
@@ -378,6 +392,9 @@ public static class ModelMeshReader
                     throw new InvalidDataException("A shape reads past the shape values.");
                 if (!meshStarts.TryGetValue(meshStart, out var mesh))
                     continue;
+                values += valueCount;
+                if (values > valueBudget)
+                    throw new InvalidDataException("The shapes reference the shape values too many times.");
                 var indices = new int[valueCount];
                 var vertices = new int[valueCount];
                 for (var v = 0; v < valueCount; v++)
@@ -442,6 +459,8 @@ public static class ModelMeshReader
     private static IReadOnlyList<string> ReadNames(byte[] bytes, int table, int count, int block, int blockSize)
     {
         var names = new string[count];
+        // Names may overlap in a corrupt or hostile file (65535 of them over one long string).
+        var budget = 4L * blockSize + 65536;
         for (var i = 0; i < count; i++)
         {
             var offset = U32(bytes, table + i * 4);
@@ -451,6 +470,8 @@ public static class ModelMeshReader
             var end = Array.IndexOf(bytes, (byte)0, start, blockSize - (int)offset);
             if (end < 0)
                 throw new InvalidDataException("A name in the string table is not terminated.");
+            if ((budget -= end - start) < 0)
+                throw new InvalidDataException("The names reference the string table too many times.");
             names[i] = Encoding.UTF8.GetString(bytes, start, end - start);
         }
         return names;

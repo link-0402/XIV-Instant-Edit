@@ -18,6 +18,9 @@ internal interface IItemShelf
     /// <summary>Whether a subject is in it.</summary>
     bool OnShelf(uint key);
 
+    /// <summary>Where a new item goes, for the browser to say; null when the view around it has its own choice of place.</summary>
+    string? AddsTo => null;
+
     /// <summary>Whether a set-up is saved for a subject that is not in it now (Build mode keeps them per item).</summary>
     bool HasWork(uint key);
 

@@ -711,6 +711,7 @@ def _unique_action_name(name: str) -> str:
 def apply_take(take: Take, context=None) -> dict:
     """Key ``take`` onto its target armature as a new action. Runs on Blender's main thread."""
     import bpy
+    from ..pose import played_channels, rest_left_over
 
     context = context or bpy.context
     scene = context.scene
@@ -748,6 +749,7 @@ def apply_take(take: Take, context=None) -> dict:
     animation_data = armature.animation_data or armature.animation_data_create()
     previous_action = animation_data.action
     previous_slot = getattr(animation_data, "action_slot", None)
+    previous_channels = played_channels(armature)
     if (previous_action is not None and not previous_action.use_fake_user
             and previous_action.users <= 1):
         # Replacing it drops the action's only user, and Blender would discard the
@@ -785,6 +787,7 @@ def apply_take(take: Take, context=None) -> dict:
             armature.animation_data_clear()
         bpy.data.actions.remove(action)
         raise
+    rest_left_over(armature, previous_channels)
 
     frame_end = frame_start + count - 1
     action.use_frame_range = True

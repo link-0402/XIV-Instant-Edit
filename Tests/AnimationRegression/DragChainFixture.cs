@@ -12,7 +12,7 @@ internal static class DragChainFixture
         var index = MotionEvaluator.Index(body);
         string[] Drag(SkeletonDescription skeleton, string bone) =>
             [.. PinChains.DragChain(skeleton, MotionEvaluator.Index(skeleton), bone).Bones.Select(b => skeleton.Bones[b].Name)];
-        string[] Pin(string bone) => [.. PinChains.Chain(body, new MotionPin(bone)).Bones.Select(b => body.Bones[b].Name)];
+        string[] Pin(string bone) => [.. PinLayers.Chain(body, new MotionPin(bone)).Bones.Select(b => body.Bones[b].Name)];
 
         check(Drag(body, "n_sippo_d").SequenceEqual(["n_sippo_a", "n_sippo_b", "n_sippo_c"]) && Pin("n_sippo_d").SequenceEqual(["n_sippo_b", "n_sippo_c"]),
             "a tail drag bends the whole tail up to the hips; a pin on it keeps bending two bones");
@@ -25,7 +25,7 @@ internal static class DragChainFixture
         check(Drag(body, "j_sebo_c").SequenceEqual(["j_sebo_a", "j_sebo_b"]) && Drag(body, "j_mune_l").SequenceEqual(["j_sebo_a", "j_sebo_b"]),
             "the chest and a breast bend the back; a breast with no bones of its own doesn't fork the back");
         bool Same(PinChain a, PinChain b) => a.End == b.End && a.Shape == b.Shape && a.Root == b.Root && a.Mid == b.Mid && a.Bones.SequenceEqual(b.Bones);
-        check(Same(PinChains.DragChain(body, index, "j_te_l"), PinChains.Chain(body, index, new MotionPin("j_te_l"))) &&
+        check(Same(PinChains.DragChain(body, index, "j_te_l"), PinLayers.Chain(body, index, new MotionPin("j_te_l"))) &&
               PinChains.DragChain(body, index, "j_asi_d_l").Shape == PinChainShape.Limb,
             "a hand or a foot bends its limb as a pin does");
         check(new[] { "j_sebo_a", "j_kosi", "n_hara" }.All(b => PinChains.DragChain(body, index, b).Shape == PinChainShape.None),

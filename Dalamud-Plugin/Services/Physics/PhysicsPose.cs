@@ -54,6 +54,16 @@ internal static class PhysicsPose
         return float.IsFinite(scale.X + scale.Y + scale.Z) && scale.X > 0 && scale.Y > 0 && scale.Z > 0 ? scale : Vector3.One;
     }
 
+    /// <summary> One of a clan's 14 size limits (from 0, in the order <see cref="CharaMakeFile"/> has them), or null when the file is too short. </summary>
+    public static float? Size(ReadOnlySpan<byte> cmp, int clan, int size)
+    {
+        if (clan is < 1 or > 16 || size is < 0 or > 13)
+            return null;
+        var index = clan - 1;
+        var at = ScalingStart + (index >> 1) * EntriesPerRace * ScaleEntry + (index & 1) * ScaleEntry + size * 4;
+        return at + 4 <= cmp.Length ? BinaryPrimitives.ReadSingleLittleEndian(cmp[at..]) : null;
+    }
+
     /// <summary> The bones of a Customize+ profile as its IPC writes it (JSON with a "Bones" object). Missing values take Customize+'s defaults. </summary>
     public static Dictionary<string, PhysicsPlusBone> ParsePlus(string json)
     {

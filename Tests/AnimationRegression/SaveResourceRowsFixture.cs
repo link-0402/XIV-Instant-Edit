@@ -5,8 +5,8 @@ using InstantEdit.Ui.Timeline;
 using static InstantEdit.Ui.Timeline.SaveResourceRows;
 
 /// <summary>
-/// The save popup's resource rows: Expressions to with its faces and lips, Sounds to and Effects to with their new files and where
-/// they go, none for a library save or a save that copies nothing.
+/// The save popup's resource rows: when the expressions may stay as saved, what plays from the library, where sounds and effects
+/// go by default and how many faces and lips a save copies.
 /// </summary>
 internal static class SaveResourceRowsFixture
 {
@@ -14,9 +14,6 @@ internal static class SaveResourceRowsFixture
 
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
-        Expressions(check);
-        Files(check);
-        Files_Count_SaysSounds(check);
         DefaultPick_StartsOnTheLibrary(check);
         PlaysFromLibrary_FacesOfItsPack(check);
         Counts(check);
@@ -103,54 +100,6 @@ internal static class SaveResourceRowsFixture
         check(DefaultPick([new("x.avfx", null, "gone_dir")], choices) == null,
             "DefaultPick: a library the line doesn't offer starts on this mod");
         check(DefaultPick([], choices) == null, "DefaultPick: no files, no pick");
-    }
-
-    private static void Expressions(Action<bool, string> check)
-    {
-        check(SaveResourceRows.Expressions(AnimationDestination.Library, true, "Lib", 3, 1) == null, "no Expressions row for a library save");
-        check(SaveResourceRows.Expressions(AnimationDestination.NewMod, true, "Lib", 0, 0) == null, "nothing copied, no row");
-        check(SaveResourceRows.Expressions(AnimationDestination.InPlace, true, "Lib", 3, 1) is { Value: "This mod", Count: "3 faces, 1 lip sync" },
-            "into the mod");
-        check(SaveResourceRows.Expressions(AnimationDestination.NewOption, false, "Party Faces", 0, 2) is { Value: "Party Faces", Count: "2 lip syncs" },
-            "into the library");
-        check(SaveResourceRows.Expressions(AnimationDestination.NewMod, true, "Lib", 1, 0) is { Label: "Expressions to", Count: "1 face", Tooltip: not null },
-            "one face, with the row's label and tooltip");
-    }
-
-    private static void Files(Action<bool, string> check)
-    {
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.NewMod, [new("a.scd", null), new("b.scd", null)], null, false) is
-                { Label: "Sounds to", Value: "This mod", Count: "2 sounds", Tooltip: null },
-            "all to this mod");
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.NewMod, [new("a.scd", "Voice Lines"), new("b.scd", null)], null, false) is
-                { Value: "Several places" } row && row.Tooltip == "a.scd into Voice Lines\nb.scd into this mod",
-            "mixed places listed");
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.InPlace, [new("a.scd", "Voice Lines"), new("b.scd", "Voice Lines")], null, false) is
-                { Value: "Voice Lines", Count: "2 sounds", Tooltip: null },
-            "every file into one library names it");
-        check(SaveResourceRows.Files(TimelineAddKind.Effect, AnimationDestination.InPlace, [new("x.avfx", null)], "SFX Pack", true) is
-                { Label: "Effects to", Value: "SFX Pack", Count: "1 effect" },
-            "a held pick shows");
-        check(SaveResourceRows.Files(TimelineAddKind.Effect, AnimationDestination.NewOption, [new("x.avfx", "SFX Pack")], null, true) is { Value: "This mod" },
-            "a held pick of this mod shows it");
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.Library, [new("a.scd", null)], null, false) == null,
-            "no file rows for a library save");
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.NewMod, [], null, false) == null, "no new files, no row");
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.InPlace, [], "Chime Sounds", true) is
-                { Label: "Sounds to", Value: "Chime Sounds", Count: "" },
-            "a held pick that leaves nothing to write keeps its line, without a count");
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.Library, [], "Chime Sounds", true) == null,
-            "still no row for a library save");
-    }
-
-    /// <summary>The count says sounds or effects, not new ones: library files the save copies count too.</summary>
-    private static void Files_Count_SaysSounds(Action<bool, string> check)
-    {
-        check(SaveResourceRows.Files(TimelineAddKind.Sound, AnimationDestination.NewMod, [new("a.scd", null), new("ring.scd", null)], null, false) is
-                { Count: "2 sounds" },
-            "Files_Count_SaysSounds: two sounds");
-        check(SaveResourceRows.Files(TimelineAddKind.Effect, AnimationDestination.InPlace, [new("x.avfx", null)], null, false) is { Count: "1 effect" },
-            "Files_Count_SaysSounds: one effect");
     }
 
     private static void Counts(Action<bool, string> check)

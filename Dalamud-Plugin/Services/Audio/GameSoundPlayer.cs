@@ -204,7 +204,8 @@ internal sealed class GameSoundPlayer : IDisposable
                 throw new IOException(error ?? "Penumbra could not remove the sound.");
             served = false;
         }
-        if (session != null)
+        // The folder may have been cleared since the last sound; the next one makes it again (Session).
+        if (session != null && Directory.Exists(session))
             foreach (var file in Directory.EnumerateFiles(session))
                 try { File.Delete(file); }
                 catch (IOException) { }

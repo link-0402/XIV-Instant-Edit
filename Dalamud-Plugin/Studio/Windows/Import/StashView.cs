@@ -177,20 +177,22 @@ internal sealed class StashView
         return null;
     }
 
-    /// <summary>Asks for a folder of loose files to open in the stash; <paramref name="opened"/> runs once it is shown.</summary>
-    public void BrowseFolder(Action? opened = null)
+    /// <summary>Asks for a folder of loose files to open in the stash; <paramref name="done"/> gets why it wasn't added, or null once it is shown.</summary>
+    public void BrowseFolder(Action<string?>? done = null)
     {
         LocalWidgets.Dialogs.OpenFolderDialog("Open a folder in the stash", (ok, path) =>
         {
-            if (ok && OpenFolder(path) == null)
-                opened?.Invoke();
+            if (!ok)
+                return;
+            var problem = OpenFolder(path);
+            done?.Invoke(problem);
         });
     }
 
     /// <summary>The tab to land on: the current one if this folder has anything for it, else textures or models.</summary>
     private void PickTab()
     {
-        if (_manifest != null && _manifest.Entries.All(e => e.Kind != _tab) && !(_tab == StashKind.Material && _manifest.Materials.Count > 0))
+        if (_manifest != null && _manifest.Entries.All(e => e.Kind != _tab) && !(_tab == StashKind.Material && Listed(_manifest).Any()))
             _tab = _manifest.Entries.Any(e => e.Kind == StashKind.Texture) ? StashKind.Texture : StashKind.Model;
     }
 
@@ -591,7 +593,7 @@ internal sealed class StashView
         for (int i = 0; i < Tabs.Length; i++)
         {
             var (kind, label, icon) = Tabs[i];
-            int count = kind == StashKind.Material ? manifest.Materials.Count : manifest.Entries.Count(e => e.Kind == kind);
+            int count = kind == StashKind.Material ? Listed(manifest).Count() : manifest.Entries.Count(e => e.Kind == kind);
             bool active = _tab == kind;
             if (i > 0) ImGui.SameLine();
             ImGui.PushStyleColor(ImGuiCol.Button, active ? Theme.Accent with { W = 0.45f } : Theme.Band);
@@ -836,13 +838,16 @@ internal sealed class StashView
         ImGui.PopID();
     }
 
+    /// <summary>The materials with textures to show: one that is only a colour has none (see <see cref="StashMaterial.Color"/>).</summary>
+    private static IEnumerable<StashMaterial> Listed(StashManifest manifest) => manifest.Materials.Where(m => m.Textures.Count > 0);
+
     private void DrawMaterials(string folder, StashManifest manifest)
     {
         var q = _search.Trim();
-        var materials = manifest.Materials.Where(m => q.Length == 0 || m.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+        var materials = Listed(manifest).Where(m => q.Length == 0 || m.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
         if (materials.Count == 0)
         {
-            Lu.HintWrapped(manifest.Materials.Count == 0
+            Lu.HintWrapped(!Listed(manifest).Any()
                 ? "No materials found. The textures are on the Textures tab."
                 : "No matching materials");
             return;

@@ -434,16 +434,20 @@ internal static class MotionEvaluator
             throw new InvalidDataException($"{name} can't have joint checks.");
         if (layer.Fix is { } checkedFix && (checkedFix.Checks & ~NaturalChecks.All) != 0)
             throw new InvalidDataException($"{name} has joint checks that can't be read.");
-        if (layer.Fix is { Kind: not MotionFixKind.Clipping } other && (other.Clip != ClipChecks.None || other.Gap != 0 || other.Body != null))
-            throw new InvalidDataException($"{name} can't have clipping checks, a gap or a measured body.");
+        if (layer.Fix is { Kind: not MotionFixKind.Clipping } other && (other.Clip != ClipChecks.None || other.Gap != 0 || other.Body != null || other.Partner != null))
+            throw new InvalidDataException($"{name} can't have clipping checks, a gap, a measured body or a partner.");
         if (layer.Fix is { } clipFix && (clipFix.Clip & ~ClipChecks.All) != 0)
             throw new InvalidDataException($"{name} has clipping checks that can't be read.");
         if (layer.Fix is { } gapFix && (!float.IsFinite(gapFix.Gap) || gapFix.Gap is < 0 or > ClipBody.MaxGap))
             throw new InvalidDataException($"{name} has a gap out of range.");
-        if (layer.Fix?.Body is { Version: > ClipBody.CurrentVersion })
+        if (layer.Fix?.Body is { Version: > ClipBody.CurrentVersion } || layer.Fix?.Partner?.Body is { Version: > ClipBody.CurrentVersion })
             throw new InvalidDataException($"{name} has a body measured by a newer version.");
         if (layer.Fix?.Body is { } measured)
             CheckBody(measured, name);
+        if (layer.Fix?.Partner is { } partner && (string.IsNullOrEmpty(partner.Clip) || partner.Binding < 0))
+            throw new InvalidDataException($"{name} follows a partner clip that can't be read.");
+        if (layer.Fix?.Partner?.Body is { } theirs)
+            CheckBody(theirs, name);
         if (layer.Fix?.Hand is { } hand)
         {
             if (!Enum.IsDefined(hand.Side) || string.IsNullOrEmpty(hand.Shape) || hand.Shape.Length > MaxHandShapeName)
@@ -465,7 +469,7 @@ internal static class MotionEvaluator
                 throw new InvalidDataException($"{name} has a pin whose bend is out of range.");
             if (!float.IsFinite(pin.Threshold) || pin.Threshold != 0 && pin.Threshold is < PinPlanting.MinThreshold or > PinPlanting.MaxThreshold)
                 throw new InvalidDataException($"{name} has a pin whose threshold is out of range.");
-            PinChains.CheckPartner(pin, name);
+            PinLayers.CheckPartner(pin, name);
         }
         var previous = -1;
         foreach (var key in layer.Keys)
@@ -532,7 +536,7 @@ internal static class MotionEvaluator
     /// last samples (<see cref="ReachesEnd"/>). On a clip whose hips' move goes onto <c>n_hara</c> (<see cref="MotionClip.HipsOnHara"/>),
     /// what each layer moves the hips by moves <c>n_hara</c> instead, and the clip's own hips stay as they were.
     /// Link layers, penetration layers and look-at layers that follow a partner apply with their partner tracks in <paramref name="links"/>; without
-    /// one such a layer is left out. A Motion keys layer finds its keys on <paramref name="clip"/> as it comes in, retimes the motion
+    /// one such a layer is left out, and a Fix clipping layer keeps out of its own body only. A Motion keys layer finds its keys on <paramref name="clip"/> as it comes in, retimes the motion
     /// the layers before it leave (<see cref="MotionKeyWarp"/>), then applies its value changes as an offset (<see cref="MotionKeyPlans.AsOffset"/>).
     /// Without <paramref name="searchMarkers"/> it only takes keys a search already found (<see cref="MotionKeyMarkers.TryCached"/>), for the
     /// draw thread; when there are none it applies its value changes only. Returns false then, true when every Motion keys layer had its keys.
@@ -594,17 +598,18 @@ internal static class MotionEvaluator
                         MotionKeyWarp.Apply(clip, layer, plan, index, token);
                         values = MotionKeyPlans.AsOffset(layer, plan);
                     }
-                    ApplyOffset(clip, values, Tracks(values, index, null, false), 0, end, token);
+                    ApplyOffset(clip, values, Tracks(values, index, null, false, 0), 0, end, token);
                     break;
                 }
                 case MotionLayerKind.Offset:
-                    ApplyOffset(clip, layer, Tracks(layer, index, mask, false), WrapOf(layer, loop), end, token);
+                    ApplyOffset(clip, layer, Tracks(layer, index, mask, false, WrapOf(layer, loop)), WrapOf(layer, loop), end, token);
                     break;
                 case MotionLayerKind.Amplitude:
                     ApplyAmplitude(clip, layer, (IReadOnlyCollection<int>?)mask ?? Enumerable.Range(0, clip.Bones).ToArray(), end, token);
                     break;
                 case MotionLayerKind.Pose:
-                    ApplyPose(clip, layer, Tracks(layer, index, mask, false), Tracks(layer, index, mask, true), WrapOf(layer, loop), end, token);
+                    ApplyPose(clip, layer, Tracks(layer, index, mask, false, WrapOf(layer, loop)), Tracks(layer, index, mask, true, WrapOf(layer, loop)), WrapOf(layer, loop), end,
+                        token);
                     break;
                 case MotionLayerKind.Symmetry:
                     ApplySymmetry(clip, layers, at, end, token);
@@ -623,13 +628,13 @@ internal static class MotionEvaluator
                     naturalMarks?.Invoke(layer.Key, natural);
                     break;
                 case MotionLayerKind.Fix when layer.Fix!.Kind == MotionFixKind.Clipping:
-                    if (ClipFix.Apply(clip, layer, end, token, clipOnlyCached) is { } clipped)
+                    if (ClipFix.Apply(clip, layer, end, token, clipOnlyCached, links?.For(layer.Key)) is { } clipped)
                         naturalMarks?.Invoke(layer.Key, clipped);
                     else
                         clippingLeftOut?.Invoke(layer.Key);
                     break;
-                case MotionLayerKind.Fix:
-                    MotionFixes.ApplySmooth(clip, layer, (IReadOnlyCollection<int>?)mask ?? Enumerable.Range(0, clip.Bones).ToArray(), loop, end, token);
+                case MotionLayerKind.Fix when layer.Fix!.Kind == MotionFixKind.SmoothJitter:
+                    MotionFixes.ApplySmooth(clip, layer, (IReadOnlyCollection<int>?)mask ?? Enumerable.Range(0, clip.Bones).ToArray(), closes ? 0 : loop, end, token);
                     break;
                 case MotionLayerKind.Idle:
                     ApplyIdle(clip, layer, index, mask, loop, end, token);
@@ -650,7 +655,7 @@ internal static class MotionEvaluator
                     MotionNoises.Apply(clip, layer, index, loop, end, token);
                     break;
                 case MotionLayerKind.LookAt:
-                    MotionLooks.Apply(clip, layer, index, LookTrack(layer, index), links?.For(layer.Key), WrapOf(layer, loop), end, token);
+                    MotionLooks.Apply(clip, layer, index, LookTrack(layer, index, WrapOf(layer, loop)), links?.For(layer.Key), WrapOf(layer, loop), end, token);
                     break;
                 case MotionLayerKind.Smooth:
                     MotionSmoothing.Apply(clip, layer, (IReadOnlyCollection<int>?)mask ?? Enumerable.Range(0, clip.Bones).ToArray(), closes ? 0 : loop, end, token);
@@ -679,6 +684,8 @@ internal static class MotionEvaluator
                 case MotionLayerKind.Balance:
                     MotionBalances.Apply(clip, layer, index, loop, end, hipsBefore != null, token);
                     break;
+                default:
+                    throw new InvalidDataException($"Nothing applies a {layer.Fix?.Kind.ToString() ?? layer.Kind.ToString()} layer.");
             }
             if (hipsBefore != null)
                 CarryHips(clip, hips, hipsBefore);
@@ -747,21 +754,23 @@ internal static class MotionEvaluator
         return (hara with { Position = hara.Position + Vector3.Transform(move, Quaternion.Normalize(hara.Rotation)) }, hips with { Position = before });
     }
 
-    /// <summary>Throws when a layer names a bone <paramref name="skeleton"/> does not have.</summary>
+    /// <summary>Throws when a layer names a bone <paramref name="skeleton"/> does not have and can't be applied without it.</summary>
     public static void CheckBones(IReadOnlyList<MotionLayer> layers, SkeletonDescription skeleton)
     {
         var index = Index(skeleton);
         foreach (var layer in layers)
         {
-            foreach (var name in layer.Bones)
-                if (!index.ContainsKey(name))
-                    throw Missing(name);
+            // Copied motion skips a picked bone the skeleton lacks, such as another race's tail.
+            if (layer.Kind != MotionLayerKind.CopyMotion)
+                foreach (var name in layer.Bones)
+                    if (!index.ContainsKey(name))
+                        throw Missing(name);
             foreach (var key in layer.Keys)
                 foreach (var name in key.Bones.Keys)
                     if (!index.ContainsKey(name))
                         throw Missing(name);
             if (layer.Kind == MotionLayerKind.Pin)
-                PinChains.Check(skeleton, layer);
+                PinLayers.Check(skeleton, layer);
             if (layer.Kind == MotionLayerKind.LookAt)
                 MotionLooks.Plan(skeleton, layer, index);
             if (layer is { Kind: MotionLayerKind.Link, Link: { } link })
@@ -785,7 +794,7 @@ internal static class MotionEvaluator
             index.TryGetValue(PinChains.Body, out var body) && PinChains.IsBelow(skeleton, body, bone))
             throw new InvalidDataException($"{name} links {AnimationPresentation.BoneName(link.Bone)}, which would move the whole character.");
         // The chain bends as a pin on the bone would: the same top and bend rules.
-        PinChains.Check(skeleton, layer with { Pins = [MotionLinks.AsPin(link)] });
+        PinLayers.Check(skeleton, layer with { Pins = [MotionLinks.AsPin(link)] });
         foreach (var hold in link.Holds)
         {
             if (!index.ContainsKey(hold))
@@ -796,17 +805,11 @@ internal static class MotionEvaluator
     }
 
     /// <summary>A look-at layer's keyed spots on the head, read with no bone limit; null when it follows a bone or has none.</summary>
-    private static Track? LookTrack(MotionLayer layer, Dictionary<string, int> index) =>
-        layer.Look is { Follow: null } && index.TryGetValue(MotionLooks.KeyBone, out var head) ? Tracks(layer, index, null, false).GetValueOrDefault(head) : null;
+    private static Track? LookTrack(MotionLayer layer, Dictionary<string, int> index, float wrap) =>
+        layer.Look is { Follow: null } && index.TryGetValue(MotionLooks.KeyBone, out var head) ? Tracks(layer, index, null, false, wrap).GetValueOrDefault(head) : null;
 
     /// <summary>Bone indices by name.</summary>
-    public static Dictionary<string, int> Index(SkeletonDescription skeleton)
-    {
-        var index = new Dictionary<string, int>(skeleton.Bones.Length, StringComparer.Ordinal);
-        for (var i = 0; i < skeleton.Bones.Length; i++)
-            index[skeleton.Bones[i].Name] = i;
-        return index;
-    }
+    public static Dictionary<string, int> Index(SkeletonDescription skeleton) => MotionMath.Index(skeleton);
 
     /// <summary>
     /// Whether <paramref name="layer"/>'s keys wrap around a loop <paramref name="loop"/> frames long (0 for
@@ -839,8 +842,10 @@ internal static class MotionEvaluator
         if (frames.Count == 0)
             return null;
         var keyed = frames.ToArray();
-        var wrap = WrapOf(layer, loop);
-        return Near(Sample(keyed, values.ToArray(), curves.ToArray(), frame, wrap), NearKeys(layer, keyed, frame, wrap));
+        // The Motion keys layer has keys on both ends and is baked without a wrap.
+        var wrap = layer.Timing != null ? 0 : WrapOf(layer, loop);
+        var (valued, eased) = (values.ToArray(), curves.ToArray());
+        return Near(Sample(keyed, valued, eased, frame, wrap, MotionFlow.Of(MotionFlow.Frames(layer), keyed, valued, eased, wrap)), NearKeys(layer, keyed, frame, wrap));
     }
 
     /// <summary>
@@ -901,14 +906,17 @@ internal static class MotionEvaluator
     /// <summary>How the bones go from <paramref name="key"/> to their next keys: its own way, else the layer's.</summary>
     public static MotionInterpolation KeyEase(MotionLayer layer, MotionKey key) => key.Ease ?? layer.Interpolation;
 
-    /// <summary>The curve from <paramref name="key"/> to the next one; null holds the value until then.</summary>
+    /// <summary>
+    /// The curve from <paramref name="key"/> to the next one; null holds the value until then. A Flow key's, which goes by its neighbours
+    /// (<see cref="MotionFlow"/>), is Smooth's: what it does with no speed at either end.
+    /// </summary>
     public static MotionCurve? CurveOf(MotionLayer layer, MotionKey key) => CurveOf(KeyEase(layer, key), key.Curve);
 
     /// <summary>The curve of <paramref name="mode"/>, with <paramref name="custom"/> for a key's own; null for a hold.</summary>
     public static MotionCurve? CurveOf(MotionInterpolation mode, MotionCurve? custom) => mode switch
     {
         MotionInterpolation.Step => null,
-        MotionInterpolation.Smooth => MotionCurve.Smooth,
+        MotionInterpolation.Smooth or MotionInterpolation.Flow => MotionCurve.Smooth,
         MotionInterpolation.EaseIn => MotionCurve.EaseIn,
         MotionInterpolation.EaseOut => MotionCurve.EaseOut,
         MotionInterpolation.Custom when custom is { Valid: true } => custom,
@@ -919,15 +927,19 @@ internal static class MotionEvaluator
     /// The value at <paramref name="frame"/> on a bone's keys (frames ascending, at least one), each
     /// stretch between two keys following the earlier key's curve (null holds it). With a
     /// <paramref name="loop"/> length, the stretch past the last key runs on its curve to the first key
-    /// one loop later, and frames before the first key are the end of that stretch.
+    /// one loop later, and frames before the first key are the end of that stretch. A stretch in <paramref name="flows"/>
+    /// (<see cref="MotionFlow.Of"/> with the same loop) goes that way instead of its curve's.
     /// </summary>
-    internal static MotionTransform Sample(int[] frames, MotionTransform[] values, MotionCurve?[] curves, float frame, float loop = 0)
+    internal static MotionTransform Sample(int[] frames, MotionTransform[] values, MotionCurve?[] curves, float frame, float loop = 0, MotionFlow?[]? flows = null)
     {
         if (frames.Length > 1 && loop > 0 && frames[^1] - frames[0] < loop && (frame < frames[0] || frame > frames[^1]))
         {
             var since = frame > frames[^1] ? frame - frames[^1] : frame + loop - frames[^1];
-            var across = curves[^1] is { } wrap ? wrap.Ease(since / (frames[0] + loop - frames[^1])) : 0;
-            return Eased(values[^1], values[0], across);
+            var across = since / (frames[0] + loop - frames[^1]);
+            if (flows?[^1] is { } round)
+                // A last key past the loop's end holds until its own frame, as the curves do.
+                return round.At(values[^1], values[0], Math.Clamp(across, 0, 1));
+            return Eased(values[^1], values[0], curves[^1] is { } wrap ? wrap.Ease(across) : 0);
         }
         if (frames.Length == 1 || frame <= frames[0])
             return values[0];
@@ -942,9 +954,15 @@ internal static class MotionEvaluator
             else high = middle;
         }
         var t = (frame - frames[low]) / (frames[high] - frames[low]);
+        if (flows?[low] is { } flow)
+            return flow.At(values[low], values[high], t);
         t = curves[low] is { } curve ? curve.Ease(t) : 0;
         return Eased(values[low], values[high], t);
     }
+
+    /// <summary>The value at <paramref name="frame"/> on <paramref name="track"/>, made for the same <paramref name="loop"/>.</summary>
+    internal static MotionTransform Sample(Track track, float frame, float loop = 0) =>
+        Sample(track.Frames, track.Values, track.Curves, frame, loop, track.Flows);
 
     /// <summary>
     /// <see cref="Lerp"/> along a key's curve. A curve that overshoots or winds up leaves 0 to 1, which
@@ -956,73 +974,37 @@ internal static class MotionEvaluator
         return t is >= 0 and <= 1 ? value : value with { Scale = Vector3.Clamp(value.Scale, new Vector3(MinScale), new Vector3(MaxScale)) };
     }
 
-    /// <summary>Uniform interpolation: positions and scales on a line, rotations the short way round.</summary>
-    public static MotionTransform Lerp(MotionTransform from, MotionTransform to, float t) =>
-        new(Vector3.Lerp(from.Position, to.Position, t), Slerp(from.Rotation, to.Rotation, t), Vector3.Lerp(from.Scale, to.Scale, t));
+    // The pose maths is the solvers' own (APE's MotionMath), under the names the plugin has always called it by.
 
-    public static Quaternion Slerp(Quaternion from, Quaternion to, float t)
-    {
-        from = Quaternion.Normalize(from);
-        return Quaternion.Normalize(Quaternion.Slerp(from, Align(Quaternion.Normalize(to), from), t));
-    }
+    /// <summary>Uniform interpolation: positions and scales on a line, rotations the short way round.</summary>
+    public static MotionTransform Lerp(MotionTransform from, MotionTransform to, float t) => MotionMath.Lerp(from, to, t);
+
+    public static Quaternion Slerp(Quaternion from, Quaternion to, float t) => MotionMath.Slerp(from, to, t);
 
     /// <summary><paramref name="q"/>, or its negation when that is closer to <paramref name="reference"/>: the same orientation.</summary>
-    public static Quaternion Align(Quaternion q, Quaternion reference) => Quaternion.Dot(q, reference) < 0 ? -q : q;
+    public static Quaternion Align(Quaternion q, Quaternion reference) => MotionMath.Align(q, reference);
 
     /// <summary>The rotation turned <paramref name="k"/> times as far, the short way: 0 is none, 1 itself, 2 twice as far.</summary>
-    public static Quaternion Pow(Quaternion q, float k)
-    {
-        q = Quaternion.Normalize(q);
-        if (q.W < 0)
-            q = -q;
-        var sin = MathF.Sqrt(q.X * q.X + q.Y * q.Y + q.Z * q.Z);
-        if (sin < 1e-6f)
-            return Quaternion.Normalize(new Quaternion(q.X * k, q.Y * k, q.Z * k, 1));
-        var angle = MathF.Atan2(sin, q.W) * k;
-        var scale = MathF.Sin(angle) / sin;
-        return new Quaternion(q.X * scale, q.Y * scale, q.Z * scale, MathF.Cos(angle));
-    }
+    public static Quaternion Pow(Quaternion q, float k) => MotionMath.Pow(q, k);
 
     /// <summary>Every bone's model-space transform from its local one.</summary>
-    public static MotionTransform[] ModelSpace(SkeletonDescription skeleton, ReadOnlySpan<MotionTransform> local)
-    {
-        if (local.Length != skeleton.Bones.Length)
-            throw new InvalidDataException("The pose does not match the skeleton.");
-        var model = new MotionTransform[local.Length];
-        for (var b = 0; b < local.Length; b++)
-        {
-            var parent = skeleton.Bones[b].Parent;
-            model[b] = parent < 0 ? local[b] : Compose(model[parent], local[b]);
-        }
-        return model;
-    }
+    public static MotionTransform[] ModelSpace(SkeletonDescription skeleton, ReadOnlySpan<MotionTransform> local) => MotionMath.ModelSpace(skeleton, local);
+
+    /// <summary>
+    /// Every bone's model-space transform from its local one, written into <paramref name="model"/>: a buffer the caller keeps to
+    /// itself and refills.
+    /// </summary>
+    public static void ModelSpace(SkeletonDescription skeleton, ReadOnlySpan<MotionTransform> local, Span<MotionTransform> model) =>
+        MotionMath.ModelSpace(skeleton, local, model);
 
     /// <summary>Every bone's local transform from its model-space one: the inverse of <see cref="ModelSpace"/>.</summary>
-    public static MotionTransform[] LocalSpace(SkeletonDescription skeleton, ReadOnlySpan<MotionTransform> model)
-    {
-        if (model.Length != skeleton.Bones.Length)
-            throw new InvalidDataException("The pose does not match the skeleton.");
-        var local = new MotionTransform[model.Length];
-        for (var b = 0; b < model.Length; b++)
-        {
-            var parent = skeleton.Bones[b].Parent;
-            local[b] = parent < 0 ? model[b] : Relative(model[parent], model[b]);
-        }
-        return local;
-    }
+    public static MotionTransform[] LocalSpace(SkeletonDescription skeleton, ReadOnlySpan<MotionTransform> model) => MotionMath.LocalSpace(skeleton, model);
 
     /// <summary>A child's model transform from its parent's and its own local one.</summary>
-    public static MotionTransform Compose(MotionTransform parent, MotionTransform local) =>
-        new(parent.Position + Vector3.Transform(local.Position, parent.Rotation),
-            Quaternion.Normalize(parent.Rotation * local.Rotation), parent.Scale * local.Scale);
+    public static MotionTransform Compose(MotionTransform parent, MotionTransform local) => MotionMath.Compose(parent, local);
 
     /// <summary>A child's local transform from its parent's and its own model one.</summary>
-    public static MotionTransform Relative(MotionTransform parent, MotionTransform model)
-    {
-        var inverse = Quaternion.Inverse(Quaternion.Normalize(parent.Rotation));
-        return new(Vector3.Transform(model.Position - parent.Position, inverse),
-            Quaternion.Normalize(inverse * model.Rotation), Divide(model.Scale, parent.Scale));
-    }
+    public static MotionTransform Relative(MotionTransform parent, MotionTransform model) => MotionMath.Relative(parent, model);
 
     /// <summary>
     /// Moves what the layers did to <c>n_root</c> onto the root's children, for motion the game plays: it plays a clip's
@@ -1059,23 +1041,7 @@ internal static class MotionEvaluator
     }
 
     /// <summary>Flips rotations onto the hemisphere of the bone's previous sample, so compression never goes the long way.</summary>
-    public static void Continuity(MotionClip clip)
-    {
-        for (var b = 0; b < clip.Bones; b++)
-        {
-            var previous = clip.Get(0, b).Rotation;
-            for (var i = 1; i < clip.Samples; i++)
-            {
-                var value = clip.Get(i, b);
-                if (Quaternion.Dot(previous, value.Rotation) < 0)
-                {
-                    value = value with { Rotation = -value.Rotation };
-                    clip.Set(i, b, value);
-                }
-                previous = value.Rotation;
-            }
-        }
-    }
+    public static void Continuity(MotionClip clip) => clip.KeepHemispheres();
 
     private static void ApplyOffset(MotionClip clip, MotionLayer layer, Dictionary<int, Track> tracks, float loop, float end, CancellationToken token)
     {
@@ -1103,7 +1069,7 @@ internal static class MotionEvaluator
                 var parentModel = parent >= 0 ? model[parent] : Quaternion.Identity;
                 if (tracks.TryGetValue(b, out var track))
                 {
-                    local = OffsetBone(local, parentModel, Sample(track.Frames, track.Values, track.Curves, frame, loop),
+                    local = OffsetBone(local, parentModel, Sample(track, frame, loop),
                         strength * NearKeys(layer, track.Frames, frame, loop), rotate, move, scale);
                     clip.Set(i, b, local);
                 }
@@ -1204,7 +1170,7 @@ internal static class MotionEvaluator
             }
             if (layer.Kind == MotionLayerKind.LookAt)
             {
-                MotionLooks.ApplyAt(skeleton, pose, layer, MotionLooks.Plan(skeleton, layer, index), LookTrack(layer, index), links?.For(layer.Key), frame,
+                MotionLooks.ApplyAt(skeleton, pose, layer, MotionLooks.Plan(skeleton, layer, index), LookTrack(layer, index, WrapOf(layer, loop)), links?.For(layer.Key), frame,
                     WrapOf(layer, loop), Weight(layer, frame, end));
                 continue;
             }
@@ -1228,13 +1194,13 @@ internal static class MotionEvaluator
                 var pull = Weight(layer, frame, end);
                 if (pull <= 0)
                     continue;
-                var keyed = Tracks(layer, index, null, false);
-                var space = ModelSpace(skeleton, pose);
                 var around = WrapOf(layer, loop);
+                var keyed = Tracks(layer, index, null, false, around);
+                var space = ModelSpace(skeleton, pose);
                 foreach (var resolved in ResolvePins(skeleton, layer, index, links))
                     if (!resolved.Pin.Planted && keyed.TryGetValue(resolved.Chain.End, out var pinTrack))
-                        PinSolver.Pin(skeleton, pose, space, resolved.Chain, resolved.Pin, Riding(resolved, space, frame),
-                            Sample(pinTrack.Frames, pinTrack.Values, pinTrack.Curves, frame, around), pull, resolved.Rest);
+                        PinLayers.Pin(skeleton, pose, space, resolved.Chain, resolved.Pin, Riding(resolved, space, frame),
+                            Sample(pinTrack, frame, around), pull, resolved.Rest);
                 continue;
             }
             if (layer.Kind == MotionLayerKind.Link)
@@ -1313,7 +1279,7 @@ internal static class MotionEvaluator
             if (layer.Kind == MotionLayerKind.Offset)
             {
                 var strength = Weight(layer, frame, end);
-                var tracks = Tracks(layer, index, mask, false);
+                var tracks = Tracks(layer, index, mask, false, wrap);
                 if (strength <= 0 || tracks.Count == 0)
                     continue;
                 var last = tracks.Keys.Max();
@@ -1322,7 +1288,7 @@ internal static class MotionEvaluator
                     var parent = skeleton.Bones[b].Parent;
                     var parentModel = parent >= 0 ? model[parent] : Quaternion.Identity;
                     if (tracks.TryGetValue(b, out var track))
-                        pose[b] = OffsetBone(pose[b], parentModel, Sample(track.Frames, track.Values, track.Curves, frame, wrap),
+                        pose[b] = OffsetBone(pose[b], parentModel, Sample(track, frame, wrap),
                             strength * NearKeys(layer, track.Frames, frame, wrap), rotate, move, scale);
                     model[b] = parent >= 0 ? Quaternion.Normalize(parentModel * pose[b].Rotation) : Quaternion.Normalize(pose[b].Rotation);
                 }
@@ -1332,11 +1298,11 @@ internal static class MotionEvaluator
             if (weight <= 0)
                 continue;
             if (rotate || scale)
-                foreach (var (b, track) in Tracks(layer, index, mask, false))
-                    pose[b] = PoseBone(pose[b], Sample(track.Frames, track.Values, track.Curves, frame, wrap), weight, rotate, scale);
+                foreach (var (b, track) in Tracks(layer, index, mask, false, wrap))
+                    pose[b] = PoseBone(pose[b], Sample(track, frame, wrap), weight, rotate, scale);
             if (move)
-                foreach (var (b, track) in Tracks(layer, index, mask, true))
-                    pose[b] = pose[b] with { Position = Vector3.Lerp(pose[b].Position, Sample(track.Frames, track.Values, track.Curves, frame, wrap).Position, weight) };
+                foreach (var (b, track) in Tracks(layer, index, mask, true, wrap))
+                    pose[b] = pose[b] with { Position = Vector3.Lerp(pose[b].Position, Sample(track, frame, wrap).Position, weight) };
         }
         if (hips.Hips >= 0)
             (pose[hips.Hara], pose[hips.Hips]) = CarryHips(pose[hips.Hara], pose[hips.Hips], hipsBefore);
@@ -1395,6 +1361,7 @@ internal static class MotionEvaluator
         var moved = MotionExpressionMixes.Moved(layer).Where(index.ContainsKey).Select(bone => index[bone]).ToArray();
         if (moved.Length == 0)
             return;
+        var mix = MotionExpressionMixes.Resolve(layer, index);
         var pose = new MotionTransform[clip.Bones];
         for (var i = 0; i < clip.Samples; i++)
         {
@@ -1406,7 +1373,7 @@ internal static class MotionEvaluator
                 continue;
             foreach (var b in moved)
                 pose[b] = clip.Get(i, b);
-            MotionExpressionMixes.Apply(pose, layer, index, weight);
+            MotionExpressionMixes.Play(pose, mix, weight);
             foreach (var b in moved)
                 clip.Set(i, b, pose[b]);
         }
@@ -1422,6 +1389,8 @@ internal static class MotionEvaluator
         var moved = Enumerable.Range(0, clip.Bones).Where(b => names.Contains(clip.Skeleton.Bones[b].Name)).ToArray();
         if (moved.Length == 0)
             return;
+        var mouth = layer.Mouth!;
+        var play = new MotionMouths.MouthPlay(mouth.Bases, mouth.Side, clip.Skeleton, index);
         var pose = new MotionTransform[clip.Bones];
         for (var i = 0; i < clip.Samples; i++)
         {
@@ -1433,7 +1402,7 @@ internal static class MotionEvaluator
                 continue;
             foreach (var b in moved)
                 pose[b] = clip.Get(i, b);
-            MotionMouths.Apply(pose, layer, clip.Skeleton, index, weight, frame);
+            play.Play(pose, MotionMouths.Vector(mouth, layer.Start, frame), weight);
             foreach (var b in moved)
                 clip.Set(i, b, pose[b]);
         }
@@ -1515,11 +1484,11 @@ internal static class MotionEvaluator
                 continue;
             if (rotate || scale)
                 foreach (var (b, track) in tracks)
-                    clip.Set(i, b, PoseBone(clip.Get(i, b), Sample(track.Frames, track.Values, track.Curves, frame, loop), weight, rotate, scale));
+                    clip.Set(i, b, PoseBone(clip.Get(i, b), Sample(track, frame, loop), weight, rotate, scale));
             if (move)
                 foreach (var (b, track) in positions)
                 {
-                    var target = Sample(track.Frames, track.Values, track.Curves, frame, loop);
+                    var target = Sample(track, frame, loop);
                     var value = clip.Get(i, b);
                     clip.Set(i, b, value with { Position = Vector3.Lerp(value.Position, target.Position, weight) });
                 }
@@ -1567,7 +1536,7 @@ internal static class MotionEvaluator
     /// </summary>
     private static List<ResolvedPin> ResolvePins(SkeletonDescription skeleton, MotionLayer layer, Dictionary<string, int> index, MotionLinkSet? links)
     {
-        PinChains.Check(skeleton, layer);
+        PinLayers.Check(skeleton, layer);
         var pins = new List<ResolvedPin>(layer.Pins.Length);
         foreach (var pin in layer.Pins)
         {
@@ -1575,7 +1544,7 @@ internal static class MotionEvaluator
             LinkTrack? partner = null;
             if (pin.Partner != null && (partner = links?.For(MotionPins.TrackKey(layer.Key, pin.Bone))) == null)
                 continue;
-            var chain = PinChains.Chain(skeleton, index, pin);
+            var chain = PinLayers.Chain(skeleton, index, pin);
             pins.Add(new(pin, chain, MotionPins.OwnRelativeTo(pin) is { } riding ? index[riding] : -1, PinSolver.Rest(skeleton, index, chain), partner,
                 chain.Shape == PinChainShape.None ? [] : PinFingers.Bones(skeleton, pin)));
         }
@@ -1597,7 +1566,7 @@ internal static class MotionEvaluator
     {
         var skeleton = clip.Skeleton;
         var pins = ResolvePins(skeleton, layer, index, links);
-        var tracks = Tracks(layer, index, null, false);
+        var tracks = Tracks(layer, index, null, false, wrap);
         var keyed = new Track?[pins.Count];
         var planted = new PlantedPath?[pins.Count];
         var changed = new SortedSet<int>();
@@ -1616,8 +1585,9 @@ internal static class MotionEvaluator
         if (changed.Count == 0)
             return;
         // The fingers' held turns, read before this layer changes the clip: each planted stretch's, or each key's.
+        var flowing = MotionFlow.Frames(layer);
         var stretchTurns = new Quaternion[pins.Count][][];
-        var keyTurns = new MotionTransform[pins.Count][][];
+        var keyTurns = new Track[pins.Count][];
         for (var p = 0; p < pins.Count; p++)
         {
             if (pins[p].Fingers.IsEmpty)
@@ -1625,7 +1595,8 @@ internal static class MotionEvaluator
             if (planted[p] is { } path)
                 stretchTurns[p] = PinFingers.StretchTurns(clip, path, pins[p].Fingers);
             else if (keyed[p] is { } track)
-                keyTurns[p] = PinFingers.KeyTurns(clip, track.Frames, pins[p].Fingers);
+                keyTurns[p] = [.. PinFingers.KeyTurns(clip, track.Frames, pins[p].Fingers)
+                    .Select(turns => track with { Values = turns, Flows = MotionFlow.Of(flowing, track.Frames, turns, track.Curves, wrap) })];
         }
         // A planted foot set on the floor stays out of it where its hold eases off, rather than dropping into it with the motion.
         var soles = new FootSole?[pins.Count];
@@ -1657,23 +1628,23 @@ internal static class MotionEvaluator
                     var hold = path.Hold(i);
                     var aim = path.Target(i) is not { } held ? raised : hold >= 1 ? held : PinPlanting.OutOfFloor(Lerp(raised, held, hold), sole);
                     if (aim != motion)
-                        PinSolver.Pin(skeleton, local, model, pin.Chain, pin.Pin, -1, aim, weight, pin.Rest);
+                        PinLayers.Pin(skeleton, local, model, pin.Chain, pin.Pin, -1, aim, weight, pin.Rest);
                 }
                 else if (planted[p] is { } other)
                 {
                     if (other.Target(i) is { } held)
                     {
                         var hold = weight * other.Hold(i);
-                        PinSolver.Pin(skeleton, local, model, pin.Chain, pin.Pin, Riding(pin, model, frame), held, hold, pin.Rest);
+                        PinLayers.Pin(skeleton, local, model, pin.Chain, pin.Pin, Riding(pin, model, frame), held, hold, pin.Rest);
                         if (stretchTurns[p] is { } turns)
                             PinFingers.Hold(skeleton, local, model, pin.Fingers, j => PinFingers.Held(other, turns, j, i), hold);
                     }
                 }
                 else if (keyed[p] is { } track)
                 {
-                    PinSolver.Pin(skeleton, local, model, pin.Chain, pin.Pin, Riding(pin, model, frame), Sample(track.Frames, track.Values, track.Curves, frame, wrap), weight, pin.Rest);
+                    PinLayers.Pin(skeleton, local, model, pin.Chain, pin.Pin, Riding(pin, model, frame), Sample(track, frame, wrap), weight, pin.Rest);
                     if (keyTurns[p] is { } turns)
-                        PinFingers.Hold(skeleton, local, model, pin.Fingers, j => Sample(track.Frames, turns[j], track.Curves, frame, wrap).Rotation, weight);
+                        PinFingers.Hold(skeleton, local, model, pin.Fingers, j => Sample(turns[j], frame, wrap).Rotation, weight);
                 }
             }
             foreach (var b in changed)
@@ -1691,14 +1662,14 @@ internal static class MotionEvaluator
     private static ResolvedLink? ResolveLink(SkeletonDescription skeleton, MotionLink link, Dictionary<string, int> index)
     {
         var pin = MotionLinks.AsPin(link);
-        var chain = PinChains.Chain(skeleton, index, pin);
+        var chain = PinLayers.Chain(skeleton, index, pin);
         return chain.Shape == PinChainShape.None ? null : new(pin, chain, PinSolver.Rest(skeleton, index, chain));
     }
 
     /// <summary>
     /// One link on one pose (<paramref name="local"/> and its <paramref name="model"/> space, kept in step) at timeline
     /// <paramref name="frame"/>: aims the bone where the partner's edit takes it (<see cref="MotionLinks.Aim"/>) and bends the chain
-    /// toward that by <paramref name="weight"/>, which <see cref="PinSolver.Pin"/> eases itself. False, the pose untouched, when the
+    /// toward that by <paramref name="weight"/>, which <see cref="PinLayers.Pin"/> eases itself. False, the pose untouched, when the
     /// partner's edit leaves the bone where it is.
     /// </summary>
     private static bool LinkAt(SkeletonDescription skeleton, MotionTransform[] local, MotionTransform[] model, ResolvedLink link, LinkTrack track,
@@ -1709,7 +1680,7 @@ internal static class MotionEvaluator
         var aim = MotionLinks.Aim(current, before, after, link.Pin.HoldTurn);
         if (aim == current)
             return false;
-        PinSolver.Pin(skeleton, local, model, link.Chain, link.Pin, -1, aim, weight, link.Rest);
+        PinLayers.Pin(skeleton, local, model, link.Chain, link.Pin, -1, aim, weight, link.Rest);
         return true;
     }
 
@@ -1939,9 +1910,9 @@ internal static class MotionEvaluator
 
     /// <summary>
     /// Each keyed bone's keys, by bone index: every key that names the bone, or with
-    /// <paramref name="positions"/> only those that move it.
+    /// <paramref name="positions"/> only those that move it; made to sample round the loop length <paramref name="wrap"/> (<see cref="WrapOf"/>).
     /// </summary>
-    private static Dictionary<int, Track> Tracks(MotionLayer layer, Dictionary<string, int> index, HashSet<int>? mask, bool positions)
+    private static Dictionary<int, Track> Tracks(MotionLayer layer, Dictionary<string, int> index, HashSet<int>? mask, bool positions, float wrap)
     {
         var frames = new Dictionary<int, List<int>>();
         var values = new Dictionary<int, List<MotionTransform>>();
@@ -1966,13 +1937,13 @@ internal static class MotionEvaluator
                 curves[bone].Add(curve);
             }
         }
-        return frames.ToDictionary(pair => pair.Key, pair => new Track(pair.Value.ToArray(), values[pair.Key].ToArray(), curves[pair.Key].ToArray()));
+        var flowing = MotionFlow.Frames(layer);
+        return frames.ToDictionary(pair => pair.Key, pair => TrackOf(flowing, pair.Value.ToArray(), values[pair.Key].ToArray(), curves[pair.Key].ToArray(), wrap));
     }
 
     private static MotionTransform Normalized(MotionTransform value) => value with { Rotation = Quaternion.Normalize(value.Rotation) };
 
-    internal static InvalidDataException Missing(string bone) =>
-        new($"This animation's skeleton has no bone {AnimationPresentation.BoneName(bone)}.");
+    internal static InvalidDataException Missing(string bone) => MotionMath.Missing(bone);
 
     private static bool Finite(Vector3 value) => float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
 
@@ -1984,10 +1955,9 @@ internal static class MotionEvaluator
     private static bool InScale(BoneTransform value) =>
         value.Scale.X is >= MinScale and <= MaxScale && value.Scale.Y is >= MinScale and <= MaxScale && value.Scale.Z is >= MinScale and <= MaxScale;
 
-    private static Vector3 Divide(Vector3 value, Vector3 by) => new(
-        Math.Abs(by.X) < 1e-12f ? value.X : value.X / by.X,
-        Math.Abs(by.Y) < 1e-12f ? value.Y : value.Y / by.Y,
-        Math.Abs(by.Z) < 1e-12f ? value.Z : value.Z / by.Z);
+    /// <summary>A bone's keys to <see cref="Sample(Track, float, float)"/> round the loop length <paramref name="wrap"/>, those at <paramref name="flowing"/> going on as Flow (<see cref="MotionFlow.Frames"/>).</summary>
+    internal static Track TrackOf(HashSet<int>? flowing, int[] frames, MotionTransform[] values, MotionCurve?[] curves, float wrap) =>
+        new(frames, values, curves, MotionFlow.Of(flowing, frames, values, curves, wrap));
 
-    internal sealed record Track(int[] Frames, MotionTransform[] Values, MotionCurve?[] Curves);
+    internal sealed record Track(int[] Frames, MotionTransform[] Values, MotionCurve?[] Curves, MotionFlow?[]? Flows = null);
 }

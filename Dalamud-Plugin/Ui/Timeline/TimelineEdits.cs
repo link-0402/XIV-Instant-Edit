@@ -369,6 +369,29 @@ internal static class TimelineEdits
     public static TimelineDocument ReplaceMotion(TimelineDocument doc, MotionReplacement replacement, bool scaleEvents, TimelineDocument? loaded = null) =>
         SetLength(doc with { Replacement = replacement, Motion = [], Cuts = null }, replacement.Frames, scaleEvents, loaded);
 
+    /// <summary>
+    /// Puts a motion that holds the timeline as it played and another clip after it in place of the clip's: like
+    /// <see cref="ReplaceMotion"/>, but the events stay on their frames, as the motion before them does, even back at the loaded length
+    /// (the motion holds the cuts that moved them). The layers that follow a partner (<see cref="MotionAppend.StaysLive"/>), which the motion
+    /// can't hold, stay as they are on the part that was there. With <paramref name="blend"/> a natural blend part leads from one into the other;
+    /// without that part they play right after each other, as an append without it does.
+    /// </summary>
+    public static TimelineDocument AppendMotion(TimelineDocument doc, MotionReplacement replacement, TimelineDocument? loaded = null, AppendedBlend? blend = null)
+    {
+        MotionCuts? cuts = null;
+        var length = replacement.Frames;
+        if (blend is { At: var at } && at > 0 && at + 1 < length && Math.Min(blend.Frames, TimelineDocument.MaxLength - length + 1) is > 0 and var frames)
+        {
+            var none = new MotionJoin(0, JoinPlacement.Centered, Clear: true);
+            // The blend's own frames don't follow on from the part before, so the join without it stays the plain one.
+            cuts = new MotionCuts(length, [new(0, at), new(at + 1, at + 1 + frames, Blend: true, Natural: true), new(at + 1, length)], [none, none]);
+            length += frames - 1;
+        }
+        var appended = Resized(doc with { Replacement = replacement, Motion = [], Cuts = cuts }, length, false, loaded, null, out _, false,
+            putBack: false);
+        ImmutableArray<MotionLayer> partnered = doc.Motion.IsDefault ? [] : [.. doc.Motion.Where(MotionAppend.StaysLive)];
+        return partnered.IsEmpty ? appended : appended with { Motion = partnered };
+    }
 
     /// <summary>
     /// Goes back to the clip's own motion and its loaded length (Use the clip's motion). The Motion keys layer's changes were made on
@@ -497,7 +520,10 @@ internal static class TimelineEdits
                 continue;
             // Retimed fits the fades into the new span.
             var scaled = CutEdits.Retimed(layer with { FadeIn = Fade(layer.FadeIn), FadeOut = Fade(layer.FadeOut) }, Map, Inside, out _, plan);
-            layers[i] = MotionEvaluator.ReachesEnd(layer, old) && scaled.Start < length ? scaled with { End = length } : scaled;
+            // A layer may have ended a little past the old end: cut to the new one, its fades and weight points come inside with it.
+            layers[i] = MotionEvaluator.ReachesEnd(layer, old) && scaled.Start < length
+                ? CutEdits.Fit(scaled with { End = length }, scaled.Weights.Select(point => point.Frame > length ? point with { Frame = length } : point))
+                : scaled;
         }
         return layers.ToImmutable();
     }
@@ -903,7 +929,10 @@ internal static class TimelineEdits
         return true;
     }
 
-    /// <summary>Field-by-field equality, comparing values by content rather than by dictionary instance.</summary>
+    /// <summary>
+    /// Field-by-field equality, comparing values by content rather than by dictionary instance. <see cref="TimelineEvent.Follows"/> is left
+    /// out: only the editor knows it, and unlinking a copy changes nothing that plays.
+    /// </summary>
     public static bool Same(TimelineEvent a, TimelineEvent b)
     {
         if (ReferenceEquals(a, b))
@@ -912,7 +941,8 @@ internal static class TimelineEdits
             a.Resizable != b.Resizable || a.Path != b.Path || a.Access != b.Access || a.LockReason != b.LockReason ||
             a.Conditional != b.Conditional || a.Group != b.Group || a.CloneOf != b.CloneOf || a.Loop != b.Loop || !Equals(a.Look, b.Look) ||
             a.Pin != b.Pin || !Equals(a.Place, b.Place) || !SameSource(a.Source, b.Source) || a.Pack != b.Pack || a.LipsOf != b.LipsOf ||
-            a.MouthOpen != b.MouthOpen || !LipWeights.Same(a.Weights, b.Weights) || a.HitsOf != b.HitsOf)
+            a.MouthOpen != b.MouthOpen || !LipWeights.Same(a.Weights, b.Weights) || a.HitsOf != b.HitsOf ||
+            a.Speed != b.Speed)
             return false;
         if (ReferenceEquals(a.Values, b.Values))
             return true;

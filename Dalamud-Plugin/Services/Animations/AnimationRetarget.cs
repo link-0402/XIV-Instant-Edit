@@ -1,13 +1,15 @@
 using System.Collections.Immutable;
 using System.Numerics;
 using InstantEdit.Models;
+using InstantEdit.Services.Animations.Motion;
 
 namespace InstantEdit.Services.Animations;
 
 /// <summary>
 /// Exact-name retargeting: rest-relative, or for a rebuild for another race (<c>convertsRace</c>) as the game converts a clip
 /// borrowed from another race, local rotations copied and translations mapped by the rests' lengths (<see cref="Convert"/>), then
-/// the feet planted (<see cref="RaceFeet"/>). Missing animated bones are errors, never discarded
+/// the feet planted (<see cref="RaceFeet"/>); an additive clip (<c>blendHint</c> not 0) stays rest-relative, and so does a bone the
+/// other race hangs from another one (<see cref="Rehang"/>). Missing animated bones are errors, never discarded
 /// tracks, unless the caller chose a target that leaves them out: a missing bone between two
 /// kept ones still moves its kept descendants, since their motion is collapsed through it.
 /// </summary>
@@ -27,18 +29,25 @@ internal sealed class AnimationRetarget
     // of the two rests' heights, every other bone 1. Kept 1:1, a lying or sitting pose of a taller race sank by the whole
     // difference (7.8 cm, Hyur male onto Miqo'te female, seen in game 2026-10-27).
     private readonly float[] placementScales;
-    public AnimationRetarget(SkeletonDescription source, SkeletonDescription target, AnimationChannels channels, bool dropMissing = false, bool convertsRace = false)
+    // Set for the bones another race hangs from another bone, additive clips included.
+    private readonly Rehang?[] rehangs;
+    public AnimationRetarget(SkeletonDescription source, SkeletonDescription target, AnimationChannels channels, bool dropMissing = false, bool convertsRace = false,
+        sbyte blendHint = 0)
     {
         AnimationSkeleton.Validate(source); AnimationSkeleton.Validate(target);
+        // An additive clip stores moves off the reference, not poses: the source's rotations copied would turn a bone without motion by
+        // what the two rests differ, so its moves are laid on the target's rest.
+        var changesRace = convertsRace;
+        convertsRace = convertsRace && blendHint == 0;
         this.source = source; this.target = target; this.dropMissing = dropMissing; this.convertsRace = convertsRace;
-        // The rests of two races differ 6-9 degrees at the hips and legs: a rest-relative rebuild floated a standing clip's feet
-        // 5-8 cm and tilted them up to 15 degrees, the game's own conversion 1-2 cm (measured in game 2026-11-25).
-        feet = convertsRace ? RaceFeet.For(source, target) : null;
         // The game copies a tracked bone's rotation even where it is the source's rest, which is not the target's; only an untracked
         // bone sits at the target's rest. A binding that lists no tracks binds every bone.
         tracked = new bool[source.Bones.Length];
         foreach (var bone in channels.Bones.Where(b => b >= 0 && b < tracked.Length)) tracked[bone] = true;
         if (channels.Bones.IsDefaultOrEmpty) Array.Fill(tracked, true);
+        // The rests of two races differ 6-9 degrees at the hips and legs: a rest-relative rebuild floated a standing clip's feet
+        // 5-8 cm and tilted them up to 15 degrees, the game's own conversion 1-2 cm (measured in game 2026-11-25).
+        feet = convertsRace ? RaceFeet.For(source, target, tracked) : null;
         var targetNames = target.Bones.Select((b, i) => (b.Name, i)).ToDictionary(b => b.Name, b => b.i, StringComparer.Ordinal);
         BoneMap = source.Bones.Select(b => targetNames.GetValueOrDefault(b.Name, -1)).ToArray();
         FloatMap = channels.Floats.Select(i => Unique(target.FloatNames, source.FloatNames[i], "float channel")).ToArray();
@@ -47,6 +56,7 @@ internal sealed class AnimationRetarget
         sourceRest = new BoneTransform[source.Bones.Length]; targetRest = new BoneTransform[source.Bones.Length];
         targetHelpers = new Matrix4x4[source.Bones.Length];
         placementScales = new float[source.Bones.Length];
+        rehangs = new Rehang?[source.Bones.Length];
         var sharedTargets = BoneMap.Where(i => i >= 0).ToHashSet();
         sourceReferences = source.Bones.Select(x => x.Reference).ToArray();
         targetReferences = target.Bones.Select(x => x.Reference).ToArray();
@@ -61,6 +71,7 @@ internal sealed class AnimationRetarget
             sourceRest[i] = Collapse(source, sourceReferences, i, a);
             targetRest[i] = Collapse(target, targetReferences, BoneMap[i], b);
             placementScales[i] = PlacementScale(a < 0 || source.Bones[a].Parent < 0, sourceRest[i], targetRest[i]);
+            if (changesRace && (a < 0 ? -1 : BoneMap[a]) != b) rehangs[i] = Rehang.Between(source, i, a, target, BoneMap[i], b);
             var helper = Matrix4x4.Identity;
             for (var p = target.Bones[BoneMap[i]].Parent; p != b; p = target.Bones[p].Parent) helper *= Matrix(target.Bones[p].Reference);
             if (!Matrix4x4.Invert(helper, out targetHelpers[i])) throw new InvalidDataException("A bone in the target skeleton has zero scale.");
@@ -110,7 +121,7 @@ internal sealed class AnimationRetarget
             var i = sourceForTarget[dest]; if (i < 0) continue;
             var sample = Collapse(source, values, i, sourceAncestors[i]);
             if (!Meaningful(sample, sourceRest[i]) && !(convertsRace && tracked[i])) continue;
-            if ((sourceAncestors[i] < 0 ? -1 : BoneMap[sourceAncestors[i]]) != targetAncestors[i])
+            if (rehangs[i] == null && (sourceAncestors[i] < 0 ? -1 : BoneMap[sourceAncestors[i]]) != targetAncestors[i])
             {
                 var sourceGlobal = Collapse(source, values, i, -1);
                 var sourceGlobalRest = Collapse(source, sourceReferences, i, -1);
@@ -124,11 +135,38 @@ internal sealed class AnimationRetarget
                 result[dest] = Decompose(Matrix(targetGlobal) * inverseParent);
                 continue;
             }
-            var retargeted = convertsRace ? Convert(sample, sourceRest[i], targetRest[i]) : Transfer(sample, sourceRest[i], targetRest[i], placementScales[i]);
+            var retargeted = rehangs[i] is { } hung ? hung.Lay(sample, sourceRest[i], targetRest[i])
+                : convertsRace ? Convert(sample, sourceRest[i], targetRest[i]) : Transfer(sample, sourceRest[i], targetRest[i], placementScales[i]);
             result[dest] = Decompose(Matrix(retargeted) * targetHelpers[i]);
         }
         feet?.Plant(values, result);
         return result;
+    }
+    /// <summary>
+    /// How the move of a bone off its rest goes onto a race that hangs it from another bone (the IVCS pec bones: j_sebo_b on some races,
+    /// j_sebo_c on the others). The bone follows its parent there and keeps its own move in the body's axes: <paramref name="Turn"/> is
+    /// from its parent's axes at rest to the other's, <paramref name="Scale"/> the ratio of the heights it rests at. Copied, its rotation
+    /// would be off by what the two rests differ (83 degrees); moved in model space, it left a body of another size.
+    /// </summary>
+    internal readonly record struct Rehang(Quaternion Turn, float Scale)
+    {
+        /// <summary>For <paramref name="bone"/> under <paramref name="parent"/> (-1: none) and <paramref name="targetBone"/> under <paramref name="targetParent"/>, the bones the moves are relative to.</summary>
+        internal static Rehang Between(SkeletonDescription source, int bone, int parent, SkeletonDescription target, int targetBone, int targetParent)
+        {
+            var from = MotionEvaluator.ModelSpace(source, source.Bones.Select(b => MotionTransform.From(b.Reference)).ToArray());
+            var to = MotionEvaluator.ModelSpace(target, target.Bones.Select(b => MotionTransform.From(b.Reference)).ToArray());
+            var turn = Quaternion.Inverse(targetParent < 0 ? Quaternion.Identity : to[targetParent].Rotation) * (parent < 0 ? Quaternion.Identity : from[parent].Rotation);
+            return new(Quaternion.Normalize(turn), PlacementScale(true, from[bone].ToBone(), to[targetBone].ToBone()));
+        }
+        /// <summary><paramref name="value"/>'s move off <paramref name="sourceRest"/>, laid on <paramref name="targetRest"/>.</summary>
+        internal BoneTransform Lay(BoneTransform value, BoneTransform sourceRest, BoneTransform targetRest)
+        {
+            if (Math.Abs(sourceRest.Scale.X * sourceRest.Scale.Y * sourceRest.Scale.Z) < 1e-12f)
+                throw new InvalidDataException("Can't retarget from a reference pose with zero scale.");
+            return new(targetRest.Position + Vector3.Transform(value.Position - sourceRest.Position, Turn) * Scale,
+                Quaternion.Normalize(Turn * value.Rotation * Quaternion.Inverse(sourceRest.Rotation) * Quaternion.Inverse(Turn) * targetRest.Rotation),
+                targetRest.Scale * (value.Scale / sourceRest.Scale));
+        }
     }
     /// <summary>
     /// The value the game plays on <paramref name="targetRest"/> for <paramref name="value"/>, a track of a clip made on
@@ -140,9 +178,14 @@ internal sealed class AnimationRetarget
     {
         if (Math.Abs(sourceRest.Scale.X * sourceRest.Scale.Y * sourceRest.Scale.Z) < 1e-12f)
             throw new InvalidDataException("Can't retarget from a reference pose with zero scale.");
-        var (from, to) = (sourceRest.Position.Length(), targetRest.Position.Length());
+        return new(ConvertPosition(value.Position, sourceRest.Position, targetRest.Position), value.Rotation, targetRest.Scale * (value.Scale / sourceRest.Scale));
+    }
+    /// <summary><see cref="Convert"/>'s translation: where a bone at <paramref name="value"/> on a body resting at <paramref name="sourceRest"/> goes on one resting at <paramref name="targetRest"/>.</summary>
+    internal static Vector3 ConvertPosition(Vector3 value, Vector3 sourceRest, Vector3 targetRest)
+    {
+        var (from, to) = (sourceRest.Length(), targetRest.Length());
         var ratio = from < 1e-5f || to < 1e-5f ? 1 : to / from;
-        return new(targetRest.Position + (value.Position - sourceRest.Position) * ratio, value.Rotation, targetRest.Scale * (value.Scale / sourceRest.Scale));
+        return targetRest + (value - sourceRest) * ratio;
     }
     /// <summary>
     /// For a bone at the top of the skeleton (<paramref name="placement"/>) that stands above the root at rest, the ratio of
@@ -182,7 +225,7 @@ internal sealed class AnimationRetarget
         return new(pose.Position - Vector3.Transform(reference.Position, rotation), rotation, pose.Scale / reference.Scale);
     }
     /// <summary><see cref="Encode(BoneTransform, BoneTransform, sbyte)"/> on values, for loops over every sample of a clip.</summary>
-    internal static Motion.MotionTransform Encode(Motion.MotionTransform pose, Motion.MotionTransform reference, sbyte hint)
+    internal static MotionTransform Encode(MotionTransform pose, MotionTransform reference, sbyte hint)
     {
         if (hint == 0) return pose;
         if (hint is not (1 or 2)) throw new InvalidDataException("Unsupported animation blend mode.");

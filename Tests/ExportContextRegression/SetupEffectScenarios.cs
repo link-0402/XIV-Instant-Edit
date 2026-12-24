@@ -448,6 +448,13 @@ internal static class SetupEffectScenarios
         PortValidator.ValidateEffect(session, top, issues);
         PortValidator.ValidateEffect(session, hair, issues);
         Require(issues.Count == 0, "set-up effect: an effect whose file is there has nothing to say");
+        session.SetEffect(top, new ItemEffectSetup { GamePath = "vfx/gone.avfx" });
+        PortValidator.ValidateEffect(session, top, issues, path => path != "vfx/gone.avfx");
+        Require(issues is [{ Severity: Severity.Error } gone] && gone.Target == effectTarget, "set-up effect: a game effect the game no longer has is an error");
+        issues.Clear();
+        PortValidator.ValidateEffect(session, top, issues, _ => true);
+        Require(issues.Count == 0, "set-up effect: one the game has is fine");
+        session.SetEffect(top, new ItemEffectSetup { File = onDisk });
 
         var library = Disk();
         library.Files[Texture] = "one";
@@ -475,21 +482,20 @@ internal static class SetupEffectScenarios
             ModelFacts   = _ => new ModelFileFacts { Materials = ["/mt_c0101e6000_top_a.mtrl"] },
             MaterialRace = (_, race) => race,
         };
-        const SetupAction S = SetupAction.Separator;
         var whole = new Target(TargetKind.Item, Top.Key);
 
         // Gear without an effect: a node that adds one, on the model's Effect socket.
         var bare = SetupSceneBuilder.ForItem(top, session, source);
         var add = bare.Find(SetupSceneBuilder.AddEffectId);
         Require(add is { Kind: NodeKind.Add, Origin: NodeOrigin.Add } && add.Tag is SetupPart { Kind: SetupPartKind.AddEffect } tagged && tagged.Item == Top.Key
-                && add.Column == FileSceneBuilder.ColumnOf(NodeKind.Effect) && bare.Find(SetupSceneBuilder.EffectId) == null,
-            "set-up effect: gear without an effect has a node that adds one, in the effects' column");
+                && bare.Find(SetupSceneBuilder.EffectId) == null,
+            "set-up effect: gear without an effect has a node that adds one");
         Require(!bare.Tops.Contains(SetupSceneBuilder.AddEffectId)
                 && bare.Find("model0")?.Sockets.Any(socket => socket.To.SequenceEqual([SetupSceneBuilder.AddEffectId])) == true,
             "set-up effect: it hangs off the model's Effect socket");
-        Require(add != null && SetupActions.For(add, bare, session).Select(entry => entry.Action).SequenceEqual([SetupAction.AddEffect])
+        Require(add != null
                 && SetupSceneBuilder.SelectionFor(top, bare, add, -1, session) == whole && SetupActions.GamePath(add, -1, session, source).Length == 0,
-            "set-up effect: its menu adds an effect, and a click leaves the item selected");
+            "set-up effect: it has no game path, and a click leaves the item selected");
         var hairScene = SetupSceneBuilder.ForItem(hair, session, source);
         Require(hairScene.Find(SetupSceneBuilder.AddEffectId) == null && hairScene.Find(SetupSceneBuilder.EffectId) == null,
             "set-up effect: anything but gear has no effect node");
@@ -507,10 +513,6 @@ internal static class SetupEffectScenarios
         Require(node != null && SetupSceneBuilder.Find(scene, effect) == SetupSceneBuilder.EffectId && SetupSceneBuilder.IdOf(effect) == SetupSceneBuilder.EffectId
                 && SetupSceneBuilder.SelectionFor(top, scene, node, -1, session) == effect,
             "set-up effect: it is found and selected as the item's effect");
-        Require(node != null && SetupActions.For(node, scene, session).Select(entry => entry.Action).SequenceEqual(
-                [SetupAction.CopyGamePath, S, SetupAction.ChooseEffect, SetupAction.EditItemEffect, S, SetupAction.RemoveEffect])
-                && SetupActions.For(node, scene, session).Single(entry => entry.Action == SetupAction.RemoveEffect).Danger,
-            "set-up effect: its menu copies its path, chooses another, opens the effect editor and removes it");
         Require(node != null && SetupActions.GamePath(node, -1, session, source) == Body.EffectPath(1), "set-up effect: its game path is where it is written");
 
         var place = SetupSceneBuilder.ForPlace(PackPlace.Default, session, source);

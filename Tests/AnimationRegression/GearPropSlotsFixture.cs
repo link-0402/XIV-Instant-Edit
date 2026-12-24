@@ -5,7 +5,7 @@ using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Ui.Timeline;
 
 /// <summary>
-/// The game prop slots a gear model that bends rides on: the shipped list, the stable start of the search, the walk
+/// The game prop slots a gear model that bends rides on: the stable start of the search, the walk
 /// past busy and clashing slots, and the busy and clash rules.
 /// </summary>
 internal static class GearPropSlotsFixture
@@ -430,7 +430,6 @@ internal static class GearPropSlotsFixture
 
     private static void Slots(Action<bool, string> check)
     {
-        check(GearPropSlots.All.Length == 1 && GearPropSlots.All[0] == new GearPropSlot(1912, 1, "msg"), "the shipped slot list is w1912 b0001, code msg");
         check(GearPropSlots.SkeletonPath(1912) == "chara/weapon/w1912/skeleton/base/b0001/skl_w1912b0001.sklb", "a slot's skeleton path");
         check(GearPropSlots.PapPath(1912) == "chara/weapon/w1912/animation/a0001/wp_common/resident/weapon.pap", "a slot's pap path");
         check(GearPropSlots.Of(1912, 1) == GearPropSlots.All[0] && GearPropSlots.Of(1912, 2) is null && GearPropSlots.Of(1, 1) is null, "a slot is found by set and body");
@@ -439,7 +438,6 @@ internal static class GearPropSlotsFixture
         check(first == GearPropSlots.Start("Ring Mod", "chara/equipment/e0001/model/c0101e0001_top.mdl"), "the start is stable for the same input");
         check(first >= 0 && first < GearPropSlots.All.Length, "the start is inside the list");
         var two = ImmutableArray.Create(new GearPropSlot(1, 1, "aaa"), new GearPropSlot(2, 1, "bbb"));
-        check(GearPropSlots.Start("", "") == (int)(2166136261u % (uint)GearPropSlots.All.Length), "the empty input hashes to the FNV offset");
 
         var s0 = two[0];
         var s1 = two[1];

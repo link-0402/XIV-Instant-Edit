@@ -33,8 +33,6 @@ internal sealed class AnimationRecorder : IDisposable
     public const string CustomizePlusPaused = "paused";
     /// <summary>The take's source entry naming body bones something scaled while recording (see <see cref="RecordingScale"/>).</summary>
     public const string ScaledBonesSource = "scaledBones";
-    // GPose copies the player into this slot; the overworld player is hidden while posing.
-    private const int GPosePlayerIndex = 201;
     private const int MaximumPartials = 16;
     // Customize+ rebinds a paused character to the empty profile in the render that follows the
     // pause, so the pose read at the next update is the first without its changes. The other two
@@ -154,7 +152,8 @@ internal sealed class AnimationRecorder : IDisposable
     {
         if (subject == RecordingSubject.Target)
             return clientState.IsGPosing ? targets.GPoseTarget : targets.Target;
-        if (clientState.IsGPosing && objects[GPosePlayerIndex] is { } posed) return posed;
+        // GPose copies the player; the overworld player is hidden while posing.
+        if (clientState.IsGPosing && objects[Actors.YourCopy.Index] is { } posed) return posed;
         return objects.LocalPlayer;
     }
 

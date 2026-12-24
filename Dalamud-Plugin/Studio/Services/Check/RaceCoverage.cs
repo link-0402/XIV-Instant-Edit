@@ -180,7 +180,7 @@ internal sealed partial class ModCheck
             var detail = missing.Length == 0
                 ? $"The {name} skin material is available for every race that wears this model ({providers})."
                 : _input.Collection is null
-                    ? $"The model uses the {name} skin material, which the game doesn't have for {missingRaces}. It needs a body mod that provides it."
+                    ? $"The model uses the {name} skin material, which the game doesn't have for {missingRaces}. It needs a body mod that provides it.{CollectionHint}"
                     : (providedRaces.Length > 0 ? $"{providers} provide{(providers.Contains(',') ? string.Empty : "s")} the {name} skin material for {providedRaces}, but it" : $"The {name} skin material")
                     + $" is missing for {missingRaces}{(playerMissing ? ", including your character" : string.Empty)}. Skin parts of the model won't show without a body mod that provides it.";
             AddFinding($"X001:{name}", "X001", CheckCategory.Dependencies, severity, "Skin material dependency", detail, statuses[0].Path,

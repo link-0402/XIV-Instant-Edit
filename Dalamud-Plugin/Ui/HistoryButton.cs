@@ -15,6 +15,9 @@ internal sealed class HistoryButton(HistoryLog log, Func<HistoryUndoFlow?> flow,
     private HistoryEntry? _pending;
     private HistoryUndoFlow? _flow;
     private bool _began;
+    // What FindShown looked up last, and for what.
+    private (object Result, bool Ready, (int, int) Counts)? _shownFor;
+    private HistoryEntry? _shown;
 
     /// <summary>The window that draws this button's questions (<see cref="HistoryPrompt.Draw"/>).</summary>
     public string Owner => owner;
@@ -42,6 +45,18 @@ internal sealed class HistoryButton(HistoryLog log, Func<HistoryUndoFlow?> flow,
 
     /// <summary>The entry <paramref name="find"/> picks from the log, or null when the button keeps its own undo.</summary>
     public HistoryEntry? Find(Func<IReadOnlyList<HistoryEntry>, HistoryEntry?> find) => Entries is { } entries ? find(entries) : null;
+
+    /// <summary>
+    /// <see cref="Find"/> for a button drawn every frame under <paramref name="result"/>: the log's entries are read again only for another
+    /// result or once their number or how many are undone changed.
+    /// </summary>
+    public HistoryEntry? FindShown(object result, Func<IReadOnlyList<HistoryEntry>, HistoryEntry?> find)
+    {
+        var state = (Result: result, Ready: flow() is not null && log.UndoReady, log.Counts);
+        if (_shownFor is not { } last || !ReferenceEquals(last.Result, result) || last.Ready != state.Ready || last.Counts != state.Counts)
+            (_shownFor, _shown) = (state, Find(find));
+        return _shown;
+    }
 
     /// <summary>
     /// Undoes <paramref name="entry"/> (a texture row back to before <paramref name="save"/>) through the flow; <paramref name="beforeRun"/> goes

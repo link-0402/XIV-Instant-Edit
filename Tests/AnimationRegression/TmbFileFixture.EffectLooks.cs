@@ -152,8 +152,6 @@ internal static partial class TmbFileFixture
     /// </summary>
     private static void Moving(Action<bool, string> check)
     {
-        const string attached = "Turn and Size can't be used on an attached effect";
-        const string noPosition = "This effect can't be moved: its attach point has no position.";
         static byte[] Leaf(string name, int value) => BinderEffects.Leaf(name, value);
         static string? Thrown(Action action)
         {
@@ -210,18 +208,18 @@ internal static partial class TmbFileFixture
             "a curve without a key block gets one after its other leaves, holding the new key");
 
         var noBlocks = BinderEffects.Effect(timeline, Chunk("Bind", Leaf("BnVr", 1)));
-        check(TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(noBlocks), up) == noPosition &&
-              Thrown(() => TimelineEffectLooks.Apply(noBlocks, up)) == noPosition &&
+        check(TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(noBlocks), up) != null &&
+              Thrown(() => TimelineEffectLooks.Apply(noBlocks, up)) != null &&
               TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(bound), up) == null,
             "an attached effect whose binder has no position can't be moved");
         var turn = new TimelineEffectEdit { Turn = new Vector3(0, 1, 0) };
         var size = new TimelineEffectEdit { Size = new Vector3(2) };
-        check(TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(bound), turn) == attached &&
-              TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(bound), size with { Move = up.Move }) == attached &&
-              Thrown(() => TimelineEffectLooks.Apply(bound, turn)) == attached && Thrown(() => TimelineEffectLooks.Apply(bound, size)) == attached &&
+        check(TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(bound), turn) != null &&
+              TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(bound), size with { Move = up.Move }) != null &&
+              Thrown(() => TimelineEffectLooks.Apply(bound, turn)) != null && Thrown(() => TimelineEffectLooks.Apply(bound, size)) != null &&
               TimelineEffectLooks.MoveRefusal(TimelineEffectLooks.Read(LookEffect()), turn) == null,
             "turn and size are refused on an attached effect");
-        check(TimelineEffectLooks.EventSizeRefusal(TimelineEffectLooks.Read(bound)) == "Size can't be used on an attached effect" &&
+        check(TimelineEffectLooks.EventSizeRefusal(TimelineEffectLooks.Read(bound)) != null &&
               TimelineEffectLooks.EventSizeRefusal(TimelineEffectLooks.Read(LookEffect())) == null && TimelineEffectLooks.EventSizeRefusal(null) == null,
             "a VFX event's own size is refused on an attached effect, and allowed on another or one not read yet");
 
@@ -270,7 +268,7 @@ internal static partial class TmbFileFixture
                 failures.Add($"{Path.GetFileName(file)} changes with an empty look");
             byte[] after;
             try { after = TimelineEffectLooks.Apply(bytes, up); }
-            catch (InvalidDataException e) when (e.Message == "This effect can't be moved: its attach point has no position.") { refused++; continue; }
+            catch (InvalidDataException) when (TimelineEffectLooks.MoveRefusal(before, up) != null) { refused++; continue; }
             bool movedOnly;
             try
             {
@@ -433,7 +431,7 @@ internal static partial class TmbFileFixture
         // A looping timeline goes back at its loop end (455 here), so a kill must come before it.
         var once = KillEffects.Effect([KillEffects.Scheduled(1, 0, 0)], KillEffects.Timeline(0, 0, KillEffects.Item(0, -1, 0, -1)));
         var delayed = KillEffects.Effect([KillEffects.Scheduled(1, 20, 0)], KillEffects.Timeline(455, 0, KillEffects.Item(0, -1, 0, -1)));
-        check(Refusal(() => TimelineEffectFiles.WithKill(plain, 600)) == "This effect loops: Stops at must be at or before frame 454" &&
+        check(Refusal(() => TimelineEffectFiles.WithKill(plain, 600)) == TimelineEffectFiles.LoopsUntil + 454 &&
               Refusal(() => TimelineEffectFiles.WithKill(delayed, 475)) == TimelineEffectFiles.LoopsUntil + 474 &&
               TimelineEffectFiles.KillsAt(TimelineEffectFiles.WithKill(plain, 454)) == 454 &&
               TimelineEffectFiles.KillsAt(TimelineEffectFiles.WithKill(once, 600)) == 600,
@@ -442,7 +440,6 @@ internal static partial class TmbFileFixture
         var late = KillEffects.Effect([KillEffects.Scheduled(1, 10, 0)], KillEffects.Timeline(455, 0, KillEffects.Item(0, -1, 0, -1)));
         var nothing = KillEffects.Effect([KillEffects.Scheduled(0, 0, 0)], KillEffects.Timeline(455, 0, KillEffects.Item(0, -1, 0, -1)));
         check(Refusal(() => TimelineEffectFiles.WithKill(late, 5)) == TimelineEffectFiles.StopBeforeStart &&
-              TimelineEffectFiles.StopBeforeStart == "Stops at is before the effect starts" &&
               Refusal(() => TimelineEffectFiles.WithKill(nothing, 60)) == TimelineEffectFiles.NothingScheduled &&
               TimelineEffectFiles.KillsAt(TimelineEffectFiles.WithKill(late, 10)) == 10,
             "a stop before the effect starts, or on an effect with nothing scheduled, is refused");

@@ -52,7 +52,7 @@ internal static class AlphaNormal
             return HairMask.SourceOf(tex, cacheDirectory, out error);
         }
         if (tex.UseDiffuseNormal)
-            return DiffuseNormal.SourceOf(tex, cacheDirectory, out error, hair: shader == ShaderType.Hair);
+            return DiffuseNormal.SourceOf(tex, cacheDirectory, out error, hair: shader == ShaderType.Hair, opacityScale);
 
         bool blueIsOpacity = tex.Type == TextureType.Normal && GameNormal.ReadsBlueAsOpacity(shader);
         if (!tex.UseAlphaOverlay)

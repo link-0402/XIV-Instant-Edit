@@ -9,7 +9,7 @@ from mathutils       import Matrix
 
 from .heels          import apply_calculated_heels_offset, is_heels_offset_attribute
 from .objects        import visible_meshobj, armature_for_object
-from .shapes         import get_shape_mix
+from .shapes         import get_shape_mix, shows_shape_mix
 from ..io.model      import ModelExport, SceneHandler, exportable_shape_keys
 from ..io.model.handler import fully_weighted
 from ..properties    import get_settings
@@ -368,12 +368,35 @@ def _showing(export_objects):
                 obj.hide_set(True)
 
 
-def export_result(file_path: Path, file_format: str, batch=False, export_objects=None) -> None:
+@contextmanager
+def _unpinned(export_objects, sizes=False):
+    """Take Blender's Shape Key Lock off for the export's duration: it shows the active key fully on
+    whatever the keys' values are, so the keys an export turns off would stay in the mesh. Meshes
+    without such keys export as they show, except at ``sizes``, which are key values too."""
+    from .hidden import export_off_keys
+
+    pinned = [
+        obj for obj in dict.fromkeys(export_objects or ())
+        if obj.show_only_shape_key and obj.data.shape_keys is not None and (sizes or export_off_keys(obj))
+    ]
+    for obj in pinned:
+        obj.show_only_shape_key = False
+    try:
+        yield
+    finally:
+        for obj in pinned:
+            obj.show_only_shape_key = True
+
+
+def export_result(file_path: Path, file_format: str, batch=False, export_objects=None, materials=None) -> None:
+    """``materials`` maps meshes to the material path they export with in place of their own."""
     settings = get_settings()
     flush_edit_mode(export_objects)
-    with _showing(export_objects), _clean_export_state(export_objects, settings.reset_scaling_on_export):
+    with _showing(export_objects), _unpinned(export_objects), \
+            _clean_export_state(export_objects, settings.reset_scaling_on_export):
         bpy.context.evaluated_depsgraph_get().update()
-        export = FileExport(file_path, file_format, batch=batch, export_objects=export_objects)
+        export = FileExport(file_path, file_format, batch=batch, export_objects=export_objects,
+                            materials=materials)
         export.export_template()
 
 class ShapeExports:
@@ -388,7 +411,7 @@ class ShapeExports:
     but for custom normals: set again on the split copy, they come out up to about 0.0005 off
     (0.03 degrees), and a tangent byte may round the other way. Other formats, meshes with
     transparency (their faces are reordered) and meshes whose copies can't be followed back to
-    their vertices are exported afresh each time.
+    their vertices or whose modifiers reshape their kept shape keys are exported afresh each time.
 
     The meshes keep their names, visibility and shape key values while the block runs, so they can
     change between writes (Magic Fit adds a key per size).
@@ -398,19 +421,21 @@ class ShapeExports:
     _SOURCE_CORNER = "xiv_ie_source_corner"
     _COPY_NAME     = SIZE_COPY_NAME
 
-    def __init__(self, export_objects, file_format: str):
+    def __init__(self, export_objects, file_format: str, materials=None):
         self.export_objects = list(export_objects)
+        self.materials      = materials
         self.file_format    = file_format
         self.copies         = None
         self._handler       = None
         self._contexts      = None
 
     def __enter__(self) -> "ShapeExports":
-        if self.file_format != 'MDL':
-            return self
-        flush_edit_mode(self.export_objects)
         self._contexts = ExitStack()
         try:
+            self._contexts.enter_context(_unpinned(self.export_objects, sizes=True))
+            if self.file_format != 'MDL':
+                return self
+            flush_edit_mode(self.export_objects)
             settings = get_settings()
             self._contexts.enter_context(_showing(self.export_objects))
             self._contexts.enter_context(
@@ -430,10 +455,9 @@ class ShapeExports:
         """Export the meshes as they show now to ``file_path`` (without its extension)."""
         global _export_stats
 
-        if self.copies is None:
-            export_result(file_path, self.file_format, export_objects=self.export_objects)
+        if self.copies is None or not self._move_copies():
+            export_result(file_path, self.file_format, export_objects=self.export_objects, materials=self.materials)
             return
-        self._move_copies()
         copies = [source["copy"] for source in self.copies]
         settings = get_settings()
         with self._named_copies():
@@ -457,7 +481,7 @@ class ShapeExports:
                 view_layer.objects.active = active
 
     def _copy_meshes(self) -> None:
-        handler = SceneHandler(source_objects=self.export_objects)
+        handler = SceneHandler(source_objects=self.export_objects, materials=self.materials)
         self._handler = handler
         handler.prepare_scene()
         handler.process_scene()
@@ -474,7 +498,7 @@ class ShapeExports:
                 "weights": any(modifier.type in _WEIGHT_MODIFIERS for modifier in original.modifiers),
             })
         if any(source["transparency"] for source in sources) or any(
-                source["kept_keys"] and len(source["copy"].data.vertices) != len(source["original"].data.vertices)
+                source["kept_keys"] and not shows_shape_mix(source["original"], source["copy"].data)
                 for source in sources):
             # Exported afresh each time: drop the copies.
             handler.restore_meshes()
@@ -515,7 +539,8 @@ class ShapeExports:
         handler = self._handler
         for copy in handler.export_objs:
             copy.name = self._COPY_NAME
-        for obj, stats in handler.meshes.items():
+        # Backwards, as SceneHandler.restore_meshes does.
+        for obj, stats in reversed(handler.meshes.items()):
             obj.name = stats["old_name"]
             obj.hide_set(stats["hidden"])
             if stats.get("selected") and not obj.hide_get():
@@ -553,9 +578,10 @@ class ShapeExports:
             for key, value in source["heels"].items():
                 copy[key] = value
 
-    def _move_copies(self) -> None:
+    def _move_copies(self) -> bool:
         """Give the copies the shape the meshes show now, with their kept and game shape keys off,
-        as SceneHandler copies them."""
+        as SceneHandler copies them. False when a modifier now reshapes a mesh with kept shape keys
+        (a devkit switches modifiers per size), which needs a fresh export."""
         turned_off = []
         for source in self.copies:
             keys = source["original"].data.shape_keys
@@ -568,13 +594,12 @@ class ShapeExports:
                     block.value = 0
         try:
             depsgraph = bpy.context.evaluated_depsgraph_get()
-            for source in self.copies:
-                self._move_copy(source, depsgraph)
+            return all(self._move_copy(source, depsgraph) for source in self.copies)
         finally:
             for block, value in reversed(turned_off):
                 block.value = value
 
-    def _move_copy(self, source: dict, depsgraph) -> None:
+    def _move_copy(self, source: dict, depsgraph) -> bool:
         original = source["original"]
         evaluated = original.evaluated_get(depsgraph)
         # Only the positions and normals are read, and the weights where modifiers may change them.
@@ -583,6 +608,8 @@ class ShapeExports:
         try:
             if len(mesh.vertices) != source["vertex_count"] or len(mesh.loops) != source["corner_count"]:
                 raise ValueError(f"{source['name']}: its vertex count changed between exports.")
+            if source["kept_keys"] and not shows_shape_mix(original, mesh):
+                return False
             co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
             mesh.vertices.foreach_get("co", co)
             normals = None
@@ -611,6 +638,7 @@ class ShapeExports:
                                 armature_for_object(copy) or armature_for_object(original))
         self._transform(data, source["matrix"])
         data.update()
+        return True
 
     def _read_weights(self, mesh) -> list[list[tuple[str, float]]]:
         """Each vertex's (group name, weight) of an evaluated ``mesh``, in its order."""
@@ -645,18 +673,8 @@ class ShapeExports:
     @staticmethod
     def _transform(data, matrix: Matrix) -> None:
         """Move ``data`` by ``matrix`` as apply_transforms moves a copy into world space."""
-        if matrix == Matrix.Identity(4):
-            return
-        if not data.shape_keys:
-            data.transform(matrix)
-            return
-        count = len(data.vertices)
-        transform_matrix = np.array(matrix).astype(np.float32)
-        for points in (data.vertices, *(block.data for block in data.shape_keys.key_blocks)):
-            pos = np.zeros(count * 3, dtype=np.float32)
-            points.foreach_get("co", pos)
-            pos = np.c_[pos.reshape(-1, 3), np.ones(count)]
-            points.foreach_set("co", (transform_matrix @ pos.T).T[:, :3].flatten())
+        if matrix != Matrix.Identity(4):
+            data.transform(matrix, shape_keys=True)
 
     def _close(self) -> None:
         handler, self._handler, self.copies = self._handler, None, None
@@ -746,18 +764,19 @@ def _hidden_outside_export(export_objs):
 
 
 class FileExport:
-    def __init__(self, file_path: Path, file_format: str, batch=False, export_objects=None):
+    def __init__(self, file_path: Path, file_format: str, batch=False, export_objects=None, materials=None):
         self.file_format = file_format
         self.file_path   = file_path
         self.batch       = batch
         self.export_objects = export_objects
+        self.materials      = materials
  
     def export_template(self):
         global _export_stats
 
         scene_handler = None
         try:
-            scene_handler = SceneHandler(batch=self.batch, source_objects=self.export_objects)
+            scene_handler = SceneHandler(batch=self.batch, source_objects=self.export_objects, materials=self.materials)
             scene_handler.prepare_scene()
             scene_handler.process_scene()
 

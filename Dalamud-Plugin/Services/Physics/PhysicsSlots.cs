@@ -173,6 +173,24 @@ internal static class PhysicsSlots
         => sourcePath.Length > 0 &&
            string.Equals(loaded.ResolvedPath.Replace('/', '\\'), sourcePath.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Whether the character loads something else in the open document's slot than what the document came from or was saved into (another
+    /// race, game path or file), so its tab reads it again. Behind a preview the file isn't known: only the race and game path count.
+    /// </summary>
+    public static bool LoadsAnother(PhysicsDocument document, PhysicsTarget target)
+    {
+        var loaded = target.File(document.Slot);
+        if (document.Race != target.Character.Race ||
+            !string.Equals(PathRules.NormalizeGamePath(loaded.GamePath), PathRules.NormalizeGamePath(document.GamePath), StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (loaded.Preview)
+            return false;
+        // A document saved into a builder mod names that mod, not the file the save wrote.
+        return document.Source.Mod.Length > 0
+            ? !string.Equals(loaded.Mod, document.Source.Mod, StringComparison.OrdinalIgnoreCase)
+            : !IsDocumentSource(loaded, document.Source.Path);
+    }
+
     private static readonly System.Text.RegularExpressions.Regex HairModelPath =
         new("^chara/human/c[0-9]{4}/obj/hair/h[0-9]{4}/model/[^/]+\\.mdl$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);

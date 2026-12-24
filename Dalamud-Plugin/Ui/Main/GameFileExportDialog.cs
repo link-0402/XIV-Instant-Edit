@@ -171,7 +171,7 @@ internal sealed class GameFileExportDialog
         Lu.SectionHeader("Include", "models are always exported");
         var changed = false;
         var materials = _config.GameExportMaterials;
-        if (ImGui.Checkbox("Materials", ref materials))
+        if (Lu.Checkbox("Materials", ref materials))
         {
             _config.GameExportMaterials = materials;
             changed = true;
@@ -179,7 +179,7 @@ internal sealed class GameFileExportDialog
         ImGui.SameLine(0, Theme.Gap);
         Lu.HelpTip("Each model's .mtrl files, plus the IMC file that sets material variants for gear and weapons.");
         var textures = _config.GameExportTextures;
-        if (ImGui.Checkbox("Textures", ref textures))
+        if (Lu.Checkbox("Textures", ref textures))
         {
             _config.GameExportTextures = textures;
             changed = true;
@@ -189,7 +189,7 @@ internal sealed class GameFileExportDialog
         using (ImRaii.Disabled(!materials && !textures))
         {
             var variants = _config.GameExportAllVariants;
-            if (ImGui.Checkbox("Every material variant", ref variants))
+            if (Lu.Checkbox("Every material variant", ref variants))
             {
                 _config.GameExportAllVariants = variants;
                 changed = true;
@@ -198,7 +198,7 @@ internal sealed class GameFileExportDialog
         ImGui.SameLine(0, Theme.Gap);
         Lu.HelpTip("Export all material variants for gear and weapons, not just the default.");
         var skeletonFiles = _config.GameExportSkeletonFiles;
-        if (ImGui.Checkbox("Skeleton files", ref skeletonFiles))
+        if (Lu.Checkbox("Skeleton files", ref skeletonFiles))
         {
             _config.GameExportSkeletonFiles = skeletonFiles;
             changed = true;
@@ -209,7 +209,7 @@ internal sealed class GameFileExportDialog
         using (ImRaii.Disabled(!canDecode))
         {
             var skeletonJson = _config.GameExportSkeletonJson && canDecode;
-            if (ImGui.Checkbox("Decoded skeletons", ref skeletonJson))
+            if (Lu.Checkbox("Decoded skeletons", ref skeletonJson))
             {
                 _config.GameExportSkeletonJson = skeletonJson;
                 changed = true;

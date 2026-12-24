@@ -427,6 +427,7 @@ internal static class BodySeamFixer
     {
         if (seam.MaterialA is not { } ma || seam.MaterialB is not { } mb)
             return;
+        var sameMaterial = string.Equals(seam.MaterialPathA, seam.MaterialPathB, StringComparison.OrdinalIgnoreCase);
         foreach (var sampler in seam.TexturesToBlend)
         {
             if (Work(report, ma, sampler, textures) is not { Image: var imageA } || Work(report, mb, sampler, textures) is not { Image: var imageB })
@@ -443,15 +444,15 @@ internal static class BodySeamFixer
                 if (sampler == SkinMaterial.NormalSampler)
                     (worldA, worldB) = BodySeamAnalyzer.SmoothedNormals(samples, imageA, imageB, DeltaSmoothing);
 
-                // The normal map's alpha stays: it scales the tile strength, which the material fix
-                // matches through g_TileAlpha, so blending it too would correct it twice.
+                // The normal map's alpha scales the tile strength. It stays when the material fix matches that
+                // through g_TileAlpha, so it isn't corrected twice; parts sharing one material have only the alpha.
                 if (meet > 0)
                     Side(report, seam, chain, seam.A, ma, sampler, band, meet, i => sampler == SkinMaterial.NormalSampler
-                        ? (new Vector4(0, 0, delta[i].Z, 0), worldA[i], worldB[i])
+                        ? (new Vector4(0, 0, delta[i].Z, sameMaterial ? delta[i].W : 0), worldA[i], worldB[i])
                         : (delta[i], Vector3.Zero, Vector3.Zero), textures);
                 if (meet < 1)
                     Side(report, seam, chain, seam.B, mb, sampler, band, 1 - meet, i => sampler == SkinMaterial.NormalSampler
-                        ? (new Vector4(0, 0, -delta[i].Z, 0), worldB[i], worldA[i])
+                        ? (new Vector4(0, 0, -delta[i].Z, sameMaterial ? -delta[i].W : 0), worldB[i], worldA[i])
                         : (-delta[i], Vector3.Zero, Vector3.Zero), textures);
             }
         }
@@ -479,8 +480,8 @@ internal static class BodySeamFixer
     }
 
     /// <summary>
-    /// The full-size texture a material's sampler reads, decoded once, with the texels every part
-    /// reading it covers marked, so a blend spreads only into the UV padding and never into another island.
+    /// The full-size texture a material's sampler reads (a small one enlarged), decoded once, with the texels every
+    /// part reading it covers marked, so a blend spreads only into the UV padding and never into another island.
     /// </summary>
     private static TextureWork? Work(BodySeamReport report, (NeckSeamMaterialInput Input, SkinMaterial Skin) material, uint sampler,
         Dictionary<string, TextureWork> textures)
@@ -493,7 +494,7 @@ internal static class BodySeamFixer
         if (bytes is null)
             return null;
         SeamImage image;
-        try { image = SeamTextures.Decode(bytes, material.Skin.FlagsFor(sampler)); }
+        try { image = SeamTextures.Decode(bytes, material.Skin.FlagsFor(sampler)).EnlargedForBlend(); }
         catch (Exception e) when (e is InvalidDataException or NotSupportedException) { return null; }
         var occupied = new bool[image.Width * image.Height];
         foreach (var part in report.Seams.SelectMany(s => new[] { s.A, s.B }).Distinct())
@@ -520,7 +521,7 @@ internal static class BodySeamFixer
                 var world = NeckSeamAnalyzer.ToWorld(value, edit.Frame);
                 var rotated = NeckSeamFixer.Rotate(world, edit.From, edit.To, edit.Amount);
                 var rg = NeckSeamAnalyzer.ToTexel(rotated, edit.Frame);
-                value = new Vector4(rg.X, rg.Y, value.Z + edit.Delta.Z * edit.Amount, value.W);
+                value = new Vector4(rg.X, rg.Y, value.Z + edit.Delta.Z * edit.Amount, value.W + edit.Delta.W * edit.Amount);
             }
             else
                 value += new Vector4(edit.Delta.X, edit.Delta.Y, edit.Delta.Z, 0) * edit.Amount;

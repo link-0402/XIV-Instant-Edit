@@ -18,8 +18,8 @@ internal static class RepeatFields
         if (layer.Repeat is not { } repeat)
             return;
         // MotionEdits.Replace keeps the source two frames long or more, the blend within half of it and, on a face, the source from the face's first frame on.
-        Frame(current, layer, "From", "##repeat-from", "The first frame it plays.", repeat.From, from => repeat with { From = from });
-        Frame(current, layer, "To", "##repeat-to", "Where it starts over. This frame isn't played.", repeat.To, to => repeat with { To = to });
+        Frame(current, layer, repeat, "From", "##repeat-from", "The first frame it plays.", repeat.From, (source, from) => source with { From = from });
+        Frame(current, layer, repeat, "To", "##repeat-to", "Where it starts over. This frame isn't played.", repeat.To, (source, to) => source with { To = to });
 
         TimelineUi.Fact("Blend");
         var blend = repeat.Blend;
@@ -44,18 +44,19 @@ internal static class RepeatFields
         MathF.Abs(count - 1) < 1e-3f ? "1 repeat" : count.ToString("0.#", CultureInfo.InvariantCulture) + " repeats";
 
     /// <summary> A frame field with the frame's time beside it and a button that sets it to the playhead. </summary>
-    private static void Frame(TimelineEditor current, MotionLayer layer, string label, string id, string tooltip, int value, Func<int, MotionRepeat> with)
+    private static void Frame(TimelineEditor current, MotionLayer layer, MotionRepeat repeat, string label, string id, string tooltip, int value,
+        Func<MotionRepeat, int, MotionRepeat> with)
     {
         TimelineUi.Fact(label);
         var number = value;
         ImGui.SetNextItemWidth(Theme.Scaled(90));
         var changed = ImGui.InputInt(id, ref number, 0, 0);
-        LayerPanel.TrackLayer(current, changed, changed ? layer with { Repeat = with(Math.Clamp(number, 0, TimelineDocument.MaxFrames)) } : null);
+        LayerPanel.TrackLayer(current, changed, layer.Key, began => began with { Repeat = with(began.Repeat ?? repeat, Math.Clamp(number, 0, TimelineDocument.MaxFrames)) });
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(tooltip);
         ImGui.SameLine(0, Theme.Gap);
         if (Lu.GhostIconButton(id + "-playhead", FontAwesomeIcon.MapMarkerAlt, "Set to the playhead.") && current.Playhead != value)
-            current.Commit(MotionEdits.Replace(current.Document, layer with { Repeat = with(current.Playhead) }));
+            current.Commit(MotionEdits.Replace(current.Document, layer with { Repeat = with(repeat, current.Playhead) }));
         ImGui.SameLine(0, Theme.Gap);
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, TimelineText.Seconds(value));

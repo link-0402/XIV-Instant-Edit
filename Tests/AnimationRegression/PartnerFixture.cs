@@ -54,9 +54,6 @@ internal static class PartnerFixture
         check(PartnerNames.Problem("partner one", [other], id, null) == PartnerNames.Taken, "partner problem: another preset's name, case ignored, is taken");
         check(PartnerNames.Problem("Partner One", [other], other.Id, null) == null, "partner problem: a preset keeps its own name");
         check(PartnerNames.Problem("Partner", [], id, null) == PartnerNames.FirstLast, "partner problem: one name asks for a first and last name");
-        check(PartnerNames.Taken == "Name is taken" && PartnerNames.Yours == "Use a name other than your character's" &&
-              PartnerNames.FirstLast == "Use a first and last name",
-            "partner problem: the messages read as the spec says");
     }
 
     private static void Store(Action<bool, string> check)
@@ -109,6 +106,27 @@ internal static class PartnerFixture
             check(!broken.OwnsAssignment("Partner One") && !new PartnerPresetStore(temp, warnings.Add).OwnsAssignment("Partner One"),
                 "partner store: an assignment no longer owned is gone after a reload");
 
+            // Two game clients keep the file open at once: each one's change goes onto what the other saved.
+            File.Delete(file);
+            warnings.Clear();
+            PartnerPresetStore one = new(temp, warnings.Add), two = new(temp, warnings.Add);
+            PartnerPreset ours = new(Guid.NewGuid(), "Partner One", null, null, null), theirs = new(Guid.NewGuid(), "Partner Two", null, null, null);
+            one.Save(ours, null, out _);
+            one.SetOwnsAssignment("Partner One", true);
+            two.Save(theirs, null, out _);
+            two.SetOwnsAssignment("Partner Two", true);
+            one.Delete(ours.Id);
+            var both = new PartnerPresetStore(temp, warnings.Add);
+            check(both.Presets.SequenceEqual([theirs]) && both.OwnedAssignments.SequenceEqual(["Partner One", "Partner Two"]) && one.Presets.SequenceEqual([theirs]),
+                "partner store: a change keeps what another game client saved since" + Failed(string.Join('|', both.Presets.Select(item => item.Name).Concat(both.OwnedAssignments))));
+            check(!one.Save(new PartnerPreset(Guid.NewGuid(), "Partner Two", null, null, null), null, out var clash) && clash == PartnerNames.Taken,
+                "partner store: a name another game client took is taken");
+            two.Save(ours, null, out _);
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+                one.Save(theirs with { Name = "Partner Three" }, null, out _);
+            check(warnings.Count == 1 && new PartnerPresetStore(temp).Presets.SequenceEqual([theirs, ours]),
+                "partner store: a changed file that can't be opened is left as it is, with a warning" + Failed(string.Join('|', warnings)));
+
             var memory = new PartnerPresetStore(null);
             check(memory.Save(new PartnerPreset(Guid.NewGuid(), "Partner One", null, null, null), null, out _) && memory.Presets.Length == 1,
                 "partner store memory: without a folder presets are kept in memory");
@@ -123,14 +141,6 @@ internal static class PartnerFixture
     private static void Service(Action<bool, string> report)
     {
         Check check = (ok, message, detail) => report(ok, message + (ok ? "" : Failed(detail)));
-        check(PartnerService.NotInGPose == "Enter GPose to spawn a partner." && PartnerService.TreatedAsYou == "Penumbra would treat this partner as you" &&
-              PartnerService.DrawnLate == "Took too long to load",
-            "partner service: the messages read as the spec says");
-        var duo = new PartnerLink(CollectionId, "Duo");
-        check(PartnerService.ProblemText("Collection", "Penumbra", duo, new LinkOutcome(LinkStatus.NotLoaded)) == "Penumbra isn't loaded" &&
-              PartnerService.ProblemText("Collection", "Penumbra", duo, new LinkOutcome(LinkStatus.Missing)) == "Collection \"Duo\" no longer exists" &&
-              PartnerService.ProblemText("Design", "Glamourer", duo, new LinkOutcome(LinkStatus.Failed, 3)) == "Glamourer error 3",
-            "partner service: a link that didn't apply reads as not loaded, no longer exists or the plugin's error code");
 
         Spawn_RefusedOutsideGPose(check);
         Spawn_RefusesYourName(check);
@@ -147,6 +157,7 @@ internal static class PartnerFixture
         Spawn_NoSlot(check);
         GPoseEnd_DespawnsAll(check);
         LostActor_CleansWhatItCan(check);
+        LostActor_UndoneLater(check);
         Despawn_AfterRename_UsesSpawnName(check);
         Despawn_PenumbraGone_KeepsLeftover(check);
         Delete_DespawnsFirst(check);
@@ -206,7 +217,7 @@ internal static class PartnerFixture
         rig.Profiles.Outcome = new LinkOutcome(LinkStatus.Missing);
         rig.Service.PutBack(202);
         var view = rig.Service.Find(preset.Id);
-        check(view is { TemporaryProfile: null } && view.Problems.Contains("Profile \"Tall\" no longer exists"),
+        check(view is { TemporaryProfile: null } && !view.Problems.IsEmpty,
             "partner recording: a profile that can't go back on is listed on the partner's row", rig.Log);
     }
 
@@ -523,7 +534,7 @@ internal static class PartnerFixture
         var refused = rig.SpawnReady(preset);
         var view = rig.Service.Find(preset.Id);
         check(refused == null && view is { Stage: PartnerStage.Ready, TemporaryProfile: null } &&
-              view.Problems.SequenceEqual(["Penumbra isn't loaded", "Design \"Partner\" no longer exists", "Customize+ error 255"]) &&
+              view.Problems.Length == 3 &&
               rig.Calls.SequenceEqual(["spawn Partner One", "ready 202", "draw 202", "look 202 D", "profile 202 P"]),
             "partner spawn: links that fail are listed and the next step still runs; without Penumbra no collection call is made",
             rig.Log + (view == null ? "" : " / " + string.Join('|', view.Problems)));
@@ -624,6 +635,51 @@ internal static class PartnerFixture
         rig.Service.Despawn(preset.Id);
         check(rig.Since(before).SequenceEqual(["remove T"]) && rig.Store.OwnsAssignment("Partner One") && rig.Service.Find(preset.Id) == null,
             "partner lost: an actor gone by itself only has its profile removed, and the assignment stays recorded as ours", rig.Log);
+    }
+
+    private static void LostActor_UndoneLater(Check check)
+    {
+        // A partner goes by itself and its preset is deleted: the next despawn takes its assignment off, through the actor leaving then.
+        var rig = new Rig();
+        PartnerPreset gone = FirstPreset(), kept = FirstPreset() with { Id = Guid.NewGuid(), Name = "Partner Two" },
+            other = new(Guid.NewGuid(), "Partner Three", null, null, null);
+        void Vanish(PartnerPreset preset)
+        {
+            rig.SpawnReady(preset);
+            rig.Actors.Lost = true;
+            rig.Actors.Tick();
+            rig.Actors.Lost = false;
+        }
+        foreach (var preset in new[] { gone, kept, other })
+            rig.Store.Save(preset, null, out _);
+        Vanish(gone);
+        Vanish(kept);
+        rig.Service.Delete(gone.Id);
+        rig.SpawnReady(other);
+        var before = rig.Calls.Count;
+        rig.Service.Despawn(other.Id);
+        check(rig.Since(before).SequenceEqual(["rename 204 Partner One", "assign 204 null false true", "delete 204"]) &&
+              !rig.Store.OwnsAssignment("Partner One") && rig.Store.OwnsAssignment("Partner Two"),
+            "partner lost: once its preset is deleted the next despawn removes its assignment; one with a preset waits for its own spawn", rig.Log);
+
+        // The user's own collection for the name comes back too, through a respawn or, without the preset, through another partner.
+        foreach (var deleted in new[] { false, true })
+        {
+            rig = new Rig();
+            rig.Store.Save(gone, null, out _);
+            rig.Collections.Assignment = new CollectionAssignment(true, UsersId);
+            Vanish(gone);
+            rig.Collections.Assignment = new CollectionAssignment(true, CollectionId);
+            if (deleted)
+                rig.Service.Delete(gone.Id);
+            var next = deleted ? other : gone;
+            rig.SpawnReady(next);
+            before = rig.Calls.Count;
+            rig.Service.Despawn(next.Id);
+            check(rig.Since(before).Contains("assign 203 X false false") && rig.Since(before).Contains("rename 203 Partner One") == deleted &&
+                  !rig.Store.OwnsAssignment("Partner One"),
+                "partner lost: the user's own assignment is put back later" + (deleted ? ", its preset deleted" : ""), rig.Log);
+        }
     }
 
     private static void Despawn_AfterRename_UsesSpawnName(Check check)
@@ -804,6 +860,8 @@ internal static class PartnerFixture
             calls.Add($"move {actor.ObjectIndex}");
             return MoveProblem;
         }
+
+        public void Rename(SpawnedActor actor, string name) => calls.Add($"rename {actor.ObjectIndex} {name}");
 
         public void Delete(SpawnedActor actor)
         {

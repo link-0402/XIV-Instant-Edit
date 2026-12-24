@@ -4,6 +4,7 @@ using Dalamud.Game.ClientState.Keys;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.TextureEditor;
+using InstantEdit.Ui.Tours;
 
 namespace InstantEdit.Ui.TextureEditing;
 
@@ -31,9 +32,9 @@ internal sealed partial class TextureEditorWindow
     private const string ColourPopup = "##texture-editor-colour";
     private const int RowPairs = 16;
 
-    // After and PreviewRect: the fill's undo tiles and the preview it refreshed, made on the worker so an 8K fill doesn't stall a frame.
+    // PreviewRect: the preview the fill refreshed, on the worker so an 8K fill doesn't stall a frame.
     // Layer: the overlay layer it filled; null for the texture.
-    private sealed record Filled(int Generation, PaintEdit Edit, IReadOnlyDictionary<int, byte[]> After, PixelRect PreviewRect, OverlayLayer? Layer);
+    private sealed record Filled(int Generation, PaintEdit Edit, PixelRect PreviewRect, OverlayLayer? Layer);
 
     // Kept while the window is open, also from one texture to the next.
     private readonly BrushSettings brush = new();
@@ -78,6 +79,8 @@ internal sealed partial class TextureEditorWindow
         {
             if (Lu.IconButton($"##tool-{value}", icon, label, enabled))
                 tool = value;
+            if (value == EditorTool.Brush)
+                TourTargets.Mark(TourTargetIds.TexToolBrush);
             if (tool == value)
                 draw.AddRect(ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), ImGui.GetColorU32(Theme.Accent), Theme.Scaled(3), ImDrawFlags.None,
                     Theme.Scaled(2));
@@ -138,7 +141,7 @@ internal sealed partial class TextureEditorWindow
         if (tool == EditorTool.Fill)
         {
             SliderRow("Tolerance", "##tolerance", ref fillTolerance, 0, 100, "0");
-            ImGui.Checkbox("Contiguous", ref fillContiguous);
+            Lu.Checkbox("Contiguous", ref fillContiguous);
         }
         if (tool == EditorTool.Picker)
             Lu.HintWrapped("Click the texture to take its colour.");
@@ -176,7 +179,7 @@ internal sealed partial class TextureEditorWindow
         using (ImRaii.Disabled(rowsHint != null))
         {
             var on = rowsMaskOn && rowsHint == null;
-            if (ImGui.Checkbox("Colorset rows", ref on))
+            if (Lu.Checkbox("Colorset rows", ref on))
                 rowsMaskOn = on;
         }
         if (rowsHint != null && maskInputsKnown)
@@ -186,7 +189,7 @@ internal sealed partial class TextureEditorWindow
         using (ImRaii.Disabled(uvHint != null))
         {
             var on = uvMaskOn && uvHint == null;
-            if (ImGui.Checkbox("This model's UVs", ref on))
+            if (Lu.Checkbox("This model's UVs", ref on))
                 uvMaskOn = on;
         }
         if (uvHint != null)
@@ -310,10 +313,9 @@ internal sealed partial class TextureEditorWindow
             return;
         if (!strokeDirty.IsEmpty)
         {
-            if (strokeLayer is { } layer)
-                history.RecordPaint(layer.Full, stroke.Before, strokeDirty, layer);
-            else if (document is { Painted: { } painted })
-                history.RecordPaint(painted, stroke.Before, strokeDirty);
+            if (document is { } doc)
+                history.RecordPaint(doc, stroke.Before, strokeDirty, strokeLayer);
+            PaintSteps++;
         }
         stroke = null;
         strokeLayer = null;
@@ -339,7 +341,7 @@ internal sealed partial class TextureEditorWindow
             var edit = FloodFill.Run(painted, x, y, settings, tolerance, contiguous, mask, over: layer != null);
             // Nothing else writes the painted copy, the layer or their previews while the fill runs.
             var previewRect = layer?.RefreshPreview(edit.Dirty) ?? doc.RefreshPreview(edit.Dirty);
-            return new Filled(started, edit, EditHistory.AfterTiles(painted, edit.Before), previewRect, layer);
+            return new Filled(started, edit, previewRect, layer);
         });
     }
 
@@ -357,7 +359,7 @@ internal sealed partial class TextureEditorWindow
             var error = done.Exception?.GetBaseException();
             log.Warning(error!, "The Texture Editor could not fill.");
             Say(Theme.Error, $"Could not fill: {error?.Message}");
-            // It may have stopped partway: the canvas and the character show the texture as it is now.
+            // The fill put its texels back; the canvas and the character show the texture again.
             var whole = new PixelRect(0, 0, doc.Original.Width, doc.Original.Height);
             if (layer != null)
             {
@@ -381,7 +383,8 @@ internal sealed partial class TextureEditorWindow
             schedule.Changed(Environment.TickCount64);
             return;
         }
-        history.RecordPaint(done.Result.Edit.Before, done.Result.After, done.Result.Edit.Dirty, layer);
+        history.RecordPaint(doc, done.Result.Edit.Before, done.Result.Edit.After, done.Result.Edit.Dirty, layer);
+        PaintSteps++;
         doc.Touch();
         ShowPaint(doc, done.Result.Edit.Dirty, done.Result.PreviewRect, layer != null && ShowsMirrored(doc, layer));
     }
@@ -395,6 +398,7 @@ internal sealed partial class TextureEditorWindow
     {
         if (Lu.IconButton("##undo", FontAwesomeIcon.Undo, "Undo", CanUndo))
             StepHistory(undo: true);
+        TourTargets.Mark(TourTargetIds.TexUndo);
         ImGui.SameLine(0, Theme.Scaled(4));
         if (Lu.IconButton("##redo", FontAwesomeIcon.Redo, "Redo", CanRedo))
             StepHistory(undo: false);
@@ -431,12 +435,8 @@ internal sealed partial class TextureEditorWindow
         if (!ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
             return;
         keys.Claim();
-        if (ImGui.GetIO().WantTextInput || ImGui.IsAnyItemActive() || ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
-            return;
-        if (keys.Ctrl && keys.Pressed(ImGuiKey.Z, VirtualKey.Z, ctrl: true))
-            StepHistory(undo: !keys.Shift);
-        else if (keys.Ctrl && keys.Pressed(ImGuiKey.Y, VirtualKey.Y, ctrl: true))
-            StepHistory(undo: false);
+        if (keys.UndoRedo() is { } undo)
+            StepHistory(undo);
     }
 
     /// <summary> Records an adjustment edit still waiting for its slider to let go. </summary>
@@ -448,7 +448,7 @@ internal sealed partial class TextureEditorWindow
         history.RecordStack(beforeEdit, doc.Stack);
     }
 
-    /// <summary> Forgets the paint state and the history: after a save, a revert or a close. </summary>
+    /// <summary> Forgets the paint state and the history: after a revert or a close. </summary>
     private void DropEdits()
     {
         stroke = null;

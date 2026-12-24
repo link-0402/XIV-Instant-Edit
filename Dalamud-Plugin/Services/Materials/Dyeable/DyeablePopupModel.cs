@@ -9,7 +9,7 @@ namespace InstantEdit.Services.Materials;
 /// <see cref="Mask"/> is the name of the mask a part comes from.
 /// </summary>
 internal sealed record DyeablePartLine(int Pair, Vector3 FalseColour, Vector3 RowSrgb, string PairLabel, string Hex, string Share, string? Inside, string? Dye,
-    string? Mask = null)
+    string? Mask = null, bool Edited = false)
 {
     /// <summary> What the line shows after its row colour: the mask's name for a mask part, else the colour's hex. </summary>
     public string Name => Mask ?? Hex;
@@ -46,7 +46,7 @@ internal static class DyeablePopupModel
             var colour = RowSrgb(part, keepShading);
             return new DyeablePartLine(part.Pair, FalseColour(part.Pair), colour, $"Pair {part.Pair + 1}", Hex(colour), Share(part.Share),
                 part.InsidePair is { } inside ? $"inside pair {inside + 1}" : null,
-                part.DyeChannel >= 0 ? $"Dye {part.DyeChannel + 1}" : null, part.Mask);
+                part.DyeChannel >= 0 ? $"Dye {part.DyeChannel + 1}" : null, part.Mask, part.Edited);
         }).ToList();
 
     /// <summary> "1 part" or "N parts". </summary>
@@ -55,9 +55,10 @@ internal static class DyeablePopupModel
     /// <summary> "1 mask" or "N masks". </summary>
     public static string MaskCount(int count) => count == 1 ? "1 mask" : $"{count} masks";
 
-    /// <summary> A dyeable diffuse's Parts line: the part count, how many come from masks when any, and "shading kept" with Keep shading. </summary>
-    public static string PartsLine(int parts, int fromMasks, bool keepShading)
-        => PartCount(parts) + (fromMasks > 0 ? $" · {fromMasks} from masks" : string.Empty) + (keepShading ? " · shading kept" : string.Empty);
+    /// <summary> A dyeable diffuse's Parts line: the part count, how many come from masks when any, "edited" once changed by hand,
+    /// and "shading kept" with Keep shading. </summary>
+    public static string PartsLine(int parts, int fromMasks, bool keepShading, bool edited = false)
+        => PartCount(parts) + (fromMasks > 0 ? $" · {fromMasks} from masks" : string.Empty) + (edited ? " · edited" : string.Empty) + (keepShading ? " · shading kept" : string.Empty);
 
     /// <summary> The dye picks of a part mask, in <see cref="DyeablePick"/> order. </summary>
     public static readonly string[] PickLabels = ["Auto", "Dye 1", "Dye 2", "No dye"];
@@ -110,13 +111,81 @@ internal static class DyeablePopupModel
         return notes;
     }
 
-    /// <summary> The Parts view at the analysis's size: each texel in its pair's false colour. </summary>
+    /// <summary> What the Parts view shows where nothing is used. </summary>
+    private static readonly Vector3 Unused = new(0.07f, 0.075f, 0.09f);
+
+    /// <summary> The Parts view at the analysis's size: each texel in its pair's false colour, with a preview's unused texels dark. </summary>
     public static byte[] PartsImage(DyeableAnalysis analysis)
     {
         var bgra = new byte[analysis.Width * analysis.Height * 4];
         for (var i = 0; i < analysis.PairOfTexel.Length; i++)
-            Store(bgra, i, FalseColour(analysis.PairOfTexel[i]));
+            Store(bgra, i, analysis.Map is { } map && map.IdOf[i] < 0 ? Unused : FalseColour(analysis.PairOfTexel[i]));
         return bgra;
+    }
+
+    /// <summary> What the selection line says: the whole part or how many areas, and their share. </summary>
+    public static string SelectionLine(DyeableSelection selection)
+        => !selection.Any ? "Nothing selected"
+            : $"{(selection.Whole is { } pair ? $"Pair {pair + 1}" : selection.Areas == 1 ? "1 area" : $"{selection.Areas} areas")} · {Share(selection.Share)}";
+
+    /// <summary>
+    /// The overlay over a picture drawn <paramref name="width"/> by <paramref name="height"/> pixels that shows the texture from
+    /// (<paramref name="u0"/>, <paramref name="v0"/>) over <paramref name="span"/> of its sides: a white line with a dark one outside it
+    /// around the selection, and every part but <paramref name="lit"/>'s darkened (null: none). BGRA.
+    /// </summary>
+    public static byte[] Overlay(DyeableEditing editing, int? lit, int width, int height, float u0, float v0, float span)
+    {
+        var bgra = new byte[width * height * 4];
+        if (editing.View is not { } view)
+            return bgra;
+        var map = view.Map;
+        var litId = lit is { } pair ? map.IdOfPair[pair] : -1;
+        var column = new int[width];
+        for (var x = 0; x < width; x++)
+            column[x] = Math.Clamp((int)((u0 + (x + 0.5f) / width * span) * map.Width), 0, map.Width - 1);
+        var texelOf = new int[width * height];
+        var picked = new bool[width * height];
+        for (var y = 0; y < height; y++)
+        {
+            var row = Math.Clamp((int)((v0 + (y + 0.5f) / height * span) * map.Height), 0, map.Height - 1) * map.Width;
+            for (var x = 0; x < width; x++)
+            {
+                texelOf[y * width + x] = row + column[x];
+                picked[y * width + x] = editing.IsPicked(row + column[x]);
+            }
+        }
+        // the line: within two pixels of an unselected one; its dark edge: one pixel outside the selection
+        var any = editing.Selection.Any;
+        var line = any ? Near(picked, false, 2, width, height) : picked;
+        var rim = any ? Near(picked, true, 1, width, height) : picked;
+        for (var i = 0; i < texelOf.Length; i++)
+        {
+            if (any && (picked[i] ? line[i] : rim[i]))
+            {
+                var white = picked[i] ? (byte)255 : (byte)0;
+                (bgra[i * 4], bgra[i * 4 + 1], bgra[i * 4 + 2], bgra[i * 4 + 3]) = (white, white, white, 255);
+            }
+            else if (litId >= 0 && map.IdOf[texelOf[i]] != litId)
+                (bgra[i * 4], bgra[i * 4 + 1], bgra[i * 4 + 2], bgra[i * 4 + 3]) = (16, 13, 12, 184);
+        }
+        return bgra;
+    }
+
+    /// <summary> The pixels with one that is <paramref name="value"/> within <paramref name="reach"/> pixels, across and down. </summary>
+    private static bool[] Near(bool[] flags, bool value, int reach, int width, int height)
+    {
+        var across = new bool[flags.Length];
+        var near = new bool[flags.Length];
+        for (var y = 0; y < height; y++)
+            for (var x = 0; x < width; x++)
+                if (flags[y * width + x] == value)
+                    for (var to = Math.Max(0, x - reach); to <= Math.Min(width - 1, x + reach); to++)
+                        across[y * width + to] = true;
+        for (var y = 0; y < height; y++)
+            for (var from = Math.Max(0, y - reach); from <= Math.Min(height - 1, y + reach); from++)
+                for (var x = 0; x < width; x++)
+                    near[y * width + x] |= across[from * width + x];
+        return near;
     }
 
     /// <summary> The Shading view: the mask factor as gray. </summary>

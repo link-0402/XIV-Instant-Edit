@@ -11,13 +11,13 @@ namespace InstantEdit.Studio.Services.Animation;
 internal static class AnimationFileWriter
 {
     /// <summary>
-    /// Copies each plan's source to <paramref name="relFor"/>(game path) under <paramref name="modPath"/>,
-    /// reporting each file. Returns (game path, path in the mod) for every file written.
+    /// Copies each plan's source to <paramref name="relFor"/>(plan) under <paramref name="modPath"/>,
+    /// reporting each file. Returns (plan, path in the mod) for every file written.
     /// </summary>
-    public static List<(string GamePath, string Rel)> Write(IReadOnlyList<AnimationFilePlan> plans, string modPath, Func<string, string> relFor,
+    public static List<(AnimationFilePlan Plan, string Rel)> Write(IReadOnlyList<AnimationFilePlan> plans, string modPath, Func<AnimationFilePlan, string> relFor,
         BuildReport report, Target source, Action<string> step, CancellationToken ct)
     {
-        var written = new List<(string, string)>();
+        var written = new List<(AnimationFilePlan, string)>();
         foreach (var plan in plans)
         {
             ct.ThrowIfCancellationRequested();
@@ -30,12 +30,12 @@ internal static class AnimationFileWriter
             }
             try
             {
-                var rel = relFor(plan.GamePath);
+                var rel = relFor(plan);
                 var target = Path.Combine(modPath, rel.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 File.Copy(plan.Source, target, overwrite: true);
                 File.SetAttributes(target, File.GetAttributes(target) & ~FileAttributes.ReadOnly);
-                written.Add((plan.GamePath, rel));
+                written.Add((plan, rel));
                 report.Add(BuildOutcome.Ok, BuildCategory.Animation, label, plan.GamePath, null, source);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

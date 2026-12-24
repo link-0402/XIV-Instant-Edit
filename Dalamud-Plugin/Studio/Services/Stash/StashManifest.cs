@@ -4,8 +4,6 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Xml;
-using System.Xml.Linq;
 using InstantEdit.Studio.Services.Sims;
 using InstantEdit.Studio.Services.Unity;
 
@@ -51,6 +49,21 @@ internal sealed class StashMaterial
 
     /// <summary>Purpose → path relative to the extraction folder.</summary>
     public Dictionary<TexturePurpose, string> Textures { get; set; } = new();
+
+    /// <summary>
+    /// The colour ("#D81F21") of a Unity material that is one plain colour, without a main texture. Null (and not written) for
+    /// one with a texture, and for a white one that isn't metal, which says nothing (see <see cref="UnityLook"/>).
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Color { get; set; }
+
+    /// <summary>Whether the material of that <see cref="Color"/> is metal.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Metal { get; set; }
+
+    /// <summary>The texture a Unity material is cut out by, whatever its name, relative like <see cref="Textures"/>. Null (and not written) without one.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Opacity { get; set; }
 
     /// <summary>
     /// The .dae files that name the material, relative like <see cref="Textures"/>: those of a Second Life rip's material.
@@ -190,6 +203,7 @@ internal sealed class StashManifest
             Materials.Add(new StashMaterial
             {
                 Name = material.Name, Textures = material.Textures.ToDictionary(t => t.Key, t => Full(t.Value)), NamedIn = material.NamedIn.Select(Full).ToList(),
+                Color = material.Color, Metal = material.Metal, Opacity = material.Opacity == null ? null : Full(material.Opacity),
                 From = otherFolder,
             });
         Truncated |= other.Truncated;
@@ -216,8 +230,16 @@ internal sealed class StashManifest
         var manifest = new StashManifest { Source = folder, SourceKind = "folder", ExtractedUtc = Directory.GetLastWriteTimeUtc(folder) };
         var files = new List<string>();
         var metas = new List<string>();
-        foreach (var file in EnumerateVisible(folder).Order(StringComparer.OrdinalIgnoreCase))
+        // Sorted after the walk, which stops at the cap: a whole drive opened by mistake is never listed to the end.
+        // Metas and bookkeeping count too, against a wider cap.
+        long seen = 0;
+        foreach (var file in EnumerateVisible(folder))
         {
+            if (++seen > 4L * maxFiles)
+            {
+                manifest.Truncated = true;
+                break;
+            }
             var name = System.IO.Path.GetFileName(file);
             if (name.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
             {
@@ -233,6 +255,8 @@ internal sealed class StashManifest
             }
             files.Add(file);
         }
+        files.Sort(StringComparer.OrdinalIgnoreCase);
+        metas.Sort(StringComparer.OrdinalIgnoreCase);
 
         var unity = metas.Count > 0 ? UnityFolder.Read(files, metas) : null;
         var collada = ColladaFolder.Read(files);
@@ -358,14 +382,8 @@ internal sealed class StashManifest
         public IEnumerable<StashMaterial> Materials(string root)
         {
             foreach (var material in _materials)
-            {
-                var listed = new StashMaterial { Name = material.Name };
-                foreach (var (property, texture) in material.Textures)
-                    if (TexturePurposes.FromUnityProperty(property) is { } purpose && _fileByGuid.TryGetValue(texture, out var file))
-                        listed.Textures.TryAdd(purpose, Relative(root, file));
-                if (listed.Textures.Count > 0)
+                if (UnityLook.Listed(material, guid => _fileByGuid.TryGetValue(guid, out var file) ? Relative(root, file) : null) is { } listed)
                     yield return listed;
-            }
         }
 
         private static string? ReadSmall(string path, long max)
@@ -383,10 +401,6 @@ internal sealed class StashManifest
     /// </summary>
     private sealed class ColladaFolder
     {
-        /// <summary>How deep a .dae may nest: Collada's libraries need about 10 levels.</summary>
-        private const int MaxDepth = 64;
-        private const long MaxCharacters = 256L * 1024 * 1024;
-
         private readonly List<(string Name, string File, List<string> NamedIn)> _materials = new();
         private readonly HashSet<string> _diffuses = new(StringComparer.OrdinalIgnoreCase);
 
@@ -403,7 +417,7 @@ internal sealed class StashManifest
                 byName.TryAdd(System.IO.Path.GetFileName(file), System.IO.Path.GetFullPath(file));
             var collada = new ColladaFolder();
             foreach (var dae in daes)
-                foreach (var (material, image) in DiffusesOf(dae))
+                foreach (var (material, image) in ColladaFile.Diffuses(dae))
                 {
                     // An image whose file isn't here (one a .dae for another body uses) is skipped.
                     if (FileOf(dae, image) is not { } beside
@@ -426,78 +440,6 @@ internal sealed class StashManifest
             {
                 Name = m.Name, Textures = { [TexturePurpose.Diffuse] = Relative(root, m.File) }, NamedIn = m.NamedIn.Select(d => Relative(root, d)).ToList(),
             });
-
-        /// <summary>
-        /// Each material of the .dae with the image its diffuse samples, as the image names its file: the material's
-        /// instance_effect, the effect's diffuse texture, its sampler and surface, the image. Only the image, effect and
-        /// material libraries are read (they follow megabytes of geometry). None for a file that can't be read.
-        /// </summary>
-        private static List<(string Material, string Image)> DiffusesOf(string dae)
-        {
-            var libraries = new List<XElement>();
-            try
-            {
-                var settings = new XmlReaderSettings
-                {
-                    DtdProcessing = DtdProcessing.Prohibit, IgnoreComments = true, IgnoreWhitespace = true, MaxCharactersInDocument = MaxCharacters,
-                };
-                using var stream = File.OpenRead(dae);
-                // A first pass only measures: reading a file nested deeper than Collada ever is would overflow the stack.
-                using (var probe = XmlReader.Create(stream, settings))
-                    while (probe.Read())
-                        if (probe.Depth > MaxDepth)
-                            return new();
-                stream.Position = 0;
-                using var reader = XmlReader.Create(stream, settings);
-                if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "COLLADA" || reader.IsEmptyElement)
-                    return new();
-                reader.Read();
-                while (!reader.EOF && reader.NodeType != XmlNodeType.EndElement)
-                {
-                    if (reader.NodeType != XmlNodeType.Element)
-                        reader.Read();
-                    else if (reader.LocalName is "library_images" or "library_effects" or "library_materials")
-                        libraries.Add((XElement)XNode.ReadFrom(reader));
-                    else
-                        reader.Skip();
-                }
-            }
-            catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
-            {
-                return new();
-            }
-
-            static IEnumerable<XElement> All(XContainer container, string name) => container.Descendants().Where(e => e.Name.LocalName == name);
-            static string? Id(XElement element, string attribute) => element.Attribute(attribute)?.Value.Trim();
-            var images = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var image in libraries.SelectMany(l => All(l, "image")))
-                if (Id(image, "id") is { Length: > 0 } id && All(image, "init_from").FirstOrDefault()?.Value.Trim() is { Length: > 0 } file)
-                    images.TryAdd(id, file);
-            var effects = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var effect in libraries.SelectMany(l => All(l, "effect")))
-            {
-                if (Id(effect, "id") is not { Length: > 0 } id
-                    || All(effect, "diffuse").SelectMany(d => d.Elements()).FirstOrDefault(e => e.Name.LocalName == "texture") is not { } texture
-                    || Id(texture, "texture") is not { Length: > 0 } sampler)
-                    continue;
-                var parameters = new Dictionary<string, XElement>(StringComparer.Ordinal);
-                foreach (var parameter in All(effect, "newparam"))
-                    if (Id(parameter, "sid") is { Length: > 0 } sid)
-                        parameters.TryAdd(sid, parameter);
-                string? Param(string sid, string child) => parameters.GetValueOrDefault(sid) is { } p ? All(p, child).FirstOrDefault()?.Value.Trim() : null;
-                // The texture names a sampler, its source a surface, and that the image; some exporters name the image itself.
-                var image = Param(sampler, "source") is { } surface ? Param(surface, "init_from") : sampler;
-                if (image is { Length: > 0 })
-                    effects.TryAdd(id, image);
-            }
-            var found = new List<(string Material, string Image)>();
-            foreach (var material in libraries.SelectMany(l => All(l, "material")))
-                if (Id(material, "id") is { Length: > 0 } id
-                    && All(material, "instance_effect").FirstOrDefault() is { } instance && Id(instance, "url") is { } url
-                    && effects.TryGetValue(url.TrimStart('#'), out var image) && images.TryGetValue(image, out var file))
-                    found.Add((id, file));
-            return found;
-        }
 
         /// <summary>The full path an image's init_from names, relative to the .dae's folder; null for one that can't be a path.</summary>
         private static string? FileOf(string dae, string reference)
@@ -581,14 +523,8 @@ internal sealed class StashManifest
         }
 
         foreach (var material in materials)
-        {
-            var listed = new StashMaterial { Name = material.Name };
-            foreach (var (property, texture) in material.Textures)
-                if (TexturePurposes.FromUnityProperty(property) is { } purpose && extraction.FileByGuid.TryGetValue(texture, out var file))
-                    listed.Textures.TryAdd(purpose, Relative(root, file));
-            if (listed.Textures.Count > 0)
+            if (UnityLook.Listed(material, guid => extraction.FileByGuid.TryGetValue(guid, out var file) ? Relative(root, file) : null) is { } listed)
                 manifest.Materials.Add(listed);
-        }
         return manifest;
     }
 

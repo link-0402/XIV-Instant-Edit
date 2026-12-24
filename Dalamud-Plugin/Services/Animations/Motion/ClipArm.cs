@@ -16,7 +16,7 @@ internal static class ClipArm
         var (hand, upper) = left ? ("j_te_l", "j_ude_a_l") : ("j_te_r", "j_ude_a_r");
         if (!index.TryGetValue(hand, out var end) || !index.TryGetValue(upper, out var top) || !PinChains.IsBelow(skeleton, end, top))
             return null;
-        var chain = PinChains.Chain(skeleton, index, new MotionPin(hand, Top: upper));
+        var chain = PinChains.Chain(skeleton, index, new PinSpec(hand, upper));
         return chain.Shape == PinChainShape.Limb ? chain : null;
     }
 

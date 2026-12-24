@@ -21,6 +21,7 @@ internal static class ModelHistoryScenarios
         try
         {
             RestoringARaceExportAddsNoEntry(root);
+            ABackupSweepsTheOthersOnlyWhenDue(Path.Combine(root, "Sweep"));
         }
         finally
         {
@@ -70,5 +71,36 @@ internal static class ModelHistoryScenarios
         Require(File.ReadAllText(raceFile) == "old race model" && File.ReadAllText(imported) == "imported model" &&
                 history.Entries.Single().Source == HistorySource.RaceExport,
             "model history: restoring a model backup puts the race's model back and adds no entry");
+    }
+
+    /// <summary>Making a backup doesn't walk every other target's folder each time: expired ones go when the store opens, once an hour, or when asked.</summary>
+    private static void ABackupSweepsTheOthersOnlyWhenDue(string root)
+    {
+        Directory.CreateDirectory(root);
+        var file = Path.Combine(root, "ring.mdl");
+        File.WriteAllText(file, "model");
+        var store = new ModelBackupStore(root);
+        string Expired(string relative)
+        {
+            var folder = store.Describe("Ring Mod", relative).Directory;
+            Directory.CreateDirectory(folder);
+            var backup = Path.Combine(folder, "old.mdl.20200101T000000.000000Z.bak");
+            File.WriteAllText(backup, "old model");
+            return backup;
+        }
+
+        var first = Expired("Files/first.mdl");
+        var made = store.Create(file, "Ring Mod", "Files/ring.mdl");
+        Require(File.Exists(made) && File.Exists(first), "model backups: a backup within the hour leaves another target's expired one for the next sweep");
+        store.MakeCleanupDue();
+        var again = store.Create(file, "Ring Mod", "Files/ring.mdl");
+        Require(File.Exists(made) && File.Exists(again) && !Directory.Exists(Path.GetDirectoryName(first)),
+            "model backups: once a sweep is due, a backup removes the expired one with its empty folder and keeps the recent ones");
+
+        var second = Expired("Files/second.mdl");
+        _ = new ModelBackupStore(root);
+        Require(!File.Exists(second), "model backups: opening the store removes expired backups");
+        store.Cleanup(DateTimeOffset.UtcNow + TimeSpan.FromDays(30));
+        Require(!File.Exists(made) && !File.Exists(again), "model backups: a clean-up that is asked for runs at once");
     }
 }

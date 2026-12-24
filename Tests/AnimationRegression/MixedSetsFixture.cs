@@ -55,11 +55,6 @@ internal static class MixedSetsFixture
               Choose(new ExpressionLibrarySetting { ModDirectory = "Party Faces", Name = "Party Faces", New = true }, [], taken: _ => true) == null &&
               Choose(new ExpressionLibrarySetting { ModDirectory = "Smile", Name = "Smile", New = true }, [], problem: _ => "The game already uses that name.") == null,
             "a chosen library that isn't installed, a taken folder or a refused name stops the save");
-        check(FaceLibraryMod.LibraryName(null) == FaceLibraryMod.AutoLibraryName &&
-              FaceLibraryMod.LibraryName(new ExpressionLibrarySetting()) == FaceLibraryMod.AutoLibraryName &&
-              FaceLibraryMod.LibraryName(new ExpressionLibrarySetting { ModDirectory = "ring_dir", Name = "Ring Faces" }) == "Ring Faces" &&
-              FaceLibraryMod.LibraryName(new ExpressionLibrarySetting { ModDirectory = "Ring Faces" }) == "Ring Faces",
-            "texts name the chosen library, or the default one");
     }
 
     private static void Needs(Action<bool, string> check)

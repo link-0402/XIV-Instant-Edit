@@ -274,7 +274,7 @@ internal sealed class GameFilesTab
             var selectable = _gameFilter.SelectableOnly;
             using (ImRaii.Disabled(!names.HasHairstyles))
             {
-                if (ImGui.Checkbox("Player-selectable only", ref selectable))
+                if (Lu.Checkbox("Player-selectable only", ref selectable))
                     _gameFilter.SelectableOnly = selectable;
             }
             ImGui.SameLine(0, Theme.Gap);
@@ -283,7 +283,7 @@ internal sealed class GameFilesTab
         else if (_gameCategory is GameFileCategory.Equipment or GameFileCategory.Accessory or GameFileCategory.Weapon)
         {
             var named = _gameFilter.NamedOnly;
-            if (ImGui.Checkbox("Items only", ref named))
+            if (Lu.Checkbox("Items only", ref named))
                 _gameFilter.NamedOnly = named;
             ImGui.SameLine(0, Theme.Gap);
             Lu.HelpTip("Only models used by items. Others are NPC-only or unused.");
@@ -412,7 +412,7 @@ internal sealed class GameFilesTab
         ResourceRows.TintRow(view);
         ImGui.TableSetColumnIndex(0);
         var ticked = _gameSelection.Contains(entry);
-        if (ImGui.Checkbox("##tick", ref ticked))
+        if (Lu.Checkbox("##tick", ref ticked))
         {
             if (ImGui.GetIO().KeyShift)
                 _gameSelection.SetRange(visible, entry, ticked);

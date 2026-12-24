@@ -34,9 +34,10 @@ internal readonly record struct ClipBodyLine(string Text, ClipLineTone Tone, boo
 }
 
 /// <summary>
-/// The measures of your body running for Fix clipping layers, one per layer key, each off the draw thread, and what the last one for
-/// a layer couldn't do. A finished measure becomes the layer's body: amended into the layer's add when that is still the latest step,
-/// else as its own undo step; dropped when the layer or its clip is gone as it lands (a layer undone and redone meanwhile takes it).
+/// The measures of your body and a partner's running for Fix clipping layers, one of each per layer key, each off the draw thread, and
+/// what the last one for a layer couldn't do. A finished measure becomes the layer's body, or its partner's: amended into the layer's
+/// add when that is still the latest step, else as its own undo step; dropped when the layer, its partner or its clip is gone as it
+/// lands (a layer undone and redone meanwhile takes it).
 /// No ImGui or Dalamud, so the regression suite can run it.
 /// </summary>
 internal sealed class ClipMeasure
@@ -44,40 +45,46 @@ internal sealed class ClipMeasure
     /// <summary>The problem shown when your character can't be read, for anything but a measure's own message.</summary>
     public const string Unreadable = "Couldn't read your character.";
 
-    // A measure running for a layer of a clip, and the document its add made (null for Measure again).
-    private sealed record Running(string Clip, TimelineDocument? Added, Task<ClipBodyMeasure> Task, CancellationTokenSource Cancel);
+    /// <summary>The same for a partner.</summary>
+    public const string PartnerUnreadable = "Couldn't read the partner.";
 
-    private readonly Dictionary<string, Running> running = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> problems = new(StringComparer.Ordinal);
-    // Bodies measured without your face, by the body itself, so undo, redo and duplicates keep the line.
+    // A measure running for a layer of a clip, the document its add made (null for Measure again), and the partner it measures (null for you).
+    private sealed record Running(string Clip, TimelineDocument? Added, ClipPartner? Partner, Task<ClipBodyMeasure> Task, CancellationTokenSource Cancel);
+
+    // By layer key, and whether it is the partner's.
+    private readonly Dictionary<(string Layer, bool Partner), Running> running = [];
+    private readonly Dictionary<(string Layer, bool Partner), string> problems = [];
+    // Bodies measured without the face, by the body itself, so undo, redo and duplicates keep the line.
     private readonly ConditionalWeakTable<ClipBody, object> faceless = new();
 
     /// <summary>Runs a measure off the draw thread; tests run it in place.</summary>
     internal Func<Func<Task<ClipBodyMeasure>>, Task<ClipBodyMeasure>> Run = Task.Run;
 
-    /// <summary>Whether a measure runs for the layer <paramref name="layer"/>.</summary>
-    public bool Measuring(string layer) => running.ContainsKey(layer);
+    /// <summary>Whether a measure runs for the layer <paramref name="layer"/>, of your body or its <paramref name="partner"/>'s.</summary>
+    public bool Measuring(string layer, bool partner = false) => running.ContainsKey((layer, partner));
 
     /// <summary>What the last measure for <paramref name="layer"/> couldn't do, or null.</summary>
-    public string? Problem(string layer) => problems.GetValueOrDefault(layer);
+    public string? Problem(string layer, bool partner = false) => problems.GetValueOrDefault((layer, partner));
 
-    /// <summary>Whether <paramref name="body"/> was measured without your face.</summary>
+    /// <summary>Whether <paramref name="body"/> was measured without the face.</summary>
     public bool Faceless(ClipBody body) => faceless.TryGetValue(body, out _);
 
     /// <summary>
     /// Starts <paramref name="measure"/> for the layer <paramref name="layer"/> of the clip <paramref name="clip"/>, with
     /// <paramref name="added"/> the document its add made (null for Measure again). Only on your own character (<paramref name="self"/>,
     /// see <see cref="OwnBody"/>) and with a game to measure in. An add replaces a measure still running for its key (an undone add's,
-    /// whose key the new layer took); Measure again does nothing while one runs. True when one started.
+    /// whose key the new layer took); Measure again does nothing while one runs. With <paramref name="partner"/> it measures the layer's
+    /// partner, beside a measure of you. True when one started.
     /// </summary>
-    public bool Start(bool self, string clip, string layer, TimelineDocument? added, Func<CancellationToken, Task<ClipBodyMeasure>>? measure)
+    public bool Start(bool self, string clip, string layer, TimelineDocument? added, Func<CancellationToken, Task<ClipBodyMeasure>>? measure, ClipPartner? partner = null)
     {
-        if (!self || measure == null || added == null && running.ContainsKey(layer))
+        var key = (layer, partner != null);
+        if (!self || measure == null || added == null && running.ContainsKey(key))
             return false;
-        Forget(layer);
+        Forget(key);
         var cancel = new CancellationTokenSource();
         var token = cancel.Token;
-        running[layer] = new Running(clip, added, Run(() => measure(token)), cancel);
+        running[key] = new Running(clip, added, partner, Run(() => measure(token)), cancel);
         return true;
     }
 
@@ -90,10 +97,10 @@ internal sealed class ClipMeasure
     {
         if (running.Count == 0 || readOnly || editor.Gesture != TimelineGesture.None || editor.History.InGesture)
             return;
-        foreach (var (layer, run) in running.Where(pair => pair.Value.Task.IsCompleted).ToArray())
+        foreach (var key in running.Where(pair => pair.Value.Task.IsCompleted).Select(pair => pair.Key).ToArray())
         {
-            running.Remove(layer);
-            run.Cancel.Dispose();
+            running.Remove(key, out var run);
+            run!.Cancel.Dispose();
             if (run.Clip != openClip || run.Task.IsCanceled)
                 continue;
             if (run.Task.Exception is { } failed)
@@ -103,35 +110,41 @@ internal sealed class ClipMeasure
                     case OperationCanceledException:
                         break;
                     case IOException e:
-                        problems[layer] = e.Message;
+                        problems[key] = e.Message;
                         break;
                     case InvalidOperationException:
-                        problems[layer] = Unreadable;
+                        problems[key] = run.Partner == null ? Unreadable : PartnerUnreadable;
                         break;
                     case var e:
-                        problems[layer] = Unreadable;
+                        problems[key] = run.Partner == null ? Unreadable : PartnerUnreadable;
                         unexpected?.Invoke(e);
                         break;
                 }
                 continue;
             }
             var measured = run.Task.Result;
-            if (Landed(editor.Document, layer, measured.Body) is not { } next)
+            if (Landed(editor.Document, key.Layer, measured.Body, run.Partner) is not { } next)
                 continue;
             if (!measured.Face)
                 faceless.AddOrUpdate(measured.Body, true);
-            if (run.Added != null && Amends(editor.Document, layer, run.Added))
+            if (run.Added != null && Amends(editor.Document, key.Layer, run.Added))
+            {
                 editor.Amend(next);
+                // The other body of the same add still folds into it.
+                foreach (var (other, waiting) in running.ToArray())
+                    if (ReferenceEquals(waiting.Added, run.Added))
+                        running[other] = waiting with { Added = editor.Document };
+            }
             else
                 editor.Commit(next);
         }
     }
 
-    /// <summary>Stops the measure for <paramref name="layer"/>, if one runs, and forgets its problem.</summary>
-    private void Forget(string layer)
+    /// <summary>Stops the measure for <paramref name="key"/>, if one runs, and forgets its problem.</summary>
+    private void Forget((string Layer, bool Partner) key)
     {
-        problems.Remove(layer);
-        if (!running.Remove(layer, out var run))
+        problems.Remove(key);
+        if (!running.Remove(key, out var run))
             return;
         run.Cancel.Cancel();
         run.Cancel.Dispose();
@@ -141,7 +154,8 @@ internal sealed class ClipMeasure
     /// Whether a measure reads the character the workspace acts on: your own workspace (<paramref name="selfWorkspace"/>) acting on your
     /// character, out of GPose or on your posed character there (<paramref name="actorIndex"/>), not another GPose actor such as a Brio one.
     /// </summary>
-    public static bool OwnBody(bool selfWorkspace, ushort? actorIndex) => selfWorkspace && actorIndex is null or AnimationPlayback.GPosePlayerIndex;
+    public static bool OwnBody(bool selfWorkspace, ushort? actorIndex) =>
+        selfWorkspace && (actorIndex is not { } index || index == Services.Actors.YourCopy.Index);
 
     /// <summary>Stops every measure and forgets them and their problems: the clip changed or the window closed.</summary>
     public void Drop()
@@ -155,11 +169,20 @@ internal sealed class ClipMeasure
         problems.Clear();
     }
 
-    /// <summary><paramref name="current"/> with <paramref name="body"/> as the Fix clipping layer <paramref name="layerKey"/>'s body, or null when the layer is gone.</summary>
-    public static TimelineDocument? Landed(TimelineDocument current, string layerKey, ClipBody body) =>
-        MotionEdits.Find(current, layerKey) is { Fix: { Kind: MotionFixKind.Clipping } fix } layer
-            ? MotionEdits.Replace(current, layer with { Fix = fix with { Body = body } })
+    /// <summary>
+    /// <paramref name="current"/> with <paramref name="body"/> as the Fix clipping layer <paramref name="layerKey"/>'s body, or its partner's when
+    /// <paramref name="partner"/> was measured; null when the layer is gone or has another partner now.
+    /// </summary>
+    public static TimelineDocument? Landed(TimelineDocument current, string layerKey, ClipBody body, ClipPartner? partner = null)
+    {
+        if (MotionEdits.Find(current, layerKey) is not { Fix: { Kind: MotionFixKind.Clipping } fix } layer)
+            return null;
+        if (partner == null)
+            return MotionEdits.Replace(current, layer with { Fix = fix with { Body = body } });
+        return fix.Partner is { } now && now.Workspace == partner.Workspace
+            ? MotionEdits.Replace(current, layer with { Fix = fix with { Partner = now with { Body = body } } })
             : null;
+    }
 
     /// <summary>Whether the add that made <paramref name="addedDocument"/> is still the latest step, so the layer's measure folds into it.</summary>
     public static bool Amends(TimelineDocument current, string layerKey, TimelineDocument addedDocument) =>

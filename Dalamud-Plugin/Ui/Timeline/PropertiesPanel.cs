@@ -49,14 +49,13 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
     {
         Lu.EmptyState(FontAwesomeIcon.LayerGroup, $"{count} selected", "Drag any one to move them all.");
         ImGui.Spacing();
-        var (editable, movable) = TimelineCanvas.SelectionAccess(current);
-        using (ImRaii.Disabled(readOnly || !editable))
+        using (ImRaii.Disabled(readOnly || !current.CanDuplicateSelection))
         {
             if (ImGui.Button("Duplicate"))
                 current.DuplicateSelection();
         }
         ImGui.SameLine();
-        using (ImRaii.Disabled(readOnly || !movable))
+        using (ImRaii.Disabled(readOnly || !TimelineCanvas.CanDeleteSelection(current)))
         {
             if (ImGui.Button("Delete"))
                 current.DeleteSelection();
@@ -171,6 +170,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
         {
             if (ImGui.Button("Move to playhead"))
                 current.MoveSelectionTo(current.Playhead);
+            Tours.TourTargets.Mark(Tours.TourTargetIds.EventToPlayhead);
         }
         if (ev.Magic == "C063")
         {
@@ -178,11 +178,15 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
             soundInspector.DrawEndAtPlayhead(current, ev, editable);
         }
         ImGui.SameLine();
-        using (ImRaii.Disabled(!duplicable || ev.HitsOf != null))
+        var canCopy = current.CanDuplicateSelection;
+        using (ImRaii.Disabled(readOnly || !canCopy))
         {
             if (ImGui.Button("Duplicate"))
                 current.DuplicateSelection();
+            Tours.TourTargets.Mark(Tours.TourTargetIds.EventDuplicate);
         }
+        if (!canCopy && ev.LipsOf != null)
+            TimelineUi.Tip(TimelineWindowViews.LipsCopyTip);
         ImGui.SameLine();
         using (ImRaii.Disabled(!deletable))
         {
@@ -245,7 +249,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
         using (ImRaii.Disabled(!editable))
         {
             var on = current.WeightLips == lips.Key;
-            if (ImGui.Checkbox("##lips-weight", ref on))
+            if (Lu.Checkbox("##lips-weight", ref on))
                 current.SetLipWeightEditing(lips.Key, on);
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip("Edit the lips' weight on their row.");
@@ -300,6 +304,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
             var start = ev.Start;
             ImGui.SetNextItemWidth(Theme.Scaled(90));
             var changed = ImGui.InputInt("##start", ref start, 0, 0);
+            Tours.TourTargets.Mark(Tours.TourTargetIds.EventStart);
             if (current.Selected.Count > 1)
             {
                 // Several selected, such as a prop's parts: they move together, as a drag moves them.
@@ -393,7 +398,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
         var kept = TimelineDocument.Kept(ev) && (ev.Loop || !loops);
         using (ImRaii.Disabled(!editable))
         {
-            if (ImGui.Checkbox("##keep", ref kept))
+            if (Lu.Checkbox("##keep", ref kept))
                 current.Keep(ev.Key, kept);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
@@ -570,7 +575,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
             case TimelineFieldKind.Bool:
             {
                 var on = value != 0;
-                var changed = ImGui.Checkbox("##value", ref on);
+                var changed = Lu.Checkbox("##value", ref on);
                 TimelineUi.TrackField(current, changed, changed ? TimelineUi.With(ev, field, on ? 1 : 0) : null);
                 break;
             }
@@ -597,7 +602,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
                 {
                     var bit = (long)option;
                     var set = (bits & bit) != 0;
-                    var changed = ImGui.Checkbox(label, ref set);
+                    var changed = Lu.Checkbox(label, ref set);
                     TimelineUi.TrackField(current, changed, changed ? TimelineUi.With(ev, field, set ? bits | bit : bits & ~bit) : null);
                 }
                 break;

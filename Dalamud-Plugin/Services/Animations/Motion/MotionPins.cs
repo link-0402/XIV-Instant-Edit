@@ -16,10 +16,10 @@ internal static class MotionPins
 
     /// <summary>
     /// Whether a pin layer's pins on a partner's bone may change the motion once their tracks are there: on, with some weight and a pull,
-    /// and one of them acting (<see cref="PinChains.Acting"/>). What code that has no tracks asks, as <see cref="MotionLinks.MayChange"/>.
+    /// and one of them acting (<see cref="PinLayers.Acting"/>). What code that has no tracks asks, as <see cref="MotionLinks.MayChange"/>.
     /// </summary>
     public static bool MayChange(MotionLayer layer) =>
-        FollowsPartner(layer) && layer.Amount > 0 && MotionEvaluator.Weighted(layer) && PinChains.Acting(layer).Any(FollowsPartner);
+        FollowsPartner(layer) && layer.Amount > 0 && MotionEvaluator.Weighted(layer) && PinLayers.Acting(layer).Any(FollowsPartner);
 
     /// <summary>The key of the partner track of the pin on <paramref name="bone"/> in the layer keyed <paramref name="layerKey"/>.</summary>
     public static string TrackKey(string layerKey, string bone) => layerKey + "/" + bone;

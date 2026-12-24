@@ -54,7 +54,11 @@ internal sealed record SharedPlan(SharedEdits Edits, LocationPlan Files, Content
 /// because another file had their place.
 /// </summary>
 internal sealed record SharedResult(int Hoisted, int Removed, int FilesMoved, int Merged, int Unused, long Freed, int Locked, string? Holder, int Blocked,
-    int Pending, string? Problem);
+    int Pending, string? Problem)
+{
+    /// <summary>The mod changed, but the backup list couldn't be saved (<see cref="ModBackupStore.NotSaved"/>).</summary>
+    public bool Unrecorded { get; set; }
+}
 
 /// <summary>
 /// Moves what every option of a pick-one group shares into the default files, drops option entries that only repeat
@@ -94,7 +98,7 @@ internal static class SharedEntries
         var content = ContentIndex.Build(meta, folder, ledgerRelKeys, token);
         var edits = Run(meta, folder, content.Of, guard, ledgerRelKeys);
         // The files are planned even without edits: a run that left a held file where it was finishes on the next one.
-        var files = FileLocations.Plan(meta, folder, ledgerRelKeys, content.Of);
+        var files = FileLocations.Plan(meta, folder, ledgerRelKeys, content.Of, token);
 
         // As the apply fills the places: one holding other bytes only once the file there has moved out.
         var released = files.Obsolete.Select(PathNormalizer.RelKey).ToHashSet(StringComparer.Ordinal);
@@ -127,9 +131,7 @@ internal static class SharedEntries
             files = new LocationPlan(files.Moves.Where(m => !refused.Contains(PathNormalizer.RelKey(m.ToRel))).ToList(),
                 files.Obsolete.Where(o => !stays.Contains(PathNormalizer.RelKey(o))).ToList());
         }
-        var sourceKeys = files.Moves.Select(m => PathNormalizer.RelKey(m.FromRel)).ToHashSet(StringComparer.Ordinal);
-        var unused = files.Obsolete.Count(o => !sourceKeys.Contains(PathNormalizer.RelKey(o)));
-        return new SharedPlan(edits, files, content, filesToMove, merges, unused, staying) { MetaHash = hash };
+        return new SharedPlan(edits, files, content, filesToMove, merges, files.Unused.Count, staying) { MetaHash = hash };
     }
 
     /// <summary>A hash of the default files and the groups (every option's files, swaps and manipulations, priorities and settings) as they are.</summary>
@@ -170,7 +172,7 @@ internal static class SharedEntries
     private static List<string> Sources(IGrouping<string, LocationMove> target)
         => target.GroupBy(m => PathNormalizer.RelKey(m.FromRel)).Select(g => g.First().FromRel).ToList();
 
-    private static bool SameBytesOrFalse(string first, string second)
+    internal static bool SameBytesOrFalse(string first, string second)
     {
         try
         {
@@ -519,8 +521,10 @@ internal static class SharedEntries
     /// and by whom.
     /// </summary>
     /// <param name="onOwnerThread">Runs an action on the thread that owns <paramref name="project"/>; inline when null.</param>
+    /// <param name="afterWait">How long putting files back, and recording the backup, each wait for a held file; 5 seconds when null.</param>
     public static async Task<SharedResult> ApplyAsync(ModProject project, SharedPlan plan, ModBackupStore backups, string cacheRoot, IModReloader penumbra,
-        StudioSettings settings, CancellationToken token, Func<Action, Task>? onOwnerThread = null, LockBudget? budget = null, Action<string>? log = null)
+        StudioSettings settings, CancellationToken token, Func<Action, Task>? onOwnerThread = null, LockBudget? budget = null, Action<string>? log = null,
+        TimeSpan? afterWait = null)
     {
         // Back on the pool after it, also when it throws: the files are read and written there, never on the owner's thread.
         async Task OnOwner(Action action)
@@ -542,6 +546,7 @@ internal static class SharedEntries
         static SharedResult Failed(string problem) => new(0, 0, 0, 0, 0, 0, 0, null, 0, 0, problem);
 
         budget ??= LockBudget.Standard();
+        var after = afterWait ?? TimeSpan.FromSeconds(5);
         var folder = project.FolderPath;
         var name = project.FolderName;
         await PendingCleanup.RetryAsync(settings, _ => false, token, folder).ConfigureAwait(false);
@@ -573,6 +578,7 @@ internal static class SharedEntries
             : "Moved files where Penumbra keeps them";
         using var operation = backups.Begin(folder, ModBackupStore.IdOf(folder), label, cacheRoot);
         MetaFiles? original = null;
+        SharedResult? result = null;
         var created = new List<string>();     // new files
         var replaced = new List<string>();    // old files given other bytes in place; their backups put them back
         var madeFolders = new List<string>(); // folders made for new files
@@ -596,7 +602,7 @@ internal static class SharedEntries
         }
 
         // Deletes a file this run made; one held past the wait is deleted later.
-        var cleanupBudget = new LockBudget(TimeSpan.FromSeconds(5));
+        var cleanupBudget = new LockBudget(after);
         async Task Discard(string relPath, string reason)
         {
             var path = Full(relPath);
@@ -848,7 +854,7 @@ internal static class SharedEntries
                     step(meta);
                 foreach (var (option, gamePath, relPath) in sets)
                     meta.SetFile(option, gamePath, relPath);
-            })).ConfigureAwait(false);
+            }, looksSame: true)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -941,7 +947,7 @@ internal static class SharedEntries
             var locked = stayed.Where(k => HolderOf(k) is not null).ToList();
             foreach (var key in stayed)
                 log?.Invoke($"[Clean up] {key} in {name} stays where it is{(HolderOf(key) is { } who ? $": {who} has it open" : ": another file has its place")}.");
-            return new SharedResult(hoistCount, removeCount, filesMoved, merged, unused, Math.Max(0, freed - added), locked.Count, locked.Count > 0 ? HolderOf(locked[0]) : null,
+            return result = new SharedResult(hoistCount, removeCount, filesMoved, merged, unused, Math.Max(0, freed - added), locked.Count, locked.Count > 0 ? HolderOf(locked[0]) : null,
                 stayed.Count - locked.Count + plan.FilesStaying, pending, null);
         }
         finally
@@ -954,17 +960,20 @@ internal static class SharedEntries
         // that is recorded unread, so the rest can be restored (a restore leaves that one alone and names it).
         async Task CommitAsync()
         {
-            if (await FileRetry.RetryLockedAsync(() => operation.Commit(), new LockBudget(TimeSpan.FromSeconds(5)), CancellationToken.None).ConfigureAwait(false))
-                return;
             try
             {
-                operation.Commit(recordHeld: true);
-                log?.Invoke($"[Clean up] The backup of {name} was recorded without a file another program held; a restore skips that file.");
+                if (await FileRetry.RetryLockedAsync(() => operation.Commit(), new LockBudget(after), CancellationToken.None).ConfigureAwait(false))
+                    return;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (IOException) { }   // not a lock: recorded below as far as it can be
+            if (operation.CommitDone() is { } failure)
             {
-                log?.Invoke($"[Clean up] The backup of {name} could not be recorded: {ex.Message}");
+                if (result is not null)
+                    result.Unrecorded = true;
+                log?.Invoke($"[Clean up] The backup of {name} could not be recorded: {failure.Message}");
             }
+            else
+                log?.Invoke($"[Clean up] The backup of {name} was recorded without a file another program held; a restore skips that file.");
         }
     }
 }
@@ -1084,9 +1093,6 @@ internal sealed class SidecarGuard
 /// </summary>
 internal sealed class ContentIndex
 {
-    public static readonly ContentIndex None = new(new Dictionary<string, string>(StringComparer.Ordinal),
-        new Dictionary<string, (long, DateTime)>(StringComparer.Ordinal));
-
     private readonly Dictionary<string, string> _ids;
     private readonly Dictionary<string, (long Size, DateTime Written)> _stamps;
 
@@ -1147,7 +1153,7 @@ internal sealed class ContentIndex
                 while (pending.Count > 1)
                 {
                     var first = pending[0];
-                    var equal = pending.Where(path => path == first || SameBytes(first, path)).ToList();
+                    var equal = pending.Where(path => path == first || SharedEntries.SameBytesOrFalse(first, path)).ToList();
                     pending.RemoveAll(equal.Contains);
                     if (equal.Count < 2)
                         continue;
@@ -1190,17 +1196,5 @@ internal sealed class ContentIndex
                 ids[rel] = "x:" + rel;
         }
         return new ContentIndex(ids, stamps);
-    }
-
-    private static bool SameBytes(string first, string second)
-    {
-        try
-        {
-            return FileLocations.SameBytes(first, second);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
     }
 }

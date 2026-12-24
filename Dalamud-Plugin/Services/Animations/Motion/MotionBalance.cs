@@ -127,9 +127,15 @@ internal static class MotionBalances
         var skeleton = clip.Skeleton;
         int hips = index[PinChains.Hips], left = index[PinChains.FootL], right = index[PinChains.FootR];
         var locals = new MotionTransform[clip.Samples][];
+        var models = new MotionTransform[clip.Samples][];
         for (var i = 0; i < clip.Samples; i++)
+        {
+            if ((i & 63) == 0)
+                token.ThrowIfCancellationRequested();
             locals[i] = Local(clip, i);
-        var models = Models(clip, token);
+            models[i] = MotionEvaluator.ModelSpace(skeleton, locals[i]);
+        }
+        var buffers = new SolveBuffers(clip.Bones);
         var (leftPath, rightPath) = Planted(clip, layer, balance, models, left, right, first, last, end);
         // A layer narrower than the clip eases its move in and out at its edges (the paths' cuts); a foot down there still holds whole.
         PlantedPath leftHeld = leftPath with { CutFirst = -1, CutLast = -1 }, rightHeld = rightPath with { CutFirst = -1, CutLast = -1 };
@@ -150,7 +156,7 @@ internal static class MotionBalances
             var move = Vector3.Zero;
             for (var pass = 0; pass < 2; pass++)
             {
-                var model = pass == 0 ? models[i] : Solved(skeleton, locals[i], models[i], hips, move, anchors, left, right, holdLeft, holdRight).Model;
+                var model = pass == 0 ? models[i] : Solved(buffers, skeleton, locals[i], models[i], hips, move, anchors, left, right, holdLeft, holdRight).Model;
                 if (Centre(skeleton, model, index) is not { } centre)
                     break;
                 move += Along(target - centre, balance);
@@ -174,7 +180,7 @@ internal static class MotionBalances
             var move = smoothed[i] * weights[i];
             if (move.LengthSquared() < 1e-12f)
                 continue;
-            var local = Solved(skeleton, locals[i], models[i], hips, move, anchors, left, right, leftHeld.Hold(i), rightHeld.Hold(i)).Local;
+            var local = Solved(buffers, skeleton, locals[i], models[i], hips, move, anchors, left, right, leftHeld.Hold(i), rightHeld.Hold(i)).Local;
             foreach (var b in changed)
                 if (local[b] != locals[i][b])
                     clip.Set(i, b, local[b]);
@@ -242,16 +248,24 @@ internal static class MotionBalances
     private static Vector3 Along(Vector3 away, MotionBalance balance) =>
         new(balance.Sideways ? away.X : 0, 0, balance.FrontBack ? away.Z : 0);
 
+    /// <summary>The poses <see cref="Solved"/> works in. Each <see cref="Apply"/> makes its own, so bakes on two threads never share them.</summary>
+    private sealed class SolveBuffers(int bones)
+    {
+        public readonly MotionTransform[] Local = new MotionTransform[bones], Model = new MotionTransform[bones], Start = new MotionTransform[bones];
+    }
+
     /// <summary>
     /// The pose with the hips moved by <paramref name="move"/>, the feet held as far as they are down: a foot that isn't rides
-    /// with the hips, one easing in or out of a hold goes part of the way.
+    /// with the hips, one easing in or out of a hold goes part of the way. Both poses given are <paramref name="buffers"/>' own, good until
+    /// the next call with them.
     /// </summary>
-    private static (MotionTransform[] Local, MotionTransform[] Model) Solved(SkeletonDescription skeleton, MotionTransform[] local, MotionTransform[] model,
-        int hips, Vector3 move, ImmutableArray<HipAnchor> anchors, int left, int right, float holdLeft, float holdRight)
+    private static (MotionTransform[] Local, MotionTransform[] Model) Solved(SolveBuffers buffers, SkeletonDescription skeleton, MotionTransform[] local,
+        MotionTransform[] model, int hips, Vector3 move, ImmutableArray<HipAnchor> anchors, int left, int right, float holdLeft, float holdRight)
     {
-        var solvedLocal = (MotionTransform[])local.Clone();
-        var solvedModel = (MotionTransform[])model.Clone();
-        var start = (MotionTransform[])model.Clone();
+        var (solvedLocal, solvedModel, start) = (buffers.Local, buffers.Model, buffers.Start);
+        local.CopyTo(solvedLocal, 0);
+        model.CopyTo(solvedModel, 0);
+        model.CopyTo(start, 0);
         start[left] = start[left] with { Position = model[left].Position + (1 - holdLeft) * move };
         start[right] = start[right] with { Position = model[right].Position + (1 - holdRight) * move };
         HipSolver.Solve(skeleton, solvedLocal, solvedModel, hips, model[hips].Position + move, anchors.AsSpan(), start);

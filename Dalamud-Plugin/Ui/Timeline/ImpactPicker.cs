@@ -136,7 +136,7 @@ internal sealed class ImpactPicker(TimelineSession session, ITimelineHost host, 
                 ImGui.TableSetupColumn("##value", ImGuiTableColumnFlags.WidthStretch, Theme.Scaled(220));
                 areas = ImpactFields.DrawAreas("##impact-pick-area", areas, skeleton);
                 TimelineUi.Fact("Hit by");
-                ImGui.Checkbox("Own hands##impact-pick-hands", ref ownHands);
+                Lu.Checkbox("Own hands##impact-pick-hands", ref ownHands);
                 // A partner whose view went (its clip closed) is none.
                 var views = Partners();
                 var view = partner is { } picked ? views.FirstOrDefault(known => known.Key == picked) : null;

@@ -105,6 +105,27 @@ internal static class ModItemReaderScenarios
         var placeholder = made.Read().Items.SingleOrDefault()?.Materials.SingleOrDefault()?.Textures.SingleOrDefault();
         Require(placeholder is { UseWhiteDummy: true, DummyPreset: "flat", GamePath: TopNormal },
             "mod items: a texture being made here reads as the slot it is made from");
+
+        // A material edited in the Files view: a copy of the mod's own, or of another one, or of the game's.
+        const string other = "chara/equipment/e6000/material/v0001/mt_c0101e6000_top_b.mtrl";
+        foreach (var (clonesMod, template, name) in new[] { (true, string.Empty, "own"), (true, other, "other"), (false, string.Empty, "game") })
+        {
+            var edited = AddTop(new TestMod(root, "overlay-material-" + name));
+            edited.Replacements.Add(new ResourceReplacement
+            {
+                GamePath = TopMaterial, CloneModMaterial = clonesMod, CloneGameMaterial = !clonesMod, TemplatePath = template,
+                Authored = new MaterialSetup
+                {
+                    Name = "mt_c0101e6000_top_a", ShaderType = ShaderType.CharacterLegacy,
+                    Textures = { new TextureSlot { Type = TextureType.Normal, SharedGamePath = TopNormal } },
+                },
+            });
+            var origin = template.Length > 0 ? template : TopMaterial;
+            Require(edited.Read().Items.SingleOrDefault()?.Materials.SingleOrDefault() is { ShaderType: ShaderType.CharacterLegacy, ModShader: ShaderType.CharacterLegacy } copy
+                    && copy.FromMod == (clonesMod ? origin : string.Empty) && copy.FromGame == (clonesMod ? string.Empty : origin)
+                    && copy.Origins.GetValueOrDefault(TopMaterial) == (template.Length > 0 ? template : null),
+                $"mod items: a material made as a copy ({name}) reads as that copy, not as one from a preset");
+        }
     }
 
     private static void DummyShowsAsDummy(string root)

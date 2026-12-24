@@ -29,7 +29,7 @@ internal sealed record CacheMoveResult(int Moved, IReadOnlyList<string> Kept, in
 /// kept, then the old cache's own entries, merge into it file by file. A file never replaces another: one
 /// whose target already holds the same bytes is deleted, one whose target differs stays where it is, as does
 /// one that can't be moved (held open by Blender or an image editor). A backup and its side files, and an
-/// animation record's folder, move together or not at all. Across volumes a file is copied to a temporary
+/// animation record's folder, move together or not at all; a texture's saved layers stay while a project file of theirs does. Across volumes a file is copied to a temporary
 /// name, checked against the original and only then renamed, so a cut-off copy never takes the real name.
 /// Links are never followed. Then the saved files that name absolute cache paths are pointed at the new
 /// folder. Running it again changes nothing. Dalamud-free.
@@ -46,6 +46,7 @@ internal static partial class CacheMove
     private static readonly HashSet<string> Scratch = new(StringComparer.OrdinalIgnoreCase)
     {
         "imports", "exports", "game-exports", "animation-preview", "physics-preview", "item-effect-preview",
+        "material-preview", "head-tracking-preview",
     };
     private static readonly string[] Journals = ["ModBackups.json", "CompressedTextures.json", "History.json"];
     // Saved lists whose entries no move merges: two of them both hold live entries.
@@ -136,6 +137,8 @@ internal static partial class CacheMove
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { outcome.Keep($"{name}: {e.Message}", transient: true); continue; }
                 if (name.Equals("AnimationEdits", StringComparison.OrdinalIgnoreCase))
                     MergeOldRecords(entry, Path.Combine(toRoot, name), fromRoot, configRecords, outcome);
+                else if (name.Equals(TextureEditor.TextureProjectStore.FolderName, StringComparison.OrdinalIgnoreCase) && Directory.Exists(entry))
+                    MergeProjects(entry, Path.Combine(toRoot, name), fromRoot, outcome);
                 else
                     Merge(entry, Path.Combine(toRoot, name), fromRoot, outcome);
             }
@@ -281,6 +284,52 @@ internal static partial class CacheMove
         DeleteIfEmpty(source);
     }
 
+    /// <summary>
+    /// The Texture Editor's layers, a folder per texture. Its project files go first, together: the clean-up deletes originals and
+    /// tiles no project beside them names, so while a project file stays the rest of its folder does too.
+    /// </summary>
+    private static void MergeProjects(string source, string target, string sourceRoot, Outcome outcome)
+    {
+        if (PathRules.SamePhysicalPath(source, target) || PathRules.IsPathWithin(target, source))
+            return;
+        var (loose, textures) = Entries(source, sourceRoot, outcome);
+        foreach (var file in loose)
+            MergeUnit([file], target, sourceRoot, outcome);
+        foreach (var texture in textures)
+        {
+            var folder = Path.Combine(target, Path.GetFileName(texture));
+            Sweep(folder);
+            var transient = outcome.Transient;
+            var (files, folders) = Entries(texture, sourceRoot, outcome);
+            var state = files.FirstOrDefault(file => Path.GetFileName(file).Equals(TextureEditor.TextureProjectStore.StateName, StringComparison.OrdinalIgnoreCase));
+            var projects = files.Where(file => file != state && Path.GetExtension(file).Equals(".json", StringComparison.OrdinalIgnoreCase)).ToList();
+            var rest = files.Where(file => file != state).Except(projects).ToList();
+            // An entry that couldn't be looked at may be a project file.
+            if (outcome.Transient > transient || !MergeUnit(projects, folder, sourceRoot, outcome))
+            {
+                foreach (var file in rest)
+                    outcome.Keep($"{Path.GetRelativePath(sourceRoot, file)}: {WithTheRest}", outcome.Transient > transient);
+                continue;
+            }
+            foreach (var file in rest)
+                MergeUnit([file], folder, sourceRoot, outcome);
+            foreach (var inner in folders)
+                Merge(inner, Path.Combine(folder, Path.GetFileName(inner)), sourceRoot, outcome);
+            // The clean-up of the new cache notes its own.
+            try
+            {
+                if (state is not null)
+                    DeleteSource(state);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                outcome.Keep($"{Path.GetRelativePath(sourceRoot, state!)}: {e.Message}", transient: true);
+            }
+            DeleteIfEmpty(texture);
+        }
+        DeleteIfEmpty(source);
+    }
+
     /// <summary> Each backup with its side files, side files first; every other file on its own. </summary>
     private static IEnumerable<List<string>> BackupUnits(List<string> files)
     {
@@ -300,12 +349,12 @@ internal static partial class CacheMove
 
     /// <summary>
     /// Moves files that belong together into <paramref name="targetFolder"/>, in order, or none of them: when one
-    /// can't go, the copies already made are dropped, and every file of the unit is kept and listed.
+    /// can't go, the copies already made are dropped, and every file of the unit is kept and listed. False when they stayed.
     /// </summary>
-    private static void MergeUnit(List<string> sources, string targetFolder, string sourceRoot, Outcome outcome)
+    private static bool MergeUnit(List<string> sources, string targetFolder, string sourceRoot, Outcome outcome)
     {
         if (sources.Count == 0)
-            return;
+            return true;
         string Relative(string source) => Path.GetRelativePath(sourceRoot, source);
         string Target(string source) => Path.Combine(targetFolder, Path.GetFileName(source));
         void KeepAll(string failed, string reason, bool transient)
@@ -321,12 +370,12 @@ internal static partial class CacheMove
             try
             {
                 if (PathRules.SamePhysicalPath(sources[i], target))
-                    return;
+                    return false;
                 plans[i] = !File.Exists(target) && !Directory.Exists(target) ? Plan.Move
                     : File.Exists(target) && (File.GetAttributes(target) & FileAttributes.ReparsePoint) == 0 && SameBytes(sources[i], target) ? Plan.Same
                     : Plan.Different;
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { KeepAll(sources[i], e.Message, transient: true); return; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { KeepAll(sources[i], e.Message, transient: true); return false; }
         }
         if (Array.IndexOf(plans, Plan.Different) is var different and >= 0)
         {
@@ -335,7 +384,7 @@ internal static partial class CacheMove
                 KeepAll(sources[different], SecondList, transient: true);
             else
                 KeepAll(sources[different], Different, transient: false);
-            return;
+            return false;
         }
 
         // The files before the last one are copied, and their originals go only once the last one (the .bak or
@@ -373,7 +422,7 @@ internal static partial class CacheMove
                     }
                 }
                 KeepAll(sources[i], e.Message, transient: true);
-                return;
+                return false;
             }
         }
         foreach (var source in copied)
@@ -417,6 +466,7 @@ internal static partial class CacheMove
                 outcome.Keep($"{Relative(sources[i])}: {e.Message}", transient: true);
             }
         }
+        return true;
     }
 
     /// <summary>

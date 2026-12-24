@@ -58,7 +58,7 @@ internal sealed class DraftFilesView
 
         _state.Refresh(_session.Revision, () => new BuildFilesInput(
             _session.Items.Select(_session.ItemRequest).OfType<ItemBuildRequest>().ToList(),
-            _session.Groups.Select(group => group.Clone()).ToList()));
+            _session.Groups.Select(group => group.Clone()).ToList(), _session.ExtrasOf(PackPlace.Default).Clone()));
         if (_state.Failure is { } failure && !ReferenceEquals(failure, _logged))
         {
             _logged = failure;

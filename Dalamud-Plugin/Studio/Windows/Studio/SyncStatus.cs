@@ -5,6 +5,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Windows.UI;
 
 namespace InstantEdit.Studio.Windows.Studio;
@@ -18,6 +19,7 @@ namespace InstantEdit.Studio.Windows.Studio;
 internal sealed class SyncStatus
 {
     private const string PopupId = "##StudioSyncPopup";
+    private const string OverwriteAllId = "Overwrite external changes?##StudioOverwriteAll";
 
     private readonly StudioHost _host;
     private readonly ModSession _session;
@@ -107,6 +109,8 @@ internal sealed class SyncStatus
         ImGui.Separator();
 
         DrawConflicts();
+        Confirm.Modal(OverwriteAllId, () => ImGui.TextUnformatted($"Overwrite {_sync.Conflicts.Count} external change(s) with your setup here?"),
+            "Overwrite", () => _sync.ResolveAll(ConflictChoice.UseMine), danger: true);
         DrawLastUpdate();
 
         ImGui.Spacing();
@@ -134,10 +138,10 @@ internal sealed class SyncStatus
         ImGui.Spacing();
         Lu.SectionHeader($"Changed elsewhere ({conflicts.Count})");
         Lu.Tooltip("These files were changed both here and outside XIV Instant Edit. Choose which to keep.");
-        Lu.HintWrapped("Keep theirs keeps the outside change. Use mine overwrites it with your version.");
+        Lu.HintWrapped("Overwrite each external change with your setup, or keep it.");
 
-        float buttons = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Check, "Use setup here")
-                      + Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Undo, "Keep external")
+        float buttons = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Check, NodeActions.UseSetupHere)
+                      + Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Undo, NodeActions.KeepExternalChange)
                       + ImGui.GetStyle().ItemSpacing.X;
         float height = Math.Min(conflicts.Count, 6) * (ImGui.GetFrameHeightWithSpacing() + ImGui.GetTextLineHeightWithSpacing()) + Theme.S(4);
         if (ImGui.BeginChild("##conflicts", new Vector2(Math.Max(Theme.S(440), ImGui.GetContentRegionAvail().X), height), false))
@@ -152,13 +156,13 @@ internal sealed class SyncStatus
                     Go(conflict.Source, conflict.GamePath, conflict.Option.Serialize());
                 Lu.Tooltip($"{conflict.GamePath}\n{conflict.RelPath}\n\nClick to go to it.");
                 ImGui.SameLine();
-                if (Lu.IconTextButton(FontAwesomeIcon.Check, "Use setup here"))
+                if (Lu.IconTextButton(FontAwesomeIcon.Check, NodeActions.UseSetupHere))
                     _sync.Resolve(conflict, ConflictChoice.UseMine);
-                Lu.Tooltip("Overwrite the external change with your setup here.");
+                Lu.Tooltip(NodeActions.UseSetupHereHelp);
                 ImGui.SameLine();
-                if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Keep external"))
+                if (Lu.IconTextButton(FontAwesomeIcon.Undo, NodeActions.KeepExternalChange))
                     _sync.Resolve(conflict, ConflictChoice.KeepTheirs);
-                Lu.Tooltip("Keep the outside change and ignore your version here until you edit it again.");
+                Lu.Tooltip(NodeActions.KeepExternalChangeHelp);
                 ImGui.TextColored(Theme.Muted, ResourceStyle.Fit(conflict.Reason, ImGui.GetContentRegionAvail().X));
                 Lu.Tooltip(conflict.Reason);
                 ImGui.PopID();
@@ -168,10 +172,10 @@ internal sealed class SyncStatus
 
         if (conflicts.Count > 1)
         {
-            if (Lu.IconTextButton(FontAwesomeIcon.CheckDouble, "Use mine for all"))
-                _sync.ResolveAll(ConflictChoice.UseMine);
+            if (Lu.IconTextButton(FontAwesomeIcon.CheckDouble, $"{NodeActions.UseSetupHere} for all"))
+                ImGui.OpenPopup(OverwriteAllId);
             ImGui.SameLine();
-            if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Keep theirs for all"))
+            if (Lu.IconTextButton(FontAwesomeIcon.Undo, $"{NodeActions.KeepExternalChange} for all"))
                 _sync.ResolveAll(ConflictChoice.KeepTheirs);
         }
     }
@@ -203,7 +207,7 @@ internal sealed class SyncStatus
             _sync.Retry();
 
         var entries = report.Entries.Where(e => _everything || e.Outcome != WriteOutcome.Ok).ToList();
-        ImGui.Checkbox("Show every file written", ref _everything);
+        Lu.Checkbox("Show every file written", ref _everything);
         ImGui.SameLine();
         if (Lu.IconTextButton(FontAwesomeIcon.Clipboard, "Copy report"))
         {

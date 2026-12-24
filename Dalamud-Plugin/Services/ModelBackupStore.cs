@@ -20,6 +20,10 @@ public sealed partial class ModelBackupStore
     private readonly Func<TimeSpan>? _retention;
     // Why backups are refused; null for a store that has a folder.
     private readonly string? _unavailable;
+    // A clean-up walks every target's folder, so making a backup runs one at most this often.
+    private static readonly TimeSpan CleanupInterval = TimeSpan.FromHours(1);
+    // When the next one is due (Environment.TickCount64); backups are made on several threads.
+    private long _nextCleanup;
 
     public ModelBackupStore(string configDirectory, Func<TimeSpan>? retention = null)
     {
@@ -86,7 +90,7 @@ public sealed partial class ModelBackupStore
                 // Retry if two backups landed on the same timestamp.
                 continue;
             }
-            Cleanup();
+            CleanupIfDue();
             return path;
         }
         throw new IOException("Could not create a unique backup file name.");
@@ -178,11 +182,12 @@ public sealed partial class ModelBackupStore
     private const string RaceStateSuffix = ".race.json";
     private const string HairSkeletonStateSuffix = ".hairskel.json";
     private const string RestoredFromSuffix = ".restored.json";
+    private static readonly string[] SidecarSuffixes = [EstStateSuffix, RaceStateSuffix, HairSkeletonStateSuffix, RestoredFromSuffix];
 
     // A backup's EST, race, hair skeleton and restore states go with it: once the .bak is gone (expired, cleared, or removed by the add-on) so are they.
     private static void DeleteOrphanedEstStates(string directory)
     {
-        foreach (var suffix in new[] { EstStateSuffix, RaceStateSuffix, HairSkeletonStateSuffix, RestoredFromSuffix })
+        foreach (var suffix in SidecarSuffixes)
             foreach (var path in Directory.EnumerateFiles(directory, "*" + suffix, SearchOption.TopDirectoryOnly))
             {
                 var backup = path[..^suffix.Length];
@@ -233,6 +238,74 @@ public sealed partial class ModelBackupStore
         return path;
     }
 
+    /// <summary>
+    /// The names a mod's backups are kept under: its folder's, and before it the one it was imported under when Penumbra renamed the folder
+    /// since, unless another folder has that name by now.
+    /// </summary>
+    internal static IReadOnlyList<string> NamesOf(string importedAs, string directory, string modFolder)
+    {
+        if (string.Equals(importedAs.Trim(), directory.Trim(), StringComparison.OrdinalIgnoreCase))
+            return [directory];
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(modFolder))) ?? string.Empty;
+        return Directory.Exists(Path.Combine(parent, importedAs)) ? [directory] : [importedAs, directory];
+    }
+
+    /// <summary>
+    /// Gives each of a mod's <paramref name="names"/> (see <see cref="NamesOf"/>) the backups of a file that only another one has, with what
+    /// belongs to them: an import from before the folder was renamed lists the ones under the old name, everything newer the new one's. A
+    /// backup that can't be copied is left for the next time.
+    /// </summary>
+    public void Share(IReadOnlyList<string> names, string targetRelativePath)
+    {
+        if (_unavailable is not null || names.Count < 2)
+            return;
+        try
+        {
+            var directories = names.Select(name => Describe(name, targetRelativePath).Directory).ToList();
+            foreach (var from in directories)
+                foreach (var to in directories.Where(to => to != from))
+                    CopyMissing(from, to);
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException) { }
+    }
+
+    private static void CopyMissing(string from, string to)
+    {
+        if (!Directory.Exists(from) || (File.GetAttributes(from) & FileAttributes.ReparsePoint) != 0 ||
+            (Directory.Exists(to) && (File.GetAttributes(to) & FileAttributes.ReparsePoint) != 0))
+            return;
+        foreach (var path in Directory.EnumerateFiles(from, "*.bak", SearchOption.TopDirectoryOnly))
+        {
+            var target = Path.Combine(to, Path.GetFileName(path));
+            if (!BackupNameRegex().IsMatch(Path.GetFileName(path)) || File.Exists(target))
+                continue;
+            Directory.CreateDirectory(to);
+            // The .bak last, and whole at once: a listed one always has its states.
+            foreach (var suffix in SidecarSuffixes)
+                if (File.Exists(path + suffix))
+                    File.Copy(path + suffix, target + suffix, true);
+            var temporary = target + ".tmp";
+            try
+            {
+                File.Copy(path, temporary, true);
+                File.Move(temporary, target);
+            }
+            finally
+            {
+                if (File.Exists(temporary))
+                    File.Delete(temporary);
+            }
+        }
+    }
+
+    /// <summary>Whether a backup still holds what it held when <paramref name="sha256"/> was recorded; without one, it is taken as it is.</summary>
+    internal static bool IsWhole(string backupPath, string? sha256)
+        => string.IsNullOrEmpty(sha256) ||
+           string.Equals(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(backupPath))), sha256, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The refusal for a backup that isn't whole.</summary>
+    internal static string Damaged(string relativePath) => $"The backup of {Path.GetFileName(relativePath)} is damaged.";
+
     public void Clear(string targetId)
     {
         if (!TargetIdRegex().IsMatch(targetId))
@@ -250,10 +323,21 @@ public sealed partial class ModelBackupStore
             Directory.Delete(directory);
     }
 
+    private void CleanupIfDue()
+    {
+        if (Environment.TickCount64 >= Interlocked.Read(ref _nextCleanup))
+            Cleanup();
+    }
+
+    /// <summary>For the suites: the next backup runs a clean-up.</summary>
+    internal void MakeCleanupDue() => Interlocked.Exchange(ref _nextCleanup, Environment.TickCount64);
+
+    /// <summary>Removes the backups past <see cref="CurrentRetention"/>, now.</summary>
     public void Cleanup(DateTimeOffset? now = null)
     {
         if (_unavailable is not null || !Directory.Exists(_root))
             return;
+        Interlocked.Exchange(ref _nextCleanup, Environment.TickCount64 + (long)CleanupInterval.TotalMilliseconds);
         var cutoff = (now ?? DateTimeOffset.UtcNow) - CurrentRetention;
         foreach (var directory in Directory.EnumerateDirectories(_root))
         {

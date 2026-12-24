@@ -28,7 +28,10 @@ internal static class MaterialCopy
         // The paths an open mod has the original at say which folder its item's models look in: a copy on
         // that item is written beside them under its new name, one on another item in that item's own folder.
         if (from.Key != to.Key)
+        {
             copy.ModPaths.Clear();
+            copy.Origins.Clear();
+        }
         foreach (var tex in copy.Textures)
         {
             tex.SharedFrom = !shareTextures ? null : tex.IsShared ? tex.SharedFrom : source.Id;

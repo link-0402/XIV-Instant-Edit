@@ -16,6 +16,7 @@ internal static class PackStoreScenarios
         RestoreRoundTrip();
         EffectSavedWithTheDraft();
         PartsSavedWithTheDraft();
+        SnapshotsNameNoTypes();
         ResetClears();
         ModIdStable();
         HasSavedWork();
@@ -120,6 +121,25 @@ internal static class PackStoreScenarios
         Require(settings.MetaByItem.GetValueOrDefault(1u)?.Parts is { LeftOut: true }, "draft store: and so does a group left out");
     }
 
+    /// <summary>
+    /// A snapshot names no .NET types: after the plugin is reloaded in a running game they can resolve to its unloaded copy, and
+    /// then Undo, Redo and opening a saved modpack threw.
+    /// </summary>
+    private static void SnapshotsNameNoTypes()
+    {
+        var store = new DraftStore(new StudioSettings(), () => { });
+        store.Add(1);
+        store.Groups.Add(new PackGroup { Name = "Colour", Options = { new PackOption { Name = "Red" } } });
+        var taken = store.Snapshot([Top()], "Ring Mod", "Text");
+        var opened = store.FromFile(store.SnapshotForFile([Top()], "Ring Mod", "Text"));
+        Require(!taken.Contains("$type", StringComparison.Ordinal) && !opened.Contains("$type", StringComparison.Ordinal),
+            "draft store: neither an undo snapshot nor an opened modpack names .NET types");
+        store.Reset();
+        store.Apply(taken);
+        Require(store.Keys is [1] && store.Groups is [{ Name: "Colour", Options: [{ Name: "Red" }] }] && store.Restore(Top().Subject, out _).Models is [{ SourcePath: "top.mdl" }],
+            "draft store: and it puts the items, groups and set-ups back");
+    }
+
     private static void ResetClears()
     {
         var settings = new StudioSettings();
@@ -129,7 +149,10 @@ internal static class PackStoreScenarios
         store.Save([Top()], "Ring Mod", "Text");
         store.Groups.Add(new PackGroup());
         store.GetOrCreateModId();
-        store.Reset([1]);
+        settings.MaterialsByItem[2] = [new MaterialSetup { Name = "mt_c0101e6001_top_a" }];
+        settings.MetaByItem[3] = new ItemMeta { EqpEntry = 5 };
+        store.Reset();
+        Require(settings.MaterialsByItem.Count == 0 && settings.MetaByItem.Count == 0, "draft store: starting over clears the set-ups kept of removed items too");
         Require(store.Keys.Count == 0
                 && !settings.ModelsByItem.ContainsKey(1) && !settings.MaterialsByItem.ContainsKey(1)
                 && store.Groups.Count == 0 && settings.ModName.Length == 0 && settings.ModDescription.Length == 0
@@ -142,7 +165,7 @@ internal static class PackStoreScenarios
         var store = new DraftStore(new StudioSettings(), () => { });
         var first = store.GetOrCreateModId();
         var again = store.GetOrCreateModId();
-        store.Reset([]);
+        store.Reset();
         var next = store.GetOrCreateModId();
         Require(first == again && next != first,
             "draft store: the mod id stays the same until the modpack starts over");

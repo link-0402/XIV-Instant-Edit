@@ -131,6 +131,7 @@ internal static class LipSyncClip
         var index = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var b = 0; b < skeleton.Bones.Length; b++)
             index.TryAdd(skeleton.Bones[b].Name, b);
+        var play = new MotionMouths.MouthPlay(bases, null, skeleton, index);
         var pose = new MotionTransform[skeleton.Bones.Length];
         for (var s = 0; s < samples; s++)
         {
@@ -138,7 +139,7 @@ internal static class LipSyncClip
             for (var b = 0; b < pose.Length; b++)
                 pose[b] = MotionTransform.From(skeleton.Bones[b].Reference);
             if (f >= 0)
-                MotionMouths.Play(pose, shapes.At(f), bases, null, skeleton, index, mouthOpen * MotionEvaluator.WeightAt(points, 0, weightEnd, f));
+                play.Play(pose, shapes.At(f), mouthOpen * MotionEvaluator.WeightAt(points, 0, weightEnd, f));
             for (var b = 0; b < pose.Length; b++)
                 clip.Set(s, b, pose[b]);
         }

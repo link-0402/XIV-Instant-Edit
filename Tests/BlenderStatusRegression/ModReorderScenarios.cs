@@ -26,6 +26,12 @@ internal static class ModReorderScenarios
             var other = Path.Combine(root, "Mods", "Ring Mod Two");
             Directory.CreateDirectory(other);
             LetWinOrdersAndRaises(other);
+            var third = Path.Combine(root, "Mods", "Ring Mod Three");
+            Directory.CreateDirectory(third);
+            RowsAreDroppedAndDuplicated(third);
+            var fourth = Path.Combine(root, "Mods", "Ring Mod Four");
+            Directory.CreateDirectory(fourth);
+            CombinationsKeepTheirSetUps(fourth);
         }
         finally
         {
@@ -79,6 +85,78 @@ internal static class ModReorderScenarios
         session.Selection = Target.ForRoot(ResourceGraph.GroupRootId("#1"));
         Require(session.MoveGroup("#1", -1) && session.Selection == Target.ForRoot(ResourceGraph.GroupRootId("#0")),
             $"mod reorder: an open group stays open where it went ({session.Selection})");
+    }
+
+    /// <summary>
+    /// An option of a combining group moved, added and removed (<see cref="ModSession.MoveChoice"/>): what is set up here for a
+    /// combination stays with the options it is for, though every combination is addressed by position.
+    /// </summary>
+    private static void CombinationsKeepTheirSetUps(string mod)
+    {
+        var layers = Group("Layers", "Belt", "Cape");
+        layers["Type"] = "Combining";
+        layers["Containers"] = new JsonArray(new JsonObject(), new JsonObject(), new JsonObject(), new JsonObject());
+        File.WriteAllText(Path.Combine(mod, "meta.json"), new JsonObject { ["FileVersion"] = 4, ["Name"] = "Ring Mod Four", ["Groups"] = new JsonArray(layers) }.ToJsonString());
+        var sidecar = new StudioProject();
+        sidecar.Ledger.Files.Add(new LedgerFile { Option = "#0/c#1", GamePath = Texture, RelPath = @"instant_edit\top_n.tex" });
+        sidecar.AddedItems.Add(new AddedItem { Key = 1, Name = "Item 1", Option = "#0/c#2" });
+        StudioProjectStore.Save(mod, sidecar);
+        var (_, session) = AdoptionScenarios.Open(mod);
+        string For(string option) => PenumbraModMeta.Load(mod).OptionName(OptionRef.Parse(option));
+        string SetUps() => StudioProjectStore.Load(mod) is { } saved ? $"{string.Join(", ", saved.Ledger.Files.Select(f => For(f.Option)))}; {string.Join(", ", saved.AddedItems.Select(i => For(i.Option)))}" : "none";
+
+        Require(SetUps() == "Belt; Cape", $"mod reorder: combinations are found by position ({SetUps()})");
+        Require(session.MoveChoice("#0", 0, 1) && PenumbraModMeta.Load(mod).Groups[0].Options.Select(o => o.Name).SequenceEqual(["Cape", "Belt"]) && SetUps() == "Belt; Cape",
+            $"mod reorder: an option of a combining group moved keeps its combinations' set-ups ({SetUps()})");
+        Require(session.AddChoice("#0", "Gem") && SetUps() == "Belt; Cape", $"mod reorder: so does one added ({SetUps()})");
+    }
+
+    /// <summary>
+    /// A row dropped several places on, options brought into another group at a place, several removed at once, and duplicates
+    /// (<see cref="ModSession.PlaceOptions"/>, <see cref="ModSession.ApplyPaste"/>) on a mod without ids: what is set up here follows every option.
+    /// </summary>
+    private static void RowsAreDroppedAndDuplicated(string mod)
+    {
+        File.WriteAllText(Path.Combine(mod, "meta.json"), new JsonObject
+        {
+            ["FileVersion"] = 4,
+            ["Name"]        = "Ring Mod Three",
+            ["Groups"]      = new JsonArray(Group("Colour", "Red", "Blue", "Green"), Group("Size", "Small", "Large"), Group("Shape", "Round")),
+        }.ToJsonString());
+        var sidecar = new StudioProject();
+        foreach (var (key, place) in new[] { (1u, "#0/#0"), (2u, "#0/#2"), (3u, "#1/#1"), (4u, "#2/#0") })
+            sidecar.AddedItems.Add(new AddedItem { Key = key, Name = $"Item {key}", Option = place });
+        StudioProjectStore.Save(mod, sidecar);
+        var (_, session) = AdoptionScenarios.Open(mod);
+        PenumbraModMeta Saved() => PenumbraModMeta.Load(mod);
+        string Layout() => string.Join("; ", Saved().Groups.Select(g => $"{g.Name}: {string.Join(", ", g.Options.Select(o => o.Name))}"));
+        // The names of the options the four items are in: each has to stay with its own.
+        string Items() => string.Join(", ", session.Project!.Sidecar.AddedItems.Select(i => Saved().OptionName(OptionRef.Parse(i.Option))));
+        const string kept = "Red, Green, Large, Round";
+
+        Require(session.MoveOption(new("#0", "#0"), 2) && Layout() == "Colour: Blue, Green, Red; Size: Small, Large; Shape: Round" && Items() == kept,
+            $"mod reorder: an option goes several places at once ({Layout()}; {Items()})");
+        Require(session.MoveGroup("#2", -2) && Layout() == "Shape: Round; Colour: Blue, Green, Red; Size: Small, Large" && Items() == kept,
+            $"mod reorder: so does a group ({Layout()}; {Items()})");
+
+        Require(session.PlaceOptions([new("#1", "#0"), new("#1", "#2")], "#2", 1)
+                && Layout() == "Shape: Round; Colour: Green; Size: Small, Blue, Red, Large" && Items() == kept,
+            $"mod reorder: options brought into another group take the place they are dropped at, in their order ({Layout()}; {Items()})");
+        Require(session.PlaceOptions([new("#2", "#3"), new("#2", "#0")], "#2", 3)
+                && Layout() == "Shape: Round; Colour: Green; Size: Blue, Red, Large, Small" && Items() == kept,
+            $"mod reorder: inside a group they go there too ({Layout()}; {Items()})");
+        Require(!session.PlaceOptions([new("#2", "#1")], "#2", 1), "mod reorder: a drop where it is changes nothing");
+
+        PastePlan Copy(ModClip clip, PasteTarget target, string name)
+            => ModPaste.Plan(clip, target, name, null, session.Project!.Meta, mod, new HashSet<string>(), _ => true, (_, _) => false);
+        var option = Copy(ModPaste.CopyOption(session.Project!.Meta, mod, "Ring Mod Three", new("#2", "#0"))!, PasteTarget.NewOptionIn("#2"), "Blue (copy)");
+        option.AfterOption = new OptionRef("#2", "#0");
+        Require(session.ApplyPaste(option, []) && Layout() == "Shape: Round; Colour: Green; Size: Blue, Blue (copy), Red, Large, Small" && Items() == kept,
+            $"mod reorder: a duplicated option goes right after its original ({Layout()}; {Items()})");
+        var group = Copy(ModPaste.CopyGroup(session.Project!.Meta, mod, "Ring Mod Three", "#0")!, PasteTarget.NewGroup, "Shape (copy)");
+        group.AfterGroup = "#0";
+        Require(session.ApplyPaste(group, []) && Layout() == "Shape: Round; Shape (copy): Round; Colour: Green; Size: Blue, Blue (copy), Red, Large, Small" && Items() == kept,
+            $"mod reorder: so does a duplicated group ({Layout()}; {Items()})");
     }
 
     /// <summary>

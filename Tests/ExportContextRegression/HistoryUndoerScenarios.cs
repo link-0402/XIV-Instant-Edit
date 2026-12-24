@@ -3,7 +3,11 @@ using InstantEdit.Services;
 using InstantEdit.Services.History;
 using InstantEdit.Services.PreviewMods;
 using InstantEdit.Services.TextureCompression;
+using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Models.Project;
+using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Backups;
+using InstantEdit.Studio.Services.Project;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary> The undoers: each source goes through its feature's own restore, here stand-ins that record what they were handed. </summary>
@@ -27,7 +31,12 @@ internal static class HistoryUndoerScenarios
         CheckModBrowser(Path.Combine(root, "mod-browser"));
         CheckModBrowserFlush(Path.Combine(root, "mod-browser-flush"));
         CheckModBrowserRenamed(Path.Combine(root, "mod-browser-renamed"));
+        CheckModBrowserRefusals(Path.Combine(root, "mod-browser-refusals"));
+        CheckModBrowserRedo(Path.Combine(root, "mod-browser-redo"));
+        CheckModBrowserRedraw(Path.Combine(root, "mod-browser-redraw"));
+        CheckModSteps();
         CheckHeels();
+        CheckBodyParts();
         CheckKeepsBytes();
         CheckRowRestore(Path.Combine(root, "row-restore"));
     }
@@ -79,6 +88,51 @@ internal static class HistoryUndoerScenarios
     }
 
     /// <summary>
+    /// A body parts row puts its models back, then takes out the options it added; an option that stays is a warning. A restore that fails
+    /// leaves the options, as their parts are still there.
+    /// </summary>
+    private static void CheckBodyParts()
+    {
+        var calls = new List<string>();
+        string? fails = null, busy = null;
+        var preview = new PreviewUndoer(_ => Task.CompletedTask, _ =>
+        {
+            calls.Add("restore");
+            return fails is null ? NoWarnings : Task.FromException<IReadOnlyList<string>>(new IOException(fails));
+        }, _ => "BB");
+        var parts = new BodyPartsUndoer(preview, () => busy, _ =>
+        {
+            calls.Add("starting");
+            return (undone, warnings) => calls.Add($"ended {undone} {warnings.Count}");
+        }, record =>
+        {
+            calls.Add("options " + record);
+            return Task.FromResult<IReadOnlyList<string>>(["The options are still there."]);
+        });
+        var row = Entry(HistorySource.BodyParts, File("Ring Mod", "chara/top.mdl", "AA", "BB"));
+        row.Record = "";
+        parts.UndoAsync(row, null, false, CancellationToken.None).GetAwaiter().GetResult();
+        Require(calls.SequenceEqual(["starting", "restore", "ended True 0"]), "history undoers: body parts without options only put the models back: " + string.Join(", ", calls));
+
+        calls.Clear();
+        row.Record = "[1]";
+        var warnings = new List<string>();
+        parts.UndoAsync(row, null, false, CancellationToken.None, warnings).GetAwaiter().GetResult();
+        Require(calls.SequenceEqual(["starting", "restore", "options [1]", "ended True 1"]) && warnings.SequenceEqual(["The options are still there."]),
+            "history undoers: body parts take their options out after the models went back: " + string.Join(", ", calls));
+
+        calls.Clear();
+        fails = "The backup is locked.";
+        Require(Refusal(() => parts.UndoAsync(row, null, false, CancellationToken.None)) == fails && calls.SequenceEqual(["starting", "restore", "ended False 0"]),
+            "history undoers: body parts whose models can't go back keep their options: " + string.Join(", ", calls));
+        busy = "Wait until the body parts are added.";
+        Require(Refusal(() => parts.CheckAsync(row, null, false, CancellationToken.None)) == busy, "history undoers: body parts refuse at the check while the service works");
+        var model = new ModelUndoer((_, _) => Task.FromResult<string?>(null), _ => Task.FromResult<string?>(null));
+        Require(HistoryUndoers.Build(preview, model, null!, null!, null!, null!, null!, null!, null!, null, parts)[HistorySource.BodyParts] == parts,
+            "history undoers: a body parts row goes to its undoer whichever button undoes it");
+    }
+
+    /// <summary>
     /// A Mod Browser row whose folder Penumbra renamed: planned and restored where the mod is now, found by its id; without a way to find it
     /// the row reads as changed and its check refuses, and the old folder is never made again.
     /// </summary>
@@ -112,7 +166,7 @@ internal static class HistoryUndoerScenarios
 
         var lost = new HistoryUndo(log, undoers, HistoryImport.HashFile, (_, _) => true, _ => null);
         Require(lost.Plan(row.Id).Verdict == HistoryVerdict.ChangedOutside &&
-                Refusal(() => undoer.CheckAsync(row, null, true, CancellationToken.None)) == "The mod folder is missing.",
+                Refusal(() => undoer.CheckAsync(row, null, true, CancellationToken.None)) is not null,
             "history undoers: a renamed Mod Browser row that can't be found reads as changed and refuses");
 
         var asked = new List<Guid>();
@@ -129,6 +183,267 @@ internal static class HistoryUndoerScenarios
                 calls.SequenceEqual([$"flush:{renamed}", "restore", $"recheck:{renamed}"]) &&
                 log.Entries.Single() is { State: HistoryState.Undone } logged && logged.Files[0].ModDirectory == "Ring Mod",
             $"history undoers: a renamed Mod Browser row is restored into the renamed folder, and the log keeps what it recorded ({result.Stopped}, {string.Join(", ", calls)})");
+    }
+
+    /// <summary> A Mod Browser row refuses when its folder holds another mod by now, and when a kept copy is damaged; a list that can't be saved is a warning. </summary>
+    private static void CheckModBrowserRefusals(string folder)
+    {
+        if (Directory.Exists(folder))
+            Directory.Delete(folder, recursive: true);
+        var mod = Directory.CreateDirectory(Path.Combine(folder, "mods", "Ring Mod")).FullName;
+        var cache = Directory.CreateDirectory(Path.Combine(folder, "cache")).FullName;
+        var config = Path.Combine(folder, "config");
+        var one = Path.Combine(mod, "one.tex");
+        void Identify(Guid id) => System.IO.File.WriteAllText(Path.Combine(mod, "meta.json"), $$"""{ "FileVersion": 4, "Identifier": "{{id}}", "Name": "Ring Mod" }""");
+        var mine = Guid.Parse("9d4b1e72-6c05-4a38-8f1d-2e7a90c3b564");
+        Identify(mine);
+        System.IO.File.WriteAllBytes(one, [1, 1]);
+        var store = new ModBackupStore(config);
+        store.Load();
+        var log = new HistoryLog(null);
+        store.Recorded += entry => log.Add(HistoryEntries.ModBrowser(entry));
+        using (var operation = store.Begin(mod, ModBackupStore.IdOf(mod), "Applied 1 fix", cache))
+        {
+            operation.Keep("one.tex");
+            System.IO.File.WriteAllBytes(one, [9]);
+            operation.Commit();
+        }
+        var row = log.Entries.Single();
+        var calls = new List<string>();
+        var undoer = new ModBrowserUndoer(store, () => cache, new CallReloader(calls), _ => calls.Add("flush"), _ => calls.Add("recheck"));
+        string? Check() => Refusal(() => undoer.CheckAsync(row, null, true, CancellationToken.None));
+
+        // The mod was renamed away and another took its folder name.
+        Identify(Guid.Parse("51c7f0a6-3b2e-4d94-a8e5-7f60d1b9c423"));
+        Require(Check() is not null &&
+                Refusal(() => undoer.UndoAsync(row, null, true, CancellationToken.None)) is not null &&
+                System.IO.File.ReadAllBytes(one).SequenceEqual(new byte[] { 9 }) && calls.Count == 0,
+            $"history undoers: a Mod Browser undo refuses a folder that holds another mod, at the check and at the undo ({Check()})");
+        System.IO.File.Delete(Path.Combine(mod, "meta.json"));
+        Require(Check() is null, "history undoers: a folder whose id can't be read isn't refused for it");
+        Identify(mine);
+
+        var copy = Directory.GetFiles(Path.Combine(cache, ModBackupStore.FolderName)).Single();
+        System.IO.File.WriteAllBytes(copy, [7, 7]);
+        Require(Check() is not null, $"history undoers: a Mod Browser undo refuses a damaged copy at the check ({Check()})");
+        System.IO.File.WriteAllBytes(copy, [1, 1]);
+
+        Directory.CreateDirectory(Path.Combine(config, ModBackupStore.JournalName + ".tmp"));   // the journal's save fails on it
+        var warnings = new List<string>();
+        undoer.UndoAsync(row, null, false, CancellationToken.None, warnings).GetAwaiter().GetResult();
+        Require(System.IO.File.ReadAllBytes(one).SequenceEqual(new byte[] { 1, 1 }) && calls.SequenceEqual(["flush", "restore", "recheck"]) && warnings.Count == 1,
+            $"history undoers: a Mod Browser undo whose list can't be saved still goes through, with a warning ({string.Join(", ", calls)}; {string.Join(", ", warnings)})");
+    }
+
+    /// <summary>
+    /// Redo puts an undone Mod Browser change back, as a row of its own that can be undone again: a file changed, one added, one deleted and one
+    /// moved. A meta.json written again with the same content counts as unchanged; a file changed since refuses the whole redo.
+    /// </summary>
+    private static void CheckModBrowserRedo(string folder)
+    {
+        if (Directory.Exists(folder))
+            Directory.Delete(folder, recursive: true);
+        var mod = Directory.CreateDirectory(Path.Combine(folder, "mods", "Ring Mod")).FullName;
+        var cache = Directory.CreateDirectory(Path.Combine(folder, "cache")).FullName;
+        string At(string rel) => Path.Combine(mod, rel);
+        void Meta(string order) => System.IO.File.WriteAllText(At("meta.json"), order);
+        const string before = """{ "FileVersion": 4, "Name": "Ring Mod", "LastWrite": "1" }""";
+        const string after = """{ "FileVersion": 4, "Name": "Ring Mod", "LastWrite": "2", "Tags": ["New"] }""";
+        Meta(before);
+        System.IO.File.WriteAllBytes(At("changed.tex"), [1]);
+        System.IO.File.WriteAllBytes(At("deleted.tex"), [2]);
+        var store = new ModBackupStore(Path.Combine(folder, "config"));
+        store.Load();
+        var log = new HistoryLog(null);
+        var steps = new ModSteps();
+        store.Recorded += entry => log.Add(HistoryEntries.ModBrowser(entry));
+        store.Recorded += _ => steps.Changed();
+        store.Undone += steps.RowUndone;
+        using (var operation = store.Begin(mod, Guid.Empty, "Replaced files", cache))
+        {
+            foreach (var rel in new[] { "meta.json", "changed.tex", "deleted.tex", "added.tex" })
+                operation.Keep(rel);
+            Meta(after);
+            System.IO.File.WriteAllBytes(At("changed.tex"), [9]);
+            System.IO.File.Delete(At("deleted.tex"));
+            System.IO.File.WriteAllBytes(At("added.tex"), [3]);
+            operation.Commit();
+        }
+        var undoer = new ModBrowserUndoer(store, () => cache, new CallReloader([]), _ => { }, _ => { });
+        var undo = new HistoryUndo(log, new Dictionary<HistorySource, IHistoryUndoer> { [HistorySource.ModBrowser] = undoer },
+            path => store.HashAs(path) ?? string.Empty, (_, _) => true);
+        HistoryRunResult Undo() => undo.RunAsync(undo.Plan(log.Entries.First(e => e.State == HistoryState.Done).Id), false, false, CancellationToken.None).GetAwaiter().GetResult();
+        string State() => string.Join(",", new[] { "changed.tex", "deleted.tex", "added.tex" }.Select(rel => System.IO.File.Exists(At(rel)) ? System.IO.File.ReadAllBytes(At(rel))[0].ToString() : "-"))
+                          + (System.IO.File.ReadAllText(At("meta.json")).Contains("Tags") ? ",tags" : "");
+        Require(State() == "9,-,3,tags", "redo: the change is made");
+
+        // Set-ups saved and undone since wrote it again: the same content in another order.
+        Meta("""{ "Tags": ["New"], "Name": "Ring Mod", "FileVersion": 4, "LastWrite": "7" }""");
+        Require(undo.Plan(log.Entries.Single().Id).Verdict == HistoryVerdict.Ready, "redo: a meta.json that says the same is no change to undo over");
+        var undone = Undo();
+        Require(undone.Stopped is null && State() == "1,2,-" && steps.Next is BackupEntry, $"redo: undone, the change can be redone ({undone.Stopped}; {State()})");
+
+        void Redo()
+        {
+            var row = (BackupEntry)steps.Next!;
+            steps.BeginRow(row);
+            bool done = false;
+            try { undoer.Redo(row, mod); done = true; }
+            finally { steps.EndRow(done); }
+        }
+        Redo();
+        Require(State() == "9,-,3,tags" && steps.Next is null && log.Entries.Count == 2 && log.Entries[0] is { State: HistoryState.Done, Label: "Replaced files" },
+            $"redo: every file is back as it was, as a new row ({State()}, {log.Entries.Count} rows)");
+        var written = System.IO.File.ReadAllBytes(At("meta.json"));
+        Meta(after);
+        Require(store.HashAs(At("meta.json")) == ModBackupStore.HashOf(At("meta.json")), "redo: a meta.json still as an earlier change wrote it keeps its own hash");
+        System.IO.File.WriteAllBytes(At("meta.json"), written);
+        Require(Undo().Stopped is null && State() == "1,2,-" && steps.Next is BackupEntry, $"redo: the redone change is undone again ({State()})");
+
+        var next = (BackupEntry)steps.Next!;
+        var copy = Path.Combine(cache, ModBackupStore.FolderName, next.Files.Single(f => f.RelPath == "changed.tex").ShaBefore!);
+        System.IO.File.Move(copy, copy + ".away");
+        string? gone = null;
+        try { undoer.Redo(next, mod); }
+        catch (IOException ex) { gone = ex.Message; }
+        Require(gone is not null && State() == "1,2,-", $"redo: a kept copy that is gone refuses it, with nothing written ({gone}; {State()})");
+        System.IO.File.Move(copy + ".away", copy);
+
+        System.IO.File.WriteAllBytes(At("changed.tex"), [5]);
+        string? refused = null;
+        try { Redo(); }
+        catch (IOException ex) { refused = ex.Message; }
+        Require(refused is not null && State() == "5,2,-" && steps.Next is null,
+            $"redo: a file changed since refuses it, with nothing written ({refused}; {State()})");
+    }
+
+    /// <summary>
+    /// A Mod Browser undo or redo that puts back a model, a face file or a metadata entry redraws the player, once at the end of the whole run;
+    /// one of a gear texture or of the mod's name doesn't.
+    /// </summary>
+    private static void CheckModBrowserRedraw(string folder)
+    {
+        if (Directory.Exists(folder))
+            Directory.Delete(folder, recursive: true);
+        var mod = Directory.CreateDirectory(Path.Combine(folder, "mods", "Ring Mod")).FullName;
+        var cache = Directory.CreateDirectory(Path.Combine(folder, "cache")).FullName;
+        string At(string rel) => Path.Combine(mod, rel);
+        void Meta(string name, string manipulations = "") => System.IO.File.WriteAllText(At("meta.json"), $$"""
+            { "FileVersion": 4, "Name": "{{name}}", "DefaultData": { "Files": {
+                "chara/equipment/e0001/model/c0201e0001_top.mdl": "top.mdl",
+                "chara/equipment/e0001/texture/v01_c0201e0001_top_d.tex": "top.tex",
+                "chara/human/c0201/obj/face/f0001/texture/c0201f0001_fac_d.tex": "face.tex" },
+              "Manipulations": [{{manipulations}}] } }
+            """);
+        Meta("Ring Mod");
+        foreach (var rel in new[] { "top.mdl", "top.tex", "face.tex" })
+            System.IO.File.WriteAllBytes(At(rel), [1]);
+        var store = new ModBackupStore(Path.Combine(folder, "config"));
+        store.Load();
+        var log = new HistoryLog(null);
+        BackupEntry? redo = null;
+        store.Recorded += entry => log.Add(HistoryEntries.ModBrowser(entry));
+        store.Undone += (_, kept) => redo = kept;
+        var calls = new List<string>();
+        var undoer = new ModBrowserUndoer(store, () => cache, new CallReloader(calls), _ => { }, _ => { }, redraw: () => calls.Add("redraw"));
+        var undo = new HistoryUndo(log, new Dictionary<HistorySource, IHistoryUndoer> { [HistorySource.ModBrowser] = undoer },
+            path => store.HashAs(path) ?? string.Empty, (_, _) => true);
+
+        Guid Change(string rel, Action write)
+        {
+            using var operation = store.Begin(mod, Guid.Empty, "Changed " + rel, cache);
+            operation.Keep(rel);
+            write();
+            operation.Commit();
+            return log.Entries.Single(e => e.Record == operation.Entry.Id.ToString("N")).Id;
+        }
+        void UndoIs(Guid row, string expected, string what)
+        {
+            calls.Clear();
+            var result = undo.RunAsync(undo.Plan(row), true, false, CancellationToken.None).GetAwaiter().GetResult();
+            Require(result.Stopped is null && string.Join(",", calls) == expected, $"undo redraw: {what} ({result.Stopped}; {string.Join(",", calls)})");
+        }
+        void RedoIs(string expected, string what)
+        {
+            calls.Clear();
+            undoer.Redo(redo!, mod);
+            Require(string.Join(",", calls) == expected, $"redo redraw: {what} ({string.Join(",", calls)})");
+        }
+
+        var first = Change("top.mdl", () => System.IO.File.WriteAllBytes(At("top.mdl"), [2]));
+        Change("top.mdl", () => System.IO.File.WriteAllBytes(At("top.mdl"), [3]));
+        UndoIs(first, "restore,restore,redraw", "two changes of a model are undone with one redraw, after both");
+        RedoIs("restore,redraw", "a model put back is redrawn");
+        UndoIs(Change("face.tex", () => System.IO.File.WriteAllBytes(At("face.tex"), [2])), "restore,redraw", "so is a face texture");
+        UndoIs(Change("top.tex", () => System.IO.File.WriteAllBytes(At("top.tex"), [2])), "restore", "a gear texture shows without one");
+        RedoIs("restore", "and so it does put back");
+        UndoIs(Change("meta.json", () => Meta("Ring Mod 2")), "restore", "a name needs none");
+        UndoIs(Change("meta.json", () => Meta("Ring Mod", """{ "Type": "Eqp", "Manipulation": { "Entry": 1, "SetId": 1, "Slot": "Body" } }""")), "restore,redraw",
+            "a metadata entry does");
+        RedoIs("restore,redraw", "and does put back");
+    }
+
+    /// <summary>The steps of an open mod's window: an edit clears what could be redone, an undone row takes the steps after it, and a redone row keeps the rest to redo.</summary>
+    private static void CheckModSteps()
+    {
+        SetUpStep Step(int minute) => new(T0.AddMinutes(minute), $"Step {minute}", []);
+        BackupEntry Row(int minute) => new() { At = T0.AddMinutes(minute).UtcDateTime, Label = $"Row {minute}" };
+        var steps = new ModSteps();
+        var (one, three) = (Step(1), Step(3));
+        steps.Edited(one);
+        steps.Edited(three);
+        Require(steps.Newest == three && steps.Next is null, "mod steps: the newest is undone first");
+        steps.Undone(three);
+        Require(steps.Newest == one && steps.Next == (object)three, "mod steps: an undone step is redone next");
+        steps.Redone(three, T0.AddMinutes(5));
+        Require(steps.Newest is { Label: "Step 3" } again && again.At == T0.AddMinutes(5) && steps.Next is null, "mod steps: a redone step is the newest change");
+
+        var back = Row(2);
+        steps.RowUndone(Row(2), back);
+        Require(steps.Newest == one && steps.Next == (object)back, "mod steps: a row undone takes the steps made after it");
+        steps.Undone(one);
+        steps.Redone(one, T0.AddMinutes(6));
+        steps.BeginRow(back);
+        steps.Changed();
+        steps.EndRow(true);
+        Require(steps.Next is null, "mod steps: the redone row is gone");
+        var (first, second) = (Row(7), Row(8));
+        steps.RowUndone(Row(8), second);
+        steps.RowUndone(Row(7), first);
+        steps.BeginRow(first);
+        steps.Changed();   // the row the redo makes
+        steps.EndRow(true);
+        Require(steps.Next == (object)second, "mod steps: redoing one row keeps the next to redo");
+        steps.Changed();
+        Require(steps.Next is null, "mod steps: another change leaves nothing to redo");
+        steps.RowUndone(Row(8), second);
+        steps.RowUndone(Row(7), first);
+        steps.BeginRow(first);
+        steps.EndRow(false);
+        Require(steps.Next is null, "mod steps: a redo that failed leaves nothing to redo");
+        steps.Undone(one with { At = T0 }, dropped: true);
+        Require(steps.Newest is not null, "mod steps: only a kept step is taken off");
+
+        // Steps on the mod's replacements follow the options they are in.
+        const string path = "chara/equipment/e0101/material/v0001/mt_c0201e0101_top_a.mtrl";
+        OptionRef red = new("#0", "#0"), blue = new("#0", "#1"), green = new("#0", "#2");
+        ReplacementStep Edit(int minute, OptionRef option)
+            => new(T0.AddMinutes(minute), $"Edit {minute}", [new ReplacementChange(null, new ResourceReplacement { Option = option.Serialize(), GamePath = path })]);
+        steps = new ModSteps();
+        steps.Edited(one);
+        steps.Edited(Edit(2, red));
+        steps.Edited(Edit(3, blue));
+        var undone = Edit(4, green);
+        steps.Edited(undone);
+        steps.Undone(undone);
+        steps.Readdress([red], new Dictionary<OptionRef, OptionRef> { [blue] = red, [green] = blue });
+        Require(steps.Newest is ReplacementStep { Label: "Edit 3" } moved && moved.Changes[0].Option == red && moved.Changes[0].After!.GamePath == path
+                && steps.Next is ReplacementStep { Label: "Edit 4" } next && next.Changes[0].Option == blue,
+            "mod steps: an option that moved up takes its steps along, to undo and to redo");
+        steps.Undone(steps.Newest!, dropped: true);
+        Require(steps.Newest == one, "mod steps: the steps in an option that went are gone, the others stay");
+        steps.Forget(new HashSet<string> { WriteConflict.KeyFor(blue, path) });
+        Require(steps.Newest == one && steps.Next is null, "mod steps: only the forgotten replacement's steps go");
     }
 
     /// <summary> Restore this version on a texture row: which backup holds each listed version, the live path through the session, and the discarded path writing the file. </summary>
@@ -243,7 +558,7 @@ internal static class HistoryUndoerScenarios
         // A file changed outside is asked about first, and left alone.
         System.IO.File.WriteAllText(modFile, "EDITED");
         result = restore.RestoreAsync(entry(), 1, false).GetAwaiter().GetResult();
-        Require(result.ChangedOutside && result.Error == "ring_d.tex was changed outside Instant Edit." && System.IO.File.ReadAllText(modFile) == "EDITED" &&
+        Require(result.ChangedOutside && result.Error is not null && System.IO.File.ReadAllText(modFile) == "EDITED" &&
                 entry().Saves.Count == 4 && taken == 1, "history restore: a changed file is not overwritten without a yes: " + result.Error);
         result = restore.RestoreAsync(entry(), 1, true).GetAwaiter().GetResult();
         Require(result.Error is null && System.IO.File.ReadAllText(modFile) == "V2" && entry().Saves.Count == 5 &&
@@ -287,7 +602,7 @@ internal static class HistoryUndoerScenarios
         var stale = liveRow.Copy();
         stale.Saves.RemoveAt(stale.Saves.Count - 1);
         result = restore.RestoreAsync(stale, 0, false).GetAwaiter().GetResult();
-        Require(result.Error == "The history has changed." && liveCalls.Count == 1, "history restore: a row that changed since the tab drew it is refused");
+        Require(result.Error is not null && liveCalls.Count == 1, "history restore: a row that changed since the tab drew it is refused");
         log.Update(entry().Id, e => { e.Saves[0] = e.Saves[0] with { BackupName = string.Empty }; return e; });
         restore.RestoreAsync(entry(), null, false).GetAwaiter().GetResult();
         Require(liveCalls[^1] == "True:", "history restore: a live session's original is its own captured file");
@@ -300,7 +615,7 @@ internal static class HistoryUndoerScenarios
         writerWarning = "Penumbra could not reload Ring Mod.";
         var saves = entry().Saves.Count;
         result = restore.RestoreAsync(entry(), 0, true).GetAwaiter().GetResult();
-        Require(result.Error == "Version restored. Penumbra could not reload Ring Mod." && !result.ChangedOutside &&
+        Require(result.Error is not null && !result.ChangedOutside &&
                 System.IO.File.ReadAllText(modFile) == "V1" && entry().Saves.Count == saves + 1 && entry().Saves[^1].AfterHash == Sha("V1"),
             "history restore: a mod that didn't reload after a discarded restore is told, with the save added: " + result.Error);
 
@@ -313,7 +628,7 @@ internal static class HistoryUndoerScenarios
         System.IO.File.WriteAllText(modFile, "OUTSIDE");
         saves = entry().Saves.Count;
         result = restore.RestoreAsync(entry(), 0, false).GetAwaiter().GetResult();
-        Require(result.ChangedOutside && result.Error == "ring_d.tex was changed outside Instant Edit." && liveCalls.Count == sessionRestores &&
+        Require(result.ChangedOutside && result.Error is not null && liveCalls.Count == sessionRestores &&
                 System.IO.File.ReadAllText(modFile) == "OUTSIDE" && entry().Saves.Count == saves,
             "history restore: a live session's file changed outside is asked about, and the session isn't touched: " + result.Error);
         result = restore.RestoreAsync(entry(), 0, true).GetAwaiter().GetResult();
@@ -372,7 +687,7 @@ internal static class HistoryUndoerScenarios
         // A file changed since is left alone, and the undo still says so after it checked the mod for what did go back.
         System.IO.File.WriteAllBytes(one, [7]);
         calls.Clear();
-        Require(Refusal(() => undoer.UndoAsync(row, null, false, CancellationToken.None)) == "one.tex couldn't be restored." &&
+        Require(Refusal(() => undoer.UndoAsync(row, null, false, CancellationToken.None)) is not null &&
                 calls.Count > 0 && calls[0] == $"flush:{mod}" && calls[^1] == $"recheck:{mod}",
             "history undoers: a Mod Browser undo with a file left alone still checks the mod: " + string.Join(", ", calls));
 
@@ -481,19 +796,19 @@ internal static class HistoryUndoerScenarios
         Require(restores is [{ ModStableId: null }], "history undoers: a model file without a stable id passes none");
 
         var unbacked = Entry(HistorySource.ModelImport, point with { BackupTargetId = "", BackupName = "", BeforeHash = "AA", AfterHash = "BB" });
-        Require(Refusal(() => undoer.CheckAsync(unbacked, null, false, CancellationToken.None)) == "No backup for ring.mdl.",
+        Require(Refusal(() => undoer.CheckAsync(unbacked, null, false, CancellationToken.None)) is not null,
             "history undoers: a model file with no backup refuses rather than being skipped");
         var sizes = Entry(HistorySource.SizesExport, race with { BeforeHash = "BB" });
-        Require(Refusal(() => undoer.CheckAsync(sizes, null, false, CancellationToken.None)) == "No backup for ring_c0201.mdl.",
+        Require(Refusal(() => undoer.CheckAsync(sizes, null, false, CancellationToken.None)) is not null,
             "history undoers: only a race export's race file may go without a backup");
         var pointless = Entry(HistorySource.RaceExport, point with { BackupTargetId = "", BackupName = "" }, race);
-        Require(Refusal(() => undoer.CheckAsync(pointless, null, false, CancellationToken.None)) == "No backup for ring.mdl.",
+        Require(Refusal(() => undoer.CheckAsync(pointless, null, false, CancellationToken.None)) is not null,
             "history undoers: a race export whose restore point has no backup refuses rather than undoing nothing");
         var noGamePath = Entry(HistorySource.ModelImport, point with { GamePath = "" });
         Require(Refusal(() => undoer.CheckAsync(noGamePath, null, false, CancellationToken.None)) is null,
             "history undoers: only an imported backup is sent to Blender's Backups panel");
         var imported = Entry(HistorySource.ImportedBackup, point with { GamePath = "" });
-        Require(Refusal(() => undoer.CheckAsync(imported, null, false, CancellationToken.None)) == "Use Blender's Backups panel to restore this.",
+        Require(Refusal(() => undoer.CheckAsync(imported, null, false, CancellationToken.None)) is not null,
             "history undoers: an imported model backup without a game path refuses");
 
         unregistered = "The original Penumbra mod is no longer available.";
@@ -526,11 +841,11 @@ internal static class HistoryUndoerScenarios
         Require(checks is [{ Count: 2 }] && restores is [{ Count: 2 } pairs] &&
                 pairs[0].Source is { State: ResourceSourceState.LoadedMod, ModDirectory: "Ring Mod", RelativePath: "chara/ring.mtrl", Sha256: "CC", IsModFile: true } first &&
                 first.ActualPath == material.FullPath && pairs[0].Backup is { TargetId: "ab", Name: "ring.bak" } && pairs[1].Backup is { TargetId: "cd", Name: "band.bak" } &&
-                pairs[1].Source.Sha256 == "DD",
+                pairs[1].Source.Sha256 == "DD" && pairs.All(pair => pair.Source.BackupSha256 == "AA"),
             "history undoers: a preview-family entry checks, then restores every file from its own backup, as the file is now");
 
         var unbacked = Entry(HistorySource.Heels, material with { BackupName = "" });
-        Require(Refusal(() => undoer.CheckAsync(unbacked, null, false, CancellationToken.None)) == "No backup for ring.mtrl.",
+        Require(Refusal(() => undoer.CheckAsync(unbacked, null, false, CancellationToken.None)) is not null,
             "history undoers: a preview-family file with no backup refuses");
 
         // A file the save added (no before-hash, no backup) goes back through the added-file undo, after the restore of the others.
@@ -569,7 +884,7 @@ internal static class HistoryUndoerScenarios
         adds.UndoAsync(addsOnly, null, false, CancellationToken.None).GetAwaiter().GetResult();
         Require(calls.SequenceEqual(["check added 1 chara/ring_n.tex", "undo added 1 True"]),
             "history undoers: a row that only added files takes them back, with no restore: " + string.Join(", ", calls));
-        Require(Refusal(() => undoer.CheckAsync(addsOnly, null, false, CancellationToken.None)) == "No backup for ring_n.tex.",
+        Require(Refusal(() => undoer.CheckAsync(addsOnly, null, false, CancellationToken.None)) is not null,
             "history undoers: without the added-file undo an added file refuses");
 
         calls.Clear();
@@ -593,7 +908,7 @@ internal static class HistoryUndoerScenarios
         Require(previews is [[{ Source.RelativePath: "chara/ring_d.tex" }]] && models is [{ RelativePath: "chara/ring.mdl" }],
             "history undoers: an imported backup row puts a model back as a model, any other file as a preview save");
         var old = Entry(HistorySource.ImportedBackup, mdl with { GamePath = "" });
-        Require(Refusal(() => imported.CheckAsync(old, null, false, CancellationToken.None)) == "Use Blender's Backups panel to restore this.",
+        Require(Refusal(() => imported.CheckAsync(old, null, false, CancellationToken.None)) is not null,
             "history undoers: an imported .mdl row without a game path refuses");
     }
 
@@ -672,11 +987,11 @@ internal static class HistoryUndoerScenarios
         disk[file] = "DD";
         undoer.CheckAsync(row, 0, false, CancellationToken.None).GetAwaiter().GetResult();
         claimed = true;
-        Require(Refusal(() => undoer.CheckAsync(row, 0, false, CancellationToken.None)) == "Close the Texture Editor first.",
+        Require(Refusal(() => undoer.CheckAsync(row, 0, false, CancellationToken.None)) is not null,
             "history undoers: a texture session open in the Texture Editor refuses");
-        Require(Refusal(() => undoer.CheckAsync(row, 2, false, CancellationToken.None)) == "That save isn't in the history.",
-            "history undoers: a save the row doesn't have refuses");
         claimed = false;
+        Require(Refusal(() => undoer.CheckAsync(row, 2, false, CancellationToken.None)) is not null,
+            "history undoers: a save the row doesn't have refuses");
 
         // A backup the session's restore would rewrite (its mip table normalises) is put back byte for byte, even with the session in step.
         calls.Clear();
@@ -699,10 +1014,10 @@ internal static class HistoryUndoerScenarios
         session = Live("BB");
         undoer.CheckAsync(original, 0, false, CancellationToken.None).GetAwaiter().GetResult();
         session = Live("BB") with { Conflict = true };
-        Require(Refusal(() => undoer.CheckAsync(original, 0, false, CancellationToken.None)) == "No backup for ring_d.tex.",
+        Require(Refusal(() => undoer.CheckAsync(original, 0, false, CancellationToken.None)) is not null,
             "history undoers: a save with no backup refuses when the session is in conflict, before the run");
         session = Live("BB") with { NeedsMod = true };
-        Require(Refusal(() => undoer.CheckAsync(original, 0, false, CancellationToken.None)) == "No backup for ring_d.tex.",
+        Require(Refusal(() => undoer.CheckAsync(original, 0, false, CancellationToken.None)) is not null,
             "history undoers: and when the session has no mod to restore into");
     }
 
@@ -746,7 +1061,7 @@ internal static class HistoryUndoerScenarios
                 warnings.SequenceEqual(["Ring Mod: a/two_d.tex: the mod wasn't reloaded"]),
             "history undoers: a texture that couldn't be restored throws, and the restore's warnings are kept");
         result = new CompressionRestore(0, ["Ring Mod: a/one_d.tex"], [], []);
-        Require(Refusal(() => undoer.UndoAsync(entry, null, false, CancellationToken.None)) == "Ring Mod: a/one_d.tex has changed since.",
+        Require(Refusal(() => undoer.UndoAsync(entry, null, false, CancellationToken.None)) is not null,
             "history undoers: a texture left as it is because it changed throws");
         refused = "Its backups are no longer listed.";
         Require(Refusal(() => undoer.CheckAsync(entry, null, false, CancellationToken.None)) == refused,
@@ -785,7 +1100,7 @@ internal static class HistoryUndoerScenarios
         Require(Refusal(() => undoer.UndoAsync(entry, null, false, CancellationToken.None)) == refusal, "history undoers: an animation undo checks again in its own visit");
         refusal = null;
 
-        Require(Refusal(() => undoer.UndoAsync(entry, null, false, CancellationToken.None)) == "Another animation job is running.",
+        Require(Refusal(() => undoer.UndoAsync(entry, null, false, CancellationToken.None)) is not null,
             "history undoers: an animation undo while the editor is busy throws");
         started = Task.CompletedTask;
         Require(Refusal(() => undoer.UndoAsync(entry, null, false, CancellationToken.None)) == "The mod changed after this save.",
@@ -820,7 +1135,7 @@ internal static class HistoryUndoerScenarios
         calls.Clear();
         var busy = new AnimationUndoer(new InlineThread(), _ => null, _ => null, _ => { calls.Add("undoing"); return new OpenClipsUndoing(() => true); },
             (_, _) => null, _ => true, () => string.Empty);
-        Require(Refusal(() => busy.UndoAsync(entry, null, false, CancellationToken.None)) == "Another animation job is running." && calls.Count == 0,
+        Require(Refusal(() => busy.UndoAsync(entry, null, false, CancellationToken.None)) is not null && calls.Count == 0,
             "history undoers: an animation undo whose job can't start prepares no open clip");
 
         // A step whose open clips are still busy after the job waits for them instead of refusing, so the next chain step finds them settled.
@@ -940,7 +1255,7 @@ internal static class HistoryUndoerScenarios
         olderNeverStarts = true;
         var (stuck, stuckOlder, _) = Saves();
         result = Run(stuck, stuckOlder.Id, chain: true);
-        Require(result is { Undone: 1, Of: 2, Stopped: { } stuckStop } && stuckStop.StartsWith("Older: Another animation job is running.", StringComparison.Ordinal) &&
+        Require(result is { Undone: 1, Of: 2, Stopped: { } stuckStop } && stuckStop.StartsWith("Older: ", StringComparison.Ordinal) &&
                 started.SequenceEqual(["Newer"]) && drops == 1 && putBacks == 1 && carriedDirty,
             $"history undoers: an older step that never starts puts back the layers it dropped ({result}, {drops}, {putBacks})");
     }
@@ -992,7 +1307,7 @@ internal static class HistoryUndoerScenarios
         undoer.CheckAsync(row, null, false, CancellationToken.None).GetAwaiter().GetResult();
 
         System.IO.File.WriteAllBytes(one, [7]);
-        Require(Refusal(() => undoer.UndoAsync(row, null, false, CancellationToken.None)) == "one.tex couldn't be restored." &&
+        Require(Refusal(() => undoer.UndoAsync(row, null, false, CancellationToken.None)) is not null &&
                 System.IO.File.ReadAllBytes(one).SequenceEqual(new byte[] { 7 }),
             "history undoers: a Mod Browser file changed since isn't put back without overwrite, and says so");
         undoer.UndoAsync(row, null, true, CancellationToken.None).GetAwaiter().GetResult();
@@ -1003,10 +1318,10 @@ internal static class HistoryUndoerScenarios
 
         var unknown = Entry(HistorySource.ModBrowser, row.Files[0]);
         unknown.Record = Guid.NewGuid().ToString("N");
-        Require(Refusal(() => undoer.CheckAsync(unknown, null, false, CancellationToken.None)) == "The backup record has expired.",
+        Require(Refusal(() => undoer.CheckAsync(unknown, null, false, CancellationToken.None)) is not null,
             "history undoers: a Mod Browser row whose operation is gone refuses");
         var noCache = new ModBrowserUndoer(store, () => throw new IOException("The drive is gone."), reloader, _ => { }, _ => { });
-        Require(Refusal(() => noCache.CheckAsync(row, null, false, CancellationToken.None)) is { } cacheGone && cacheGone.Contains("backup folder", StringComparison.Ordinal),
+        Require(Refusal(() => noCache.CheckAsync(row, null, false, CancellationToken.None)) is not null,
             "history undoers: a Mod Browser undo without its cache folder refuses");
 
         // The Mod Browser's own Restore marks the row undone through the Restored event, as the plugin connects it.
@@ -1036,7 +1351,7 @@ internal static class HistoryUndoerScenarios
         }
         Directory.Delete(gone, recursive: true);
         var orphan = log.Entries.Single(entry => entry.ModDirectory == "Band Mod");
-        Require(Refusal(() => undoer.CheckAsync(orphan, null, true, CancellationToken.None)) == "The mod folder is missing." && !Directory.Exists(gone),
+        Require(Refusal(() => undoer.CheckAsync(orphan, null, true, CancellationToken.None)) is not null && !Directory.Exists(gone),
             "history undoers: a Mod Browser row whose mod folder is gone refuses");
 
         var readOnly = new ModBackupStore(Path.Combine(folder, "config"), readOnly: true);

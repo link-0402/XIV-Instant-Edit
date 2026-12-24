@@ -3,8 +3,15 @@ using System.Collections.Generic;
 
 namespace InstantEdit.Studio.Services.Library;
 
-/// <summary>The folder names of the mods enabled in at least one collection, and how many collections were read.</summary>
-internal sealed record ModUsage(IReadOnlySet<string> Used, int Collections);
+/// <summary>The folder names of the mods enabled in at least one collection, and how many collections were read and couldn't be.</summary>
+internal sealed record ModUsage(IReadOnlySet<string> Used, int Collections, int Unread = 0)
+{
+    /// <summary>Whether every collection was read. Until then a mod in none of them may be on in one that wasn't.</summary>
+    public bool Complete => Unread == 0 && Collections > 0;
+
+    /// <summary>Whether a mod is enabled nowhere; never said of any mod while a collection couldn't be read.</summary>
+    public bool IsUnused(string folderName) => Complete && !Used.Contains(folderName);
+}
 
 /// <summary>
 /// Which mods are enabled anywhere. The caller's settings call decides what counts: Penumbra's
@@ -18,14 +25,18 @@ internal static class ModUsageScan
     public static ModUsage From(IReadOnlyDictionary<Guid, string> collections, Func<Guid, IReadOnlyDictionary<string, bool>?> enabledByMod)
     {
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int unread = 0;
         foreach (var collection in collections.Keys)
         {
             if (enabledByMod(collection) is not { } settings)
+            {
+                unread++;
                 continue;
+            }
             foreach (var (mod, enabled) in settings)
                 if (enabled)
                     used.Add(mod);
         }
-        return new ModUsage(used, collections.Count);
+        return new ModUsage(used, collections.Count - unread, unread);
     }
 }

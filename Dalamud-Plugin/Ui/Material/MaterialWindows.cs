@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Text.Json.Nodes;
 using Dalamud.Interface.Windowing;
 using InstantEdit.Models;
+using InstantEdit.Services.History;
 using InstantEdit.Services.Materials;
 using InstantEdit.Studio;
 
@@ -24,6 +25,9 @@ internal sealed class MaterialWindows : IDisposable
     // Opening happens while the window system draws, so new windows join it on the next frame.
     private readonly List<MaterialWindow> joining = [];
     private MaterialWindow? last;
+    // Makes a header button for each window, the ones opened later included; null until set.
+    private Func<MaterialWindow, LinkUi.HeaderAction>? headerAction;
+    private HistoryUndoFlow? history;
 
     /// <param name="picker">Picks a row from the character; disposed with the windows.</param>
     public MaterialWindows(WindowSystem system, IEnumerable<int> recordedSlots, Func<int, MaterialPreviewService> newPreview,
@@ -58,6 +62,41 @@ internal sealed class MaterialWindows : IDisposable
         target.Open(row, actor, copies);
         target.BringToFront();
         last = target;
+        Opens++;
+        foreach (var window in windows)
+            window.TourFocus = window == target;
+    }
+
+    /// <summary>Materials opened in a window so far, for the tours.</summary>
+    public int Opens { get; private set; }
+
+    /// <summary>The window the last material opened in, which the tours point into; null before any opened.</summary>
+    public MaterialWindow? Last => Opens > 0 ? last : null;
+
+    /// <summary>Adds a header button to every window, and to each window opened later.</summary>
+    public void AddHeaderAction(Func<MaterialWindow, LinkUi.HeaderAction> make)
+    {
+        headerAction = make;
+        foreach (var window in windows)
+            window.HeaderActions.Add(make(window));
+    }
+
+    /// <summary>Undos started anywhere reach the windows whose file they put back; once.</summary>
+    public void AttachHistory(HistoryUndoFlow flow)
+    {
+        if (history is not null)
+            return;
+        history = flow;
+        flow.Finished += OnHistoryFinished;
+    }
+
+    // On the framework thread (the flow posts it there). The window that started the undo is still busy with it and reads its file itself.
+    private void OnHistoryFinished(HistoryEntry entry, HistoryRunResult result)
+    {
+        if (result.Undone == 0)
+            return;
+        foreach (var window in windows)
+            window.FilesRestored();
     }
 
     /// <summary>Picks a row from the character, from an open window's material where one shows it.</summary>
@@ -88,6 +127,8 @@ internal sealed class MaterialWindows : IDisposable
         if (!previews.TryGetValue(slot, out var preview))
             previews[slot] = preview = newPreview(slot);
         var window = newWindow(slot, preview);
+        if (headerAction is { } make)
+            window.HeaderActions.Add(make(window));
         if (last?.LastPosition is { } from)
         {
             window.Position = from + new Vector2(Cascade);
@@ -109,6 +150,8 @@ internal sealed class MaterialWindows : IDisposable
 
     public void Dispose()
     {
+        if (history is not null)
+            history.Finished -= OnHistoryFinished;
         foreach (var window in windows)
         {
             if (!joining.Contains(window))

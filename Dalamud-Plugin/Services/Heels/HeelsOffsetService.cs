@@ -69,6 +69,33 @@ internal sealed record HeelsOffsetResult(HeelsModelKey Model, string ItemName, s
 }
 
 /// <summary>
+/// The model files whose fix was undone, kept over restarts: the ones <paramref name="saved"/> last time, and the changes since. A model
+/// added before its undo ran is saved only once <see cref="Keep"/> says it did. Not thread-safe: the service locks around it.
+/// </summary>
+internal sealed class HeelsUndoneModels(IEnumerable<string> saved)
+{
+    private readonly HashSet<string> _models = [.. saved];
+    private IReadOnlyList<string>? _unsaved;
+
+    public bool Contains(string model) => _models.Contains(model);
+
+    public bool Add(string model) => _models.Add(model);
+
+    public bool Remove(string model) => _models.Remove(model);
+
+    /// <summary> The models as they are now are to be saved. </summary>
+    public void Keep() => _unsaved = [.. _models];
+
+    /// <summary> The models to save, taken once; null when nothing changed. </summary>
+    public IReadOnlyList<string>? TakeUnsaved()
+    {
+        var taken = _unsaved;
+        _unsaved = null;
+        return taken;
+    }
+}
+
+/// <summary>
 /// Fixes the Simple Heels offset of the local player's shoes: measures the model the feet are in (the
 /// feet, else the legs or a one-piece body when gear hides the feet) as it is drawn, unanimated after
 /// racial scaling, and writes the offset into that model as its heels_offset attribute. Mod files are
@@ -101,7 +128,8 @@ internal sealed class HeelsOffsetService : IDisposable
     // The models the automatic fix leaves alone: each one checked, with its file's size and write time then.
     private readonly Dictionary<HeelsModelKey, FileStamp?> _handled = [];
     // Model files whose fix was undone: the automatic fix leaves them alone until Fix offset is pressed on them.
-    private readonly HashSet<string> _undone = [];
+    private readonly HeelsUndoneModels _undone;
+    private readonly Action<IReadOnlyList<string>> _saveUndone;
     private Dictionary<(HeelsSlot, ushort), (List<string> Listed, List<string> All)>? _items;
     private int _busy;
     private long _nextPoll;
@@ -113,10 +141,15 @@ internal sealed class HeelsOffsetService : IDisposable
 
     /// <param name="previews">The preview-mod stores whose files belong to their previews until those are applied.</param>
     /// <param name="automatic">Whether the automatic fix is on.</param>
+    /// <param name="undone">The model files whose fix was undone, as last saved.</param>
+    /// <param name="saveUndone">Saves those model files; called on the framework thread.</param>
     public HeelsOffsetService(IDalamudPluginInterface pi, IFramework framework, IObjectTable objects, IClientState clientState, ICondition condition,
         IDataManager data, ModelSkeletonResolver skeletons, PenumbraIpc penumbra, PreviewModWriter previewMods, ResourceSourceAttributor sources,
-        IReadOnlyList<IPreviewModRegistry> previews, Func<bool> automatic, IPluginLog log)
+        IReadOnlyList<IPreviewModRegistry> previews, Func<bool> automatic, IEnumerable<string> undone, Action<IReadOnlyList<string>> saveUndone,
+        IPluginLog log)
     {
+        _undone = new HeelsUndoneModels(undone);
+        _saveUndone = saveUndone;
         _framework = framework;
         _objects = objects;
         _clientState = clientState;
@@ -196,6 +229,7 @@ internal sealed class HeelsOffsetService : IDisposable
                 var stamp = FileStamp.Of(undo.Source.ActualPath);
                 lock (_lock)
                 {
+                    _undone.Keep();
                     _handled[result.Model] = stamp;
                     _last = result with { Written = false, Undo = null, Undone = true, Warnings = [.. result.Warnings, .. warnings] };
                     _lastError = null;
@@ -262,11 +296,15 @@ internal sealed class HeelsOffsetService : IDisposable
                     foreach (var model in added)
                         _undone.Remove(model);
                 }
-                else if (last is not null && ReferenceEquals(_last, last))
+                else
                 {
-                    _handled[last.Model] = stamp;
-                    _last = last with { Written = false, Undo = null, Undone = true, Warnings = [.. last.Warnings, .. warnings] };
-                    _lastError = null;
+                    _undone.Keep();
+                    if (last is not null && ReferenceEquals(_last, last))
+                    {
+                        _handled[last.Model] = stamp;
+                        _last = last with { Written = false, Undo = null, Undone = true, Warnings = [.. last.Warnings, .. warnings] };
+                        _lastError = null;
+                    }
                 }
             }
             Interlocked.Exchange(ref _busy, 0);
@@ -337,7 +375,8 @@ internal sealed class HeelsOffsetService : IDisposable
         }).ConfigureAwait(false);
         if (!automatic)
             lock (_lock)
-                _undone.Remove(live.Key.ModelFile);
+                if (_undone.Remove(live.Key.ModelFile))
+                    _undone.Keep();
         var slot = live.Key.Slot;
         var (actualPath, gamePath) = HeelsMeasure.Resolve(resolved, live.Key.ModelFile, slot)
             ?? (Path.IsPathRooted(live.Key.ModelFile)
@@ -426,6 +465,11 @@ internal sealed class HeelsOffsetService : IDisposable
     /// <summary> Watches the local player's feet, and with the automatic fix on, fixes each new model once it has settled. </summary>
     private void OnUpdate(IFramework framework)
     {
+        IReadOnlyList<string>? undone;
+        lock (_lock)
+            undone = _undone.TakeUnsaved();
+        if (undone is not null)
+            _saveUndone(undone);
         var now = Environment.TickCount64;
         if (now < _nextPoll)
             return;

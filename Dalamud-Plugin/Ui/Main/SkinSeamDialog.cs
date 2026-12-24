@@ -18,6 +18,10 @@ namespace InstantEdit.Ui.Main;
 internal sealed class SkinSeamDialog
 {
     private const string NeckSeamDialog = "Skin seams##neck-seam";
+    // A redraw takes a moment: until the character is drawn again, Penumbra lists its old files, only some, or none.
+    private const int RedrawSettleMs = 1500;
+    /// <summary> How long a measurement waits for a character that is still loading; past it, it measures what is there. </summary>
+    private const int LoadWaitMs = 5000, LoadPollMs = 250;
     private readonly OnScreenService _onScreen;
     private readonly Configuration _config;
     private readonly IPluginLog _log;
@@ -29,8 +33,10 @@ internal sealed class SkinSeamDialog
     private NeckSeamAnalysis? _neckSeamAnalysis;
     private SkinSeamFix? _neckSeamFix;
     private string _neckSeamError = string.Empty;
+    /// <summary> What the last create, apply or discard did, shown until the next step. </summary>
+    private NeckSeamOutcome? _neckSeamOutcome;
     private string _neckSeamBusyText = string.Empty;
-    private bool _neckSeamMorph = true, _neckSeamMaterial = true, _neckSeamTextures = true;
+    private bool _neckSeamMorph = true, _neckSeamMuscleTone = true, _neckSeamMaterial = true, _neckSeamTextures = true;
     private float _neckSeamBandCm = NeckSeamFixer.DefaultBand * 100;
     /// <summary> Where the skin settings meet: 0 keeps the face's (only the body changes), 1 takes the body's (only the face changes). </summary>
     private float _neckSeamMeet = 0.5f;
@@ -101,7 +107,11 @@ internal sealed class SkinSeamDialog
     {
         if (result.Undone > 0 && entry.Source is (HistorySource.SkinSeam or HistorySource.NeckSeam) &&
             entry.Files.Any(file => _measuredMods.Contains(file.ModDirectory)))
+        {
+            _neckSeamFix = null;
+            _neckSeamOutcome = null;
             _skinSeamRemeasure = true;
+        }
     }
 
     public void Open(OnScreenObject actor)
@@ -117,25 +127,39 @@ internal sealed class SkinSeamDialog
         MeasureNeckSeam();
     }
 
-    private void MeasureNeckSeam()
+    /// <param name="redrawn">Measured by itself after a change that redrew the character: waits for the redraw and keeps what the change did shown.</param>
+    private void MeasureNeckSeam(bool redrawn = false)
     {
         if (_neckSeam is not { } service || _neckSeamActor is not { } actor || !Busy.TryEnter())
             return;
         _neckSeamBusyText = "Measuring the skin seams";
         _neckSeamError = string.Empty;
         _neckSeamAnalysis = null;
-        _neckSeamFix = null;
-        // The latest snapshot of this actor, so a remeasure after a redraw sees the preview's files.
-        var current = _onScreen.Items.FirstOrDefault(item => item.ObjectIndex == actor.ObjectIndex && item.Name == actor.Name) ?? actor;
-        _neckSeamActor = current;
+        if (!redrawn)
+        {
+            _neckSeamFix = null;
+            _neckSeamOutcome = null;
+        }
         _ = Task.Run(async () =>
         {
             try
             {
+                if (redrawn)
+                    await Task.Delay(RedrawSettleMs, _lifetime).ConfigureAwait(false);
+                // Read now: the On Screen list follows a redraw late, or not at all without Automatic refresh.
+                var captured = _onScreen.CaptureLocalPlayer(_lifetime);
+                for (var waited = 0; waited < LoadWaitMs && (captured is null || !NeckSeamCapture.SkinLoaded(captured.ResourceRoots)); waited += LoadPollMs)
+                {
+                    await Task.Delay(LoadPollMs, _lifetime).ConfigureAwait(false);
+                    captured = _onScreen.CaptureLocalPlayer(_lifetime);
+                }
+                var current = captured ?? actor;
+                _neckSeamActor = current;
                 var analysis = await service.AnalyzeAsync(current, _lifetime).ConfigureAwait(false);
                 if (analysis.Report is { } report)
                 {
                     _neckSeamMorph = report.NeckMorphs.Count > 0;
+                    _neckSeamMuscleTone = report.MuscleToneLost;
                     _neckSeamMaterial = report.Material.Any;
                     _neckSeamTextures = report.TexturesDiffer;
                 }
@@ -173,6 +197,7 @@ internal sealed class SkinSeamDialog
         if (analysis.Report is { } report && SeamIncluded(NeckTab))
         {
             if (_neckSeamMorph && report.NeckMorphs.Count > 0) lines.Add("Neck: add connection data to the face model");
+            if (_neckSeamMuscleTone && report.MuscleToneLost) lines.Add("Neck: match the face's muscle tone to the body");
             if (_neckSeamMaterial && report.Material.Any) lines.Add("Neck: bring the skin settings together");
             if (_neckSeamTextures && report.TexturesDiffer) lines.Add("Neck: blend the face textures into the body");
         }
@@ -240,8 +265,9 @@ internal sealed class SkinSeamDialog
             return;
         _neckSeamBusyText = "Building the fixed files";
         _neckSeamError = string.Empty;
-        var neck = analysis.Report is not null && SeamIncluded(NeckTab) && (_neckSeamMorph || _neckSeamMaterial || _neckSeamTextures)
-            ? new NeckSeamFixOptions(_neckSeamMorph, _neckSeamMaterial, _neckSeamTextures, _neckSeamBandCm / 100f, _neckSeamMeet)
+        _neckSeamOutcome = null;
+        var neck = analysis.Report is not null && SeamIncluded(NeckTab) && (_neckSeamMorph || _neckSeamMuscleTone || _neckSeamMaterial || _neckSeamTextures)
+            ? new NeckSeamFixOptions(_neckSeamMorph, _neckSeamMaterial, _neckSeamTextures, _neckSeamBandCm / 100f, _neckSeamMeet, _neckSeamMuscleTone)
             : null;
         var body = _bodySeamChoices.Where(p => SeamIncluded(BodySeamAnalyzer.Title(p.Key)) && (p.Value.Weld || p.Value.Normals || p.Value.Material || p.Value.Textures))
             .ToDictionary(p => p.Key, p => new BodySeamFixOptions(p.Value.Weld, p.Value.Normals, p.Value.Material, p.Value.Textures, p.Value.BandCm / 100f, p.Value.Meet));
@@ -255,6 +281,7 @@ internal sealed class SkinSeamDialog
                 _neckSeamBusyText = "Creating the preview mod";
                 var (_, outcome) = await service.CreatePreviewAsync(analysis, fix, _lifetime).ConfigureAwait(false);
                 ReportNeckSeam(outcome);
+                _skinSeamRemeasure = true;
             }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
             catch (Exception error)
@@ -272,6 +299,7 @@ internal sealed class SkinSeamDialog
             return;
         _neckSeamBusyText = apply ? "Writing the fix into your mods" : "Removing the preview mod";
         _neckSeamError = string.Empty;
+        _neckSeamOutcome = null;
         _neckSeamConfirmApply = false;
         _ = Task.Run(async () =>
         {
@@ -280,6 +308,7 @@ internal sealed class SkinSeamDialog
                 ReportNeckSeam(apply ? await service.ApplyAsync(preview).ConfigureAwait(false) : await service.DiscardAsync(preview).ConfigureAwait(false));
                 _neckSeamAnalysis = null;
                 _neckSeamFix = null;
+                _skinSeamRemeasure = true;
             }
             catch (Exception error)
             {
@@ -291,8 +320,13 @@ internal sealed class SkinSeamDialog
     }
 
     private void ReportNeckSeam(NeckSeamOutcome outcome)
-        => _feed.SetStatus(outcome.Warnings.Count == 0 ? outcome.Message : outcome.Message + " " + string.Join(" ", outcome.Warnings),
-            outcome.Warnings.Count == 0 ? FeedbackSeverity.Success : FeedbackSeverity.Warning);
+    {
+        _neckSeamOutcome = outcome;
+        _feed.SetStatus(OutcomeText(outcome), outcome.Warnings.Count == 0 ? FeedbackSeverity.Success : FeedbackSeverity.Warning);
+    }
+
+    private static string OutcomeText(NeckSeamOutcome outcome)
+        => outcome.Warnings.Count == 0 ? outcome.Message : outcome.Message + " " + string.Join(" ", outcome.Warnings);
 
     public void Draw()
     {
@@ -326,7 +360,7 @@ internal sealed class SkinSeamDialog
         if (_skinSeamRemeasure && !Busy.IsBusy)
         {
             _skinSeamRemeasure = false;
-            MeasureNeckSeam();
+            MeasureNeckSeam(redrawn: true);
         }
         var busy = Busy.IsBusy;
         var actor = _neckSeamActor;
@@ -349,6 +383,8 @@ internal sealed class SkinSeamDialog
                 }
                 if (_neckSeamError.Length > 0)
                     Lu.Banner("##neck-seam-error", LinkUi.Severity.Error, _neckSeamError);
+                if (_neckSeamOutcome is { } outcome)
+                    Lu.Banner("##neck-seam-outcome", outcome.Warnings.Count == 0 ? LinkUi.Severity.Success : LinkUi.Severity.Warning, OutcomeText(outcome));
                 if (preview is not null)
                     DrawNeckSeamPreview(preview, busy);
                 if (analysis is not null)
@@ -630,6 +666,8 @@ internal sealed class SkinSeamDialog
         using var include = IncludeSeam(NeckTab, "Adds the ticked neck fixes to the preview mod.");
         FixOption("Add neck connection data to the face model", ref _neckSeamMorph, report.NeckMorphs.Count > 0,
             $"Adds {report.NeckMorphs.Count} connection vertices from the face's neck edge, so the game joins the body's edge to the face.");
+        FixOption("Match the face's muscle tone to the body", ref _neckSeamMuscleTone, report.MuscleToneLost,
+            "Removes the seam that shows when the muscle slider isn't at 100.");
         FixOption("Bring the face and body skin settings together", ref _neckSeamMaterial, report.Material.Any,
             "Matches the skin detail and other skin settings of the face and body.");
         if (report.Material.Any)
@@ -719,7 +757,7 @@ internal sealed class SkinSeamDialog
     private IDisposable IncludeSeam(string title, string help)
     {
         var included = SeamIncluded(title);
-        if (ImGui.Checkbox($"Fix the {title.ToLowerInvariant()}##include-{title}", ref included))
+        if (Lu.Checkbox($"Fix the {title.ToLowerInvariant()}##include-{title}", ref included))
             _skinSeamIncluded[title] = included;
         ImGui.SameLine(0, Theme.Gap);
         Lu.HelpTip(help);
@@ -793,7 +831,7 @@ internal sealed class SkinSeamDialog
         using (ImRaii.Disabled(!available))
         {
             var shown = value && available;
-            if (ImGui.Checkbox(label, ref shown))
+            if (Lu.Checkbox(label, ref shown))
                 value = shown;
         }
         ImGui.SameLine(0, Theme.Gap);

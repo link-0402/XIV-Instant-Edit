@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using static InstantEdit.Services.PenumbraMods.ModFiles;
 using static InstantEdit.Services.PenumbraMods.ModJson;
 using static InstantEdit.Services.PenumbraMods.ModMetadata;
 using static InstantEdit.Services.PenumbraMods.ModPaths;
@@ -240,7 +241,7 @@ internal static class ModCleanup
                         continue;
                     try
                     {
-                        File.Delete(file);
+                        ModFileWrite.Delete(file);
                         emptied.Add(Path.GetDirectoryName(file)!);
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -252,7 +253,8 @@ internal static class ModCleanup
                 if (onlyGroupName is null)
                     DeleteEmptyDirectories(root);
                 else
-                    DeleteEmptiedDirectories(root, emptied);
+                    foreach (var folder in emptied.OrderByDescending(path => path.Length))
+                        RemoveEmptyFolders(root, folder);
             }
             catch (Exception e)
             {
@@ -440,17 +442,7 @@ internal static class ModCleanup
         var parent = Path.GetDirectoryName(target)
             ?? throw new InvalidDataException("A normalised content path has no parent.");
         Directory.CreateDirectory(parent);
-        var temporary = Path.Combine(parent, $".instant-edit-cleanup-{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllBytes(temporary, bytes);
-            File.Move(temporary, target, true);
-        }
-        finally
-        {
-            if (File.Exists(temporary))
-                File.Delete(temporary);
-        }
+        ModFileWrite.Replace(target, bytes);
     }
 
     internal static void DeleteEmptyDirectories(string root)
@@ -468,27 +460,5 @@ internal static class ModCleanup
                 // An empty folder left behind is harmless.
             }
         }
-    }
-
-    /// <summary> Deletes each of <paramref name="folders"/> and then its parents, below <paramref name="root"/>, while they are empty. </summary>
-    private static void DeleteEmptiedDirectories(string root, IEnumerable<string> folders)
-    {
-        var top = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
-        foreach (var start in folders.OrderByDescending(path => path.Length))
-            for (var folder = Path.GetFullPath(start).TrimEnd(Path.DirectorySeparatorChar);
-                 folder.Length > top.Length && IsPathWithin(folder, top);
-                 folder = Path.GetDirectoryName(folder)!)
-            {
-                try
-                {
-                    if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any())
-                        break;
-                    Directory.Delete(folder);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                {
-                    break;
-                }
-            }
     }
 }

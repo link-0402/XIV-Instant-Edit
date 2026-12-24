@@ -7,10 +7,12 @@ import threading
 import time
 import tomllib
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue       import Empty, Full, Queue
+from types       import SimpleNamespace
 
 import bpy
 
@@ -39,6 +41,12 @@ CACHE_SETTINGS_CAPABILITY = "instant-edit.cache-settings.v1"
 VANILLA_CONTEXT_CAPABILITY = "instant-edit.vanilla-context.v1"
 STRUCTURED_ERRORS_CAPABILITY = "instant-edit.structured-errors.v1"
 IMPORT_STATUS_CAPABILITY = "instant-edit.import-status.v1"
+# What an import request carries as importReport when the plugin also wants to hear of an import that
+# went through; older plugins refuse such a status.
+IMPORT_REPORT_CAPABILITY = "instant-edit.import-report.v1"
+# The plugin refuses a longer report (see its ImportReport).
+MAX_REPORTED_PARTS = 32
+MAX_REPORTED_PART_LENGTH = 64
 ANIMATION_IMPORT_CAPABILITY = "instant-edit.animation-import.v1"
 # Imports may carry the model's game skeleton (see skeleton.py).
 IMPORT_SKELETON_CAPABILITY = "instant-edit.import-skeleton.v1"
@@ -69,6 +77,8 @@ LISTENER_RETRY_SECONDS = 3.0
 LISTENER_UNAVAILABLE = "XIV Instant Edit listener unavailable"
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+IMPORT_UNDO_MESSAGE = "XIV Instant Edit import"
 
 _import_queue: Queue = Queue(maxsize=MAX_IMPORT_QUEUE_SIZE)
 _animation_queue: Queue = Queue(maxsize=MAX_ANIMATION_QUEUE_SIZE)
@@ -120,6 +130,8 @@ def _status_payload() -> dict:
         ],
         # Imports queued or running: a character send waits for its models before its pose.
         "pendingImports": _import_queue.unfinished_tasks,
+        # Whether the imports wait for the user to say if a character's previous send may go.
+        "waitingForAnswer": _held_import is not None,
     }
 
 
@@ -226,6 +238,20 @@ def _failure(
 
 
 def _send_import_failure_callback(data: dict, failure: dict) -> None:
+    _post_import_status(data, {
+        "status": "failed",
+        "component": failure.get("component", "blender_addon"),
+        "operation": failure.get("operation", "import"),
+        "stage": failure.get("stage", "import_processing"),
+        "code": failure.get("code", "import_processing_failed"),
+        "cause": failure.get("cause", "The queued Blender import failed."),
+        "remedy": failure.get("remedy", "Review the Blender diagnostic report and retry."),
+        "diagnosticId": failure.get("diagnosticId", ""),
+    })
+
+
+def _post_import_status(data: dict, outcome: dict) -> None:
+    """Tell the plugin that sent an import how it went."""
     port = data.get("callbackPort", 0)
     if not isinstance(port, int) or not 1 <= port <= 65535:
         return
@@ -236,14 +262,7 @@ def _send_import_failure_callback(data: dict, failure: dict) -> None:
         "contextId": data.get("contextId", ""),
         "importId": data.get("importId", ""),
         "capability": data.get("capability", ""),
-        "status": "failed",
-        "component": failure.get("component", "blender_addon"),
-        "operation": failure.get("operation", "import"),
-        "stage": failure.get("stage", "import_processing"),
-        "code": failure.get("code", "import_processing_failed"),
-        "cause": failure.get("cause", "The queued Blender import failed."),
-        "remedy": failure.get("remedy", "Review the Blender diagnostic report and retry."),
-        "diagnosticId": failure.get("diagnosticId", ""),
+        **outcome,
     }
     try:
         status, body = post_json(
@@ -251,11 +270,11 @@ def _send_import_failure_callback(data: dict, failure: dict) -> None:
             timeout=2, max_response_size=64 * 1024)
         if not 200 <= status < 300:
             print(
-                "XIV Instant Edit: import failure callback was rejected "
+                f"XIV Instant Edit: import status \"{outcome['status']}\" was rejected "
                 f"with HTTP {status}: {sanitize_text(body.decode('utf-8', errors='replace'))}"
             )
     except Exception as error:
-        print(f"XIV Instant Edit: could not deliver import failure callback: {sanitize_text(error)}")
+        print(f"XIV Instant Edit: could not deliver import status \"{outcome['status']}\": {sanitize_text(error)}")
 
 
 def _notify_import_failure(data: dict, failure: dict) -> None:
@@ -263,6 +282,25 @@ def _notify_import_failure(data: dict, failure: dict) -> None:
         target=_send_import_failure_callback,
         args=(dict(data), dict(failure)),
         name="XIV Instant Edit import failure callback",
+        daemon=True,
+    ).start()
+
+
+def _notify_import_finished(data: dict, skipped_parts: list[str]) -> None:
+    """Tell a plugin that asked for it that an import went through, without the parts Blender couldn't read."""
+    if data.get("importReport") != IMPORT_REPORT_CAPABILITY:
+        return
+    outcome = {
+        "status": "imported_with_warnings" if skipped_parts else "imported",
+        "component": "blender_addon",
+        "operation": "import",
+        "skippedParts": [sanitize_text(name, MAX_REPORTED_PART_LENGTH) for name in skipped_parts[:MAX_REPORTED_PARTS]],
+        "skippedPartCount": len(skipped_parts),
+    }
+    threading.Thread(
+        target=_post_import_status,
+        args=(dict(data), outcome),
+        name="XIV Instant Edit import report",
         daemon=True,
     ).start()
 
@@ -1244,6 +1282,45 @@ def _stash_folder(file: Path, folder: str | None) -> Path | None:
     return path
 
 
+def _push_undo(message: str) -> None:
+    """Record an undo step, where Blender has a window to undo in."""
+    if bpy.app.background:
+        return
+    try:
+        bpy.ops.ed.undo_push(message=message)
+    except RuntimeError as error:
+        print(f"XIV Instant Edit: could not record an undo step: {sanitize_text(error)}")
+
+
+@contextmanager
+def _object_mode():
+    """Object Mode for an import from the queue, which sets ``imported`` on what this yields once it
+    went through. The import then gets an undo step: Blender records none for an operator run from
+    Python, so the user's next Ctrl+Z would take the import back too. Last, the object the user
+    worked on goes back into the mode it was in, unless the import replaced it."""
+    from .ops import _restore_object_state, _snapshot_object_state, _still_exists
+
+    state = _snapshot_object_state(bpy.context)
+    _selected, active, mode = state
+    if mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    run = SimpleNamespace(imported=False)
+    try:
+        yield run
+    finally:
+        if run.imported:
+            _push_undo(IMPORT_UNDO_MESSAGE)
+        if mode != "OBJECT" and _still_exists(active):
+            try:
+                _restore_object_state(bpy.context, state)
+            except RuntimeError as error:
+                print(f"XIV Instant Edit: could not go back to the mode before the import: {sanitize_text(error)}")
+            else:
+                if run.imported:
+                    # Undoing the first edit made in the mode comes back here, not to Object Mode.
+                    _push_undo("Return to Mode")
+
+
 def _process_import_files(job: dict) -> None:
     """Import loose model files with Simple Import. Runs on Blender's main thread.
 
@@ -1251,33 +1328,33 @@ def _process_import_files(job: dict) -> None:
     from ..operators import XIVIE_OT_simple_import
 
     try:
-        if bpy.context.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
         by_drive: dict[str, list[Path]] = {}
         for path in job["files"]:
             by_drive.setdefault(path.drive.casefold(), []).append(path)
         messages = []
         warning = False
-        imported = False
-        before = set(bpy.data.objects)
-        for paths in by_drive.values():
-            directory = Path(os.path.commonpath([str(path.parent) for path in paths]))
-            XIVIE_OT_simple_import.last_report = ("INFO", "")
-            try:
-                result = bpy.ops.xiv_ie.simple_import(
-                    "EXEC_DEFAULT", directory=str(directory), keep_export_directory=True,
-                    files=[{"name": str(path.relative_to(directory))} for path in paths])
-            except RuntimeError:
-                # bpy.ops raises when the operator reports an error; its reason is in last_report.
-                if XIVIE_OT_simple_import.last_report[0] != "ERROR":
-                    raise
-                result = {"CANCELLED"}
-            level, message = XIVIE_OT_simple_import.last_report
-            imported = imported or result == {"FINISHED"}
-            warning = warning or level != "INFO" or result != {"FINISHED"}
-            if message:
-                messages.append(message)
-        _record_stash_folders(before, job["files"], job.get("stash_folders") or [])
+        with _object_mode() as run:
+            before = set(bpy.data.objects)
+            imported = False
+            for paths in by_drive.values():
+                directory = Path(os.path.commonpath([str(path.parent) for path in paths]))
+                XIVIE_OT_simple_import.last_report = ("INFO", "")
+                try:
+                    result = bpy.ops.xiv_ie.simple_import(
+                        "EXEC_DEFAULT", directory=str(directory), keep_export_directory=True,
+                        files=[{"name": str(path.relative_to(directory))} for path in paths])
+                except RuntimeError:
+                    # bpy.ops raises when the operator reports an error; its reason is in last_report.
+                    if XIVIE_OT_simple_import.last_report[0] != "ERROR":
+                        raise
+                    result = {"CANCELLED"}
+                level, message = XIVIE_OT_simple_import.last_report
+                imported = imported or result == {"FINISHED"}
+                warning = warning or level != "INFO" or result != {"FINISHED"}
+                if message:
+                    messages.append(message)
+            _record_stash_folders(before, job["files"], job.get("stash_folders") or [])
+            run.imported = imported
         message = "; ".join(messages) or "Blender did not import the files."
         if not imported:
             job["failure"] = _failure(
@@ -1391,26 +1468,27 @@ def _import_operator_context(data: dict) -> dict:
 
 
 def _run_queued_import(data: dict) -> None:
-    """Run one queued import through the import operator; the plugin hears of a failure."""
-    try:
-        if bpy.context.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
+    """Run one queued import through the import operator; the plugin hears how it went."""
+    from .ops import InstantImport
 
-        result = bpy.ops.xiv_ie.instant_import(
-            "EXEC_DEFAULT",
-            **_import_operator_context(data),
-            file_path=data.get("filePath", ""),
-            object_index=int(data.get("objectIndex", -1)),
-            import_name=data.get("name", ""),
-            armature_mode=data.get("importOptions", {}).get("armatureMode", "generated"),
-            armature_target=data.get("importOptions", {}).get("targetObject", "Skeleton"),
-            apply_textures_and_materials=data.get("importOptions", {}).get("applyTexturesAndMaterials", False),
-            preview_manifest_path=data.get("previewManifestPath", ""),
-            skeleton_path=data.get("skeletonPath", ""),
-            racial_scaling=data.get("racialScaling") or "",
-            character=character_property(data.get("character")),
-            cache_job_directory=data.get("cacheJobDirectory", ""),
-        )
+    try:
+        with _object_mode() as run:
+            result = bpy.ops.xiv_ie.instant_import(
+                "EXEC_DEFAULT",
+                **_import_operator_context(data),
+                file_path=data.get("filePath", ""),
+                object_index=int(data.get("objectIndex", -1)),
+                import_name=data.get("name", ""),
+                armature_mode=data.get("importOptions", {}).get("armatureMode", "generated"),
+                armature_target=data.get("importOptions", {}).get("targetObject", "Skeleton"),
+                apply_textures_and_materials=data.get("importOptions", {}).get("applyTexturesAndMaterials", False),
+                preview_manifest_path=data.get("previewManifestPath", ""),
+                skeleton_path=data.get("skeletonPath", ""),
+                racial_scaling=data.get("racialScaling") or "",
+                character=character_property(data.get("character")),
+                cache_job_directory=data.get("cacheJobDirectory", ""),
+            )
+            run.imported = result == {"FINISHED"}
         if result != {"FINISHED"}:
             props = getattr(bpy.context.scene, "xiv_ie_instant_edit_props", None)
             reported = getattr(props, "last_status", "") if props is not None else ""
@@ -1427,6 +1505,8 @@ def _run_queued_import(data: dict) -> None:
                 },
             )
             _notify_import_failure(data, failure)
+        else:
+            _notify_import_finished(data, InstantImport.last_skipped_parts)
     except Exception as e:
         failure = _failure(
             None, "import", "import_processing", "import_processing_failed",
@@ -1515,8 +1595,12 @@ def poll_import_queue() -> float:
     The next import follows at once, but Blender redraws in between, so the models of a character
     send appear one by one instead of after one long freeze. Animations are keyed once no import
     is left, so an animation sent after its models, such as a character send's pose, finds their
-    armature."""
+    armature. Everything waits while an export takes its steps, which hold on to the scene."""
+    from . import steps
+
     global _held_import
+    if steps.running():
+        return IMPORT_POLL_SECONDS
     try:
         if _held_import is not None:
             data = _held_import[0]

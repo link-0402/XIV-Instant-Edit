@@ -46,6 +46,7 @@ internal sealed class LengthPopup(TimelineSession session, BlenderMotionPanel bl
                 ImGui.SetKeyboardFocusHere();
             if (ImGui.InputFloat("##timeline-length", ref seconds, 0, 0, "%.2f"))
                 lengthEdit = seconds;
+            Tours.TourTargets.Mark(Tours.TourTargetIds.LengthSeconds);
             if (ImGui.IsItemActivated())
                 lengthEdit = seconds;
             lengthActive = ImGui.IsItemActive();
@@ -71,7 +72,7 @@ internal sealed class LengthPopup(TimelineSession session, BlenderMotionPanel bl
         else if (ImGui.IsWindowHovered() && !ImGui.IsAnyItemActive() && ImGui.IsMouseHoveringRect(stripStart, new System.Numerics.Vector2(ImGui.GetItemRectMin().X, ImGui.GetItemRectMax().Y)))
             ImGui.SetTooltip(TimelineWindowViews.StretchTip);
         var scale = current.ScaleEvents;
-        if (ImGui.Checkbox("Scale events with length##timeline-scale-events", ref scale))
+        if (Lu.Checkbox("Scale events with length##timeline-scale-events", ref scale))
             current.ScaleEvents = scale;
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(TimelineUi.ScaleEventsTip(current.ScaleEvents));
@@ -87,7 +88,7 @@ internal sealed class LengthPopup(TimelineSession session, BlenderMotionPanel bl
         var moves = !face.Still;
         using (ImRaii.Disabled(readOnly || unavailable != null))
         {
-            if (ImGui.Checkbox("Moves##timeline-face-moves", ref moves))
+            if (Lu.Checkbox("Moves##timeline-face-moves", ref moves))
                 blenderMotion.HoldFace(current, moves ? DefaultMovingFrames : 1);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))

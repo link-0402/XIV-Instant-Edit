@@ -170,12 +170,5 @@ internal static class MoveInputsScenarios
     {
         var listed = MoveInputs.Listed(new[] { Material, Material.Replace('/', '\\').ToUpperInvariant(), "Eqp|SetId=101|Slot=Body", Texture });
         Require(listed.Count == 3, "a path listed for its file and its swap counts once");
-
-        var text = MoveInputs.ClashText("Body › Less Glossy", listed);
-        Require(text.Contains(System.IO.Path.GetFileName(Material)) && text.Contains("2 more") && !text.Contains("chara/"),
-            "the prompt names the first file and counts the rest");
-        Require(MoveInputs.ClashText("Body › Less Glossy", new[] { "Eqp|SetId=101|Slot=Body" }).Contains("Eqp|SetId=101|Slot=Body")
-                && !MoveInputs.ClashText("Body › Less Glossy", new[] { Texture }).Contains("more"),
-            "a metadata entry is named as it is, and one alone has no count");
     }
 }

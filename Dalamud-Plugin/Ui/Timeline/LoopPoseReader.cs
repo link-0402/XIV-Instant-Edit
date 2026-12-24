@@ -123,6 +123,7 @@ internal sealed class LoopPoseReader(TimelineSession session)
         var startup = loaded is { Startup: true } && session.Animations != null;
         if (item((Reading ? "Reading the loop" : TimelineWindowViews.MatchLoopName) + "###fix-match", !readOnly && startup && !Reading) && loaded != null)
             Read(loaded, null);
+        Tours.TourTargets.MarkMenuItem(Tours.TourTargetIds.MenuFixMatch, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(startup ? TimelineWindowViews.MatchLoopHint : TimelineWindowViews.NoLoop);
         if (item(TimelineWindowViews.CloseLoopName + "###fix-close", !readOnly && current.Loops))
@@ -130,24 +131,34 @@ internal sealed class LoopPoseReader(TimelineSession session)
             var set = closeSettings?.Invoke();
             current.AddFix(new MotionFix(MotionFixKind.CloseLoop, Seam: set?.Seam ?? MotionFix.DefaultSeam), set?.Blend);
         }
+        Tours.TourTargets.MarkMenuItem(Tours.TourTargetIds.MenuFixClose, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(current.Loops ? TimelineWindowViews.CloseLoopHint : TimelineWindowViews.CloseLoopNoLoop);
         if (item(TimelineWindowViews.SmoothJitterName + "###fix-smooth", !readOnly))
             current.AddFix(new MotionFix(MotionFixKind.SmoothJitter));
+        Tours.TourTargets.MarkMenuItem(Tours.TourTargetIds.MenuFixJitter, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(TimelineWindowViews.SmoothJitterHint);
         if (item(TimelineWindowViews.ResetRootName + "###fix-reset-root", !readOnly))
             current.AddFix(new MotionFix(MotionFixKind.ResetRoot, Axes: MotionAxes.All));
+        Tours.TourTargets.MarkMenuItem(Tours.TourTargetIds.MenuFixRoot, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(TimelineWindowViews.ResetRootHint);
         if (item(TimelineWindowViews.NaturalJointsName + "###fix-natural", !readOnly))
             current.AddFix(new MotionFix(MotionFixKind.NaturalJoints, Checks: NaturalChecks.All));
+        Tours.TourTargets.MarkMenuItem(Tours.TourTargetIds.MenuFixJoints, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(TimelineWindowViews.NaturalJointsHint);
-        // Your body is measured for it at once, only where the workspace acts on your own character.
+        // Your body, and the partner's when there is one, is measured for it at once, only where the workspace acts on your own character.
         if (item(TimelineWindowViews.FixClippingName + "###fix-clipping", !readOnly) &&
-            current.AddFix(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f)) && current.SelectedLayer is { } added && loaded != null)
+            current.AddFix(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f, Partner: session.NewClipPartner(current.Document))) &&
+            current.SelectedLayer is { } added && loaded != null)
+        {
             session.ClipMeasure.Start(session.OwnBody, TimelineSession.ClipKey(loaded), added, current.Document, session.MeasureClipBody);
+            if (MotionEdits.Find(current.Document, added)?.Fix?.Partner is { } partner)
+                session.ClipMeasure.Start(session.OwnBody, TimelineSession.ClipKey(loaded), added, current.Document, session.ClipPartnerRead(partner.Workspace), partner);
+        }
+        Tours.TourTargets.MarkMenuItem(Tours.TourTargetIds.MenuFixClipping, ImGui.GetItemRectMin(), ImGui.GetItemRectMax());
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(TimelineWindowViews.FixClippingTip);
     }

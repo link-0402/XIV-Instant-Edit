@@ -103,6 +103,9 @@ internal sealed partial class AnimationEditService
         public ImmutableArray<string> Unkept { get; init; } = [];
     }
 
+    /// <summary>The skeleton <paramref name="source"/>'s layers were made on: its rebuild's, else the clip's own; null while it is unknown.</summary>
+    private static SkeletonDescription? EditedOn(AnimationTimelineSource source) => source.Rebuild?.Target.Skeleton ?? source.Clip.Resolution?.Selected?.Skeleton;
+
     /// <summary>
     /// Builds <paramref name="plan"/>'s copies one after another, each for its race on its own skeleton, from the edited file: in place, a copy of a path the
     /// mod maps goes through the rename route and any other is added beside the edited file; in a new mod every copy is added, and the mod's own other files come along.
@@ -113,7 +116,7 @@ internal sealed partial class AnimationEditService
     /// </summary>
     private async Task<RaceCopyBuilds> BuildRaceCopiesAsync(AnimationBakeRequest request, AnimationTimelineSource source,
         Func<string, TimelineDocument> documentFor, Func<string, IReadOnlyDictionary<string, int>?> framesFor, RaceCopyPlan plan,
-        AnimationDependencyManifest manifest, byte[] edited, AnimationTimelineBuild? solved, CancellationToken token)
+        AnimationDependencyManifest manifest, byte[] edited, AnimationTimelineBuild? solved, sbyte blendHint, CancellationToken token)
     {
         var outputs = ImmutableDictionary<string, byte[]>.Empty;
         var added = ImmutableDictionary<string, byte[]>.Empty;
@@ -130,7 +133,7 @@ internal sealed partial class AnimationEditService
             token.ThrowIfCancellationRequested();
             var model = $"c{file.Race:D4}";
             Status = "Rebuilding for " + AnimationBones.RaceName(model);
-            var copy = RaceCopies.CopyRequest(request, file);
+            var copy = RaceCopies.CopyRequest(request, file, EditedOn(source), blendHint);
             var work = Path.Combine(journals.DirectoryFor(request.Id), "race-" + model);
             try
             {

@@ -24,6 +24,8 @@ internal static partial class ModCleanUpScenarios
         AFailedCopyLeavesNoTempFile(testRoot);
         AFileMappedInAnotherSpellingIsNotUnused(testRoot);
         AFileAnEntryGoesBackToIsNotUnused();
+        APlanTellsMovedFilesFromUnusedOnes();
+        WaitingFilesAreListedPerMod(testRoot);
     }
 
     private static void AFileMappedInAnotherSpellingIsNotUnused(string testRoot)
@@ -78,6 +80,62 @@ internal static partial class ModCleanUpScenarios
         var plan = FileLocations.Plan(project.Meta, mod.Path, FileLocations.LedgerKeys(project));
         Require(plan.Obsolete.SequenceEqual(new[] { "own/spare.bin" }),
             $"the file an entry goes back to once its replacement is removed stays ({string.Join(", ", plan.Obsolete)})");
+    }
+
+    /// <summary>A moved file's old copy goes too, but only a file nothing uses is lost: the list names that one.</summary>
+    private static void APlanTellsMovedFilesFromUnusedOnes()
+    {
+        using var mod = SimpleMod("old/a.bin", "payload");
+        mod.File("old/spare.bin", "spare"u8.ToArray());
+        var plan = FileLocations.Plan(PenumbraModMeta.Load(mod.Path), mod.Path, new HashSet<string>());
+        Require(plan.Obsolete.Count == 2 && plan.Unused.SequenceEqual(["old/spare.bin"]) && plan.Paths.SequenceEqual([("old/a.bin", "chara/a.bin")]),
+            $"a plan names the files that move and the unused ones apart ({string.Join(", ", plan.Unused)})");
+
+        using var stopped = new CancellationTokenSource();
+        stopped.Cancel();
+        var ended = false;
+        try { FileLocations.Plan(PenumbraModMeta.Load(mod.Path), mod.Path, new HashSet<string>(), token: stopped.Token); }
+        catch (OperationCanceledException) { ended = true; }
+        Require(ended, "a stopped plan ends");
+    }
+
+    private static void WaitingFilesAreListedPerMod(string testRoot)
+    {
+        using var mod = SimpleMod("chara/a.bin", "payload");
+        using var other = SimpleMod("chara/a.bin", "payload");
+        mod.File("old/one.bin", "one"u8.ToArray()).File("old/two.bin", "two"u8.ToArray());
+        other.File("old/one.bin", "one"u8.ToArray());
+        var settings = new StudioSettings();
+        PendingCleanup.Add(settings, mod.Path, "old/one.bin", "test");
+        PendingCleanup.Add(settings, mod.Path, "old/two.bin", "test");
+        PendingCleanup.Add(settings, other.Path, "old/one.bin", "test");
+        Require(PendingCleanup.For(settings, mod.Path.ToUpperInvariant()).Select(p => p.RelPath).SequenceEqual(["old/one.bin", "old/two.bin"]), "a mod's waiting files are listed");
+        int removed;
+        using (new FileStream(Path.Combine(mod.Path, "old", "two.bin"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            removed = PendingCleanup.RetryAsync(settings, _ => false, CancellationToken.None, mod.Path).GetAwaiter().GetResult();
+        Require(removed == 1 && !mod.Exists("old/one.bin") && PendingCleanup.For(settings, mod.Path).Single().RelPath == "old/two.bin" && other.Exists("old/one.bin"),
+            $"trying again removes what is free, and a held file and another mod's keep waiting ({removed})");
+
+        settings.TakeSaveRequest();
+        mod.File("old/three.bin", "three"u8.ToArray()).File("old/four.bin", "four"u8.ToArray());
+        PendingCleanup.Add(settings, mod.Path, "old/three.bin", "test");
+        PendingCleanup.Add(settings, mod.Path, "old/four.bin", "test");
+        settings.TakeSaveRequest();
+        using var stopped = new CancellationTokenSource();
+        var asked = 0;
+        var ended = false;
+        try
+        {
+            PendingCleanup.RetryAsync(settings, _ =>
+            {
+                if (++asked == 2)
+                    stopped.Cancel();
+                return asked == 2;
+            }, stopped.Token, mod.Path).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) { ended = true; }
+        Require(ended && PendingCleanup.For(settings, mod.Path).Count == 2 && settings.TakeSaveRequest(),
+            "one that is stopped part-way still saves which files are gone");
     }
 
     private static TestModFolder SimpleMod(string relPath, string contents)

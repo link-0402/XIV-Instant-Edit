@@ -11,7 +11,7 @@ using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
 /// The rows of a mod window's left pane, for the modpack being built and for an open mod: by option and
-/// item by item, with Other files, kept groups, folding and filtering.
+/// item by item, with Other files, kept groups and filtering.
 /// </summary>
 internal static class ContentsRowsScenarios
 {
@@ -76,11 +76,6 @@ internal static class ContentsRowsScenarios
             $"contents rows: the draft by option lists the default files, each group with its options, the item under its option ({Kinds(rows)})");
         Require(rows[3].Group is { Multi: true, Name: "B", WhyNoOption: null } && rows[5].Item == item && rows[4].Place?.Pack == b.Options[0],
             "contents rows: a draft group keeps its kind and its options, and the item sits under the option it goes into");
-
-        var folding = new ContentsFolding();
-        folding.Toggle(ContentsFolding.GroupKey(ContentsRows.DraftGroup(b)));
-        var folded = ContentsRows.Draft([item], [a, b], _ => PackPlace.Of(b.Id, b.Options[0].Id), byOption: true, "", folding);
-        Require(Kinds(folded) == "Place0 Group0 Place1 Group0", $"contents rows: a folded draft group hides its options ({Kinds(folded)})");
     }
 
     private static void DraftByItem(string root)
@@ -107,12 +102,6 @@ internal static class ContentsRowsScenarios
                 && roots.Any(r => r.Section == ResourceSection.Interface),
             $"contents rows: Other files are listed by kind ({string.Join(", ", roots.Select(r => $"{r.Section}:{r.Root!.Id}"))})");
 
-        var folding = new ContentsFolding();
-        folding.Toggle(ContentsFolding.ItemsHeading);
-        var folded = ContentsRows.Live(read.Items, read, reading: false, graph, meta, byOption: false, "", folding);
-        Require(!folded.Any(r => r.Kind == ContentsRowKind.Item) && folded.Count(r => r.Kind == ContentsRowKind.Root) == roots.Count,
-            "contents rows: folding Items hides the items and keeps Other files");
-
         var reading = ContentsRows.Live(read.Items, read, reading: true, graph, meta, byOption: false, "", new ContentsFolding());
         Require(reading[0] is { Kind: ContentsRowKind.Note, Text: ContentsRows.ReadingItems } && !reading.Any(r => r.Kind == ContentsRowKind.Item)
                 && reading.Count(r => r.Kind == ContentsRowKind.Root) == graph.Roots.Count,
@@ -131,13 +120,10 @@ internal static class ContentsRowsScenarios
                 && rows[two].Place!.Place == read.Ids.Place(rows[two].Place!.Option!.Value),
             "contents rows: the item sits under its option, keyed as the builder saves it");
 
-        var colour = rows[1].Group!;
         var folding = new ContentsFolding();
-        folding.Toggle(ContentsFolding.GroupKey(colour));
-        var folded = ContentsRows.Live(read.Items, read, reading: false, graph, meta, byOption: true, "", folding);
-        var filtered = ContentsRows.Live(read.Items, read, reading: false, graph, meta, byOption: true, "Two", folding);
-        Require(!folded.Any(r => r.Place?.Group?.Key == colour.Key) && filtered.Any(r => r.Place?.Name == "Two"),
-            "contents rows: a folded group hides its options, unless a filter is typed");
+        folding.Toggle(ContentsFolding.GroupKey(rows[1].Group!));
+        Require(ContentsRows.Live(read.Items, read, reading: false, graph, meta, byOption: true, "Two", folding).Any(r => r.Place?.Name == "Two"),
+            "contents rows: a filter finds an option inside a folded group");
     }
 
     private static void LiveImcAndCombining(string root)
@@ -268,11 +254,6 @@ internal static class ContentsRowsScenarios
             "contents rows: a Parts group row carries its view and takes no option; its part rows carry their part and group");
         Require(ReferenceEquals(rows[7].Group?.Parts, leftOut) && ReferenceEquals(rows[8].Group?.Parts, refused),
             "contents rows: a group left out or not added is listed without its parts");
-
-        var folding = new ContentsFolding();
-        folding.Toggle(ContentsFolding.GroupKey(ContentsRows.PartsGroup(made)));
-        Require(Kinds(Rows(true, "", folding)) == "Place0 Item1 Group0 Place1 Group0 Group0 Group0", "contents rows: a folded Parts group hides its parts");
-        Require(Kinds(Rows(true, "top parts", folding)) == "Place0 Group0 Part1 Part1", "contents rows: a filter shows a folded Parts group's parts, as any group's");
 
         Require(Kinds(Rows(false, "", new ContentsFolding())) == "Item0", "contents rows: item by item lists no Parts groups");
 
@@ -432,10 +413,6 @@ internal static class ContentsRowsScenarios
                 && ReferenceEquals(rows[10].Group?.Parts, leftOut),
             "contents rows: the mod's other Imc group is listed as before, and the groups not in the mod carry their view alone");
 
-        var folding = new ContentsFolding();
-        folding.Toggle(ContentsFolding.GroupKey(rows[2].Group!));
-        Require(Kinds(Rows("", folding, [inMod, notYet, leftOut])) == "Place0 Item1 Group0 Group0 Note1 Group0 Part1 Part1 Group0",
-            "contents rows: a folded Parts group of the mod hides its parts");
         Require(Kinds(Rows("jacket", new ContentsFolding(), [inMod, notYet, leftOut])) == "Group0 Part1 Group0 Part1",
             $"contents rows: a part's name in the filter keeps its group and that part ({Kinds(Rows("jacket", new ContentsFolding(), [inMod, notYet, leftOut]))})");
 

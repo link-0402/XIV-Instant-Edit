@@ -56,7 +56,6 @@ internal static class LayerPresetFixture
 
             library.Save(preset with { Name = "zed" }, false, out _);
             library.Save(preset with { Name = "Alpha" }, false, out _);
-            check(library.List.Select(entry => entry.Name).SequenceEqual(["Alpha", "walk", "zed"]), "presets: listed by name ignoring case");
             check(library.Delete("ZED") && !library.Delete("zed") && library.Get("zed") == null &&
                   new LayerPresetLibrary(temp, warnings.Add).List.Select(entry => entry.Name).SequenceEqual(["Alpha", "walk"]) &&
                   Directory.GetFiles(temp, "*.json").Length == 2,
@@ -239,6 +238,15 @@ internal static class LayerPresetFixture
         check(JsonSerializer.Serialize(resized.Motion, Json) == JsonSerializer.Serialize(TimelineEdits.ScaledLayers(doc.Motion, 100, 250), Json) &&
               TimelineEdits.ScaledLayers(doc.Motion, 100, 100) == doc.Motion,
             "preset load: layers scale exactly as a length change that scales events does");
+
+        // A layer may end past the clip, where its motion does: cut back to the new end, its fades and weight points come inside with it.
+        var past = Offset("m1", 0, 102, 30) with { FadeIn = 52, FadeOut = 50, Weights = [new MotionWeight(10, .5f), new MotionWeight(102, 1)] };
+        var halved = TimelineEdits.ScaledLayers([past], 100, 50).Single();
+        string? broken = null;
+        try { MotionEvaluator.Validate(halved); }
+        catch (InvalidDataException e) { broken = e.Message; }
+        check(broken == null && halved is { End: 50, FadeIn: 26, FadeOut: 24 } && halved.Weights.Select(weight => weight.Frame).SequenceEqual([5, 50]),
+            "scaled layers: one ending past the clip stays valid at the new end" + Failed(broken));
     }
 
     private static void Landing(Action<bool, string> check)

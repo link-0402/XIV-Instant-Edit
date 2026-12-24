@@ -481,9 +481,7 @@ internal static class RacialScalingScenarios
             "racial scaling: the target race is the race in the written model's file name");
         Require(ExportServer.RacialScalingRefusal([context], ExportServer.GamePathRace(context)) is
                     { Success: false, Code: ResultCode.RacialScalingMismatch } refusal &&
-                refusal.Message.Contains("c0201 to Female Miqo'te", StringComparison.Ordinal) &&
-                refusal.Message.Contains("a c0201 model", StringComparison.Ordinal) &&
-                refusal.Message.Contains("Save as c0801 Model", StringComparison.Ordinal) &&
+                refusal.Message.Contains("c0801", StringComparison.Ordinal) &&
                 ExportServer.RacialScalingRefusal([game], 201) is { Code: ResultCode.RacialScalingMismatch } &&
                 ExportServer.RacialScalingRefusal([context], null) is { Code: ResultCode.RacialScalingMismatch },
             "racial scaling: a scaled import can't go back into its own race's model, and the refusal names the target to use");

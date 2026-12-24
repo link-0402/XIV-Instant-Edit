@@ -263,6 +263,19 @@ internal sealed class PaintStroke
         return bytes;
     }
 
+    /// <summary> Puts a tile <see cref="CopyTile"/> took back, by its <see cref="TileKey"/>. </summary>
+    internal static void WriteTile(RgbaImage image, int key, byte[] tile)
+    {
+        var rect = TileRect(key);
+        var tileWidth = Math.Min(TileSize, image.Width - rect.X);
+        var tileHeight = tile.Length / 4 / tileWidth;
+        for (var row = 0; row < tileHeight; row++)
+            Buffer.BlockCopy(tile, row * tileWidth * 4, image.Pixels, ((rect.Y + row) * image.Width + rect.X) * 4, tileWidth * 4);
+    }
+
+    /// <summary> The texels of a tile by its <see cref="TileKey"/>; an edge tile's isn't cut to the image. </summary>
+    internal static PixelRect TileRect(int key) => new((key & 0xFFFF) * TileSize, (key >> 16) * TileSize, TileSize, TileSize);
+
     private static byte Blend(byte from, byte to, float strength) => (byte)MathF.Round(from + (to - from) * strength);
 
     /// <summary>

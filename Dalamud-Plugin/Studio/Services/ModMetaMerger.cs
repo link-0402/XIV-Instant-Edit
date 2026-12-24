@@ -289,7 +289,7 @@ internal static class ModMetaMerger
 
     /// <summary>
     /// An entry changed elsewhere since it was written here: written over only when the user said
-    /// "Use mine"; "Keep theirs" leaves it quietly; with no answer yet it is a conflict.
+    /// "Use setup here"; "Keep external change" leaves it quietly; with no answer yet it is a conflict.
     /// </summary>
     private static bool Resolved(string key, string label, string where, OptionRef option,
         IReadOnlyDictionary<string, ConflictChoice> resolutions, MetaEditResult result)

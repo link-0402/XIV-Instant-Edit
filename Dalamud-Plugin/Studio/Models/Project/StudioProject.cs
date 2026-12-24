@@ -84,22 +84,6 @@ public class StudioProject
     public bool ReleasedPorts { get; private set; }
 
     /// <summary>
-    /// Makes what the replacements <paramref name="which"/> picks wrote the mod's own: they go, and so
-    /// do their lines in the ledger, so no update takes their files back out of the mod. Returns the
-    /// keys (<see cref="WriteConflict.KeyFor"/>) of the files they write.
-    /// </summary>
-    internal List<string> Adopt(Func<ResourceReplacement, bool> which)
-    {
-        var keys = new List<string>();
-        foreach (var replacement in Replacements.Where(which).ToList())
-        {
-            Replacements.Remove(replacement);
-            keys.AddRange(DropLedgerLines(replacement));
-        }
-        return keys;
-    }
-
-    /// <summary>
     /// Drops the ledger's lines for the files <paramref name="replacement"/> writes, keeping each file
     /// they name in <see cref="AdoptedCopies"/>; returns those files' keys.
     /// </summary>
@@ -274,6 +258,12 @@ public class ResourceReplacement
     /// <summary>A file the builder makes rather than takes: a model with its materials renamed, a dummy model, a texture slot. Null for every other replacement.</summary>
     public GeneratedFile? Generated { get; set; }
 
+    /// <summary>
+    /// A texture of a material made here: how that material reads it, which Auto's check and the mipmaps follow. Null when
+    /// that isn't known (a copy of another material, a set-up saved before this was kept) or doesn't shape the file.
+    /// </summary>
+    public TextureReading? Reading { get; set; }
+
     /// <summary>The option's entry at <see cref="GamePath"/> is taken out (the mod's file stays on disk); undone when the replacement goes.</summary>
     public bool Removes { get; set; }
 
@@ -289,6 +279,20 @@ public class ResourceReplacement
         copy.Generated     = Generated?.Clone();
         return copy;
     }
+}
+
+/// <summary>How a material reads one of its textures, from the preset the material is made from (see <c>AutoCompression.ReadingOf</c>).</summary>
+[Serializable]
+public sealed record TextureReading
+{
+    public TextureType Type { get; init; }
+
+    public string ShaderPackage { get; init; } = string.Empty;
+
+    /// <summary>The material's alpha cutoff, 0 for none; null when its preset isn't known, so a cut-out and blending both count.</summary>
+    public float? AlphaThreshold { get; init; }
+
+    public bool Translucent { get; init; }
 }
 
 /// <summary>A file of the mod an update copied in from a file of the user's own (see <see cref="StudioProject.AdoptedCopies"/>).</summary>
@@ -568,8 +572,6 @@ internal static class StudioProjectStore
 
     public static string PathIn(string folder) => Path.Combine(folder, StudioProject.FileName);
 
-    public static bool Exists(string folder) => File.Exists(PathIn(folder));
-
     /// <summary>Reads the sidecar of a mod folder; null when there is none. Throws on a file that is not a sidecar.</summary>
     public static StudioProject? Load(string folder)
     {
@@ -642,6 +644,19 @@ internal static class StudioProjectStore
             var project = TryLoad(folder) ?? DeepClone(fallback);
             project.Ledger = ledger;
             Write(folder, project);
+        }
+    }
+
+    /// <summary>
+    /// After options changed address in a mod no editor has open: what the sidecar on disk has set up for them follows (see
+    /// <see cref="OptionMove.Readdress"/>). Throws when it can't be read or written.
+    /// </summary>
+    public static void Readdress(string folder, IReadOnlyDictionary<OptionRef, OptionRef> moved)
+    {
+        lock (ModFiles.Gate)
+        {
+            if (Load(folder) is { } project && OptionMove.Readdress(project, moved))
+                Write(folder, project);
         }
     }
 

@@ -65,6 +65,19 @@ internal sealed partial class ShortcutKeys : IDisposable
         Ctrl == binding.Ctrl && Shift == binding.Shift && Alt == binding.Alt &&
         Pressed(Dalamud.Interface.Utility.ImGuiHelpers.VirtualKeyToImGuiKey(binding.Key), binding.Key, ctrl: binding.Ctrl);
 
+    /// <summary>
+    /// The undo and redo keys of the windows outside the Timeline: true for Ctrl+Z, false for Ctrl+Y and Ctrl+Shift+Z, null while neither
+    /// was pressed, text is typed, a control is held or a popup is open.
+    /// </summary>
+    public bool? UndoRedo()
+    {
+        if (ImGui.GetIO().WantTextInput || ImGui.IsAnyItemActive() || ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
+            return null;
+        if (Ctrl && Pressed(ImGuiKey.Z, VirtualKey.Z, ctrl: true))
+            return !Shift;
+        return Ctrl && Pressed(ImGuiKey.Y, VirtualKey.Y, ctrl: true) ? false : null;
+    }
+
     /// <summary> A key held down now that a binding can use (no mouse button, modifier or Escape); null for none. </summary>
     internal static VirtualKey? BindableDown() =>
         Enum.GetValues<VirtualKey>().Where(key => key is not (VirtualKey.NO_KEY or VirtualKey.LBUTTON or VirtualKey.RBUTTON or VirtualKey.CANCEL

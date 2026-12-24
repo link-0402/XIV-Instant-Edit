@@ -24,6 +24,10 @@ internal static class MashupSharedGroupScenarios
         EmptyFoldersOutsideGroupStay(Path.Combine(root, "SharedGroupFolders"));
         LostSharesKeepOptions(Path.Combine(root, "SharedGroupLostShares"));
         ZeroTagsRemoveShare(Path.Combine(root, "SharedGroupZeroTags"));
+        MashupGetsOwnShare(Path.Combine(root, "SharedGroupMashupShare"));
+        UntaggedMashupKeepsOriginalShare(Path.Combine(root, "SharedGroupUntaggedMashup"));
+        RenamedOptionsKeepNames(Path.Combine(root, "SharedGroupRenamed"));
+        FailedWriteIsReported(Path.Combine(root, "SharedGroupFailedWrite"));
     }
 
     private static void WriteMod(string folder, params JsonObject[] groups)
@@ -401,5 +405,86 @@ internal static class MashupSharedGroupScenarios
                 Write(mod, "chara/human/c0101/obj/body/b0001/model/c0101b0001_top.mdl", []) is null &&
                 File.ReadAllBytes(metaPath).SequenceEqual(before),
             "attribute groups: an export without tags and without a share changes nothing");
+    }
+
+    /// <summary>A mashup group's model made without tags has no share yet; its exports still never touch the original model's.</summary>
+    private static void UntaggedMashupKeepsOriginalShare(string mod)
+    {
+        const string original = "Files/c0201e0123_top.mdl";
+        const string mashup = "Files/" + MashupName + "/Mashup/c0201e0123_top.mdl";
+        var group = Group(MashupName, "Mashup", FirstRace, mashup.Replace('/', '\\'));
+        group["Description"] = MashupPlanning.FormatMashupDescription([]);
+        WriteMod(mod, group);
+        string? WriteFile(string file, string[] tags) => AttributeGroupService.WriteAttributeGroupsForRegression(mod, FirstRace, tags, null, modelFile: file);
+        WriteFile(original, ["atrx_belt"]);
+        Require(WriteFile(mashup, []) is null && OptionNames(Atr(mod)).SequenceEqual(["atrx_belt"]),
+            "attribute groups: an export into an untagged mashup option without tags keeps the original model's toggles");
+        Require(WriteFile(mashup, ["atrx_hood"]) is null && OptionNames(Atr(mod)).SequenceEqual(["atrx_belt", "atrx_hood"]),
+            "attribute groups: an untagged mashup option's first tags are its own share");
+        Require(WriteFile(mashup, []) is null && WriteFile(mashup, ["atrx_scarf"]) is null &&
+                OptionNames(Atr(mod)).SequenceEqual(["atrx_belt", "atrx_scarf"]),
+            "attribute groups: tags given again after an export without any are still the mashup's own share");
+    }
+
+    /// <summary>Picks go back by name after a reload, so an option renamed in Penumbra keeps its name.</summary>
+    private static void RenamedOptionsKeepNames(string mod)
+    {
+        WriteMod(mod);
+        Write(mod, FirstRace, ["atr_tv_a", "atr_tv_b", "atrx_belt", "atrx_hood"], Masks(("atr_tv_a", 1), ("atr_tv_b", 2)));
+        var metaPath = Path.Combine(mod, "meta.json");
+        var meta = JsonNode.Parse(File.ReadAllText(metaPath))!;
+        foreach (var group in meta["Groups"]!.AsArray())
+            group!["Options"]![1]!["Name"] = "Renamed";
+        File.WriteAllText(metaPath, meta.ToJsonString());
+        Write(mod, FirstRace, ["atr_tv_b", "atr_tv_c", "atrx_hood", "atrx_scarf"], Masks(("atr_tv_b", 2), ("atr_tv_c", 4)));
+        Require(RawOptionNames(Atr(mod)).SequenceEqual(["Renamed", "atrx_scarf"]) &&
+                RawOptionNames(Managed(mod).Single(group => group["Type"]!.GetValue<string>() == "Imc")).SequenceEqual(["Renamed", "C"]),
+            $"attribute groups: a renamed option keeps its name ({string.Join(", ", Managed(mod).SelectMany(RawOptionNames))})");
+
+        // Renamed to what a later part is called by default: two options of one name can't be told apart when picks go back.
+        meta = JsonNode.Parse(File.ReadAllText(metaPath))!;
+        foreach (var group in meta["Groups"]!.AsArray())
+            group!["Options"]![0]!["Name"] = group["Type"]!.GetValue<string>() == "Imc" ? "D" : "atrx_vest";
+        File.WriteAllText(metaPath, meta.ToJsonString());
+        Write(mod, FirstRace, ["atr_tv_b", "atr_tv_d", "atrx_hood", "atrx_vest"], Masks(("atr_tv_b", 2), ("atr_tv_d", 8)));
+        Require(RawOptionNames(Atr(mod)).SequenceEqual(["atrx_vest", "atrx_vest (2)"]) &&
+                RawOptionNames(Managed(mod).Single(group => group["Type"]!.GetValue<string>() == "Imc")).SequenceEqual(["D", "D (2)"]),
+            $"attribute groups: a new option never takes a renamed one's name ({string.Join(", ", Managed(mod).SelectMany(RawOptionNames))})");
+    }
+
+    /// <summary>The model is written before its groups, so a failure in them comes back as a warning instead of ending the export.</summary>
+    private static void FailedWriteIsReported(string mod)
+    {
+        var last = Group("Ring Group", "Ring Option", FirstRace, "Files/ring.mdl");
+        last["Priority"] = int.MaxValue;
+        WriteMod(mod, last);
+        string? error = null;
+        try { error = Write(mod, FirstRace, ["atrx_belt"]); }
+        catch (InvalidDataException) { }
+        Require(error?.StartsWith("attribute_group_write_failed:", StringComparison.Ordinal) == true && Managed(mod).Length == 0,
+            $"attribute groups: a group that can't be placed is reported, not thrown ({error})");
+    }
+
+    private static void MashupGetsOwnShare(string mod)
+    {
+        const string original = "Files/c0201e0123_top.mdl";
+        const string mashup = "Files/" + MashupName + "/Mashup/c0201e0123_top.mdl";
+        string? WriteFile(string file, string[] tags, Dictionary<string, int>? masks = null, bool own = false)
+            => AttributeGroupService.WriteAttributeGroupsForRegression(mod, FirstRace, tags, masks, SourceImc(),
+                modelFile: file, ownShare: own);
+        string Imc() => string.Join(",", OptionNames(Managed(mod).Single(group => group["Type"]!.GetValue<string>() == "Imc")));
+        WriteMod(mod);
+        WriteFile(original, ["atr_tv_a", "atrx_belt"], Masks(("atr_tv_a", 1)));
+        Require(WriteFile(mashup, ["atr_tv_b", "atrx_hood"], Masks(("atr_tv_b", 2)), own: true) is null &&
+                OptionNames(Atr(mod)).SequenceEqual(["atrx_belt", "atrx_hood"]) && Imc() == "A,B",
+            "attribute groups: a mashup group's model adds its own share and keeps the original model's");
+        Require(WriteFile(mashup, ["atr_tv_b", "atrx_scarf"], Masks(("atr_tv_b", 2))) is null &&
+                OptionNames(Atr(mod)).SequenceEqual(["atrx_belt", "atrx_scarf"]) && Imc() == "A,B",
+            "attribute groups: an export into the mashup option replaces only the mashup's share");
+        Require(WriteFile(original, ["atr_tv_c"], Masks(("atr_tv_c", 4))) is null &&
+                OptionNames(Atr(mod)).SequenceEqual(["atrx_scarf"]) && Imc() == "B,C",
+            "attribute groups: the original model's export still replaces its own share, not the mashup's");
+        Require(WriteFile(mashup, []) is null && Managed(mod).Length == 1 && Imc() == "C",
+            "attribute groups: an export into the mashup option without tags takes out only its share");
     }
 }

@@ -161,7 +161,9 @@ internal sealed class TextureRowRestore(HistoryLog log, Func<Guid, bool> isLive,
         // The file as it is now is kept in the store, the mod reloads and the player redraws, all by the preview writer's restore.
         var before0 = newestBackup(file);
         var warnings = new List<string>();
-        await files.RestoreFilesAsync([file with { BackupTargetId = target, BackupName = name }], now(), warnings).ConfigureAwait(false);
+        // The hash of that backup, not of the row's first one: the restore checks it.
+        var wanted = row.Saves.FirstOrDefault(saved => saved.BackupTargetId == target && saved.BackupName == name)?.BeforeHash ?? string.Empty;
+        await files.RestoreFilesAsync([file with { BeforeHash = wanted, BackupTargetId = target, BackupName = name }], now(), warnings).ConfigureAwait(false);
         var kept = newestBackup(file) is { } after && after != before0 ? after : (TargetId: string.Empty, Name: string.Empty);
         Append(row, current, hashOf(path), kept.TargetId, kept.Name);
         // The file is written either way; a mod that didn't reload or a player who didn't redraw still shows the old version.

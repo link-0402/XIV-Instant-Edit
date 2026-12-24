@@ -18,9 +18,66 @@ internal static partial class ModCleanUpScenarios
         RestoreAfterAPendingDeleteBringsTheFileBack(testRoot);
         AFailedReloadAfterDeduplicatingStillLeavesABackup(testRoot);
         OneFileUnderTwoSpellingsIsNoDuplicate();
+        AHeldFileDoesNotFailTheScan();
+        OnlyTickedSetsAreRemoved(testRoot);
         ALowerCaseCombiningGroupIsRewiredBeforeItsCopyGoes(testRoot);
+        CleanUpsWhoseRecordCantBeSavedSaySo(testRoot);
     }
 
+    /// <summary>A clean-up that went through while the backup list can't be saved still ends as done, with its history row, and says so.</summary>
+    private static void CleanUpsWhoseRecordCantBeSavedSaySo(string testRoot)
+    {
+        using var twice = DuplicateMod(new JObject { ["chara/a.bin"] = "files/a.bin", ["chara/b.bin"] = "files/b.bin" }, ("files/a.bin", "same"), ("files/b.bin", "same"));
+        var (store, config, cache) = Store(testRoot);
+        BlockJournal(config);
+        var recorded = 0;
+        store.Recorded += _ => recorded++;
+        var sets = DuplicateFiles.Scan(PenumbraModMeta.Load(twice.Path), twice.Path, new HashSet<string>(), CancellationToken.None);
+        var result = Deduplicate(twice, sets, testRoot, store, cache);
+        Require(result is { Changed: 1, Unrecorded: true } && recorded == 1, $"removing duplicates says that its backup couldn't be listed ({result.Changed}, {recorded})");
+
+        using var moved = SimpleMod("old/a.bin", "payload");
+        var plan = FileLocations.Plan(PenumbraModMeta.Load(moved.Path), moved.Path, new HashSet<string>());
+        var tidied = FileLocations.ApplyAsync(ModProject.Load(moved.Path), plan, store, cache, new FakeReloader(), new StudioSettings(), CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Require(tidied is { Changed: 1, Unrecorded: true } && recorded == 2, $"moving files says that its backup couldn't be listed ({tidied.Changed}, {recorded})");
+
+        using var fine = DuplicateMod(new JObject { ["chara/a.bin"] = "files/a.bin", ["chara/b.bin"] = "files/b.bin" }, ("files/a.bin", "same"), ("files/b.bin", "same"));
+        Require(!Deduplicate(fine, DuplicateFiles.Scan(PenumbraModMeta.Load(fine.Path), fine.Path, new HashSet<string>(), CancellationToken.None), testRoot).Unrecorded,
+            "a clean-up whose backup is listed says nothing of it");
+    }
+
+    /// <summary>A file another program holds can't be compared: it is left out, and the other copies are still found.</summary>
+    private static void AHeldFileDoesNotFailTheScan()
+    {
+        using var mod = DuplicateMod(new JObject { ["chara/a.bin"] = "files/a.bin", ["chara/b.bin"] = "files/b.bin", ["chara/c.bin"] = "files/c.bin" },
+            ("files/a.bin", "same"), ("files/b.bin", "same"), ("files/c.bin", "same"));
+        DuplicateList? list = null;
+        using (new FileStream(Path.Combine(mod.Path, "files", "a.bin"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            try { list = DuplicateFiles.Find(PenumbraModMeta.Load(mod.Path), mod.Path, new HashSet<string>(), CancellationToken.None); }
+            catch (IOException) { }
+        }
+        Require(list is { Sets.Count: 1, Skipped: 1 } && list.Sets[0].Keeper == "files/b.bin" && list.Sets[0].Others.SequenceEqual(["files/c.bin"]),
+            $"a file another program holds is left out of the duplicates and counted, instead of failing the scan ({list?.Sets.Count}, {list?.Skipped})");
+    }
+
+    private static void OnlyTickedSetsAreRemoved(string testRoot)
+    {
+        using var mod = DuplicateMod(new JObject
+        {
+            ["chara/a.bin"] = "files/a.bin", ["chara/b.bin"] = "files/b.bin", ["chara/c.bin"] = "files/c.bin", ["chara/d.bin"] = "files/d.bin", ["chara/e.bin"] = "files/e.bin",
+        }, ("files/a.bin", "same"), ("files/b.bin", "same"), ("files/c.bin", "others"), ("files/d.bin", "others"), ("files/e.bin", "others"));
+        var list = DuplicateFiles.Find(PenumbraModMeta.Load(mod.Path), mod.Path, new HashSet<string>(), CancellationToken.None);
+        var three = list.Sets.Single(s => s.Others.Count == 2);
+        Require(list is { Sets.Count: 2, Ticked.Count: 2, Copies: 3, BytesFreed: 4 + 2 * 6, Skipped: 0 }, $"every set starts ticked ({list.Copies}, {list.BytesFreed})");
+        list.Tick(three, false);
+        Require(!list.IsTicked(three) && list is { Ticked.Count: 1, Copies: 1, BytesFreed: 4 }, "an unticked set no longer counts");
+        var result = Deduplicate(mod, list.Ticked, testRoot);
+        Require(result.Changed == 1 && !mod.Exists("files/b.bin") && mod.Exists("files/d.bin") && mod.Exists("files/e.bin"), "and keeps its copies");
+        list.Tick(three, true);
+        Require(list is { Ticked.Count: 2, Copies: 3 }, "ticked again, it counts again");
+    }
     private static void OneFileUnderTwoSpellingsIsNoDuplicate()
     {
         using var mod = DuplicateMod(new JObject { ["chara/a.bin"] = "files/a.bin", ["chara/b.bin"] = "files/./a.bin" }, ("files/a.bin", "same"));

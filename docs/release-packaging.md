@@ -33,7 +33,7 @@ for Blender, which names the local extension folder after the repository URL.
 
 | Script | Output |
 | --- | --- |
-| `scripts/prepare-release.ps1` | Refuses to run with uncommitted add-on, plugin, `LinkUi` or `Tools` changes (`-AllowDirty` overrides). Builds the plugin with `-p:OutputPath=dist/plugin-build/`. Empties `dist/plugin-build/` first. Copies both assets to `dist/release/`, points the in-repo `repo.json` download links and the tracked `index.json` at release `-Tag` (default: the plugin version), and refuses a tag whose release already holds that asset. `repo.json`'s `AssemblyVersion` must match the csproj. Skips the Blender package when the add-on is already released and unchanged, and refuses unbumped component changes or minimums above the shipped versions (`-CheckOnly` only runs these checks). `-SkipPlugin` and `-SkipBlender` work as before. |
+| `scripts/prepare-release.ps1` | Refuses to run with uncommitted add-on, plugin, `LinkUi`, `Ape` or `Tools` changes (`-AllowDirty` overrides). Builds the plugin with `-p:OutputPath=dist/plugin-build/`. Empties `dist/plugin-build/` first. Copies both assets to `dist/release/`, points the in-repo `repo.json` download links and the tracked `index.json` at release `-Tag` (default: the plugin version), and refuses a tag whose release already holds that asset. `repo.json`'s `AssemblyVersion` must match the csproj. Skips the Blender package when the add-on is already released and unchanged, and refuses unbumped component changes or minimums above the shipped versions (`-CheckOnly` only runs these checks). `-SkipPlugin` and `-SkipBlender` work as before. |
 | `scripts/generate-blender-repository.ps1` | `dist/blender_repo/` holds the package, `index.json` and `index.html`. `-ArchiveUrl` swaps the relative URL for an absolute one. |
 | `scripts/package-blender-addon.ps1` | `dist/blender_repo/XIV-Instant-Edit-Blender.zip` |
 | `scripts/verify-blender-repository.ps1` | Checks size and hash against a local `./` file, `-ArchivePath`, or by downloading an `https` `archive_url`. |
@@ -42,7 +42,7 @@ for Blender, which names the local extension folder after the repository URL.
 `prepare-release.ps1` never builds into `Dalamud-Plugin\bin\Release`. That folder is a Dalamud
 dev-plugin location with automatic reloading, so building there would hot-reload a running game.
 
-The plugin builds against the `LinkUi` submodule. A fresh clone or worktree needs
+The plugin builds against the `LinkUi` and `Ape` submodules. A fresh clone or worktree needs
 `git submodule update --init` (or `git clone --recurse-submodules`) before the script can build it.
 
 ### Equivalence with the committed ZIPs

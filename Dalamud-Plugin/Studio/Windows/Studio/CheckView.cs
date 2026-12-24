@@ -35,6 +35,9 @@ internal sealed partial class CheckView
     /// <summary>The fix last clicked, where a shift-click range starts.</summary>
     private string? _anchorRepair;
 
+    private bool _hideNotes;
+    private (ModCheckReport Report, int Revision, bool HideNotes, ProblemList List)? _problems;
+
     /// <summary>The finding picked in the list, for the inspector.</summary>
     internal string? SelectedFinding { get; private set; }
 
@@ -60,10 +63,10 @@ internal sealed partial class CheckView
         if (!ImGui.BeginTabBar("##checktabs"))
             return;
         var report = check.Report;
-        var problems = report is null ? "Problems" : $"Problems ({report.Findings.Count(f => f.Severity != Severity.Info)})";
-        if (ImGui.BeginTabItem($"{problems}###problems"))
+        var problems = Problems();
+        if (ImGui.BeginTabItem(problems is null ? "Problems###problems" : $"Problems ({problems.Problems})###problems"))
         {
-            DrawProblems(report);
+            DrawProblems(report, problems);
             ImGui.EndTabItem();
         }
         if (ImGui.BeginTabItem("Items###items"))
@@ -82,6 +85,16 @@ internal sealed partial class CheckView
 
     public void DrawInspector() => _inspector.Draw();
 
+    /// <summary>What the Problems tab shows, made again only when the report, its ticks or "Hide notes" change; null without a report.</summary>
+    private ProblemList? Problems()
+    {
+        if (Check is not { Report: { } report, Selection: { } selection })
+            return null;
+        if (_problems is not { } made || !ReferenceEquals(made.Report, report) || made.Revision != selection.Revision || made.HideNotes != _hideNotes)
+            _problems = made = (report, selection.Revision, _hideNotes, ProblemList.Build(report, selection, _hideNotes));
+        return made.List;
+    }
+
     /// <summary>Tabs later sections add (clean-up, backups).</summary>
     partial void DrawMoreTabs();
 
@@ -95,11 +108,14 @@ internal sealed partial class CheckView
                 StartCheck();
         }
         ImGui.SameLine();
-        var useCollection = check.UseCollection;
+        var useCollection = _host.Configuration.CheckUsesCollection;
         using (Lu.Disabled(!_host.PenumbraIpc.IsAvailable))
         {
-            if (ImGui.Checkbox("Use my collection", ref useCollection))
-                check.UseCollection = useCollection;
+            if (Lu.Checkbox("Use my collection", ref useCollection))
+            {
+                _host.Configuration.CheckUsesCollection = useCollection;
+                _host.Configuration.SaveSoon();
+            }
         }
         Lu.Tooltip("Also checks your Penumbra collection: whether the mod is enabled and which other mods affect it.");
 
@@ -154,33 +170,39 @@ internal sealed partial class CheckView
         // Captured now, so a later Relocate can't change which folders the worker reads.
         var folder = project.FolderName;
         var modRoot = Path.GetDirectoryName(project.FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)) ?? string.Empty;
-        var input = CheckInput.From(project, _host.GameData.VanillaFiles, _host.GameData, _host.PlayerRace(), null,
-            () => HairSkeletonIds.Users(modRoot, folder));
         var ipc = _host.PenumbraIpc;
-        Check.Start(input, Check.UseCollection && ipc.IsAvailable ? () => PenumbraCollectionView.CaptureAsync(ipc, folder) : null);
+        var available = ipc.IsAvailable;
+        var input = CheckInput.From(project, _host.GameData.VanillaFiles, _host.GameData, _host.PlayerRace(), null,
+            () => HairSkeletonIds.Users(modRoot, folder)) with
+        {
+            CollectionWanted = _host.Configuration.CheckUsesCollection,
+            PenumbraAvailable = available,
+        };
+        Check.Start(input, input.CollectionWanted && available ? () => PenumbraCollectionView.CaptureAsync(ipc, folder) : null,
+            available ? _host.Library.Listed() : null);
         SelectedFinding = null;
     }
 
     // ── Problems ─────────────────────────────────────────────────────────────
 
-    private static readonly (CheckCategory Category, string Label)[] Categories =
+    private void DrawProblems(ModCheckReport? report, ProblemList? problems)
     {
-        (CheckCategory.Materials,    "Models, materials and textures"),
-        (CheckCategory.Variants,     "Item variants"),
-        (CheckCategory.Races,        "Races"),
-        (CheckCategory.Dependencies, "Other mods"),
-        (CheckCategory.Structure,    "Mod files and meta.json"),
-        (CheckCategory.Leftovers,    "Leftovers"),
-    };
-
-    private void DrawProblems(ModCheckReport? report)
-    {
-        if (report is null)
+        if (report is null || problems is null)
         {
             Lu.HintWrapped("Check the mod to see why items may not show up and what can be fixed.");
             return;
         }
-        if (report.Findings.Count == 0)
+        Lu.Checkbox("Hide notes", ref _hideNotes);
+        Lu.Tooltip("Shows only errors, warnings and notes with a ticked fix.");
+        ImGui.SameLine();
+        if (Lu.IconTextButton(FontAwesomeIcon.Clipboard, "Copy report"))
+        {
+            ImGui.SetClipboardText(report.ToClipboardText(_editor.Name, Check.IsStale));
+            _session.Notify("Check report copied to the clipboard.", Severity.Info);
+        }
+        if (report.CollectionMissing is { } missing)
+            Lu.HintWrapped(missing);
+        if (problems.Problems == 0)
         {
             Lu.Icon(FontAwesomeIcon.CheckCircle, Theme.Good);
             ImGui.SameLine();
@@ -191,34 +213,65 @@ internal sealed partial class CheckView
         (_shownRepairs, _drawnRepairs) = (_drawnRepairs, _shownRepairs);
         _drawnRepairs.Clear();
 
-        var footer = ImGui.GetFrameHeightWithSpacing() * 2 + ImGui.GetStyle().ItemSpacing.Y;
-        if (ImGui.BeginChild("##problems", new Vector2(-1, -footer), false))
+        if (ImGui.BeginChild("##problems", new Vector2(-1, -FooterHeight), false))
         {
-            foreach (var (category, label) in Categories)
+            foreach (var section in problems.Sections)
             {
-                var findings = report.Findings.Where(f => f.Category == category).ToArray();
-                if (findings.Length == 0)
-                    continue;
-                var errors = findings.Count(f => f.Severity == Severity.Error);
-                var warnings = findings.Count(f => f.Severity == Severity.Warning);
-                var counts = errors > 0 ? $"{errors} error{(errors == 1 ? string.Empty : "s")}" : warnings > 0 ? $"{warnings} warning{(warnings == 1 ? string.Empty : "s")}" : $"{findings.Length}";
-                var flags = category == CheckCategory.Leftovers && errors + warnings == 0 ? ImGuiTreeNodeFlags.None : ImGuiTreeNodeFlags.DefaultOpen;
-                var open = ImGui.CollapsingHeader($"{label} ({counts})###cat{(int)category}", flags);
-                DrawCategoryMenu(category, findings);
+                var flags = section is { Category: CheckCategory.Leftovers, HasProblems: false } ? ImGuiTreeNodeFlags.None : ImGuiTreeNodeFlags.DefaultOpen;
+                var open = ImGui.CollapsingHeader($"{section.Title}###cat{(int)section.Category}", flags);
+                DrawCategoryMenu(section);
                 if (!open)
                     continue;
-                foreach (var finding in findings)
-                    DrawFinding(report, finding);
+                foreach (var group in section.Groups)
+                    DrawGroup(group);
             }
-            foreach (var note in report.Notes)
-                Lu.HintWrapped(note);
+            if (!_hideNotes && report.Notes.Count > 0 && ImGui.CollapsingHeader($"Notes ({report.Notes.Count})###notes"))
+                foreach (var note in report.Notes)
+                    Lu.HintWrapped(note);
         }
         ImGui.EndChild();
         DrawApplyFooter(report);
     }
 
-    private void DrawFinding(ModCheckReport report, CheckFinding finding)
+    /// <summary>Findings that belong together, in a node with one tick for their fixes; those of no group as they are.</summary>
+    private void DrawGroup(ProblemGroup group)
     {
+        if (group.Name is null)
+        {
+            foreach (var row in group.Rows)
+                DrawFinding(row);
+            return;
+        }
+        ImGui.PushID(group.Name);
+        if (group.RepairIds.Count > 0 && Check.Selection is { } selection)
+        {
+            var ticked = group.AllTicked;
+            using (Lu.Disabled(Check.Busy || group.AllWait))
+            {
+                if (Lu.Checkbox("##tickgroup", ref ticked))
+                    selection.SetMany(group.RepairIds, ticked);
+            }
+            Lu.Tooltip("Tick or untick all fixes in this group.");
+            ImGui.SameLine();
+        }
+        var open = ImGui.TreeNode($"{group.Name} ({group.Rows.Count})###group");
+        if (group.RepairIds.Count > 0)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(Theme.Faint, $"{group.Ticked} of {group.RepairIds.Count} ticked{(group.Bytes > 0 ? $", {ResourceTreeView.FormatSize(group.Bytes)}" : string.Empty)}");
+        }
+        if (open)
+        {
+            foreach (var row in group.Rows)
+                DrawFinding(row);
+            ImGui.TreePop();
+        }
+        ImGui.PopID();
+    }
+
+    private void DrawFinding(ProblemRow row)
+    {
+        var finding = row.Finding;
         ImGui.PushID(finding.Key);
         Lu.Icon(SeverityIcon(finding.Severity), LocalWidgets.SeverityColor(finding.Severity));
         ImGui.SameLine();
@@ -228,7 +281,7 @@ internal sealed partial class CheckView
             SelectedFinding = finding.Key;
             SelectedTexture = null;
         }
-        Lu.Tooltip(finding.Detail);
+        Lu.Tooltip(finding is { RepairIds.Count: 0, Manual: { } manual } ? $"{finding.Detail}\n\n{manual}" : finding.Detail);
         if (finding.Where is { } where)
         {
             ImGui.SameLine();
@@ -237,7 +290,7 @@ internal sealed partial class CheckView
         if (FindNode(finding) is { } node)
         {
             ImGui.SameLine();
-            if (Lu.IconButton("showres", FontAwesomeIcon.Sitemap, "Show in Resources"))
+            if (Lu.IconButton("showres", FontAwesomeIcon.Sitemap, "Show in Set-up"))
             {
                 _session.GoToView(StudioView.Resources);
                 _session.Focus(node.Target);
@@ -245,18 +298,32 @@ internal sealed partial class CheckView
         }
 
         var selection = Check.Selection;
-        foreach (var id in finding.RepairIds)
+        foreach (var (repair, needs) in row.Fixes)
         {
-            if (report.Find(id) is not { } repair || selection is null)
-                continue;
+            if (selection is null)
+                break;
             ImGui.Indent(Theme.S(24));
-            var ticked = selection.IsTicked(repair.Id);
-            using (Lu.Disabled(Check.Busy))
+            // A fix that waits for another shows unticked; its own tick is kept for when that one is ticked.
+            var ticked = needs is null && selection.IsTicked(repair.Id);
+            using (Lu.Disabled(Check.Busy || needs is not null))
             {
-                if (ImGui.Checkbox($"{repair.Title}##{repair.Id}", ref ticked))
+                if (repair.ExclusiveGroup is not null)
+                {
+                    if (ImGui.RadioButton($"{repair.Title}##{repair.Id}", ticked))
+                    {
+                        selection.Set(repair.Id, !ticked);
+                        _anchorRepair = repair.Id;
+                    }
+                }
+                else if (Lu.Checkbox($"{repair.Title}##{repair.Id}", ref ticked))
                     TickClicked(selection, repair.Id, ticked);
             }
-            Lu.Tooltip($"{repair.Explanation}\n\nShift-click to tick a range of fixes.");
+            Lu.Tooltip(repair.ExclusiveGroup is not null ? repair.Explanation : $"{repair.Explanation}\n\nShift-click to tick a range of fixes.");
+            if (needs is not null)
+            {
+                ImGui.SameLine();
+                ImGui.TextColored(Theme.Faint, $"Needs: {needs}");
+            }
             _drawnRepairs.Add(repair.Id);
             if (repair.Candidates is { Count: > 1 } candidates)
             {
@@ -293,23 +360,26 @@ internal sealed partial class CheckView
     }
 
     /// <summary>Right-click on a category header: tick or untick all of its fixes.</summary>
-    private void DrawCategoryMenu(CheckCategory category, CheckFinding[] findings)
+    private void DrawCategoryMenu(ProblemSection section)
     {
-        var ids = findings.SelectMany(f => f.RepairIds).Distinct().ToArray();
-        if (ids.Length == 0 || Check.Selection is not { } selection)
+        var ids = section.RepairIds;
+        if (ids.Count == 0 || Check.Selection is not { } selection)
             return;
         Lu.Tooltip("Right-click to tick or untick all fixes here.");
-        if (!ImGui.BeginPopupContextItem($"##catmenu{(int)category}"))
+        if (!ImGui.BeginPopupContextItem($"##catmenu{(int)section.Category}"))
             return;
         using (Lu.Disabled(Check.Busy))
         {
-            if (ImGui.MenuItem(ids.Length == 1 ? "Tick this fix" : $"Tick all {ids.Length} fixes here"))
+            if (ImGui.MenuItem(ids.Count == 1 ? "Tick this fix" : $"Tick all {ids.Count} fixes here"))
                 selection.SetMany(ids, true);
             if (ImGui.MenuItem("Untick all fixes here"))
                 selection.SetMany(ids, false);
         }
         ImGui.EndPopup();
     }
+
+    /// <summary>The room <see cref="DrawApplyFooter"/> takes under a list.</summary>
+    private static float FooterHeight => ImGui.GetFrameHeightWithSpacing() * 2 + ImGui.GetStyle().ItemSpacing.Y;
 
     private void DrawApplyFooter(ModCheckReport report)
     {
@@ -320,15 +390,21 @@ internal sealed partial class CheckView
         var deleteReleased = selection.DeleteReleasedFiles;
         using (Lu.Disabled(Check.Busy))
         {
-            if (ImGui.Checkbox("Also delete files left unused by fixes", ref deleteReleased))
+            if (Lu.Checkbox("Also delete files left unused by fixes", ref deleteReleased))
                 selection.DeleteReleasedFiles = deleteReleased;
         }
         Lu.Tooltip("Deletes files left unused by a removed or changed redirection, backing them up first.");
+        if (selection.Summary.Text is { Length: > 0 } summary)
+        {
+            ImGui.SameLine(0, Theme.S(18));
+            ImGui.TextColored(Theme.Faint, summary);
+            Lu.Tooltip($"The ticked fixes: {summary}.");
+        }
 
         var count = selection.Count;
         var why = count == 0 ? "Tick the fixes to apply."
             : Check.Busy ? "Wait until the current check or operation finishes."
-            : _editor.IsMoving ? Services.Project.ModEditor.MovingReason
+            : _editor.EntriesBlock is { } entries ? entries
             : RepairApplier.WhyNot(_session.Project, report, _editor.Sync.Busy, _host.PenumbraIpc.IsAvailable, Check.IsStale, _editor.IsReplacing);
         using (Lu.Disabled(why != null))
         {
@@ -346,6 +422,9 @@ internal sealed partial class CheckView
             ImGui.SameLine();
             if (Lu.IconTextButton(FontAwesomeIcon.Square, "Untick all", "Untick every fix in the list."))
                 selection.SetMany(report.Repairs.Select(repair => repair.Id), false);
+            ImGui.SameLine();
+            if (Lu.IconTextButton(FontAwesomeIcon.Magic, "Recommended", "Tick only the fixes the check ticked."))
+                selection.Reset();
         }
     }
 
@@ -382,7 +461,7 @@ internal sealed partial class CheckView
         foreach (var table in report.Variants)
         {
             ImGui.PushID(table.ModelPath + table.Option.Serialize());
-            Lu.SectionHeader(FileName(table.ModelPath));
+            Lu.SectionHeader(FileName(table.ModelPath), table.Option.IsDefault ? null : table.Where);
             Lu.Tooltip($"{table.ModelPath}\n{table.Where}");
             if (table.Note is { } note)
                 Lu.HintWrapped(note);
@@ -400,7 +479,10 @@ internal sealed partial class CheckView
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted(row.Variant.ToString());
                     ImGui.TableNextColumn();
-                    ImGui.TextUnformatted(row.Items.Count > 0 ? string.Join(", ", row.Items) : "No item");
+                    if (row.Items.Count > 0)
+                        ImGui.TextWrapped(string.Join(", ", row.Items));
+                    else
+                        ImGui.TextColored(Theme.Muted, row.Variant == 0 ? "Default row" : "No item");
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted($"v{row.MaterialSet:D4}");
                     ImGui.TableNextColumn();
@@ -422,6 +504,14 @@ internal sealed partial class CheckView
             Lu.HintWrapped(report is null ? "Check the mod to see which races wear its gear." : "The mod has no race-specific gear models.");
             return;
         }
+        if (ImGui.BeginChild("##racelist", new Vector2(-1, -FooterHeight), false))
+            DrawRaceTables(report);
+        ImGui.EndChild();
+        DrawApplyFooter(report);
+    }
+
+    private void DrawRaceTables(ModCheckReport report)
+    {
         var selection = Check.Selection;
         foreach (var table in report.Races)
         {
@@ -452,7 +542,7 @@ internal sealed partial class CheckView
                         var ticked = selection.IsTicked(repairId);
                         using (Lu.Disabled(Check.Busy))
                         {
-                            if (ImGui.Checkbox($"##{repairId}", ref ticked))
+                            if (Lu.Checkbox($"##{repairId}", ref ticked))
                                 selection.Set(repairId, ticked);
                         }
                         if (report.Find(repairId)?.Explanation is { } explanation)

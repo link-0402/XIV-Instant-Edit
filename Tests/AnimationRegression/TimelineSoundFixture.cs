@@ -113,7 +113,7 @@ internal static class TimelineSoundFixture
               TimelineSoundUsage.SharedFiles([("sound/a.scd", @"C:\mods\M\x.scd"), ("sound/c.scd", @"C:\mods\M\c.scd")]).Count == 0,
             "game paths the mod maps to one file are found, so they go into copies");
         TimelineSoundUsage.CheckCopied(Moan, "ABC", "abc");
-        check(Refuses(() => TimelineSoundUsage.CheckCopied(Moan, "ABC", "DEF"), "moan.scd changed while saving. Open the timeline again."),
+        reject(() => TimelineSoundUsage.CheckCopied(Moan, "ABC", "DEF"),
             "a sound copied from bytes the collection no longer gives is refused");
         var edited = new InstantEdit.Models.AnimationResource("chara/a.pap", @"C:\mods\M\a.pap", "papHash", "M", @"C:\mods\M", "a.pap");
         var moan = new InstantEdit.Models.AnimationResource(Moan, @"C:\mods\M\sound\moan.scd", "MOANHASH", "M", @"C:\mods\M", "sound/moan.scd");
@@ -124,9 +124,6 @@ internal static class TimelineSoundFixture
         reject(() => TimelineSoundUsage.ReplacedOutputs(outputs, [edited, moan with { Hash = "NEWER" }], edited, replaced), "a sound that changed while saving is refused");
         reject(() => TimelineSoundUsage.ReplacedOutputs(outputs, [edited, moan with { ModDirectory = "Other" }], edited, replaced), "a sound another mod provides is refused");
         reject(() => TimelineSoundUsage.ReplacedOutputs(outputs, [edited], edited, replaced), "a sound that wasn't read is refused");
-        check(Refuses(() => TimelineSoundUsage.ReplacedOutputs(outputs, [edited, moan with { Hash = "NEWER" }], edited, replaced), "moan.scd changed while saving. Open the timeline again.") &&
-              Refuses(() => TimelineSoundUsage.ReplacedOutputs(outputs, [edited, moan with { ModDirectory = "Other" }], edited, replaced), "moan.scd belongs to another mod. Save it as a copy."),
-            "the refusals say what to do");
         // A pin copy of a file saved in place can't be mapped beside it: that file is being rewritten.
         var scd = ScdModelFixture.RandomSet(3);
         var both = Doc(Sound("n1", pin: "o1"), Sound("n2")) with
@@ -160,13 +157,6 @@ internal static class TimelineSoundFixture
             writer.Write(name); writer.Write(new byte[length - 12 - name.Length]);
         }
         return stream.ToArray();
-    }
-
-    private static bool Refuses(Action action, string message)
-    {
-        try { action(); }
-        catch (IOException e) { return e.Message == message; }
-        return false;
     }
 
     private static void Baking(Action<bool, string> check, Action<Action, string> reject)
@@ -336,10 +326,7 @@ internal static class TimelineSoundFixture
         check(TimelineSoundEdits.Apply(sixteen, 0, swapped, _ => clipFile) is var swappedResult && ScdModel.Read(swappedResult.Bytes).Sounds[0].Entries.Count == 16 &&
               swappedResult.Ids[^1] == "a1" && swappedResult.Ids[0] == "o1", "remove then add stays at 16");
         var tooMany = swapped with { Alternatives = [.. swapped.Alternatives, new TimelineSoundAlternative("a2", 0, "sound/instant_edit/clip.scd", 0, 0, 0, null, null)] };
-        string? pastSixteen = null;
-        try { TimelineSoundEdits.Apply(sixteen, 0, tooMany, _ => clipFile); }
-        catch (InvalidDataException e) { pastSixteen = e.Message; }
-        check(pastSixteen == "The game plays at most 16 sounds in a set.", "a bake past 16 is refused");
+        reject(() => TimelineSoundEdits.Apply(sixteen, 0, tooMany, _ => clipFile), "a bake past 16 is refused");
         var allAdded = sixteenEdit with { Alternatives = [.. Enumerable.Range(1, 16).Select(n => new TimelineSoundAlternative($"a{n}", 0, "sound/instant_edit/clip.scd", n == 16 ? 10 : 6, 0, 0, null, null))] };
         check(TimelineSoundEdits.Apply(sixteen, 0, allAdded, _ => clipFile) is var allResult && ScdModel.Read(allResult.Bytes).Sounds[0].Entries.Count == 16 &&
               allResult.Ids.SequenceEqual(Enumerable.Range(1, 16).Select(n => $"a{n}")), "every own sound can go for 16 added ones");

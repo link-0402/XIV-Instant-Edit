@@ -22,6 +22,9 @@ public sealed record BlenderStatus(bool Reachable, string? AddonVersion)
     public bool CacheSettingsSupported { get; init; }
     /// <summary> Imports Blender has queued or is running; -1 when the add-on doesn't say. </summary>
     public int PendingImports { get; init; } = -1;
+    /// <summary> Whether Blender holds its imports until the user says if a character's last send may be replaced. </summary>
+    public bool WaitingForAnswer { get; init; }
+    public const string WaitingText = "Blender is waiting for your answer";
     /// <summary> Online when the add-on is at or above <paramref name="minimumAddonVersion"/> (<see cref="ComponentVersions.BlenderAddonMinimum"/>); newer add-ons are accepted. </summary>
     public BlenderConnectionState Classify(string minimumAddonVersion)
     {
@@ -146,6 +149,8 @@ public sealed class BlenderClient : IDisposable
                     CacheRoot = cacheRoot,
                     CacheSettingsSupported = cacheSettingsSupported,
                     PendingImports = pendingImports,
+                    WaitingForAnswer = document.RootElement.TryGetProperty("waitingForAnswer", out var waiting) &&
+                        waiting.ValueKind == JsonValueKind.True,
                 };
             }
             catch (JsonException)
@@ -615,6 +620,8 @@ public sealed class BlenderClient : IDisposable
     /// Send an import whose Quick Export authority is the resolved file inside
     /// the original Penumbra mod. The physical path is retained in the shared
     /// registry, so Blender can display it but cannot substitute another target.
+    /// <paramref name="importCreated"/> gets the import's id before the request goes out: Blender
+    /// may report on the import before this returns.
     /// </summary>
     public async Task<bool> SendSourceImportAsync(
         int port,
@@ -639,7 +646,8 @@ public sealed class BlenderClient : IDisposable
         Guid? sourceModStableId = null,
         ModelSkeletonPayload? skeleton = null,
         RacialScalingRecord? racialScaling = null,
-        CharacterImportEntry? character = null)
+        CharacterImportEntry? character = null,
+        Action<string>? importCreated = null)
     {
         if (port is < 1 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(port));
@@ -666,12 +674,14 @@ public sealed class BlenderClient : IDisposable
             sourceOptionStatus,
             sourceModStableId,
             racialScaling: racialScaling);
+        importCreated?.Invoke(context.ImportId);
 
         return await SendImportAsync(
             port, importFilePath, name, context, cancellationToken,
             importOptions, previewManifestPath, skeleton, character).ConfigureAwait(false);
     }
 
+    /// <summary> Sends an import of a model from the game's data; see <see cref="SendSourceImportAsync"/>. </summary>
     public async Task<bool> SendGameImportAsync(
         int port,
         string importFilePath,
@@ -688,7 +698,8 @@ public sealed class BlenderClient : IDisposable
         ResourceDependencyManifest? resourceManifest = null,
         ModelSkeletonPayload? skeleton = null,
         RacialScalingRecord? racialScaling = null,
-        CharacterImportEntry? character = null)
+        CharacterImportEntry? character = null,
+        Action<string>? importCreated = null)
     {
         if (port is < 1 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(port));
@@ -704,6 +715,7 @@ public sealed class BlenderClient : IDisposable
             targetCollectionName,
             resourceManifest,
             racialScaling);
+        importCreated?.Invoke(context.ImportId);
 
         return await SendImportAsync(
             port, importFilePath, name, context, cancellationToken,
@@ -747,6 +759,7 @@ public sealed class BlenderClient : IDisposable
                 objectIndex = context.ObjectIndex,
                 displayName = name,
                 callbackPort = context.CallbackPort,
+                importReport = ImportReport.Capability,
                 managedDestination = context.TargetFolder,
                 targetFilePath = context.TargetFilePath,
                 sourceModDirectory = context.SourceModDirectory,

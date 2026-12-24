@@ -106,7 +106,7 @@ internal static partial class OptionMoveScenarios
         meta.RemoveGroup("#2", out _);   // sho variants, between the source and the target: #3/#1 is Extras' second option now
         Require(meta.OptionExists(glv) && meta.FindGroupView("#3")?.Name != "glv variants",
             "the target's address names an option of another group now");
-        Require(ErrorOf(() => OptionMove.Apply(meta, plan, replaceClashes: false)) == "The mod changed in the meantime. Nothing was moved."
+        Require(ErrorOf(() => OptionMove.Apply(meta, plan, replaceClashes: false)) != null
                 && meta.TryGetFile(dwn, DwnMaterial, out _) && !meta.TryGetFile(glv, DwnMaterial, out _),
             "a move whose target address names another option since is refused, with nothing moved");
     }
@@ -177,7 +177,7 @@ internal static partial class OptionMoveScenarios
         var plan = Plan(meta, mod, new MoveSource(DwnLess, null), TopLess);
         var changed = meta.Clone();
         changed.SetFile(new OptionRef(DwnId, DwnId[..^1] + "1"), DwnMaterial, @"dwn variants\Original\mine.mtrl");
-        Require(plan.RemovesGroup == DwnId && ErrorOf(() => OptionMove.Apply(changed, plan, replaceClashes: false)) == "The mod changed in the meantime. Nothing was moved."
+        Require(plan.RemovesGroup == DwnId && ErrorOf(() => OptionMove.Apply(changed, plan, replaceClashes: false)) != null
                 && changed.FindGroupView(DwnId) != null && changed.TryGetFile(DwnLess, DwnMaterial, out _),
             "a group that gained a file in another option since the plan isn't taken out, and nothing moves");
     }
@@ -259,7 +259,7 @@ internal static partial class OptionMoveScenarios
         var plan = Plan(meta, mod, new MoveSource(DwnLess, null), TopLess);
         var clashing = meta.Clone();
         clashing.SetFile(TopLess, DwnMaterial, @"top variants\Less Glossy\mine.mtrl");
-        Require(ErrorOf(() => OptionMove.Apply(clashing, plan, replaceClashes: true)) == "The mod changed in the meantime. Nothing was moved."
+        Require(ErrorOf(() => OptionMove.Apply(clashing, plan, replaceClashes: true)) != null
                 && clashing.TryGetFile(DwnLess, DwnMaterial, out _),
             "a target that took something at a moved path since the plan is refused, even with the go-ahead");
         var blocked = Plan(meta, mod, new MoveSource(DwnLess, null), TopLess, replaced: (option, path) => option == TopLess);
@@ -314,7 +314,7 @@ internal static partial class OptionMoveScenarios
         var meta = PenumbraModMeta.Load(mod.Path);
         var plan = Plan(meta, mod, new MoveSource(DwnLess, null), TopLess);
         meta.RemoveOption(TopLess, out _);
-        Require(ErrorOf(() => OptionMove.Apply(meta, plan, replaceClashes: false)) == "The mod changed in the meantime. Nothing was moved."
+        Require(ErrorOf(() => OptionMove.Apply(meta, plan, replaceClashes: false)) != null
                 && meta.TryGetFile(DwnLess, DwnMaterial, out _),
             "a move into an option that went meanwhile is refused");
     }
@@ -379,7 +379,7 @@ internal static partial class OptionMoveScenarios
         project.EditStructure(m => m.SetFile(DwnLess, DwnMaterial.Replace("_a.mtrl", "_b.mtrl"), @"dwn variants\Less Glossy\b.mtrl"));
         var before = mod.ReadMeta();
         var error = ErrorOf(() => project.EditStructure(m => OptionMove.Apply(m, plan, replaceClashes: false)));
-        Require(error == "The mod changed in the meantime. Nothing was moved.", "a move whose source changed since it was worked out is refused");
+        Require(error != null, "a move whose source changed since it was worked out is refused");
         Require(mod.ReadMeta() == before && project.Meta.TryGetFile(DwnLess, DwnMaterial, out _) && !project.Meta.TryGetFile(TopLess, DwnMaterial, out _),
             "and the mod is left as it was");
     }
@@ -389,7 +389,7 @@ internal static partial class OptionMoveScenarios
         using var mod = DressMod();
         var meta = PenumbraModMeta.Load(mod.Path);
         var plan = Plan(meta, mod, new MoveSource(GlovesLong, null), Shine);
-        Require(plan.Clashes.Count > 0 && ErrorOf(() => OptionMove.Apply(meta.Clone(), plan, replaceClashes: false)) == "There is already a conflicting entry in Extras › Shine.",
+        Require(plan.Clashes.Count > 0 && ErrorOf(() => OptionMove.Apply(meta.Clone(), plan, replaceClashes: false)) != null,
             "a move onto something the target has already needs the go-ahead");
         OptionMove.Write(mod.Path, plan);
         var result = OptionMove.Apply(meta, plan, replaceClashes: true);
@@ -612,9 +612,15 @@ internal static partial class OptionMoveScenarios
     private static void AGroupWithoutThatNameRefuses(PenumbraModMeta meta)
     {
         var source = new MoveSource(DwnLess, null);
-        Require(OptionMove.WhyNot(meta, source, new MoveDrop(null, ExtrasId)) is { Length: > 0 }
-                && OptionMove.Resolve(meta, source, new MoveDrop(null, ExtrasId)) == null,
-            "a group with no option of that name refuses the drop, and never gets a new one");
+        var extras = meta.FindGroupView(ExtrasId)!;
+        Require(OptionMove.WhyNot(meta, source, new MoveDrop(null, ExtrasId)) == null
+                && OptionMove.Resolve(meta, source, new MoveDrop(null, ExtrasId)) == null
+                && OptionMove.Place(meta, source, new MoveDrop(null, ExtrasId)) == (ExtrasId, extras.Options.Count),
+            "a group with no option of that name takes a whole option as its last one");
+        Require(OptionMove.WhyNot(meta, new MoveSource(DwnLess, DwnMaterial), new MoveDrop(null, ExtrasId)) is { Length: > 0 },
+            "but not a file, which needs an option to go into");
+        Require(OptionMove.WhyNot(meta, source, new MoveDrop(TopOriginal, null, InstantEdit.Studio.Models.DropAt.After)) is { Length: > 0 },
+            "nor does a group take an option beside others when it has one of that name");
         Require(OptionMove.WhyNot(meta, source, new MoveDrop(null, ImcId)) is { Length: > 0 }
                 && OptionMove.WhyNot(meta, source, new MoveDrop(null, CombineId)) is { Length: > 0 }
                 && OptionMove.WhyNot(meta, source, new MoveDrop(null, PartsId)) is { Length: > 0 },

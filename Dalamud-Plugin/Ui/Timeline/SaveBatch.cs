@@ -48,9 +48,10 @@ internal static class SaveBatchRun
         !steps.Any(step => step is BatchStep.Running or BatchStep.Asking) && Next(steps) == null;
 
     /// <summary>
-    /// Where the row at <paramref name="turn"/> (0 for the first that saves) goes, its option named <paramref name="name"/>. New mod: the
-    /// first row makes the mod <paramref name="modName"/> with its option in the Actors group, single-select when it is the batch's only turn
-    /// (<paramref name="alone"/>), every later one adds its option there, in the folder the first one made (<paramref name="newMod"/>). New
+    /// Where the row at <paramref name="turn"/> goes, its option named <paramref name="name"/>. New mod: the first row that saves makes the
+    /// mod <paramref name="modName"/> with its option in the Actors group, single-select when it is the batch's only turn
+    /// (<paramref name="alone"/>), every later one adds its option there, in the folder that one made (<paramref name="newMod"/>, null until
+    /// one saved: the rows before may have been skipped). New
     /// option: every row into the pressed clip's mod (<paramref name="targetMod"/>, named <paramref name="targetModName"/>), a new option of
     /// <paramref name="group"/> (its clip's own, <see cref="SaveBatchRules.NewOptionGroup"/>; the Instant Edit group without one), or the
     /// existing option <paramref name="into"/>. In place and Library have no option.
@@ -62,9 +63,9 @@ internal static class SaveBatchRun
         modName = modName.Trim();
         return d switch
         {
-            AnimationDestination.NewMod when turn == 0 => new(AnimationDestination.NewMod, modName,
+            AnimationDestination.NewMod when turn == 0 || newMod == null => new(AnimationDestination.NewMod, modName,
                 new(modName, AnimationOptionMeta.ActorsGroup, name, Single: alone)),
-            AnimationDestination.NewMod => new(AnimationDestination.NewOption, modName, new(newMod ?? modName, AnimationOptionMeta.ActorsGroup, name)),
+            AnimationDestination.NewMod => new(AnimationDestination.NewOption, modName, new(newMod, AnimationOptionMeta.ActorsGroup, name)),
             AnimationDestination.NewOption when into != null => new(AnimationDestination.NewOption, targetModName ?? targetMod ?? "",
                 new(targetMod ?? "", into.Group, into.Option, Existing: true)),
             AnimationDestination.NewOption => new(AnimationDestination.NewOption, targetModName ?? targetMod ?? "",
@@ -265,6 +266,30 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
         });
     }
 
+    /// <summary>The popup is open, or opens on the next draw.</summary>
+    internal bool IsOpen => pressed != null;
+
+    /// <summary>Its saves run.</summary>
+    internal bool Running => run is { Finished: false };
+
+    /// <summary>
+    /// A guided tour's save, every frame its steps show: what the save copies goes into its new mod, never into a library. Sounds to and
+    /// Effects to pick This mod for a kind the save writes files of, and Expressions to picks This mod, for this popup only; the settings
+    /// keep their own choice.
+    /// </summary>
+    internal void KeepInNewMod()
+    {
+        if (run != null || pressed is not { } key || FooterOf(key) is not { } pressedFooter)
+            return;
+        var d = settings.Destination;
+        var showRows = SaveBatchRules.ShowRows(rows.Length, d);
+        foreach (var kind in new[] { TimelineAddKind.Sound, TimelineAddKind.Effect })
+            if (picks.ContainsKey(kind) || SavingFooters(pressedFooter, showRows)
+                    .Any(footer => footer.PendingFiles(kind, d, TimelineLibraryCopies.Kinds(picks, footer.OwnMod, d)).Count > 0))
+                picks[kind] = null;
+        expressionsPick = true;
+    }
+
     /// <summary>The popup closes and everything it read goes; a running batch's rows end their turns (each save already started finishes).</summary>
     internal void Reset()
     {
@@ -382,7 +407,7 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
             closeAsked = true;
     }
 
-    /// <summary>A started row's step as its save row reports it; the first New mod row's folder once it saved. A row whose workspace went fails.</summary>
+    /// <summary>A started row's step as its save row reports it; the New mod's folder once the first row saved. A row whose workspace went fails.</summary>
     private void Follow(Run going, Turn turn)
     {
         if (FooterOf(turn.Key) is not { } footer)
@@ -391,7 +416,7 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
             return;
         }
         (turn.Step, turn.Text) = footer.BatchState;
-        if (turn.Step == BatchStep.Saved && going.Destination == AnimationDestination.NewMod && going.NewMod == null && ReferenceEquals(turn, going.Turns[0]))
+        if (turn.Step == BatchStep.Saved && going.Destination == AnimationDestination.NewMod && going.NewMod == null)
             going.NewMod = footer.BatchModDirectory ?? going.ModName;
     }
 
@@ -474,7 +499,7 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
         var footer = FooterOf(key);
         using (ImRaii.Disabled(run != null))
         {
-            footer?.DrawSaveSettings(!showRows);
+            footer?.DrawSaveSettings(!showRows, SavingFooters(footer, showRows).Any(saving => saving.SaveAddsSwitch));
             // One actor's new mod holds one option: its name goes here, as each row holds it with more actors.
             if (!showRows && d == AnimationDestination.NewMod)
                 DrawOptionName(key);
@@ -701,7 +726,7 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
         using (ImRaii.Disabled(!row.Enabled || run != null))
         {
             var ticked = row.Enabled && row.Ticked;
-            if (ImGui.Checkbox("##tick", ref ticked))
+            if (Lu.Checkbox("##tick", ref ticked))
                 ticks[row.Actor.Key] = ticked;
         }
         if (row.Enabled && run == null && ImGui.IsItemHovered())
@@ -814,7 +839,8 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
 
     /// <summary>
     /// New option's pick for an actor: New option, New group (a new option in a new group, <see cref="newGroups"/>), then the mod's options
-    /// by group (<see cref="AnimationOptionMeta.ExistingOptions"/>), once its meta.json is read.
+    /// by group (<see cref="AnimationOptionMeta.ExistingOptions"/>), once its meta.json is read, and the collections' picks, which say the
+    /// options another one plays over.
     /// </summary>
     private void DrawOptionPick(WorkspaceKey key)
     {
@@ -835,9 +861,11 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
             else
                 newGroups.Remove(key);
         }
+        // The first read only: a read again keeps the last picks, and one that failed doesn't hold the pick.
+        var reading = meta == null || notesTask != null && modPicks == null;
         ImGui.SetNextItemWidth(OptionPickWidth);
-        using (ImRaii.Disabled(meta == null))
-        using (var combo = ImRaii.Combo("##option-pick", meta == null ? "Reading the mod" : pick?.Option ?? (inNewGroup ? "New group" : "New option")))
+        using (ImRaii.Disabled(reading))
+        using (var combo = ImRaii.Combo("##option-pick", reading ? "Reading the mod" : pick?.Option ?? (inNewGroup ? "New group" : "New option")))
         {
             if (combo.Success)
             {
@@ -868,7 +896,7 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
                     ImGui.Unindent();
                 }
             }
-            else if (meta != null && LinkUi.ComboWheel.Steps() is var steps and not 0)
+            else if (!reading && LinkUi.ComboWheel.Steps() is var steps and not 0)
             {
                 var (option, newGroup) = LinkUi.ComboWheel.Pick<(AnimationOptionMeta.ExistingOption? Option, bool Group)>(
                     [(null, false), (null, true), .. choices.Where(choice => Current(choice) || !Outranked(key, choice)).Select(choice => ((AnimationOptionMeta.ExistingOption?)choice, false))],

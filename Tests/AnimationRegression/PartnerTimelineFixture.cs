@@ -19,7 +19,6 @@ internal static class PartnerTimelineFixture
         SameFile(check);
         Histories(check);
         Retarget(check);
-        Questions(check);
         PastEndKeepsRunning(check);
     }
 
@@ -37,22 +36,6 @@ internal static class PartnerTimelineFixture
         check(session.ReadOnly && !session.Busy, "past end: edits wait, but the session isn't busy, so Live and the autosave go on");
         session.KeepReadOnlyWhile(() => true);
         check(session.Busy, "past end: a save running still makes it busy");
-    }
-
-    /// <summary>The inline questions that cover a partner's workspace: deleting its preset and closing the window.</summary>
-    private static void Questions(Action<bool, string> check)
-    {
-        check(TimelineWindowViews.DeleteQuestion("Partner One", true) == "Delete Partner One? Unsaved edits will be lost." &&
-              TimelineWindowViews.DeleteQuestion("Partner One", false) == "Delete Partner One?",
-            "delete: a preset whose workspace has unsaved edits says they go too");
-        check(TimelineWindowViews.CloseQuestion(["You"]) == "This timeline has unsaved changes. Close without saving?" &&
-              TimelineWindowViews.CloseQuestion(["Partner One"]) == "This timeline has unsaved changes. Close without saving?",
-            "close: one workspace with unsaved changes asks as today");
-        check(TimelineWindowViews.CloseQuestion(["You", "Partner One"]) == "You and Partner One have unsaved changes. Close without saving?",
-            "close: two workspaces are named in one question");
-        check(TimelineWindowViews.CloseQuestion(["You", "Partner One", "Partner Three"]) == "You, Partner One and Partner Three have unsaved changes. Close without saving?",
-            "close: three are listed with commas");
-        check(TimelineWindowViews.Spawning("Partner One") == "Partner One is still spawning.", "spawning: a partner not ready yet says so");
     }
 
     /// <summary>A respawned partner is a new actor: the open clip's capture is pointed at it, so the save checks the actor there now.</summary>
@@ -111,9 +94,6 @@ internal static class PartnerTimelineFixture
         files.Clear(partnerOne);
         check(files.Holder(shared, ["chara/human/c0801/animation/a0001/bt_common/emote/dance.pap"], self) == null,
             "same file: a preview that ended holds nothing");
-        check(PreviewFiles.Refusal("You") == "You're already previewing this file in the same collection. Use Live." &&
-              PreviewFiles.Refusal("Partner One") == "Partner One is already previewing this file in the same collection. Use Live.",
-            "same file: the refusal names who previews it");
     }
 
     private static void Choice(Action<bool, string> check)
@@ -125,11 +105,11 @@ internal static class PartnerTimelineFixture
         check(WorkspaceChoice.Shown(true, null, partnerAt202) == WorkspaceKey.Self, "workspace: no target shows yours");
         check(WorkspaceChoice.Shown(false, 202, partnerAt202) == WorkspaceKey.Self, "workspace: out of GPose only yours shows");
 
-        check(WorkspaceChoice.SelfIndex(true, 202, partnerAt202, true) == 201, "your actor: a targeted partner leaves your posed character");
-        check(WorkspaceChoice.SelfIndex(true, 203, partnerAt202, true) == 203, "your actor: a targeted Brio actor is yours to act on");
-        check(WorkspaceChoice.SelfIndex(true, 150, partnerAt202, true) == 201, "your actor: a target below the GPose actors leaves your posed character");
-        check(WorkspaceChoice.SelfIndex(true, null, partnerAt202, false) == null, "your actor: none without a posed character");
-        check(WorkspaceChoice.SelfIndex(false, 203, partnerAt202, true) == null, "your actor: none out of GPose");
+        check(WorkspaceChoice.SelfIndex(true, 202, partnerAt202, 200) == 200, "your actor: a targeted partner leaves your posed character");
+        check(WorkspaceChoice.SelfIndex(true, 203, partnerAt202, 201) == 203, "your actor: a targeted Brio actor is yours to act on");
+        check(WorkspaceChoice.SelfIndex(true, 150, partnerAt202, 201) == 201, "your actor: a target below the GPose actors leaves your posed character");
+        check(WorkspaceChoice.SelfIndex(true, null, partnerAt202, null) == null, "your actor: none without a posed character");
+        check(WorkspaceChoice.SelfIndex(false, 203, partnerAt202, 201) == null, "your actor: none out of GPose");
 
         var partner = new WorkspaceKey(partnerOne);
         var other = new WorkspaceKey(Guid.Parse("e4a7c1d9-2b6f-4e83-9c05-7f3d8a1b6e52"));

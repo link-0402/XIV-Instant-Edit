@@ -158,18 +158,68 @@ internal static class HairBodyShapes
         => OutOf(chest, chestBone, point, radius + ChestClearance);
 
     /// <summary>
+    /// How far <paramref name="point"/> rests from the nearest shape that <paramref name="node"/> of <paramref name="simulator"/>
+    /// collides with, all of them on the body's rest frames: the largest radius the node can have without being pushed at rest.
+    /// Infinity when it collides with nothing, 0 when a shape can't be placed. Negative inside a shape or behind a plane. For an
+    /// ellipsoid it is never more than the true distance. Beside <paramref name="chest"/>, the shape a side node's anchor keeps
+    /// clear of, there is <see cref="ChestClearance"/> less, so a node grown to its room keeps its anchor at its rest place.
+    /// </summary>
+    public static float Room(PhybCollision shapes, PhybSimulator simulator, PhybNode node, Vector3 point, IReadOnlyDictionary<string, PhysicsFrame> rest,
+        PhybEllipsoid? chest = null)
+    {
+        var room = float.PositiveInfinity;
+        for (var i = 0; i < simulator.Collisions.Count; i++)
+            if ((node.CollisionFlags & (1u << i)) != 0)
+            {
+                var name = simulator.Collisions[i].Name;
+                var clearance = chest is not null && name.Equals(chest.Name) ? ChestClearance : 0;
+                room = MathF.Min(room, (Distance(shapes, name, point, rest) ?? 0) - clearance);
+            }
+        return room;
+    }
+
+    /// <summary>How far <paramref name="point"/> is outside the shape of that name, or null when it can't be placed.</summary>
+    private static float? Distance(PhybCollision shapes, PhybName name, Vector3 point, IReadOnlyDictionary<string, PhysicsFrame> rest)
+    {
+        if (shapes.Capsules.FirstOrDefault(s => s.Name.Equals(name)) is { } capsule)
+        {
+            if (!rest.TryGetValue(capsule.StartBone.Text, out var start) || !rest.TryGetValue(capsule.EndBone.Text, out var end))
+                return null;
+            var from = start.Place(capsule.StartOffset);
+            var axis = end.Place(capsule.EndOffset) - from;
+            var t = axis.LengthSquared() < 1e-12f ? 0 : Math.Clamp(Vector3.Dot(point - from, axis) / axis.LengthSquared(), 0, 1);
+            return Vector3.Distance(point, from + t * axis) - capsule.Radius;
+        }
+        if (shapes.Spheres.FirstOrDefault(s => s.Name.Equals(name)) is { } sphere)
+            return rest.TryGetValue(sphere.Bone.Text, out var on) ? Vector3.Distance(point, on.Place(sphere.Offset)) - sphere.Thickness : null;
+        if (shapes.NormalPlanes.FirstOrDefault(s => s.Name.Equals(name)) is { } plane)
+            return rest.TryGetValue(plane.Bone.Text, out var on) && plane.Normal.LengthSquared() > 1e-12f
+                ? Vector3.Dot(point - on.Place(plane.Offset), Vector3.Normalize(on.Turn(plane.Normal))) - plane.Thickness : null;
+        if (shapes.Ellipsoids.FirstOrDefault(s => s.Name.Equals(name)) is { } ellipsoid && rest.TryGetValue(ellipsoid.Bone.Text, out var bone))
+        {
+            var (reach, shortest) = Reach(ellipsoid, bone.OffsetTo(point) - ellipsoid.Offset4);
+            return shortest > 0 ? (reach - 1) * shortest : null;
+        }
+        return null;
+    }
+
+    /// <summary>How far out <paramref name="local"/> (from the shape's centre, in its bone's space) is, 1 on the surface, and the shortest half-axis.</summary>
+    private static (float Reach, float Shortest) Reach(PhybEllipsoid shape, Vector3 local)
+    {
+        Vector3[] axes = [shape.Offset1 * shape.Radius, shape.Offset2 * shape.Radius, shape.Offset3 * shape.Radius];
+        return (MathF.Sqrt(axes.Sum(axis => MathF.Pow(Vector3.Dot(local, axis) / axis.LengthSquared(), 2))), axes.Min(axis => axis.Length()));
+    }
+
+    /// <summary>
     /// <paramref name="point"/> moved straight out from the centre of <paramref name="shape"/>, which sits on <paramref name="bone"/>,
     /// until it is <paramref name="clearance"/> clear of it, counted along the shortest half-axis; as it is when already that clear.
     /// </summary>
     private static Vector3 OutOf(PhybEllipsoid shape, PhysicsFrame bone, Vector3 point, float clearance)
     {
-        Vector3[] axes = [shape.Offset1 * shape.Radius, shape.Offset2 * shape.Radius, shape.Offset3 * shape.Radius];
-        var shortest = axes.Min(axis => axis.Length());
+        var local = bone.ToLocal(point) - shape.Offset4;
+        var (reach, shortest) = Reach(shape, local);
         if (!(shortest > 0))
             return point;
-        var local = bone.ToLocal(point) - shape.Offset4;
-        // 1 on the shape's surface, less inside it.
-        var reach = MathF.Sqrt(axes.Sum(axis => MathF.Pow(Vector3.Dot(local, axis) / axis.LengthSquared(), 2)));
         var needed = 1 + clearance / shortest;
         // A point at the very centre has no way out to move along.
         if (reach >= needed || !(reach > 1e-6f))

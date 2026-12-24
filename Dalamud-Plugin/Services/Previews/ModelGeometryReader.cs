@@ -99,6 +99,7 @@ public static class ModelGeometryReader
         var meshes = new List<(int Start, int Count, int MaterialIndex)>();
         var min = new Vector3(float.MaxValue);
         var max = new Vector3(float.MinValue);
+        long totalVertices = 0;
         for (var m = lod0MeshIndex; m < lod0MeshIndex + lod0MeshCount; m++)
         {
             var mesh = meshTable + m * MeshSize;
@@ -110,6 +111,11 @@ public static class ModelGeometryReader
                 continue;
             if (m >= positions.Length || positions[m] is not { } element)
                 throw new NotSupportedException("A mesh has no position data.");
+            totalVertices += vertexCount;
+            if (totalVertices > ModelMeshReader.MaxModelVertices)
+                throw new InvalidDataException("The model has too many vertices.");
+            if (element.Stream > 2)
+                throw new InvalidDataException("A vertex element references an invalid stream.");
             var streamOffset = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(mesh + 20 + element.Stream * 4, 4));
             int stride = bytes[mesh + 32 + element.Stream];
             var elementSize = element.Type switch

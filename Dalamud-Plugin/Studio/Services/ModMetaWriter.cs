@@ -6,6 +6,8 @@ using System.Text.Json;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Services.Project;
+using Newtonsoft.Json.Linq;
 
 namespace InstantEdit.Studio.Services;
 
@@ -21,8 +23,14 @@ public sealed class ModCarrier
     /// <summary>Where props attach for a race (Penumbra's Atch manipulation).</summary>
     internal List<AtchManipulation> Atch { get; } = new();
 
-    public bool HasManipulations => Eqdp.Count + Imc.Count + Eqp.Count + Est.Count + Atch.Count > 0;
-    public bool IsEmpty => Files.Count == 0 && !HasManipulations;
+    /// <summary>File swaps: game path → the game path loaded instead.</summary>
+    public List<KeyValuePair<string, string>> Swaps { get; } = new();
+
+    /// <summary>Metadata entries the user typed, as meta.json has them. One about the same thing as an entry above is written in its place.</summary>
+    public List<string> Typed { get; } = new();
+
+    public bool HasManipulations => Eqdp.Count + Imc.Count + Eqp.Count + Est.Count + Atch.Count + Typed.Count > 0;
+    public bool IsEmpty => Files.Count + Swaps.Count == 0 && !HasManipulations;
 }
 
 /// <summary>One group of options as written into meta.json. Ids are kept from build to build, so Penumbra keeps what the player picked.</summary>
@@ -33,17 +41,31 @@ public sealed class ModGroupOut
     public string Description { get; init; } = string.Empty;
     public bool Multi { get; init; }
 
+    /// <summary>Set for a combining group: what players tick. <see cref="Options"/> are then the combinations, bit n of an index being choice n.</summary>
+    public IReadOnlyList<ModChoiceOut>? Choices { get; init; }
+
     /// <summary>Penumbra picks a higher priority group's entries over a lower one's.</summary>
     public int Priority { get; init; }
 
-    /// <summary>Which options are on before the player picks: single, the option's index; multi and IMC, one bit per option.</summary>
+    /// <summary>The page Penumbra lists the group on, from 0.</summary>
+    public int Page { get; init; }
+
+    /// <summary>Which options are on before the player picks: single, the option's index; multi, combining and IMC, one bit per option.</summary>
     public long DefaultSettings { get; init; }
 
     /// <summary>Set for an IMC group, whose options switch attribute bits instead of carrying files.</summary>
     public ModImcGroupOut? Imc { get; init; }
 
+    /// <summary>Set for an IMC group made by hand; <see cref="Imc"/> is one made from an item's part tags.</summary>
+    public PackImc? TypedImc { get; init; }
+
+    public bool IsImc => Imc != null || TypedImc != null;
+
     public List<ModOptionOut> Options { get; } = new();
 }
+
+/// <summary>What players tick in a combining group; the combinations carry the files.</summary>
+public sealed record ModChoiceOut(Guid Id, string Name, string Description);
 
 public sealed class ModOptionOut
 {
@@ -51,6 +73,9 @@ public sealed class ModOptionOut
     public required string Name { get; init; }
     public string Description { get; init; } = string.Empty;
     public ModCarrier Contents { get; init; } = new();
+
+    /// <summary>A multi-select group's option: a higher priority wins over a lower one. Written when it isn't 0.</summary>
+    public int Priority { get; init; }
 
     /// <summary>An IMC group's option: the attribute bits it switches.</summary>
     public ushort AttributeMask { get; init; }
@@ -151,6 +176,9 @@ public sealed class ModMetaInfo
     public string Description { get; init; } = string.Empty;
     public string Version     { get; init; } = "1.0";
     public string Website     { get; init; } = string.Empty;
+
+    /// <summary>Penumbra's mod tags.</summary>
+    public IReadOnlyList<string> Tags { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>
@@ -198,6 +226,13 @@ public static class ModMetaWriter
         j.WriteString("Description", info.Description);
         j.WriteString("Version", info.Version);
         j.WriteString("Website", info.Website);
+        if (info.Tags.Count > 0)
+        {
+            j.WriteStartArray("ModTags");
+            foreach (var tag in info.Tags)
+                j.WriteStringValue(tag);
+            j.WriteEndArray();
+        }
 
         if (!defaults.IsEmpty)
         {
@@ -221,15 +256,23 @@ public static class ModMetaWriter
     private static void WriteGroup(Utf8JsonWriter j, ModGroupOut group)
     {
         j.WriteStartObject();
-        j.WriteString("Type", group.Imc != null ? "Imc" : group.Multi ? "Multi" : "Single");
+        j.WriteString("Type", group.IsImc ? "Imc" : group.Choices != null ? "Combining" : group.Multi ? "Multi" : "Single");
         j.WriteString("Id", group.Id.ToString());
         j.WriteString("Name", group.Name);
         j.WriteString("Description", group.Description);
         j.WriteNumber("Priority", group.Priority);
-        j.WriteNumber("Page", 0);
+        j.WriteNumber("Page", group.Page);
         j.WriteNumber("DefaultSettings", group.DefaultSettings);
         if (group.Imc is { } imc)
             WriteImcGroup(j, imc);
+        if (group.TypedImc is { } typed)
+            WriteImcGroup(j, typed);
+        if (group.Choices is { } choices)
+        {
+            WriteCombinations(j, choices, group.Options);
+            j.WriteEndObject();
+            return;
+        }
 
         j.WriteStartArray("Options");
         foreach (var option in group.Options)
@@ -238,7 +281,9 @@ public static class ModMetaWriter
             j.WriteString("Id", option.Id.ToString());
             j.WriteString("Name", option.Name);
             j.WriteString("Description", option.Description);
-            if (group.Imc != null)
+            if (group.Multi && option.Priority != 0)
+                j.WriteNumber("Priority", option.Priority);
+            if (group.IsImc)
                 j.WriteNumber("AttributeMask", option.AttributeMask);
             else
                 WriteContents(j, option.Contents);
@@ -247,6 +292,29 @@ public static class ModMetaWriter
         j.WriteEndArray();
 
         j.WriteEndObject();
+    }
+
+    /// <summary>A combining group's options carry nothing themselves: each combination of them has a container, in the order of their bits.</summary>
+    private static void WriteCombinations(Utf8JsonWriter j, IReadOnlyList<ModChoiceOut> choices, IReadOnlyList<ModOptionOut> combinations)
+    {
+        j.WriteStartArray("Options");
+        foreach (var choice in choices)
+        {
+            j.WriteStartObject();
+            j.WriteString("Id", choice.Id.ToString());
+            j.WriteString("Name", choice.Name);
+            j.WriteString("Description", choice.Description);
+            j.WriteEndObject();
+        }
+        j.WriteEndArray();
+        j.WriteStartArray("Containers");
+        foreach (var combination in combinations)
+        {
+            j.WriteStartObject();
+            WriteContents(j, combination.Contents);
+            j.WriteEndObject();
+        }
+        j.WriteEndArray();
     }
 
     /// <summary>An IMC group's identifier and entry, as Penumbra's ImcModGroup writes them; the mask is the options' alone.</summary>
@@ -272,6 +340,18 @@ public static class ModMetaWriter
         j.WriteEndObject();
     }
 
+    /// <summary>An IMC group made by hand, with its item and values as they were typed.</summary>
+    private static void WriteImcGroup(Utf8JsonWriter j, PackImc imc)
+    {
+        var (identifier, entry) = PenumbraModMeta.SplitImc(JObject.Parse(imc.Item)) ?? throw new InvalidDataException("An IMC group names no item.");
+        j.WriteBoolean("AllVariants", imc.AllVariants);
+        j.WriteBoolean("OnlyAttributes", imc.OnlyAttributes);
+        j.WritePropertyName("Identifier");
+        j.WriteRawValue(identifier.ToString(Newtonsoft.Json.Formatting.None));
+        j.WritePropertyName("DefaultEntry");
+        j.WriteRawValue(entry.ToString(Newtonsoft.Json.Formatting.None));
+    }
+
     private static void WriteContents(Utf8JsonWriter j, ModCarrier contents)
     {
         if (contents.Files.Count > 0)
@@ -281,8 +361,30 @@ public static class ModMetaWriter
                 j.WriteString(gamePath, relPath);
             j.WriteEndObject();
         }
-        if (contents.HasManipulations)
+        if (contents.Swaps.Count > 0)
+        {
+            j.WriteStartObject("FileSwaps");
+            foreach (var (gamePath, target) in contents.Swaps)
+                j.WriteString(gamePath, target);
+            j.WriteEndObject();
+        }
+        if (contents.Typed.Count > 0)
+            WriteWithTyped(j, contents);
+        else if (contents.HasManipulations)
             WriteManipulations(j, contents.Eqdp, contents.Imc, contents.Eqp, contents.Est, contents.Atch);
+    }
+
+    /// <summary>The manipulations with the typed ones among them: what the user typed for an entry replaces what the set-up makes for it.</summary>
+    private static void WriteWithTyped(Utf8JsonWriter j, ModCarrier contents)
+    {
+        var typed = contents.Typed.Select(PackExtras.Identity).ToHashSet(StringComparer.Ordinal);
+        j.WriteStartArray("Manipulations");
+        foreach (var made in ManipulationJsons(contents.Eqdp, contents.Imc, contents.Eqp, contents.Est).Concat(contents.Atch.Select(AtchJson)))
+            if (!typed.Contains(PackExtras.Identity(made)))
+                j.WriteRawValue(made);
+        foreach (var json in contents.Typed)
+            j.WriteRawValue(json);
+        j.WriteEndArray();
     }
 
     /// <summary>One Atch manipulation as meta.json carries it, compact: what an animation save adds to an existing mod.</summary>

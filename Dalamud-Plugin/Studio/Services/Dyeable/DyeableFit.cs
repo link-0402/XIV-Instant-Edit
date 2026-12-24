@@ -39,11 +39,11 @@ internal sealed record PendingFit(FinishedFit Done, bool FromDrop, List<DyeableC
 internal static class DyeableFit
 {
     /// <summary>
-    /// The starting choices: a diffuse alone in the stash is made dyeable, with a normal made from it; one with other
-    /// textures is left as it is. Colour variants are never made dyeable by default, and a normal from the stash is kept.
+    /// The starting choices: a diffuse alone in the stash is made dyeable; one with other textures is left as it is. Colour
+    /// variants are never made dyeable by default. No normal is made from a diffuse unasked: prints and painted seams would become bumps.
     /// </summary>
     public static IReadOnlyList<DyeableChoice> Defaults(IReadOnlyList<DyeableCandidate> candidates)
-        => candidates.Select(c => new DyeableChoice(c.Material, c.OnlyDiffuse && !c.HasVariants, c.OnlyDiffuse && !c.HasNormal)).ToList();
+        => candidates.Select(c => new DyeableChoice(c.Material, c.OnlyDiffuse && !c.HasVariants, false)).ToList();
 
     /// <summary>
     /// Puts the choices into the fit's materials; a choice for a material that is no candidate is skipped. A diffuse of colour
@@ -106,6 +106,7 @@ internal static class DyeableFit
             normal.NormalSourcePath = normal.SourcePath;
         normal.SourcePath         = diffuse;
         normal.UseDiffuseNormal   = true;
+        normal.DiffuseNormalStrength = 1f;   // the fit's flat normal with an opacity is at 0
         normal.UseHairDiffuseMask = false;
         normal.UseWhiteDummy      = false;
         normal.UseVariants        = false;

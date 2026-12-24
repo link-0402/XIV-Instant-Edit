@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using InstantEdit.Services.Physics;
-using InstantEdit.Ui;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
@@ -21,7 +20,6 @@ internal static class PhysicsTuneScenarios
         CheckClearance();
         CheckClearanceReach();
         CheckFit();
-        CheckSliderScale();
     }
 
     private static PhybChain Chain(string bone, float length = 0.1f)
@@ -58,10 +56,6 @@ internal static class PhysicsTuneScenarios
                 PhysicsKnobs.Read(simulator, 0, PhysicsKnob.Firmness) == 0.05f && PhysicsKnobs.Read(new PhybSimulator { Chains = [Chain("j_mune_r")] }, 0,
                     PhysicsKnob.Firmness) is null,
             "physics knobs: firmness is the strongest spring on the tip, and none without a spring");
-        Require(PhysicsKnobs.Label(PhysicsKnob.Damping) == "Settle" && PhysicsKnobs.Label(PhysicsKnob.Swing) == "Swing limit" &&
-                PhysicsKnobs.Label(PhysicsKnob.Follow) == "Follow pose" && PhysicsKnobs.Label(PhysicsKnob.Length) == "Tip length" &&
-                PhysicsKnobs.Label(PhysicsKnob.Size) == "Tip size" && Enum.GetValues<PhysicsKnob>().Select(PhysicsKnobs.Label).Distinct().Count() == 12,
-            "physics knobs: every slider has a plain name of its own");
         CheckSpringAim();
     }
 
@@ -118,8 +112,8 @@ internal static class PhysicsTuneScenarios
         PhysicsKnobs.Write(simulator, 0, PhysicsKnob.Size, 3f);
         Require(MathF.Abs(tipped.Nodes[1].Radius - 0.03f) < 1e-6f && MathF.Abs(tipped.Nodes[2].Radius - 0.02f) < 1e-6f,
             "physics knobs: tip size writes the tip and leaves points after it alone");
-        Require(PhysicsKnobs.SpringName(simulator, simulator.Attracts[0], skeleton) == "Firmness",
-            "physics knobs: a spring on the boneless tip, aimed at rest, reads Firmness");
+        Require(PhysicsKnobs.SpringAim(simulator, simulator.Attracts[0], skeleton) is < PhysicsKnobs.SpringAimLimit,
+            "physics knobs: a spring on the boneless tip, aimed at rest, is seen as such");
         Require(PhysicsTemplates.RestSpring(tipped, 0, skeleton, 0.04f) is { Node: 1 },
             "physics templates: Add spring works on a chain whose tip is point 2 of 3");
     }
@@ -140,25 +134,6 @@ internal static class PhysicsTuneScenarios
         var pushed = new PhybAttract { Bone = game.Bone, Offset = game.Offset, Chain = 0, Node = 1, Stiffness = -0.075f };
         Require(PhysicsKnobs.SpringAim(chest, pushed, skeleton) is > 165,
             "physics knobs: a negative spring pushes the tip away from its point, so aimed past the rest place it pushes the tip off it");
-
-        // A left breast in the game's model space (+Y up, +Z forward), its bone pointing forward.
-        var body = new PhysicsSkeleton(
-        [
-            new PhysicsBone("n_root", "", Vector3.Zero, Quaternion.Identity),
-            new PhysicsBone("j_mune_l", "n_root", new Vector3(0.05f, 1.18f, 0.03f), Quaternion.CreateFromAxisAngle(Vector3.UnitY, -MathF.PI / 2)),
-        ]);
-        var breast = new PhybSimulator { Chains = [Chain("j_mune_l", 0.145f)] };
-        PhybAttract Toward(Vector3 point, float stiffness) => new() { Bone = PhybName.From("n_root"), Offset = point, Chain = 0, Node = 1, Stiffness = stiffness };
-        var down = Toward(new Vector3(0, 1, 0), 0.0005f);
-        var lift = Toward(new Vector3(0, 1, 0), -0.001f);
-        var atRest = Toward(new Vector3(0.05f, 1.18f, 0.3f), 0.05f);
-        var inward = Toward(new Vector3(-0.3f, 1.18f, 0.1f), 0.05f);
-        var behind = Toward(new Vector3(0.05f, 1.18f, -0.5f), 0.05f);
-        Require(PhysicsKnobs.SpringName(breast, down, body) == "Pull down" && PhysicsKnobs.SpringName(breast, lift, body) == "Lift" &&
-                PhysicsKnobs.SpringName(breast, atRest, body) == "Firmness" && PhysicsKnobs.SpringName(breast, inward, body) == "Pull together" &&
-                PhysicsKnobs.SpringName(breast, behind, body) == "Spring" &&
-                PhysicsKnobs.SpringName(breast, new PhybAttract { Bone = PhybName.From("missing"), Chain = 0, Node = 1, Stiffness = 1 }, body) == "Spring",
-            "physics knobs: a spring is named for what it does: firmness toward the rest place, a lift or a pull elsewhere, and plain spring when it can't tell");
 
         // Tiramisu's lift: a negative spring the slider must not turn into a pull.
         chest.Attracts.Add(new PhybAttract { Bone = PhybName.From("n_root"), Offset = new Vector3(0, 1, 0), Chain = 0, Node = 1, Stiffness = -0.001f });
@@ -192,9 +167,9 @@ internal static class PhysicsTuneScenarios
             Offset = bone + Vector3.Transform(aim, Quaternion.CreateFromAxisAngle(Vector3.Normalize(Vector3.Cross(aim, Vector3.UnitZ)), PhysicsTemplates.Radians(58))),
         };
         chest.Attracts.Add(off);
-        Require(PhysicsKnobs.SpringAim(chest, off, skeleton) is > 57.5f and < 58.5f && PhysicsKnobs.SpringName(chest, off, skeleton) != "Firmness" &&
+        Require(PhysicsKnobs.SpringAim(chest, off, skeleton) is > 57.5f and < 58.5f &&
                 PhysicsKnobs.CanAimAtRest(chest, off, skeleton),
-            $"physics aim at rest: a spring {PhysicsKnobs.SpringAim(chest, off, skeleton):F0}° off is named for its pull and offers the action");
+            $"physics aim at rest: a spring {PhysicsKnobs.SpringAim(chest, off, skeleton):F0}° off offers the action");
 
         var before = off.Offset;
         var document = new PhysicsDocument(file, new PhysicsSource(PhysicsSourceKind.File, "Chest", "chest.phyb"), 801);
@@ -202,17 +177,11 @@ internal static class PhysicsTuneScenarios
         var spring = document.File.Simulators[0].Attracts[0];
         Require(PhysicsKnobs.AimAtRest(document.File.Simulators[0], spring, skeleton), "physics aim at rest: the spring turns");
         document.Changed();
-        Require(PhysicsKnobs.SpringName(document.File.Simulators[0], spring, skeleton) == "Firmness" &&
-                PhysicsKnobs.SpringAim(document.File.Simulators[0], spring, skeleton) is < 0.05f && spring.Stiffness == 0.0005f &&
+        Require(PhysicsKnobs.SpringAim(document.File.Simulators[0], spring, skeleton) is < 0.05f && spring.Stiffness == 0.0005f &&
                 MathF.Abs((spring.Offset - bone).Length() - (before - bone).Length()) < 1e-5f &&
                 !PhysicsKnobs.CanAimAtRest(document.File.Simulators[0], spring, skeleton),
-            "physics aim at rest: the spring now pulls at the rest place, as Firmness, with its strength and distance kept, and offers nothing more");
-        var undo = document.NextUndo();
-        var lines = undo is null ? Array.Empty<string>() : PhysicsChanges.Describe(document.File, undo.File);
-        Require(undo is { Name: "Aim at rest" } && lines.Count == 1 && lines[0].Contains(", j_mune_l spring: Point (", StringComparison.Ordinal),
-            $"physics aim at rest: undo names the step and the spring's point it moves back ({string.Join(" | ", lines)})");
-        Require(document.Undo() && document.File.Simulators[0].Attracts[0].Offset == before && document.NextUndo() is null &&
-                PhysicsKnobs.SpringName(document.File.Simulators[0], document.File.Simulators[0].Attracts[0], skeleton) != "Firmness",
+            "physics aim at rest: the spring now pulls at the rest place, with its strength and distance kept, and offers nothing more");
+        Require(document.Undo() && document.File.Simulators[0].Attracts[0].Offset == before && document.NextUndo() is null,
             "physics aim at rest: one undo puts the spring back where it was");
 
         // A lift pushes away from its point: aimed at rest, its point goes behind, so it still pushes the tip out to where it rests.
@@ -474,18 +443,6 @@ internal static class PhysicsTuneScenarios
         PhysicsKnobs.Write(simulator, 0, PhysicsKnob.Swing, 20);
         Require(!PhysicsFit.Measure(file, body, skeleton).Items.Any(item => item.Target == PhysicsFitTarget.Swing),
             "physics fit: a swing already inside the clear range stays");
-    }
-
-    private static void CheckSliderScale()
-    {
-        Require(SliderScale.Ratio(0.05f, 0, 0.1f, false, 3) == 0.5f && SliderScale.Ratio(-1, 0, 0.1f, false, 3) == 0 &&
-                MathF.Abs(SliderScale.Ratio(0.001f, 0, 0.2f, true, 4) - MathF.Log(10) / MathF.Log(2000)) < 1e-5f &&
-                SliderScale.Ratio(0, 0, 0.2f, true, 4) == 0 && SliderScale.Ratio(0.2f, 0, 0.2f, true, 4) == 1 &&
-                MathF.Abs(SliderScale.X(0.5f, 0, 100, 10) - 50) < 1e-4f,
-            "slider scale: values sit along a slider where ImGui puts its grab, logarithmic sliders from their smallest shown value");
-        Require(SliderScale.Decimals("%.4f") == 4 && SliderScale.Decimals("%.0f°") == 0 && SliderScale.Decimals("%d") == 3 &&
-                SliderScale.Text(0.075f, "%.4f") == "0.0750" && SliderScale.Text(14.5f, "%.1f cm") == "14.5 cm" && SliderScale.Text(8, "%.0f°") == "8°",
-            "slider scale: values read as their slider shows them");
     }
 
     /// <summary> The game's own bust ranges and skin normals. </summary>

@@ -38,12 +38,15 @@ internal sealed class ModActivation
         _redrawObject = ipc.RedrawObject;
     }
 
-    internal ExportResult? ReloadModOnFramework(string modName)
+    /// <param name="turnOn">New toggle options, turned on where a collection has its own settings for the mod.</param>
+    internal ExportResult? ReloadModOnFramework(string modName, IReadOnlyList<(string Group, string Option)>? turnOn = null)
     {
         PenumbraApiEc modResult;
         try
         {
             modResult = GroupShrinkReload.Run(_ipc.GroupShrink, modName, message => _log.Warning(message), message => _log.Error(message));
+            if (turnOn is { Count: > 0 } && modResult is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged)
+                GroupShrinkReload.TurnOn(_ipc.GroupShrink, modName, turnOn);
         }
         catch (Exception e)
         {
@@ -202,6 +205,24 @@ internal sealed class ModActivation
         }
         return await _framework.RunOnFrameworkThread(
             () => ConfigureModForCollectionOnFramework(modName, collectionId, collectionName, true, priority, redraw)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Turns a mod on or off in a collection for the Mod Browser, then redraws the player. A mod without settings there yet gets a
+    /// priority above what it conflicts with, as a new export does; one with settings keeps the priority and options picked for it.
+    /// </summary>
+    internal async Task<ExportResult> TurnModAsync(string modName, bool on, Guid collectionId, string collectionName)
+    {
+        var known = await _framework.RunOnFrameworkThread(() =>
+        {
+            var settings = _ipc.GetCurrentModSettings.Invoke(collectionId, modName, "", false);
+            return settings.Item1 == PenumbraApiEc.Success && settings.Item2 is not null;
+        }).ConfigureAwait(false);
+        if (on && !known)
+            return await ConfigureModForCollectionAsync(modName, collectionId, collectionName).ConfigureAwait(false);
+        return await _framework.RunOnFrameworkThread(() => ApplyModToCollection(
+            modName, collectionName, () => _trySetMod.Invoke(collectionId, modName, on, modName), null, RedrawPlayerOwnedEntitiesOnFramework,
+            (message, error) => _log.Error(error, message))).ConfigureAwait(false);
     }
 
     /// <summary>

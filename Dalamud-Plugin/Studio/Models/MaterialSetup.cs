@@ -65,6 +65,9 @@ public class MaterialSetup
     /// <summary>The game path of each copy the reader folded into this set-up, by race code ("" for a material without races); empty for the builder's own.</summary>
     public Dictionary<string, string> ModPaths { get; set; } = new();
 
+    /// <summary>For each copy in <see cref="ModPaths"/> made here from a material somewhere else (a renamed one), that material's game path, by the copy's.</summary>
+    public Dictionary<string, string> Origins { get; set; } = new();
+
     public MaterialSetup Clone()
     {
         var copy = new MaterialSetup
@@ -82,6 +85,7 @@ public class MaterialSetup
             FromGame    = FromGame,
             ModShader   = ModShader,
             ModPaths    = new Dictionary<string, string>(ModPaths),
+            Origins     = new Dictionary<string, string>(Origins),
         };
         foreach (var t in Textures)
             copy.Textures.Add(t.Clone());
@@ -191,6 +195,11 @@ public class TextureSlot
     /// </summary>
     public List<string> VariantPaths { get; set; } = new();
 
+    /// <summary>The option names of variants that share a file name, kept once given (see <see cref="PortSession.VariantKeys"/>).</summary>
+    public List<VariantName> VariantNames { get; set; } = new();
+
+    public bool ShouldSerializeVariantNames() => VariantNames.Count > 0;
+
     /// <summary>
     /// When true, this slot is filled with a placeholder texture instead of a local file (or
     /// variant folder) — a quick way to bind a slot without a source image of your own. Which
@@ -267,6 +276,9 @@ public class TextureSlot
     /// <summary>Black-and-white images whose white texels each become one dye part; the rest of the diffuse is split by colour.</summary>
     public List<DyeableMask> DyeableMasks { get; set; } = new();
 
+    /// <summary>What was changed by hand in the parts (Edit parts), or null. Never changed in place, so copies share it.</summary>
+    public DyeableEdits? DyeableEdits { get; set; }
+
     /// <summary>
     /// Which way the green of a normal file points. Auto reads it from the image (and its name when
     /// the image does not say); a DirectX normal has its green flipped, as the game's point up.
@@ -319,6 +331,7 @@ public class TextureSlot
         CompressionMode = CompressionMode,
         UseVariants    = UseVariants,
         VariantPaths   = new List<string>(VariantPaths),
+        VariantNames   = VariantNames.Select(n => n.Clone()).ToList(),
         UseWhiteDummy  = UseWhiteDummy,
         DummyPreset    = DummyPreset,
         UseAlphaOverlay = UseAlphaOverlay,
@@ -334,6 +347,7 @@ public class TextureSlot
         DyeableGrouping       = DyeableGrouping,
         DyeableKeepShading    = DyeableKeepShading,
         DyeableMasks          = DyeableMasks.Select(m => m.Clone()).ToList(),
+        DyeableEdits          = DyeableEdits,
         GreenDirection        = GreenDirection,
         Changes               = Changes.Select(c => c.Clone()).ToList(),
     };
@@ -352,6 +366,17 @@ public class TextureSlot
         changed.UseAlphaOverlay = changed.UseMadeMask = changed.UseDiffuseNormal = changed.UseHairDiffuseMask = false;
         return changed;
     }
+}
+
+/// <summary>The name a variant file gave its option: it keeps it when another file of its slot goes.</summary>
+[Serializable]
+public class VariantName
+{
+    public string File { get; set; } = string.Empty;
+
+    public string Key { get; set; } = string.Empty;
+
+    public VariantName Clone() => new() { File = File, Key = Key };
 }
 
 /// <summary>

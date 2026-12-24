@@ -47,7 +47,8 @@ internal static class MaterialFit
     /// Each is named after its position and <paramref name="namingRace"/>, its slots are filled from
     /// <paramref name="texturesFor"/> (a model's material name to the stash's textures, see
     /// <see cref="ModelTextureLookup.Find"/>), and every slot left empty gets its role's
-    /// placeholder: a flat normal, a white mask, a white index. A material with several diffuses on disk
+    /// placeholder: a flat normal, a cloth mask, a white index. A Unity material without a diffuse that is one plain
+    /// colour gets "Gear with Diffuse" with that colour, and metal colour rows when it is metal. A material with several diffuses on disk
     /// (colour variants) gets them all in its diffuse slot as variants, the one found first first. The set's maps the
     /// game has no slot for come from the stash's picks, then the set's files in its diffuse's folder, then the maps its
     /// stash material uses elsewhere (see <see cref="SetMaps.Find"/>). A hair never
@@ -71,10 +72,13 @@ internal static class MaterialFit
             // Only what is there counts, so the preset and the slots agree.
             var all = texturesFor(names[i]);
             var found = all.Textures.Where(t => File.Exists(t.Value) || Directory.Exists(t.Value)).ToDictionary(t => t.Key, t => t.Value);
-            var preset = !gear && otherPreset != null
-                ? otherPreset
-                : Preset(found.ContainsKey(TexturePurpose.Diffuse) ? GearWithDiffusePreset : GearPreset);
+            bool other = !gear && otherPreset != null;
+            var color = other || found.ContainsKey(TexturePurpose.Diffuse) ? null : all.Color;
+            bool metal = color != null && all.Metal;
+            var preset = other ? otherPreset! : Preset(found.ContainsKey(TexturePurpose.Diffuse) || color != null ? GearWithDiffusePreset : GearPreset);
             var material = MaterialSetup.FromPreset(preset, subject.DefaultMaterialName(i + 1, namingRace));
+            if (metal)
+                material.Template = MaterialPresets.WhiteMetalTemplate;
             MaterialSetup.NewGearDefaults(material);
 
             // The preset's slots only: a hair has no use for the stash's diffuse, and its normal is made from that diffuse below.
@@ -87,10 +91,10 @@ internal static class MaterialFit
                 diffuse.UseVariants  = true;   // the source stays the first, for when the slot is set back to one file
                 diffuse.VariantPaths = variants;
             }
-            var maps = SetMaps.Find(found, all.Used);
+            var maps = SetMaps.Find(found, all.Used, all.Opacity);
             if (material.ShaderType == ShaderType.Hair && maps.Opacity == null)
             {
-                if (found.GetValueOrDefault(TexturePurpose.Other) is { } own && SetMaps.NamesOpacity(own))
+                if (found.GetValueOrDefault(TexturePurpose.Other) is { } own && MapNames.KindOf(own) is MapKind.Opacity or MapKind.Alpha)
                     maps = maps with { Opacity = own };
                 else if (hairAlphaFor?.Invoke(names[i]) is { } alpha)
                     maps = maps with { Opacity = alpha };
@@ -114,7 +118,13 @@ internal static class MaterialFit
                 }
             }
             foreach (var slot in material.Textures.Where(t => string.IsNullOrWhiteSpace(t.SourcePath) && !t.UseMadeMask))
+            {
                 slot.UseWhiteDummy = true;
+                if (slot.Type == TextureType.Diffuse && color != null)
+                    slot.DummyPreset = color;
+                else if (slot.Type == TextureType.Mask && material.ShaderType == ShaderType.Character)
+                    slot.DummyPreset = metal ? DummyTextureLibrary.MetalKey : DummyTextureLibrary.ClothKey;
+            }
 
             if (material.Textures.FirstOrDefault(t => t.Type == TextureType.Diffuse && !t.UseWhiteDummy) is { } fitted)
             {

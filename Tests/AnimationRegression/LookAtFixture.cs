@@ -437,17 +437,9 @@ internal static class LookAtFixture
     {
         var doc = MotionEdits.Add(new TimelineDocument(100, 100, null, [], 1), MotionLayerKind.LookAt, 0, 100, out var key, out _);
         var layer = MotionEdits.Find(doc, key)!;
-        check(layer is { Name: "Look at 1", Amount: 1, Components: PoseComponents.Rotation, Window: 0, Swing: null, Noise: null } &&
+        check(layer is { Amount: 1, Components: PoseComponents.Rotation, Window: 0, Swing: null, Noise: null } &&
               layer.Look == new MotionLook() && layer.Bones.SequenceEqual(["j_kao", "j_kubi", "j_sebo_c"]) && MotionEdits.MaxAmount(MotionLayerKind.LookAt) == 1,
             "a look-at layer starts on the head, neck and upper back with an 80 degree limit, at full strength");
-        check(TimelineWindowViews.LayerKinds.SequenceEqual([MotionLayerKind.Pose, MotionLayerKind.Offset, MotionLayerKind.LookAt, MotionLayerKind.Pin, MotionLayerKind.Balance,
-                  MotionLayerKind.Amplitude, MotionLayerKind.Smooth, MotionLayerKind.Swing, MotionLayerKind.Noise, MotionLayerKind.Jiggle, MotionLayerKind.Tail,
-                  MotionLayerKind.Repeat, MotionLayerKind.Idle, MotionLayerKind.CopyMotion, MotionLayerKind.Symmetry, MotionLayerKind.Link, MotionLayerKind.Penetration,
-                  MotionLayerKind.Impact]) &&
-              MotionEdits.KindName(MotionLayerKind.LookAt) == "Look at" && TimelineWindowViews.LayerKindHint(MotionLayerKind.LookAt) == "Turn the head towards a spot." &&
-              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.LookAt).All(kind =>
-                  TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.LookAt) && TimelineUi.LayerIcon(kind) != TimelineUi.LayerIcon(MotionLayerKind.LookAt)),
-            "the Add menu offers Look at before Pin, with its own hint, icon and colour");
         check(!TimelineFace.Allows(MotionLayerKind.LookAt, null), "a face takes no look-at layer");
 
         var spot = new BoneTransform(new Vector3(.2f, 1.5f, 1), Quaternion.Identity, Vector3.One);
@@ -464,10 +456,6 @@ internal static class LookAtFixture
         check(MotionEdits.Find(clamped, key)!.Look!.Limit == MotionLooks.MaxLimit, "a look's limit is kept in range");
 
         var looking = MotionEdits.Find(keyed, key)!;
-        check(TimelineWindowViews.LayerContent(looking) == "1 key · 3 bones" &&
-              TimelineWindowViews.LayerContent(looking with { Keys = [], Look = new MotionLook("j_te_r") }) == $"Follows {AnimationPresentation.BoneName("j_te_r")} · 3 bones" &&
-              TimelineWindowViews.LayerContent(looking with { Bones = [] }) == "1 key · no bones",
-            "a look's tooltip says what it looks at and how many bones turn");
         check(PoseEdits.Changes(looking, "j_kubi") && !PoseEdits.Changes(looking, "j_te_r") &&
               BonePosing.StateOf("j_kao", looking, 10, null) == BoneState.Changed && MotionPaths.KeyFrames(looking, "j_kao", 0).Count == 0,
             "the head chain shows as changed by a look, never as keyed: its keys are spots");

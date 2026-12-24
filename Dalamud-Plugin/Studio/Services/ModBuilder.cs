@@ -63,8 +63,8 @@ internal sealed class ModBuilder
     private int _done;
     private int _total;
 
-    /// <summary>This run's cancellation, so the steps that wait on something else can be cut short.</summary>
-    private CancellationToken _ct;
+    /// <summary>Made with this run's cancellation, so waiting on Penumbra can be cut short.</summary>
+    private CachedTextureConverter _converter = null!;
 
     public ModBuilder(BuildJob job)
     {
@@ -76,15 +76,17 @@ internal sealed class ModBuilder
 
     public BuildReport Run(CancellationToken ct)
     {
-        _ct = ct;
-        var modPath = Path.Combine(_req.ModRoot, _req.ModName);
+        _converter = new CachedTextureConverter(_textures, _req.ConvertTexture, _req.CheckTexture, keepInMemory: true, " (unchanged, reused)",
+            text => _job.Report(new BuildProgress(_done - 1, _total, text)), ct);
+        // Replacing the mod its last build made, a build writes beside it and takes its place once it is finished.
+        var modPath = _req.Replaces == null ? _req.ModPath : BuiltModFolder.Beside(_req.ModPath, "new");
         var itemsSummary = _req.Items.Count switch
         {
             0 => "(no items)",
             1 => _req.Items[0].Subject.DisplayName,
             _ => $"{_req.Items.Count} items ({string.Join(", ", _req.Items.Select(i => i.Subject.DisplayName))})",
         };
-        var report = new BuildReport { ModName = _req.ModName, ModPath = modPath, ItemsSummary = itemsSummary };
+        var report = new BuildReport { ModName = _req.ModName, ModPath = _req.ModPath, ItemsSummary = itemsSummary };
         var clock  = Stopwatch.StartNew();
 
         // A build only makes new mods: a folder that is already there (a mod, or one made since the
@@ -135,6 +137,11 @@ internal sealed class ModBuilder
                 }
             }
 
+            report.CurrentSubjectKey = 0;
+            report.CurrentItemName   = string.Empty;
+            foreach (var (place, extras) in Extras())
+                RunExtras(place, extras, modPath, report, ct);
+
             // ── Meta ─────────────────────────────────────────────────────────
             // One meta.json for the whole pack, covering every item's files/groups/overrides.
             ct.ThrowIfCancellationRequested();
@@ -159,6 +166,15 @@ internal sealed class ModBuilder
             report.ImcOverrides  = _carriers.Values.Sum(c => c.Imc.Count);
             report.EqpOverrides  = _carriers.Values.Sum(c => c.Eqp.Count);
             report.EstOverrides  = _carriers.Values.Sum(c => c.Est.Count);
+
+            if (_req.Replaces is { } old)
+            {
+                ct.ThrowIfCancellationRequested();
+                report.FatalError = old.ReplaceWith(modPath, out var kept);
+                report.Replaced   = report.FatalError == null;
+                if (kept != null)
+                    report.Add(BuildOutcome.Skipped, BuildCategory.Meta, "Replaced mod folder", null, kept);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -179,7 +195,7 @@ internal sealed class ModBuilder
         _job.Report(new BuildProgress(_total, _total, report.Cancelled ? "Cancelled" : "Done"));
 
         StudioServices.Log.Information("[Studio] Mod build for {0}: {1} ok, {2} skipped, {3} failed, {4} variant groups, {5} eqdp, {6} imc. Path: {7}",
-            itemsSummary, report.Ok, report.Skipped, report.Failed, report.VariantGroups, report.EqdpOverrides, report.ImcOverrides, modPath);
+            itemsSummary, report.Ok, report.Skipped, report.Failed, report.VariantGroups, report.EqdpOverrides, report.ImcOverrides, report.ModPath);
         return report;
     }
 
@@ -249,19 +265,41 @@ internal sealed class ModBuilder
 
     /// <summary>
     /// The mod's groups as written: every option, with what was put into it. A group nothing goes
-    /// into at all (one an item that left the pack filled, say) is left out.
+    /// into at all (one an item that left the pack filled, say) is left out, unless the mod has no
+    /// items: then its options are what was made to fill later.
     /// </summary>
     private List<ModGroupOut> GroupsOut(BuildReport report)
     {
         var result = new List<ModGroupOut>();
         foreach (var group in _req.Groups)
         {
-            if (group.Options.All(o => !_carriers.TryGetValue(PackPlace.Of(group.Id, o.Id), out var c) || c.IsEmpty))
+            if (group.Imc != null)
+            {
+                if (group.Choices.Count == 0)
+                {
+                    report.Add(BuildOutcome.Skipped, BuildCategory.Meta, group.Name, null, "no options — left out of the mod");
+                    continue;
+                }
+                var switches = new ModGroupOut
+                {
+                    Id = group.Id, Name = group.Name, Description = group.Description, Priority = group.Priority, Page = group.Page,
+                    DefaultSettings = group.DefaultSettings(), TypedImc = ImcGroupLook.For(group.Imc, _req.Items, i => Known(i.Option).Length != 0).Imc,
+                };
+                switches.Options.AddRange(group.Choices.Select(c => new ModOptionOut { Id = c.Id, Name = c.Name, Description = c.Description, AttributeMask = (ushort)c.Parts }));
+                result.Add(switches);
+                continue;
+            }
+            if (_req.Items.Count > 0 && group.Options.All(o => !_carriers.TryGetValue(PackPlace.Of(group.Id, o.Id), out var c) || c.IsEmpty))
             {
                 report.Add(BuildOutcome.Skipped, BuildCategory.Meta, group.Name, null, "all options are empty — left out of the mod");
                 continue;
             }
-            var output = new ModGroupOut { Id = group.Id, Name = group.Name, Description = group.Description, Multi = group.Multi };
+            var output = new ModGroupOut
+            {
+                Id = group.Id, Name = group.Name, Description = group.Description, Multi = group.Multi,
+                Priority = group.Priority, Page = group.Page, DefaultSettings = group.DefaultSettings(),
+                Choices = group.Combining ? group.Choices.Select(c => new ModChoiceOut(c.Id, c.Name, c.Description)).ToList() : null,
+            };
             foreach (var option in group.Options)
             {
                 var place = PackPlace.Of(group.Id, option.Id);
@@ -270,6 +308,7 @@ internal sealed class ModBuilder
                     Id          = option.Id,
                     Name        = option.Name,
                     Description = option.Description,
+                    Priority    = option.Priority,
                     Contents    = _carriers.TryGetValue(place, out var contents) ? contents : new ModCarrier(),
                 });
             }
@@ -341,10 +380,10 @@ internal sealed class ModBuilder
     }
 
     /// <summary>The group a slot of variants fills, and the option each of its files goes into.</summary>
-    private (PackGroup? Group, Func<string, string?> PlaceOf) VariantPlaces(Guid? groupId, IReadOnlyList<string> files)
+    private (PackGroup? Group, Func<string, string?> PlaceOf) VariantPlaces(Guid? groupId, IReadOnlyList<string> files, IReadOnlyList<VariantName> names)
     {
         var group = groupId is { } id ? _req.Groups.FirstOrDefault(g => g.Id == id) : null;
-        var keys = PortSession.VariantKeys(files);
+        var keys = PortSession.VariantKeys(files, names);
         return (group, file => group != null && keys.TryGetValue(file, out var key) && PortSession.OptionFor(group, key) is { } option
             ? PackPlace.Of(group.Id, option.Id) : null);
     }
@@ -658,13 +697,13 @@ internal sealed class ModBuilder
     // Progress
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// <summary>An animation item's files, copied as they are to every path planned for them, into the item's place.</summary>
+    /// <summary>An animation item's files, copied as they are to every path planned for them, into the item's place or the option they are for.</summary>
     private void RunAnimationItem(ItemBuildRequest item, string modPath, BuildReport report, CancellationToken ct)
     {
         var written = Animation.AnimationFileWriter.Write(item.AnimationFiles ?? Array.Empty<Animation.AnimationFilePlan>(), modPath,
-            gamePath => RelFor(item.Option, gamePath), report, new Target(TargetKind.Item, item.Subject.Key), Step, ct);
-        foreach (var (gamePath, rel) in written)
-            Place(item.Option, gamePath, rel);
+            plan => RelFor(plan.Place ?? item.Option, plan.GamePath), report, new Target(TargetKind.Item, item.Subject.Key), Step, ct);
+        foreach (var (plan, rel) in written)
+            Place(plan.Place ?? item.Option, plan.GamePath, rel);
     }
 
     /// <summary>
@@ -708,16 +747,96 @@ internal sealed class ModBuilder
                 continue;
 
             var rel = RelFor(item.Option, gamePath);
-            var local = LocalPath(modPath, rel);
-            if (content != null)
-                File.WriteAllBytes(local, content);
-            else
-                File.Copy(source, local, true);
+            try
+            {
+                var local = LocalPath(modPath, rel);
+                if (content != null)
+                    File.WriteAllBytes(local, content);
+                else
+                    File.Copy(source, local, true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.Effect, name, gamePath, e.Message, target);
+                continue;
+            }
             Place(item.Option, gamePath, rel);
             var from = content != null ? $"the game's {Path.GetFileName(effect.GameSource)}" : Path.GetFileName(source);
             report.Add(BuildOutcome.Ok, BuildCategory.Effect, name, gamePath,
                 gamePath == effect.GamePath ? $"from {from}, as effect {effect.Number} of the set" : $"from {from}", target);
         }
+    }
+
+    /// <summary>What each place carries beside items, the default files first; places with nothing left out.</summary>
+    private IEnumerable<(string Place, PackExtras Extras)> Extras()
+        => _req.Groups.SelectMany(g => g.Options.Select(o => (Place: PackPlace.Of(g.Id, o.Id), o.Extras)))
+               .Prepend((Place: PackPlace.Default, _req.Extras)).Where(p => !p.Extras.IsEmpty);
+
+    /// <summary>
+    /// A place's loose files, swaps and metadata entries. A file or swap at a path an item already wrote there is left
+    /// out: the item's file is what its set-up needs.
+    /// </summary>
+    private void RunExtras(string place, PackExtras extras, string modPath, BuildReport report, CancellationToken ct)
+    {
+        var target = Target.ForPackOption(place);
+        var carrier = Carrier(place);
+        var written = carrier.Files.Select(f => PathNormalizer.GamePath(f.Key)).ToHashSet(StringComparer.Ordinal);
+        foreach (var file in extras.Files)
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(file.GamePath);
+            Step(name);
+            if (!PathNormalizer.IsSafeRel(file.GamePath))
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.File, name, file.GamePath, "invalid game path: would write outside the mod folder", target);
+                continue;
+            }
+            if (BuildPaths.Missing(file.Source))
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.File, name, file.GamePath, $"file not found ({file.Source})", target);
+                continue;
+            }
+            if (!written.Add(file.GamePath))
+            {
+                report.Add(BuildOutcome.Skipped, BuildCategory.File, name, file.GamePath, "an item writes this file here", target);
+                continue;
+            }
+
+            var rel = RelFor(place, file.GamePath);
+            if (Models.Resources.ResourceKinds.IsTexturePath(file.GamePath))
+            {
+                if (_converter.Convert(file.Source, TextureCompression.Auto, AutoCompression.UsesFor(file.GamePath, file.Source), name, out var error) is { } texture)
+                    WriteTexture(texture.Bytes!, place, name, file.GamePath, rel, modPath, texture.Detail, report, target);
+                else
+                    report.Add(BuildOutcome.Failed, BuildCategory.File, name, file.GamePath, error, target);
+                continue;
+            }
+            try
+            {
+                File.Copy(file.Source, LocalPath(modPath, rel), true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.File, name, file.GamePath, e.Message, target);
+                continue;
+            }
+            Place(place, file.GamePath, rel);
+            report.Add(BuildOutcome.Ok, BuildCategory.File, name, file.GamePath, $"from {Path.GetFileName(file.Source)}", target);
+        }
+        foreach (var swap in extras.Swaps)
+        {
+            var name = Path.GetFileName(swap.GamePath);
+            if (!written.Add(swap.GamePath))
+            {
+                report.Add(BuildOutcome.Skipped, BuildCategory.File, name, swap.GamePath, "an item writes this file here", target);
+                continue;
+            }
+            carrier.Swaps.Add(new KeyValuePair<string, string>(swap.GamePath, swap.Target));
+            report.Add(BuildOutcome.Ok, BuildCategory.File, name, swap.GamePath, $"loads {swap.Target}", target);
+        }
+        carrier.Typed.AddRange(extras.Manipulations);
+        if (extras.Manipulations.Count > 0)
+            report.Add(BuildOutcome.Ok, BuildCategory.Meta, "Metadata entries", null, $"{extras.Manipulations.Count} in {PlaceLabel(place)}", target);
     }
 
     private void Step(string current)
@@ -729,7 +848,7 @@ internal sealed class ModBuilder
     /// <summary>Counts the files the build will attempt, so the progress bar has a real denominator.</summary>
     private int EstimateSteps()
     {
-        int steps = 1; // meta.json
+        int steps = 1 + Extras().Sum(p => p.Extras.Files.Count); // meta.json, loose files
         foreach (var item in _req.Items)
         {
             steps += item.AnimationFiles?.Count ?? 0;
@@ -830,7 +949,7 @@ internal sealed class ModBuilder
         BuildReport report, Target source, CancellationToken ct)
     {
         var label = $"{model.RaceGender.DisplayName} model";
-        var (group, placeOf) = VariantPlaces(model.VariantGroup, model.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList());
+        var (group, placeOf) = VariantPlaces(model.VariantGroup, model.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList(), model.VariantNames);
         if (group == null)
         {
             Step(label);
@@ -1001,12 +1120,12 @@ internal sealed class ModBuilder
     private string? ProcessOpacityNormal(MaterialSetup mat, TextureSlot tex, string? opacity, string error, string diffusePath, string textureName,
         string gamePath, string rel, string modPath, BuildReport report, Target source)
     {
-        if (opacity == null || !ConvertTexture(opacity, tex.Compression, UsesFor(mat, tex), textureName, out var texData, out error, out var detail))
+        if (opacity == null || _converter.Convert(opacity, tex.Compression, UsesFor(mat, tex), textureName, out error) is not { } texture)
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, error, source);
             return null;
         }
-        return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath, $"{DyeableBuild.Note(tex, diffusePath)}: {detail}", report, source);
+        return WriteTexture(texture.Bytes!, tex.Option, textureName, gamePath, rel, modPath, $"{DyeableBuild.Note(tex, diffusePath)}: {texture.Detail}", report, source);
     }
 
     /// <summary>
@@ -1032,9 +1151,7 @@ internal sealed class ModBuilder
             return false;
         }
 
-        var materialNames = item.Materials
-            .Select(m => $"{MaterialNaming.SanitizeFileName(item.Subject.MaterialNameFor(m.Name, MaterialRaceOf(item, model)))}.mtrl")
-            .ToList();
+        var materialNames = DummyModelBuilder.MaterialNames(item.Subject, item.Materials, MaterialRaceOf(item, model));
 
         try
         {
@@ -1084,11 +1201,12 @@ internal sealed class ModBuilder
             return null;
         }
 
-        if (!ConvertTexture(sourcePath, tex.Compression, UsesFor(mat, tex), textureName, out var texData, out var error, out var detail))
+        if (_converter.Convert(sourcePath, FormatFor(tex, sourcePath), UsesFor(mat, tex), textureName, out var error) is not { } texture)
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, error, source);
             return null;
         }
+        var detail = texture.Detail;
         if (tex.UseAlphaOverlay)
             detail = GameNormal.ReadsBlueAsOpacity(mat.ShaderType) && tex.Type == TextureType.Normal
                 ? $"{Path.GetFileName(tex.SourcePath)} with opacity from {Path.GetFileName(tex.AlphaSourcePath)} in its blue channel{(note.Length > 0 ? $" ({note})" : string.Empty)}: {detail}"
@@ -1098,16 +1216,18 @@ internal sealed class ModBuilder
         else if (note.Length > 0)
             detail = $"{note}: {detail}";
 
-        return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath, detail, report, source);
+        return WriteTexture(texture.Bytes!, tex.Option, textureName, gamePath, rel, modPath, detail, report, source);
     }
 
-    /// <summary>What a normal made from a diffuse was made of: a hair's base normal with its alpha, else the diffuse (and a hair's alpha map).</summary>
+    /// <summary>What a normal made from a diffuse was made of: a hair's base normal with its alpha, a flat normal's opacity map, else the diffuse (and its alpha map).</summary>
     internal static string MadeNormalNote(TextureSlot tex, ShaderType shader)
     {
         bool hair = shader == ShaderType.Hair;
-        var alpha = hair && !string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? Path.GetFileName(tex.AlphaSourcePath) : null;
+        var alpha = !string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? Path.GetFileName(tex.AlphaSourcePath) : null;
         if (hair && !string.IsNullOrWhiteSpace(tex.NormalSourcePath))
             return $"{Path.GetFileName(tex.NormalSourcePath)} with the alpha of {alpha ?? Path.GetFileName(tex.SourcePath)}";
+        if (!hair && alpha != null && tex.DiffuseNormalStrength == 0)
+            return $"flat normal with the opacity of {alpha}";
         return $"normal made from {Path.GetFileName(tex.SourcePath)}{(alpha == null ? string.Empty : $" with the alpha of {alpha}")}";
     }
 
@@ -1173,220 +1293,19 @@ internal sealed class ModBuilder
         => PresetChecks.OpacityScale(mat.Translucent, mat.Translucent ? PresetTemplate(mat) : null);
 
     /// <summary>
-    /// How a material reads a slot's texture, for Auto's check: from its bundled preset when it has
+    /// How a material reads a slot's texture, for Auto's check and its mipmaps: from its bundled preset when it has
     /// one. One cloned from the game's material is only found per mesh slot later, so it is checked
     /// as its shader reads textures, with any opacity channel taken as a cut-out.
     /// </summary>
     private IReadOnlyList<TextureUse> UsesFor(MaterialSetup mat, TextureSlot tex)
-    {
-        if (tex.Compression != TextureCompression.Auto)
-            return Array.Empty<TextureUse>();
-        return AutoCompression.UsesFor(tex.Type, mat.ShaderType, PresetTemplate(mat), mat.Translucent);
-    }
-
-    /// <summary>Converts one image as <see cref="ConvertTexture(string, TextureCompression, string, out byte[], out string, out bool)"/> does, or picks its format first for Auto; <paramref name="detail"/> is its report line.</summary>
-    private bool ConvertTexture(string sourcePath, TextureCompression compression, IReadOnlyList<TextureUse> uses, string label,
-        out byte[] texData, out string error, out string detail)
-    {
-        if (TextureSources.SizeProblem(ImageFileCache.ReadHeader(sourcePath)) is { Length: > 0 } size)
-        {
-            texData = Array.Empty<byte>();
-            error   = size;
-            detail  = string.Empty;
-            return false;
-        }
-        if (compression == TextureCompression.Auto && !TextureSources.IsTex(sourcePath))
-            return AutoTexture(sourcePath, uses, label, out texData, out error, out detail);
-
-        bool ok = ConvertTexture(sourcePath, compression, label, out texData, out error, out bool cached);
-        detail = ok ? Describe(Path.GetFileName(sourcePath), compression, cached) : string.Empty;
-        return ok;
-    }
+        => AutoCompression.UsesFor(tex.Type, mat.ShaderType, PresetTemplate(mat), mat.Translucent);
 
     /// <summary>
-    /// Auto: Penumbra encodes the image and the check Optimize textures uses decides whether the
-    /// compressed texture is written, or the uncompressed one (see <see cref="AutoCompression"/>).
-    /// Cached like any conversion, under how the texture is read as well. Without Penumbra, or when it
-    /// can't convert the image, the texture is written uncompressed, which loses nothing.
+    /// The format a slot's source is written at: the slot's. A set-up from before the format was a choice
+    /// (see <see cref="TextureSlot.CompressionMode"/>) never picked one for a .tex, which is copied as it always was.
     /// </summary>
-    private bool AutoTexture(string sourcePath, IReadOnlyList<TextureUse> uses, string label, out byte[] texData, out string error, out string detail)
-    {
-        var name = Path.GetFileName(sourcePath);
-        string Uncompressed(string why, out byte[] plain, out string failure)
-        {
-            if (!ConvertTexture(sourcePath, TextureCompression.None, label, out plain, out failure, out bool reused))
-                return string.Empty;
-            return $"{name}, uncompressed (Auto: {why}){(reused ? " (unchanged, reused)" : string.Empty)}";
-        }
-
-        if (_req.CheckTexture is not { } convert)
-        {
-            detail = Uncompressed("Penumbra isn't available to check compression", out texData, out error);
-            return detail.Length > 0;
-        }
-
-        var key = TextureCache.KeyFor(sourcePath, TextureCompression.Auto, AutoCompression.KeyOf(uses));
-        if (_textures.Get(key) is { } hit)
-        {
-            texData = hit;
-            error   = string.Empty;
-            detail  = AutoCompression.Describe(name, AutoCompression.FormatOf(hit), AutoCompression.KeptReason(hit), " (unchanged, reused)");
-            return true;
-        }
-
-        string? decoded = null;
-        try
-        {
-            var input = sourcePath;
-            if (TextureSources.NeedsDecoding(sourcePath))
-            {
-                decoded = TextureSources.DecodeToPng(sourcePath, out error);
-                if (decoded == null)
-                {
-                    texData = Array.Empty<byte>();
-                    detail  = string.Empty;
-                    return false;
-                }
-                input = decoded;
-            }
-
-            _job.Report(new BuildProgress(_done - 1, _total, $"{label} — compressing and checking"));
-            var result = AutoCompression.Encode(input, uses, convert, _ct);
-            texData = result.Tex;
-            error   = string.Empty;
-            detail  = AutoCompression.Describe(name, result.Format, result.Kept, string.Empty);
-            _textures.Store(key, texData);
-            return true;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            StudioServices.Log.Information("[Studio] Penumbra did not encode {0} for Auto ({1}); writing it uncompressed", sourcePath, ex.Message);
-            detail = Uncompressed($"Penumbra couldn't encode it: {ex.Message}", out texData, out error);
-            return detail.Length > 0;
-        }
-        finally
-        {
-            if (decoded != null)
-            {
-                try { File.Delete(decoded); } catch (Exception) { /* harmless */ }
-            }
-        }
-    }
-
-    /// <summary>
-    /// Converts one image, reusing the result of a previous build where the file and the settings
-    /// are unchanged. Compressing is the slowest thing a build does \u2014 BC7 on a 4096\u00d74096 image runs
-    /// the better part of a minute across every core \u2014 so the progress line carries a percentage
-    /// while it works, and the cache means only new or edited images pay for it again.
-    ///
-    /// A .tex (or .atex) is already in the game's format and is taken as it is. A TGA is decoded to a
-    /// PNG first, since neither converter reads TGA itself.
-    /// </summary>
-    private bool ConvertTexture(string sourcePath, TextureCompression compression, string label,
-        out byte[] texData, out string error, out bool cached)
-    {
-        cached = false;
-        if (TextureSources.IsTex(sourcePath))
-        {
-            texData = Array.Empty<byte>();
-            if (!Resources.TexHeader.TryRead(sourcePath, out _))
-            {
-                error = "not a valid .tex file";
-                return false;
-            }
-            texData = File.ReadAllBytes(sourcePath);
-            error   = string.Empty;
-            return true;
-        }
-
-        // Penumbra and this plugin's own encoder do not produce the same bytes, so which one made an
-        // entry is part of what identifies it.
-        bool native = _req.ConvertTexture != null && compression != TextureCompression.None;
-        var key = TextureCache.KeyFor(sourcePath, compression, native ? "penumbra" : "managed");
-        if (_textures.Get(key) is { } hit)
-        {
-            texData = hit;
-            error   = string.Empty;
-            cached  = true;
-            return true;
-        }
-
-        string? decoded = null;
-        try
-        {
-            var input = sourcePath;
-            if (TextureSources.NeedsDecoding(sourcePath))
-            {
-                decoded = TextureSources.DecodeToPng(sourcePath, out error);
-                if (decoded == null)
-                {
-                    texData = Array.Empty<byte>();
-                    return false;
-                }
-                input = decoded;
-            }
-
-            if (native)
-            {
-                _job.Report(new BuildProgress(_done - 1, _total, $"{label} \u2014 compressing"));
-                var scratch = Path.Combine(Path.GetTempPath(), $"instant-edit-{Guid.NewGuid():N}.tex");
-                try
-                {
-                    var failure = _req.ConvertTexture!(input, compression, scratch, _ct);
-                    if (failure == null)
-                    {
-                        texData = File.ReadAllBytes(scratch);
-                        error   = string.Empty;
-                        _textures.Store(key, texData);
-                        return true;
-                    }
-
-                    // Not fatal: the encoder bundled here can do the same job, only slower.
-                    StudioServices.Log.Information("[Studio] Penumbra did not convert {0} ({1}); compressing it here instead", sourcePath, failure);
-                }
-                finally
-                {
-                    try { File.Delete(scratch); } catch (Exception) { /* a temp file that outlives us is harmless */ }
-                }
-            }
-
-            var progress = new Progress<float>(fraction =>
-                _job.Report(new BuildProgress(_done - 1, _total, $"{label} \u2014 compressing {fraction:P0}")));
-
-            if (!TextureConverter.Convert(input, compression, out texData, out error, compression == TextureCompression.None ? null : progress))
-                return false;
-
-            _textures.Store(key, texData);
-            return true;
-        }
-        finally
-        {
-            if (decoded != null)
-            {
-                try { File.Delete(decoded); } catch (Exception) { /* harmless */ }
-            }
-        }
-    }
-
-    /// <summary>The report line for a converted texture: where it came from, how it was written.</summary>
-    private static string Describe(string sourceName, TextureCompression compression, bool cached)
-    {
-        if (TextureSources.IsTex(sourceName))
-            return $"{sourceName}, copied unchanged";
-
-        var format = compression switch
-        {
-            TextureCompression.Bc7 => ", BC7",
-            TextureCompression.Bc3 => ", BC3",
-            TextureCompression.Bc5 => ", BC5",
-            _                      => string.Empty,
-        };
-        return $"{sourceName}{format}{(cached ? " (unchanged, reused)" : string.Empty)}";
-    }
+    private static TextureCompression FormatFor(TextureSlot tex, string sourcePath)
+        => tex.CompressionMode == null && TextureSources.IsTex(sourcePath) ? TextureCompression.Auto : tex.Compression;
 
     /// <summary>
     /// Fills a texture slot's placeholder: a generated square of one colour — see
@@ -1395,22 +1314,13 @@ internal sealed class ModBuilder
     private string? ProcessDummyTexture(TextureSlot tex, string textureName, string gamePath, string rel, string modPath,
         BuildReport report, Target source)
     {
-        var option = DummyTextureLibrary.Resolve(tex.Type, tex.DummyPreset);
-        var compression = TextureCompressionInfo.ForPlaceholder(tex.Compression);
-        var dummyKey = BuildPaths.PlaceholderKey(tex);
-        var texData = _textures.Get(dummyKey);
-        string error = string.Empty;
-        if (texData == null && TextureConverter.CreateDummy(option, compression, out texData, out error))
-            _textures.Store(dummyKey, texData);
-
-        if (texData == null)
+        if (_converter.Placeholder(tex, out var error) is not { } texture)
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, error, source);
             return null;
         }
 
-        return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath,
-            $"{option.Label.ToLowerInvariant()} {DummyTextureLibrary.Size}x{DummyTextureLibrary.Size} dummy", report, source);
+        return WriteTexture(texture.Bytes!, tex.Option, textureName, gamePath, rel, modPath, texture.Detail, report, source);
     }
 
     /// <summary>
@@ -1421,7 +1331,7 @@ internal sealed class ModBuilder
         string modPath, BuildReport report, Target source, CancellationToken ct)
     {
         var images = TextureSources.VariantImages(tex);
-        var (group, placeOf) = VariantPlaces(tex.VariantGroup, images);
+        var (group, placeOf) = VariantPlaces(tex.VariantGroup, images, tex.VariantNames);
         if (group == null)
         {
             Step(textureName);
@@ -1449,7 +1359,7 @@ internal sealed class ModBuilder
                 report.Add(BuildOutcome.Skipped, BuildCategory.Variant, $"{textureName} / {imageName}", gamePath, $"{group.Name} has no option for it", source);
                 continue;
             }
-            if (!ConvertTexture(imagePath, tex.Compression, UsesFor(mat, tex), $"{textureName} \u2190 {imageName}", out var texData, out var error, out _))
+            if (_converter.Convert(imagePath, FormatFor(tex, imagePath), UsesFor(mat, tex), $"{textureName} \u2190 {imageName}", out var error) is not { } texture)
             {
                 report.Add(BuildOutcome.Failed, BuildCategory.Variant, $"{textureName} / {imageName}", gamePath, error, source);
                 continue;
@@ -1459,7 +1369,7 @@ internal sealed class ModBuilder
             var variantRelPath = _paths.VariantFiles.Claim("variants", $"{MaterialNaming.SanitizeFileName(textureName)}_{stem}", ".tex");
             var variantPath = Path.Combine(modPath, variantRelPath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(variantPath)!);
-            File.WriteAllBytes(variantPath, texData);
+            File.WriteAllBytes(variantPath, texture.Bytes!);
 
             Place(place, gamePath, variantRelPath);
             added++;

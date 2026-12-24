@@ -280,17 +280,31 @@ internal sealed partial class AnimationEditService
     /// Notes <paramref name="lips"/> in the lip records of the mod in <paramref name="root"/> for each of <paramref name="timelines"/> (the files the save
     /// wrote) after the save that put their clips in its pack, in place of the records those timelines had (<see cref="ModLipRecords.ReplaceAsync"/>).
     /// With <paramref name="merge"/> (a New option, or options sharing the game path) it replaces none: another option may play the same game
-    /// path, so <paramref name="held"/>'s records for them stay. Not journaled, like a library's (<see cref="WriteLipRecordsAsync"/>).
+    /// path, so <paramref name="held"/>'s records for them stay. The journal of an In place save that replaces some holds them
+    /// (<see cref="AnimationEditJournal.LipRecords"/>).
     /// </summary>
     private async Task WriteModLipRecordsAsync(string? root, bool merge, IReadOnlyCollection<string> timelines,
         ImmutableArray<ModLipRecord> held, ImmutableArray<GeneratedLip> lips)
     {
         if (string.IsNullOrEmpty(root))
             return;
-        IEnumerable<ModLipRecord> records = timelines.SelectMany(timeline => (lips.IsDefault ? [] : lips).Select(lip => new ModLipRecord(timeline, lip)));
+        IEnumerable<ModLipRecord> records = LipRecordsFor(timelines, lips);
         if (merge)
             records = held.Where(record => timelines.Any(timeline => PenumbraMods.ModPaths.SameGamePath(timeline, record.Timeline))).Concat(records);
         if (!await ModLipRecords.ReplaceAsync(root, timelines, [.. records], LipRecordWaits).ConfigureAwait(false))
             log.Warning($"Could not note the lip sync in {root}: its lip records stayed in use.");
+    }
+
+    private static ModLipRecord[] LipRecordsFor(IReadOnlyCollection<string> timelines, ImmutableArray<GeneratedLip> lips) =>
+        [.. timelines.SelectMany(timeline => (lips.IsDefault ? [] : lips).Select(lip => new ModLipRecord(timeline, lip)))];
+
+    /// <summary>
+    /// Takes back what an undone save changed in its mod's lip records (<see cref="ModLipRecords.ToUndo"/>). The files are back by now, so a
+    /// failure is only logged.
+    /// </summary>
+    private async Task UndoLipRecordsAsync(ModLipRecordsEdit? edit)
+    {
+        if (edit != null && !await ModLipRecords.UndoAsync(edit, LipRecordWaits).ConfigureAwait(false))
+            log.Warning($"Could not put back the lip sync records in {edit.ModRoot}: they stayed in use.");
     }
 }

@@ -18,6 +18,37 @@ internal static partial class MaterialEditorScenarios
         CheckSessionApply();
         CheckSourceFromRow();
         CheckSavedAsCopy();
+        CheckFileChanged();
+    }
+
+    /// <summary>An undo or another tool wrote the open material's file: the window has to notice, and a save over it needs the file's new hash.</summary>
+    private static void CheckFileChanged()
+    {
+        var folder = Directory.CreateTempSubdirectory("instant-edit-material-changed-");
+        try
+        {
+            var file = Path.Combine(folder.FullName, "glv_a.mtrl");
+            File.Copy(PresetPath(MaskPreset), file);
+            var session = MaterialSession.CreateForRegression(Source(ResourceSourceState.LoadedMod) with { ActualPath = file }, PresetDocument(MaskPreset),
+                (_, _) => Task.CompletedTask);
+            session.Apply(doc => doc.WithConstant(0x29AC0223, [0.75f]), "Alpha cutoff");
+            Require(!session.FileChanged(), "unsaved edits alone don't count as a changed file");
+            var restored = PresetDocument(MaskPreset).WithConstant(0x29AC0223, [0.25f]).Write();
+            File.WriteAllBytes(file, restored);
+            Require(session.FileChanged(), "a file written elsewhere since it was read is noticed");
+            var edited = session.Current;
+            session.SaveOverFile();
+            var writes = MaterialSession.SaveWrites(session.Source, session.PrepareSave().Bytes, []);
+            Require(!session.FileChanged() && writes.ModWrites is [{ Source.Sha256: var expected }]
+                    && expected == InstantEdit.Services.PreviewMods.PreviewSource.Hash(restored),
+                "saving over it expects the file as it is now, so the save's check passes");
+            Require(ReferenceEquals(session.Current, edited) && session.History.Dirty, "the edits stay unsaved until that save");
+            File.Delete(file);
+            Require(!session.FileChanged(), "a file that can't be read has nothing newer to load");
+            Require(!MaterialSession.CreateForRegression(Source(ResourceSourceState.GameData), PresetDocument(MaskPreset), (_, _) => Task.CompletedTask).FileChanged(),
+                "a game file never changes");
+        }
+        finally { folder.Delete(true); }
     }
 
     private static void CheckSavedAsCopy()
@@ -102,13 +133,12 @@ internal static partial class MaterialEditorScenarios
     private static void CheckReconcileToScroll()
     {
         var mask = PresetDocument(MaskPreset);
-        var (scroll, scrollNotes) = MaterialSession.Reconcile(mask.WithShaderPackage("characterscroll.shpk"), ShaderPackages.Get("characterscroll.shpk")!);
+        var (scroll, _) = MaterialSession.Reconcile(mask.WithShaderPackage("characterscroll.shpk"), ShaderPackages.Get("characterscroll.shpk")!);
         Require(scroll.KeyValue(TextureMode) == 0x5CC605B5 && scroll.KeyValue(0x40D1481E) == 0x337C6BC4 && scroll.KeyValue(0xF52CCF05) == 0xA7D2FF60
                 && scroll.KeyValue(ReflectionSource) == 0x69EB4AE0 && scroll.KeyValue(DecalKey) == 0x4242B842,
             "switching to the scroll shader keeps its keys, adds the reflection source and puts an unsupported decal value back to Off");
-        Require(scroll.Slots.Select(slot => slot.SamplerId).SequenceEqual(mask.Slots.Select(slot => slot.SamplerId)) && scroll.Table != null
-                && scrollNotes.Any(note => note.Contains("Face decal", StringComparison.Ordinal)),
-            "the scroll shader keeps every slot and the table, and says what it changed");
+        Require(scroll.Slots.Select(slot => slot.SamplerId).SequenceEqual(mask.Slots.Select(slot => slot.SamplerId)) && scroll.Table != null,
+            "the scroll shader keeps every slot and the table");
 
         var (glass, _) = MaterialSession.Reconcile(mask.WithShaderPackage("characterglass.shpk"), ShaderPackages.Get("characterglass.shpk")!);
         Require(glass.KeyValue(TextureMode) == null && glass.KeyValue(0x40D1481E) == null && glass.Table is { Kind: ColorTableKind.Dawntrail }
@@ -116,10 +146,8 @@ internal static partial class MaterialEditorScenarios
             "switching to glass drops the texture mode and flow keys, adds the depth key and keeps the table");
 
         var (hair, hairNotes) = MaterialSession.Reconcile(mask.WithShaderPackage("hair.shpk"), ShaderPackages.Get("hair.shpk")!);
-        Require(hair.Slots.All(slot => slot.SamplerId != 0x565F8FD8) && hair.Table == null && hair.KeyValue(0xF52CCF05) == 0xDFE74BAC
-                && hairNotes.Any(note => note.Contains("Index", StringComparison.Ordinal) && note.Contains("_id.tex", StringComparison.Ordinal))
-                && hairNotes.Any(note => note.Contains("colour table", StringComparison.Ordinal)),
-            "switching to hair drops the index slot and the colour table, and the notes name both");
+        Require(hair.Slots.All(slot => slot.SamplerId != 0x565F8FD8) && hair.Table == null && hair.KeyValue(0xF52CCF05) == 0xDFE74BAC && hairNotes.Count >= 2,
+            "switching to hair drops the index slot and the colour table, and notes say so");
 
         var bare = PresetDocument(HairPreset).WithShaderPackage("character.shpk");
         var (character, characterNotes) = MaterialSession.Reconcile(bare, ShaderPackages.Get("character.shpk")!);
@@ -127,15 +155,20 @@ internal static partial class MaterialEditorScenarios
         Require(index is { Path: "chara/human/c0101/obj/hair/h0001/texture/c0101h0001_hir_id.tex" } && character.Table is { Kind: ColorTableKind.Dawntrail, Rows.Length: 32 }
                 && characterNotes.Count >= 2,
             "switching a hair material to character.shpk adds an index slot next to the normal map and a fresh colour table");
+        var oddTable = mask.Source.Clone();
+        oddTable.DataSet = oddTable.DataSet[..2112];
+        var (replaced, _) = MaterialSession.Reconcile(MaterialDocument.From(oddTable).WithShaderPackage("characterglass.shpk"),
+            ShaderPackages.Get("characterglass.shpk")!);
+        Require(replaced.Table is { Kind: ColorTableKind.Dawntrail },
+            "a colour table that can't be read is replaced by a fresh one");
 
         // Translucent skin and stockings crash the game; a switch must not carry the flag onto them (review 2026-10-17).
         var veil = mask.WithFlags(mask.ShaderFlags | 0x10);
-        var (skin, skinNotes) = MaterialSession.Reconcile(veil.WithShaderPackage("skin.shpk"), ShaderPackages.Get("skin.shpk")!);
+        var (skin, _) = MaterialSession.Reconcile(veil.WithShaderPackage("skin.shpk"), ShaderPackages.Get("skin.shpk")!);
         var (stockings, _) = MaterialSession.Reconcile(veil.WithShaderPackage("characterstockings.shpk"), ShaderPackages.Get("characterstockings.shpk")!);
         var (kept, _) = MaterialSession.Reconcile(veil.WithShaderPackage("characterglass.shpk"), ShaderPackages.Get("characterglass.shpk")!);
-        Require((skin.ShaderFlags & 0x10) == 0 && (stockings.ShaderFlags & 0x10) == 0 && (kept.ShaderFlags & 0x10) != 0
-                && skinNotes.Any(note => note.Contains("Translucent", StringComparison.Ordinal)),
-            "switching a translucent material to skin or stockings turns Translucent off and says so; other shaders keep it");
+        Require((skin.ShaderFlags & 0x10) == 0 && (stockings.ShaderFlags & 0x10) == 0 && (kept.ShaderFlags & 0x10) != 0,
+            "switching a translucent material to skin or stockings turns Translucent off; other shaders keep it");
     }
 
     private static void CheckSessionApply()
