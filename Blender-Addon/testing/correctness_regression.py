@@ -2,6 +2,7 @@
 
 import http.client
 import importlib
+import os
 import sys
 import tempfile
 import threading
@@ -1130,13 +1131,15 @@ def unread_parts_are_reported_and_confirmed(addon):
             # Simple Export asks when it writes over the imported file.
             simple = operators.XIVIE_OT_simple_export
             settings.export_directory, settings.model_format = temp, "MDL"
-            for name, asks in (("Ring.mdl", True), ("other", False)):
+            # Another case names the same file only where the system ignores case (Windows).
+            same_file = "Ring" if os.path.normcase("R") == "r" else "ring"
+            for name, asks in ((f"{same_file}.mdl", True), ("other", False)):
                 settings.export_name = name
                 dialog, _asked = invoke(simple, _objects=simple._objects, _left_out_warning=simple._left_out_warning)
                 assert (dialog is not None) == asks, (name, dialog)
                 assert not asks or warning in dialog["message"], dialog
             # Meshes of the user's own, from no import, lose the file the same parts.
-            settings.export_name = "Ring"
+            settings.export_name = same_file
             dialog, _asked = invoke(simple, _objects=lambda *args, **kwargs: [], _left_out_warning=simple._left_out_warning)
             assert dialog is not None and warning in dialog["message"], dialog
 
