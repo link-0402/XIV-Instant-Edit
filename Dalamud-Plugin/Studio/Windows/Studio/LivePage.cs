@@ -460,6 +460,13 @@ internal sealed class LivePage : IScreenPage
     private void TrackItems()
     {
         _pack.EnsureLoaded();
+        foreach (var (key, skin) in _session.StartSkins.ToList())
+        {
+            if (_pack.FindItem(key) is not { } added)
+                continue;
+            _session.StartSkins.Remove(key);
+            _pack.AddSkin(added, skin);
+        }
         // A part picked in an option's view is seen from the option: the option stays picked on the left.
         var clear = _focus.Track(LiveFocus.PickedItem(_pack.Selection?.Item ?? 0, _pack.SelectedIn), PickedEntry(_session.Selection), _store.Read);
         if (clear.HasFlag(LiveClear.Item))

@@ -516,6 +516,12 @@ internal static class OptionMove
         changed |= sidecar.AddedItems.RemoveAll(i => Dropped(i.Option, false)) > 0;
         foreach (var i in sidecar.AddedItems)
             Set(i.Option, Whole(i.Option) || i.Models.Count > 0 && i.Models.All(m => EntryAt(i.Option, m) != null), now => i.Option = now);
+        changed |= sidecar.ProvidedMaterials.RemoveAll(p => Dropped(p.Option, false)) > 0;
+        foreach (var p in sidecar.ProvidedMaterials)
+            Set(p.Option, Whole(p.Option), now => p.Option = now);
+        // Merged options can leave two records of one material: the one already there stays.
+        var seen = new HashSet<(uint, OptionRef, string)>();
+        changed |= sidecar.ProvidedMaterials.RemoveAll(p => !seen.Add((p.Item, OptionRef.Parse(p.Option), p.Material.Name.ToLowerInvariant()))) > 0;
         return changed;
     }
 
@@ -562,6 +568,8 @@ internal static class OptionMove
             m.Option = At(m.Option);
         foreach (var i in sidecar.AddedItems)
             i.Option = At(i.Option);
+        foreach (var p in sidecar.ProvidedMaterials)
+            p.Option = At(p.Option);
         return changed;
     }
 }

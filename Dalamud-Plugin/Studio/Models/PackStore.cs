@@ -185,6 +185,20 @@ internal sealed class DraftStore : IPackStore
         _settings.Save();
     }
 
+    /// <summary>Gives an item's place in the modpack to another, and forgets the saved set-up it had: the set-up moved there.</summary>
+    public void Move(uint from, uint to)
+    {
+        int at = Keys.IndexOf(from);
+        if (at >= 0)
+            Keys[at] = to;
+        _settings.ModelsByItem.Remove(from);
+        _settings.MaterialsByItem.Remove(from);
+        _settings.ModelMaterialSlotsByItem.Remove(from);
+        _settings.MetaByItem.Remove(from);
+        _settings.AnimationsByItem.Remove(from);
+        _settings.Save();
+    }
+
     /// <summary>
     /// Starts a new modpack: every saved set-up is deleted, those of items taken out of it before included, and
     /// the groups, name, description and mod id go too. The last build's report is forgotten.

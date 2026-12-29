@@ -41,6 +41,12 @@ internal enum SetupAction
     /// <summary><c>PortEditor.BrowseModel(item, model)</c>; a drop on the node is <c>PortEditor.ModelDropRule(item, model)</c>.</summary>
     ChooseModelFile,
 
+    /// <summary>
+    /// <c>PortEditor.BrowseMaterial(item, material)</c>; a drop on the node is <c>PortEditor.MaterialDropRule(item, material)</c>.
+    /// Also on an option's own copy of a material, in its view.
+    /// </summary>
+    ChooseMaterialFile,
+
     /// <summary>New: <c>SetupWires.ResetMeshLinks(model)</c>, every mesh back to Automatic; offered while <c>SetupWires.MeshLinksChanged</c>.</summary>
     ResetMeshMaterials,
 
@@ -220,8 +226,13 @@ internal static class SetupActions
             {
                 var change = new List<SetupMenuItem>();
                 bool changes = session.ChangesIn(own, here);
-                if (changes && own.Kind == TargetKind.Texture)
+                bool variant = SetupSceneBuilder.VariantFileOf(card, session) != null;
+                if ((changes || variant) && own.Kind == TargetKind.Texture)
                     change.Add(new(SetupAction.ChooseSourceImage));   // the option's own file, picked again (OptionViewCalls)
+                if (variant && own.Kind == TargetKind.Model)
+                    change.Add(new(SetupAction.ChooseModelFile));
+                if (changes && own.Kind == TargetKind.Material)
+                    change.Add(new(SetupAction.ChooseMaterialFile));
                 if (changes)
                     change.Add(new(SetupAction.UseUnderneath));
                 if (card.OutrankedBy != null)
@@ -358,9 +369,7 @@ internal static class SetupActions
             }
 
             case TargetKind.Texture when Slot(session, target) is { } slot:
-                return slot.IsShared ? slot.SharedGamePath
-                    : !string.IsNullOrWhiteSpace(slot.GamePath) ? slot.GamePath
-                    : subject.TextureGamePath(MaterialNaming.ComposeTextureName(item.Materials[target.Index].Name, slot.Postfix));
+                return slot.IsShared ? slot.SharedGamePath : MaterialCopy.WrittenPath(subject, item.Materials[target.Index], slot);
 
             case TargetKind.Effect:
                 // Where the effect set up here is written: the item's effect path at its number.
@@ -417,7 +426,7 @@ internal static class SetupActions
                     [new(SetupAction.CopyGamePath)],
                     [new(SetupAction.CopyMaterial), Paste(SetupAction.PasteMaterial, session)],
                     Moves(SetupAction.MoveMaterialUp, SetupAction.MoveMaterialDown, "material", material.Index, item.Materials.Count),
-                    [new(SetupAction.Handoff), new(SetupAction.AddTextureSlot)],
+                    [new(SetupAction.Handoff), new(SetupAction.ChooseMaterialFile), new(SetupAction.AddTextureSlot)],
                     [new(SetupAction.RemoveMaterial)],
                 ];
             }
@@ -473,6 +482,7 @@ internal static class SetupActions
         SetupAction.RemoveEffect      => "Remove effect",
         SetupAction.AddEffect         => "Add effect",
         SetupAction.ChooseModelFile   => "Choose the .mdl file",
+        SetupAction.ChooseMaterialFile => "Choose the .mtrl file",
         SetupAction.ResetMeshMaterials => "Reset mesh materials",
         SetupAction.ChooseSourceImage => "Choose source image",
         SetupAction.CopyMaterial      => "Copy",

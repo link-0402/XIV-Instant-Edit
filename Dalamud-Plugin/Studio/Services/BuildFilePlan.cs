@@ -214,11 +214,16 @@ internal static class BuildFilePlan
         return file with { Sub = own, Source = own, Skip = BuildPaths.Missing(tex) ? NotFound : null };
     }
 
-    /// <summary>A material: from its preset, or the game's material it copies. The build skips one none of whose own textures it made.</summary>
+    /// <summary>A material: from its own file, its preset, or the game's material it copies. The build skips one without a file none of whose own textures it made.</summary>
     private static PlannedFile Material(PlannedFile file, ItemBuildRequest item, Func<MaterialSetup, string?> presetPath, HashSet<(int, int)> made)
     {
         int m = file.Part.Index;
         var material = item.Materials[m];
+        if (material.SourcePath.Length > 0)
+        {
+            var own = Path.GetFileName(material.SourcePath);
+            return file with { Sub = own, Source = own, Skip = BuildPaths.Missing(material.SourcePath) ? NotFound : null };
+        }
         var source = file.Recipe.CloneGameMaterial || file.Recipe.CloneModMaterial ? Path.GetFileName(file.Recipe.TemplatePath)
             : presetPath(material) != null ? $"{ShaderInfo.DisplayName(material.ShaderType)} preset"
             : MadeByBuild;

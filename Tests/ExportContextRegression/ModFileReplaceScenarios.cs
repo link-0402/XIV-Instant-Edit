@@ -157,6 +157,26 @@ internal static class ModFileReplaceScenarios
         written.Files.Add(new LedgerFile { Option = loose.Serialize(), GamePath = Material, RelPath = "instant_edit/mt_a.mtrl", OriginalRelPath = "shared/mt_a.mtrl" });
         Require(Shared([loose, tight], Material, out odd, ledger: written) == null && odd == loose,
             "several options: so is one whose entry a save here wrote");
+
+        // The Files view: the node is the file, so it is replaced where it is for every entry, whatever its game path.
+        const string Second = "chara/equipment/e0279/material/v0002/mt_c0201e0279_dwn_a.mtrl";
+        meta.SetFile(OptionRef.Default, Second, "shared/mt_a.mtrl");
+        ReplaceTarget? Whole(string rel, out IReadOnlyList<(OptionRef Option, string GamePath)> entries, out OptionRef? named, WriteLedger? ledger = null,
+            Func<string, OptionRef, ResourceReplacement?>? record = null)
+            => ModFileReplace.FileTarget(meta, ledger ?? none, record ?? ((_, _) => null), rel, out entries, out named);
+
+        Require(Whole("shared/mt_a.mtrl", out var uses, out odd) is { Adds: false, RelPath: "shared/mt_a.mtrl" } && odd == null
+                && uses.ToHashSet().SetEquals([(loose, Material), (tight, Material), (OptionRef.Default, Second)]),
+            "a whole file: replaced in place for every option and game path using it");
+        Require(Whole("shared/mt_a.mtrl", out _, out odd,
+                    record: (path, option) => option == tight ? new ResourceReplacement { Option = tight.Serialize(), GamePath = path } : null) == null
+                && odd == tight,
+            "a whole file: an option with a set-up there is named instead");
+        var madeWide = new WriteLedger();
+        madeWide.Files.Add(new LedgerFile { Option = wide.Serialize(), GamePath = Material, RelPath = "instant_edit/mt_a.mtrl", OriginalRelPath = "shared/mt_a.mtrl" });
+        Require(Whole("shared/mt_a.mtrl", out _, out odd, ledger: madeWide) == null && odd == wide,
+            "a whole file: so is one whose set-up goes back to it");
+        Require(Whole("shared/gone.mtrl", out uses, out odd) == null && odd == null && uses.Count == 0, "a whole file no option uses takes nothing");
     }
 
     /// <summary>

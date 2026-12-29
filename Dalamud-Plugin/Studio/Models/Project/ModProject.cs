@@ -418,7 +418,7 @@ internal sealed class ModProject
         // the address of the option that takes their place.
         int dropped = Sidecar.Replacements.RemoveAll(r => Gone(r.Option));
         int others = Sidecar.AddedItems.RemoveAll(i => Gone(i.Option)) + Sidecar.Manipulations.RemoveAll(m => Gone(m.Option))
-                   + Sidecar.AdoptedCopies.RemoveAll(c => Gone(c.Option));
+                   + Sidecar.AdoptedCopies.RemoveAll(c => Gone(c.Option)) + Sidecar.ProvidedMaterials.RemoveAll(p => Gone(p.Option));
         bool changed = dropped + others > 0;
         bool ledger = Sidecar.Ledger.Files.RemoveAll(f => Gone(f.Option)) + Sidecar.Ledger.Manipulations.RemoveAll(m => Gone(m.Option)) > 0;
         ledger |= OptionMove.Readdress(Sidecar, moved);

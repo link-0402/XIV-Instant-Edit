@@ -126,6 +126,9 @@ internal sealed class ItemBuildRequest
     /// <summary>Equipment parameters the user changed from the game's own (gear only).</summary>
     public ModEqpOverride?                  EqpOverride        { get; init; }
 
+    /// <summary>The set's equipment parameters for the slots the item covers (see <see cref="ItemMeta.CoveredEqp"/>).</summary>
+    public IReadOnlyList<ModEqpOverride>    CoveredEqp         { get; init; } = Array.Empty<ModEqpOverride>();
+
     /// <summary>Extra skeleton entries the user set per race (hair only).</summary>
     public List<ModEstOverride>?            EstOverrides       { get; init; }
 
@@ -169,7 +172,11 @@ internal sealed class ItemBuildRequest
 }
 
 /// <summary>The EQP and skeleton rows one place sets for an item itself, written into that place's part of the mod.</summary>
-internal sealed record PlaceMetaBuild(string Place, ModEqpOverride? Eqp, IReadOnlyList<ModEstOverride> Est);
+internal sealed record PlaceMetaBuild(string Place, ModEqpOverride? Eqp, IReadOnlyList<ModEstOverride> Est)
+{
+    /// <summary>As <see cref="ItemBuildRequest.CoveredEqp"/>, for this place.</summary>
+    public IReadOnlyList<ModEqpOverride> CoveredEqp { get; init; } = [];
+}
 
 /// <summary>
 /// Writes a custom hair skeleton for the model at <paramref name="modelRelativePath"/> of a mod just written: the

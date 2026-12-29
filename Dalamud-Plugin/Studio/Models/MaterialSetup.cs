@@ -48,10 +48,29 @@ public class MaterialSetup
     public bool ShowBackfaces { get; set; }
 
     /// <summary>
+    /// Another mod or the game has this material: no .mtrl is written, the model still names it and its
+    /// textures are written (body and skin mods).
+    /// </summary>
+    public bool Provided { get; set; }
+
+    /// <summary>
     /// The bundled .mtrl the build starts from instead of the shader's usual one, set by a preset that
     /// has its own (Metal). Only read while the shader is still the preset's; empty for the usual one.
+    /// A skin made from the game's own material has that one's game path here (see <see cref="GameTemplate"/>).
     /// </summary>
     public string Template { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The game's .mtrl a skin is made from, null for none: the bundled one is for a body, and a face's or a Hrothgar's
+    /// has another skin type.
+    /// </summary>
+    internal string? GameTemplate
+        => ShaderType == ShaderType.Skin && Template.StartsWith("chara/", StringComparison.Ordinal) ? Template : null;
+
+    /// <summary>The user's own .mtrl this material is replaced by (see <see cref="Services.MaterialFile"/>); empty for none.</summary>
+    public string SourcePath { get; set; } = string.Empty;
+
+    public bool ShouldSerializeSourcePath() => SourcePath.Length > 0;
 
     /// <summary>The mod's .mtrl this set-up was read from, by game path; empty for the builder's own.</summary>
     public string FromMod { get; set; } = string.Empty;
@@ -80,7 +99,9 @@ public class MaterialSetup
         CopiedFrom   = CopiedFrom,
             Translucent = Translucent,
             ShowBackfaces = ShowBackfaces,
+            Provided    = Provided,
             Template    = Template,
+            SourcePath  = SourcePath,
             FromMod     = FromMod,
             FromGame    = FromGame,
             ModShader   = ModShader,

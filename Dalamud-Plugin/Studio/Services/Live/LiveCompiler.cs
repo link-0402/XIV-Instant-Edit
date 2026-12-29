@@ -300,7 +300,7 @@ internal static class LiveCompiler
             var slot = item.ModelMaterialSlots[s];
             int m = Math.Clamp(slot.MaterialIndex, 0, item.Materials.Count - 1);
             var mat = item.Materials[m];
-            if (points[m].Count == 0)
+            if (points[m].Count == 0 && mat.SourcePath.Length == 0 && !mat.Provided)
                 continue;   // a material with no texture made is not written, as in a build
             var materialTarget = new Target(TargetKind.Material, subject.Key, m);
             bool materialHeld = held.ContainsKey(materialTarget);
@@ -316,6 +316,8 @@ internal static class LiveCompiler
                 // The item's models use the copy whoever writes it, so the race's claim is made either way.
                 if (subject is GearSubject materialGear && race is { } materialRace)
                     Claim(mat.Option, materialRace, EqdpInfo.Material(materialGear.Item.Slot));
+                if (mat.Provided)
+                    continue;
 
                 // A copy the mod has stays where it is (another variant folder, its own name); with no race
                 // (an item with no models), each copy the mod has is written where it is. A renamed copy
@@ -336,6 +338,13 @@ internal static class LiveCompiler
                         continue;
                     }
 
+                    // Replaced by a file, with nothing of the set-up's to wire into it.
+                    if (MaterialFile.CopiedAsIs(mat) || points[m].Count == 0)
+                    {
+                        Put(inputs.OptionOf(mat.Option), gamePath, new ResourceReplacement { SourcePath = mat.SourcePath }, materialTarget);
+                        continue;
+                    }
+
                     // The material only points at its textures, so a texture edit leaves the material's recipe as it was.
                     var authored = mat.Clone();
                     for (int t = 0; t < authored.Textures.Count; t++)
@@ -350,8 +359,13 @@ internal static class LiveCompiler
                     }
                     var recipe = new ResourceReplacement { Authored = authored, Dyeable = dyeables.GetValueOrDefault(m) };
 
-                    // The mod's material while its shader stays (or for a recolor, the game's); else the preset; else the game's material.
-                    if (mat.FromMod.Length > 0 && mat.ModShader == mat.ShaderType)
+                    // Its own file; else the mod's material while its shader stays (or for a recolor, the game's); else the preset;
+                    // else the game's material.
+                    if (mat.SourcePath.Length > 0)
+                    {
+                        // The writer starts from the file the set-up names.
+                    }
+                    else if (mat.FromMod.Length > 0 && mat.ModShader == mat.ShaderType)
                     {
                         recipe.CloneModMaterial = true;
                         recipe.TemplatePath = Origin(mat, mat.FromMod, copy, renamed);
@@ -399,13 +413,15 @@ internal static class LiveCompiler
             }
         }
 
-        var eqp = item.EqpOverride is { } entry ? [entry] : new List<ModEqpOverride>();
+        List<ModEqpOverride> eqp = item.EqpOverride is { } entry ? [entry, .. item.CoveredEqp] : [.. item.CoveredEqp];
         AddManipulations(compile, inputs.OptionOf(item.Option), subject.DisplayName,
             ModMetaWriter.ManipulationJsons([], item.ImcRows, eqp, item.EstOverrides ?? []));
         // A place with metadata of its own for the item writes its rows there, over the item's.
         foreach (var placed in item.MetaInPlaces)
-            AddManipulations(compile, inputs.OptionOf(placed.Place), subject.DisplayName,
-                ModMetaWriter.ManipulationJsons([], [], placed.Eqp is { } own ? [own] : new List<ModEqpOverride>(), placed.Est));
+        {
+            List<ModEqpOverride> placedEqp = placed.Eqp is { } own ? [own, .. placed.CoveredEqp] : [.. placed.CoveredEqp];
+            AddManipulations(compile, inputs.OptionOf(placed.Place), subject.DisplayName, ModMetaWriter.ManipulationJsons([], [], placedEqp, placed.Est));
+        }
 
         if (PartToggleGroup(item, inputs, out bool partsRefused) is { } group)
             compile.Groups.Add(group);
@@ -458,9 +474,7 @@ internal static class LiveCompiler
 
     /// <summary>The game path a texture slot is written at: the mod's own, else the one made from the material's name.</summary>
     private static string TexturePath(PortSubject subject, MaterialSetup mat, TextureSlot tex)
-        => PathNormalizer.GamePath(!string.IsNullOrWhiteSpace(tex.GamePath)
-            ? tex.GamePath
-            : subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix)));
+        => PathNormalizer.GamePath(MaterialCopy.WrittenPath(subject, mat, tex));
 
     /// <summary>
     /// Whether a read material's name is no longer the one it was read under: the file name of its

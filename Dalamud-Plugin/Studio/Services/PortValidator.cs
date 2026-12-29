@@ -58,7 +58,7 @@ internal static class PortValidator
             if (shareRows.Contains(item) && session.ItemRequest(item) is { } request)
                 ValidateImcAcrossItems(item, request.Option, request.ImcRows, rowsBy, issues);
         }
-        ValidateSharedTextures(session, writtenPaths, issues);
+        ValidateSharedTextures(session, writtenPaths, gameData.Exists, issues);
         ValidateExtras(session, writtenBy.Keys, issues);
         ValidatePlaces(session, issues);
         ValidateNames(session.Groups, issues);
@@ -231,7 +231,7 @@ internal static class PortValidator
         {
             // An effect alone is a set-up: the game's own model with the effect's file and rows. So is metadata alone.
             if (!item.HasWork)
-                issues.Add(new(Severity.Info, itemTarget, $"{subject.DisplayName}: nothing set up yet — add a race model or a material."));
+                issues.Add(new(Severity.Info, itemTarget, $"{subject.DisplayName}: nothing set up yet — add a {(subject.MaterialsOnly ? "" : "race model or a ")}material."));
             ValidateEffect(session, item, issues, gameData.VanillaFiles.Exists);
             ValidateAcrossItems(item, EffectFiles(session, item).ToList(), writtenBy, writtenPaths, issues);
             return;
@@ -245,7 +245,7 @@ internal static class PortValidator
             issues.Add(new(Severity.Info, itemTarget,
                 $"{subject.DisplayName}: Penumbra does not support variant entries for this model, so other colours will keep their own materials."));
 
-        if (item.Models.Count == 0)
+        if (item.Models.Count == 0 && !subject.MaterialsOnly && subject.Kind != SubjectKind.Face)
             issues.Add(new(Severity.Warning, itemTarget,
                 $"{subject.DisplayName}: no race models — the mod will only replace this {subject.KindLabel.ToLowerInvariant()}'s materials and textures."));
 
@@ -354,7 +354,8 @@ internal static class PortValidator
             else if (model.UseVariants)
                 ValidateModelVariants(session, item, model, gameData, models, target, who, issues);
             else if (string.IsNullOrWhiteSpace(model.SourcePath) && !subject.MultiRace)
-                issues.Add(Issue(Severity.Warning, "no model file set — only materials and textures will be replaced."));
+                issues.Add(Issue(subject.Kind == SubjectKind.Face && item.Materials.Count > 0 ? Severity.Info : Severity.Warning,
+                    "no model file set — only materials and textures will be replaced."));
             else if (string.IsNullOrWhiteSpace(model.SourcePath))
                 issues.Add(Issue(Severity.Warning, "no model file set — this race will be skipped."));
             else if (!File.Exists(model.SourcePath))
@@ -537,6 +538,7 @@ internal static class PortValidator
         ImageFileCache images, List<PortIssue> issues)
     {
         var subject = item.Subject;
+        var typed = new HashSet<string>(StringComparer.Ordinal);
         for (int m = 0; m < item.Materials.Count; m++)
         {
             var mat = item.Materials[m];
@@ -548,11 +550,30 @@ internal static class PortValidator
             else if (!mat.Name.StartsWith("mt_", StringComparison.Ordinal))
                 issues.Add(new(Severity.Warning, target, $"{who}: game material names start with \"mt_\" — the model's material slots must match this name exactly."));
 
-            if (mat.Textures.Count == 0)
+            // A typed texture path is what the other mod's material reads.
+            for (int t = 0; t < mat.Textures.Count; t++)
+            {
+                var slot = mat.Textures[t];
+                if (!WritesTexture(mat, slot) || slot.GamePath.Length == 0)
+                    continue;
+                var path = MaterialCopy.WrittenPath(subject, mat, slot);
+                var slotTarget = new Target(TargetKind.Texture, item.Key, m, t);
+                var slotWho = $"{who} / {TextureTypeInfo.DisplayName(slot.Type)}";
+                if (!IsTexturePath(path))
+                    issues.Add(new(Severity.Error, slotTarget, $"{slotWho}: the game path must end in .tex, like chara/folder/name.tex."));
+                else if (!typed.Add($"{mat.Option}|{slot.Option}|{path}"))
+                    issues.Add(new(Severity.Error, slotTarget, $"{slotWho}: another texture has this game path."));
+            }
+
+            bool fromFile = mat.SourcePath.Length > 0;
+            if (fromFile && templates.Resolve(item, mat) == null)
+                issues.Add(new(Severity.Error, target, $"{who}: {Path.GetFileName(mat.SourcePath)} is missing or can't be read. Pick the file again."));
+
+            if (mat.Textures.Count == 0 && !fromFile && !mat.Provided)
                 issues.Add(new(Severity.Warning, target, $"{who}: has no textures yet — add texture slots or apply a preset."));
 
             var configuredTypes = mat.Textures.Select(t => t.Type).ToHashSet();
-            if (MaterialPresetLibrary.FindPresetPath(mat.ShaderType, configuredTypes) == null)
+            if (!fromFile && !mat.Provided && MaterialPresetLibrary.FindPresetPath(mat.ShaderType, configuredTypes) == null)
             {
                 var what = subject.KindLabel.ToLowerInvariant();
                 issues.Add(gameData.HasVanillaMaterial(subject)
@@ -563,7 +584,7 @@ internal static class PortValidator
             }
 
             // What building will do with the template: textures it cannot take are written but never read.
-            var plan = templates.Plan(item, mat);
+            var plan = mat.Provided || MaterialFile.CopiedAsIs(mat) ? null : templates.Plan(item, mat);
             if (plan != null)
             {
                 foreach (var entry in plan.Textures.Where(e => e.Wiring == TextureWiring.NotWired))
@@ -575,7 +596,7 @@ internal static class PortValidator
             }
 
             var supported = ShaderInfo.SupportedTextures(mat.ShaderType);
-            foreach (var type in configuredTypes.Where(t => !supported.Contains(t)))
+            foreach (var type in configuredTypes.Where(t => !fromFile && !mat.Provided && !supported.Contains(t)))
             {
                 if (plan != null && plan.NotWired.Contains(type)) continue;
                 int t = mat.Textures.FindIndex(x => x.Type == type);
@@ -599,6 +620,8 @@ internal static class PortValidator
                     issues.Add(new(Severity.Info, texTarget, $"{texWho}: {MatcapLibraryNote}"));
                 else if (ReferenceEquals(mat.Textures[t], DyeableSetup.DiffuseOf(mat)) && !File.Exists(mat.Textures[t].SourcePath))
                     issues.Add(new(Severity.Error, texTarget, $"{texWho}: dyeable diffuse not found."));
+                else if (KeepsGameTexture(mat, mat.Textures[t]))
+                    issues.Add(new(Severity.Info, texTarget, $"{texWho}: no file, so the game's texture stays."));
                 else
                     ValidateTexture(mat.Textures[t], images, texTarget, texWho, issues);
                 if (ReferenceEquals(mat.Textures[t], DyeableSetup.DiffuseOf(mat)))
@@ -606,6 +629,11 @@ internal static class PortValidator
             }
         }
     }
+
+    /// <summary>Whether a typed path can name a texture in a mod.</summary>
+    internal static bool IsTexturePath(string path)
+        => path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase) && Project.PathNormalizer.LooksLikeGamePath(path)
+           && Project.PathNormalizer.HasStorableSegments(path);
 
     /// <summary>An error for each region mask of a dyeable diffuse whose file is missing.</summary>
     internal static void ValidateDyeableMasks(TextureSlot diffuse, Target target, string who, List<PortIssue> issues)
@@ -621,6 +649,17 @@ internal static class PortValidator
     internal static bool UsesMatcapLibrary(MaterialSetup mat, TextureSlot tex)
         => mat.ShaderType == ShaderType.CharacterReflection && tex.Type == TextureType.Reflection
            && !tex.UseWhiteDummy && !tex.IsShared && !tex.UseVariants && string.IsNullOrWhiteSpace(tex.SourcePath);
+
+    /// <summary>
+    /// An empty slot of a skin made from the game's material isn't missing either, once another slot has a texture
+    /// (a material without any isn't written).
+    /// </summary>
+    internal static bool KeepsGameTexture(MaterialSetup mat, TextureSlot tex)
+        => mat.GameTemplate != null && !Filled(tex) && mat.Textures.Exists(Filled);
+
+    /// <summary>Whether a slot has a texture: a file, variants, a placeholder, a mask to make or another material's.</summary>
+    internal static bool Filled(TextureSlot slot)
+        => slot.UseWhiteDummy || slot.IsShared || slot.UseVariants || slot.UseMadeMask || !string.IsNullOrWhiteSpace(slot.SourcePath);
 
     internal const string MatcapLibraryNote =
         "no matcap image, so players need the MatCap Library mod (slot A). Pick an image to ship your own.";
@@ -753,7 +792,7 @@ internal static class PortValidator
         for (int m = 0; m < item.Materials.Count; m++)
         {
             var name = item.Materials[m].Name;
-            if (string.IsNullOrWhiteSpace(name))
+            if (string.IsNullOrWhiteSpace(name) || item.Materials[m].Provided)
                 continue;   // reported by ValidateMaterials
             var target = new Target(TargetKind.Material, item.Key, m);
             var place = session.PlaceOf(item, item.Materials[m]);
@@ -804,14 +843,14 @@ internal static class PortValidator
             var mat = item.Materials[m];
             if (string.IsNullOrWhiteSpace(mat.Name)) continue;
             var materialPlace = session.PlaceOf(item, mat);
-            foreach (var race in races)
+            foreach (var race in mat.Provided ? [] : races)
                 files.Add((materialPlace, subject.MaterialGamePath(subject.MaterialNameFor(mat.Name, race), race), new Target(TargetKind.Material, item.Key, m)));
             for (int t = 0; t < mat.Textures.Count; t++)
             {
                 var tex = mat.Textures[t];
                 if (!WritesTexture(mat, tex)) continue;
                 var place = tex.UseVariants && !tex.UseWhiteDummy ? VariantPlace(session.VariantGroupOf(tex), item) : session.PlaceOf(item, mat, tex);
-                var texturePath = subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix));
+                var texturePath = MaterialCopy.WrittenPath(subject, mat, tex);
                 files.Add((place, texturePath, new Target(TargetKind.Texture, item.Key, m, t)));
                 // Each option changing the texture writes its own file at the same path.
                 bool madeFromDyeable = DyeableSetup.MakesIndex(mat, tex) || DyeableSetup.ShadesMask(mat, tex);
@@ -939,9 +978,10 @@ internal static class PortValidator
     /// <summary>
     /// A shared texture only points at a game path; something in the pack must still write it,
     /// or the material falls back to whatever the game has there (usually nothing). A copy of a dyeable material drops
-    /// its diffuse, which the original never writes (see <see cref="DyeableSetup.TakePasted"/>).
+    /// its diffuse, which the original never writes (see <see cref="DyeableSetup.TakePasted"/>). One of the game's
+    /// textures is there without the pack.
     /// </summary>
-    private static void ValidateSharedTextures(PortSession session, HashSet<string> writtenPaths, List<PortIssue> issues)
+    internal static void ValidateSharedTextures(PortSession session, HashSet<string> writtenPaths, Func<string, bool> gameHas, List<PortIssue> issues)
     {
         var dyeableDiffuses = DyeableSetup.DiffusePaths(session.Items);
         foreach (var item in session.Items)
@@ -954,6 +994,15 @@ internal static class PortValidator
                 {
                     var tex = mat.Textures[t];
                     if (!tex.IsShared || writtenPaths.Contains(tex.SharedGamePath) || dropsDiffuse && tex.Type == TextureType.Diffuse) continue;
+                    // The game's own texture, or the MatCap Library's.
+                    if (tex.SharedFrom == null && (MaterialPatcher.IsMatcapLibraryTexture(tex.SharedGamePath) || gameHas(tex.SharedGamePath))) continue;
+                    if (tex.SharedFrom == null && mat.SourcePath.Length > 0)
+                    {
+                        issues.Add(new(Severity.Warning, new Target(TargetKind.Texture, item.Key, m, t),
+                            $"{mat.Name} / {TextureTypeInfo.DisplayName(tex.Type)}: {Path.GetFileName(mat.SourcePath)} uses {tex.SharedGamePath}, which is not in this modpack or the game. " +
+                            "Make it separate and pick an image."));
+                        continue;
+                    }
                     issues.Add(new(Severity.Warning, new Target(TargetKind.Texture, item.Key, m, t),
                         $"{mat.Name} / {TextureTypeInfo.DisplayName(tex.Type)}: shares {tex.SharedGamePath}, but nothing in this modpack writes it. " +
                         "Make it separate, or copy the material again."));

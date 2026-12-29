@@ -8,9 +8,9 @@ using InstantEdit.Services.Animations.Timeline;
 using InstantEdit.Ui.Timeline;
 
 /// <summary>
-/// Balance layers: the hips moved so the body's centre of mass stays over the feet the motion plants, the planted feet held, a
-/// lifted foot riding along; nothing in a jump, the move capped and kept to the ticked axes; their validation and journals, and a
-/// skeleton without the hips or a foot left alone.
+/// Balance layers: the hips moved only where the body's weight, momentum counted, is off the soles on the floor, and only as far as
+/// brings it back over them, the feet on the floor held; a balanced, sitting or kneeling body left alone; the move smooth round a
+/// step or a jump, capped and kept to the ticked axes; their validation and journals, and a skeleton without the hips or a foot left alone.
 /// </summary>
 internal static class BalanceLayerFixture
 {
@@ -21,7 +21,11 @@ internal static class BalanceLayerFixture
         Validation(check, reject);
         Journals(check);
         Centre(check);
+        Balanced(check);
         Lean(check);
+        Swing(check);
+        Pivot(check);
+        Sitting(check);
         OneFoot(check);
         Jump(check);
         Cap(check);
@@ -116,50 +120,99 @@ internal static class BalanceLayerFixture
             "a skeleton without any of the body's bones has no centre");
     }
 
+    private static void Balanced(Action<bool, string> check)
+    {
+        // Leaning a little, the weight still over the feet though not over their middle.
+        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: 8));
+        check(Off(lean, 30) > .01f && Same(lean, Applied(lean, Balance(new MotionBalance()))),
+            $"a pose with its weight over the feet, {Off(lean, 30) * 100:0.#} cm off their middle, stays exactly as it is");
+    }
+
     private static void Lean(Action<bool, string> check)
     {
-        // Both feet still, the upper body leaning 20 degrees to the side.
-        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: 20));
-        var balanced = Applied(lean, Balance(new MotionBalance()));
-        var most = Enumerable.Range(0, 61).Max(i => Over(balanced, i, PinChains.FootL, PinChains.FootR));
-        var before = Over(lean, 30, PinChains.FootL, PinChains.FootR);
-        check(before > .02f && most < .01f, $"a lean's weight comes back over the feet ({before * 100:0.#} cm off before, {most * 100:0.##} cm at most after)");
+        // Both feet still, the upper body leaning far to the side.
+        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: Far));
+        var balanced = Applied(lean, Balance(new MotionBalance(MaxShift: MotionBalances.MaxShiftLimit)));
+        var edge = SoleEdge(lean);
+        float before = Off(lean, 30), least = Enumerable.Range(0, 61).Min(i => Off(balanced, i)), most = Enumerable.Range(0, 61).Max(i => Off(balanced, i));
+        check(before > edge + .02f && most < edge && least > edge - .03f,
+            $"a lean's weight comes back just over the feet ({before * 100:0.#} cm off their middle before, {least * 100:0.#} to {most * 100:0.#} after, the soles end at {edge * 100:0.#})");
         var drift = Enumerable.Range(0, 61).Max(i => Math.Max(Drift(lean, balanced, i, PinChains.FootL), Drift(lean, balanced, i, PinChains.FootR)));
-        check(drift < .002f, $"the planted feet stay where they were ({drift * 1000:0.##} mm at most)");
+        check(drift < .002f, $"the feet on the floor stay where they were ({drift * 1000:0.##} mm at most)");
+    }
+
+    private static void Swing(Action<bool, string> check)
+    {
+        // The same reach to each side, slowly and three times a second: only the fast one throws the weight off the feet.
+        MotionClip Swaying(float times) => Clip(Rig(), 121, 60, (_, f) => Pose(Rig(), lean: 8 * MathF.Sin(f / 60 * times * 2 * MathF.PI)));
+        MotionClip slow = Swaying(.5f), fast = Swaying(6);
+        var moved = Enumerable.Range(0, 121).Max(i => Shift(fast, Applied(fast, Balance(new MotionBalance())), i));
+        check(Same(slow, Applied(slow, Balance(new MotionBalance()))) && moved > .005f,
+            $"a slow sway over the feet stays as it is, a fast one's momentum counts ({moved * 100:0.#} cm)");
+    }
+
+    private static void Pivot(Action<bool, string> check)
+    {
+        // The right foot turns on the spot over a few frames, a centimetre up: it still carries weight.
+        var pivot = Clip(Rig(), 61, 60, (_, f) => Pose(Rig(), liftRight: f is >= 20 and <= 26, by: .01f));
+        check(Same(pivot, Applied(pivot, Balance(new MotionBalance()))), "a foot barely off the floor still counts as down, so the hips stay");
+    }
+
+    private static void Sitting(Action<bool, string> check)
+    {
+        // Thighs level, shins down, the hips far behind the feet; and lying, the hips on the floor.
+        var rig = Rig();
+        BoneTransform[] Seated() => [.. rig.Bones.Select(bone => bone.Name switch
+        {
+            "j_asi_a_l" or "j_asi_a_r" => bone.Reference with { Rotation = Quaternion.Normalize(Q(Vector3.UnitX, -90) * bone.Reference.Rotation) },
+            "j_asi_b_l" or "j_asi_b_r" => bone.Reference with { Rotation = Quaternion.Normalize(Q(Vector3.UnitX, 90) * bone.Reference.Rotation) },
+            _ => bone.Reference,
+        })];
+        var index = MotionEvaluator.Index(rig);
+        var model = MotionEvaluator.ModelSpace(rig, [.. Seated().Select(MotionTransform.From)]);
+        var behind = model[index[PinChains.FootL]].Position.Z - model[index[PinChains.Hips]].Position.Z;
+        var seated = Clip(rig, 61, 60, (_, _) => Seated());
+        check(MathF.Abs(behind) > .2f && Same(seated, Applied(seated, Balance(new MotionBalance()))),
+            $"a body on a seat, its hips {MathF.Abs(behind) * 100:0} cm from the feet, is left alone");
+        check(MotionBalances.Support(seated, Balance(new MotionBalance()), index) is { } none && none.Left.Stretches.IsEmpty && none.Right.Stretches.IsEmpty,
+            "a sitting body stands on neither foot");
     }
 
     private static void OneFoot(Action<bool, string> check)
     {
         // The right foot lifted 15 cm over frames 20 to 40.
         var step = Clip(Rig(), 61, 60, (_, f) => Pose(Rig(), liftRight: f is >= 20 and <= 40));
-        var balanced = Applied(step, Balance(new MotionBalance()));
-        var most = Enumerable.Range(25, 11).Max(i => Over(balanced, i, PinChains.FootL));
-        check(most < .02f, $"with one foot lifted the weight goes over the other ({most * 100:0.##} cm from the left sole at most)");
+        var balanced = Applied(step, Balance(new MotionBalance(MaxShift: .3f)));
+        float before = Over(step, 30, PinChains.FootL), after = Over(balanced, 30, PinChains.FootL);
+        check(after < before - .03f, $"with one foot lifted the weight goes toward the other ({before * 100:0.#} cm from the left sole before, {after * 100:0.#} after)");
+        var steepest = Enumerable.Range(1, 60).Max(i => MathF.Abs(Shift(step, balanced, i) - Shift(step, balanced, i - 1)));
+        check(Shift(step, balanced, 17) > .01f && steepest < .02f, $"the hips start before the step and never jerk ({steepest * 100:0.##} cm a frame at most)");
         var support = MotionBalances.Support(step, Balance(new MotionBalance()), MotionEvaluator.Index(Rig()));
         check(support is { } s && s.Left.Stretches.Length == 1 && s.Right.Stretches.Length == 2, "the support reads the left foot down throughout, the right twice");
     }
 
     private static void Jump(Action<bool, string> check)
     {
-        // Both feet off the floor over frames 20 to 40, leaning, so the hips move round it.
-        var jump = Clip(Rig(), 61, 60, (_, f) => Pose(Rig(), lean: 20, liftLeft: f is >= 20 and <= 40, liftRight: f is >= 20 and <= 40));
+        // The whole body 15 cm up over frames 20 to 40, leaning, so the hips move round it.
+        var jump = Clip(Rig(), 61, 60, (_, f) => Pose(Rig(), lean: Far, liftLeft: f is >= 20 and <= 40, liftRight: f is >= 20 and <= 40));
         var balanced = Applied(jump, Balance(new MotionBalance()));
-        var still = Enumerable.Range(27, 7).All(i => Enumerable.Range(0, jump.Bones).All(b => Near(jump.Get(i, b), balanced.Get(i, b), 1e-3f)));
-        var moved = Vector3.Distance(Model(jump, 5, PinChains.Hips).Position, Model(balanced, 5, PinChains.Hips).Position);
-        check(still && moved > .01f, $"in the middle of a jump nothing changes, while the hips move round it ({moved * 100:0.#} cm at frame 5)");
+        float ground = Shift(jump, balanced, 5), air = Shift(jump, balanced, 30);
+        var steepest = Enumerable.Range(1, 60).Max(i => MathF.Abs(Shift(jump, balanced, i) - Shift(jump, balanced, i - 1)));
+        check(ground > .01f && air < ground && steepest < .02f,
+            $"a jump asks for no move of its own and the hips glide through it ({ground * 100:0.#} cm on the ground, {air * 100:0.#} in the air, {steepest * 100:0.##} a frame at most)");
     }
 
     private static void Cap(Action<bool, string> check)
     {
         var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: 60));
         var free = Shift(lean, Applied(lean, Balance(new MotionBalance(MaxShift: MotionBalances.MaxShiftLimit))), 30);
-        var capped = Enumerable.Range(0, 61).Max(i => Shift(lean, Applied(lean, Balance(new MotionBalance(MaxShift: .1f))), i));
-        check(free > .15f && capped <= .1f + 1e-4f, $"Max shift caps the hips' move ({free * 100:0.#} cm uncapped, {capped * 100:0.##} cm capped at 10)");
+        var capped = Enumerable.Range(0, 61).Max(i => Shift(lean, Applied(lean, Balance(new MotionBalance(MaxShift: .03f))), i));
+        check(free > .05f && capped is > .02f and <= .03f + 1e-4f, $"Max shift caps the hips' move ({free * 100:0.#} cm uncapped, {capped * 100:0.##} cm capped at 3)");
     }
 
     private static void Axes(Action<bool, string> check)
     {
-        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: 20, forward: 15));
+        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: Far, forward: 50));
         var balanced = Applied(lean, Balance(new MotionBalance(Sideways: false)));
         var sideways = Enumerable.Range(0, 61).Max(i => MathF.Abs(Model(balanced, i, PinChains.Hips).Position.X - Model(lean, i, PinChains.Hips).Position.X));
         var forward = MathF.Abs(Model(balanced, 30, PinChains.Hips).Position.Z - Model(lean, 30, PinChains.Hips).Position.Z);
@@ -173,7 +226,7 @@ internal static class BalanceLayerFixture
         {
             var at = rig.Bones.IndexOf(rig.Bones.First(bone => bone.Name == gone));
             var lacking = rig with { Bones = rig.Bones.SetItem(at, rig.Bones[at] with { Name = gone + "_x" }) };
-            var lean = Clip(lacking, 61, 60, (_, _) => Pose(lacking, lean: 20));
+            var lean = Clip(lacking, 61, 60, (_, _) => Pose(lacking, lean: Far));
             var unchanged = false;
             try
             {
@@ -189,19 +242,19 @@ internal static class BalanceLayerFixture
     private static void OnHara(Action<bool, string> check)
     {
         // A clip whose hips' move goes onto n_hara: the back hangs from n_hara and moves with it once, as far as the hips.
-        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: 20), hipsOnHara: true);
+        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: Far), hipsOnHara: true);
         var balanced = Applied(lean, Balance(new MotionBalance()));
-        var hips = Shift(lean, balanced, 30);
+        var hips = Vector3.Distance(Model(lean, 30, PinChains.Hips).Position, Model(balanced, 30, PinChains.Hips).Position);
         var back = Vector3.Distance(Model(lean, 30, Waist).Position, Model(balanced, 30, Waist).Position);
-        var over = Over(balanced, 30, PinChains.FootL, PinChains.FootR);
-        check(hips > .02f && MathF.Abs(back - hips) < 1e-3f && over < .01f,
-            $"on a clip whose hips move n_hara the back moves as far as the hips ({back * 100:0.##} and {hips * 100:0.##} cm), over the feet ({over * 100:0.##} cm off)");
+        var over = Off(balanced, 30);
+        check(hips > .02f && MathF.Abs(back - hips) < 1e-3f && over < SoleEdge(lean),
+            $"on a clip whose hips move n_hara the back moves as far as the hips ({back * 100:0.##} and {hips * 100:0.##} cm), over the feet ({over * 100:0.##} cm off their middle)");
     }
 
     private static void Narrow(Action<bool, string> check)
     {
         // A layer from frame 10 to 50 of a still lean: the planted feet hold at its edges too.
-        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: 20));
+        var lean = Clip(Rig(), 61, 60, (_, _) => Pose(Rig(), lean: Far));
         var balanced = Applied(lean, Balance(new MotionBalance()) with { Start = 10, End = 50 });
         var drift = Enumerable.Range(0, 61).Max(i => Math.Max(Drift(lean, balanced, i, PinChains.FootL), Drift(lean, balanced, i, PinChains.FootR)));
         check(drift < .002f && Shift(lean, balanced, 30) > .02f, $"a layer narrower than the clip keeps the planted feet still at its edges ({drift * 1000:0.##} mm at most)");
@@ -211,7 +264,7 @@ internal static class BalanceLayerFixture
     {
         var rig = Rig();
         var layer = Balance(new MotionBalance());
-        var local = Pose(rig, lean: 20).Select(value => MotionTransform.From(value)).ToArray();
+        var local = Pose(rig, lean: Far).Select(value => MotionTransform.From(value)).ToArray();
         var at = MotionEvaluator.ApplyAt(rig, local, [layer], 25, 0, 60);
         check(Enumerable.Range(0, local.Length).All(b => at[b] == local[b]) && BonePosing.TakesWholeClip([layer]),
             "one pose leaves a balance out, so the Bones window starts from the bake");
@@ -232,20 +285,26 @@ internal static class BalanceLayerFixture
         };
     }
 
-    /// <summary>The rig's rest pose, the waist leaning <paramref name="lean"/> degrees to the side and <paramref name="forward"/> forward, a foot lifted 15 cm.</summary>
-    private static BoneTransform[] Pose(SkeletonDescription rig, float lean = 0, float forward = 0, bool liftLeft = false, bool liftRight = false) =>
+    /// <summary>The rig's rest pose, the waist leaning <paramref name="lean"/> degrees to the side and <paramref name="forward"/> forward, a foot lifted <paramref name="by"/> metres.</summary>
+    private static BoneTransform[] Pose(SkeletonDescription rig, float lean = 0, float forward = 0, bool liftLeft = false, bool liftRight = false, float by = .15f) =>
     [
         .. rig.Bones.Select(bone => bone.Name switch
         {
             Waist => T(bone.Reference.Position, Quaternion.Normalize(Q(Vector3.UnitZ, lean) * Q(Vector3.UnitX, forward))),
-            PinChains.FootL when liftLeft => T(bone.Reference.Position + Lift, bone.Reference.Rotation),
-            PinChains.FootR when liftRight => T(bone.Reference.Position + Lift, bone.Reference.Rotation),
+            // A far lean stands with its feet close together, or the waist alone couldn't take the weight off them.
+            "j_asi_a_l" or "j_asi_a_r" when lean >= Far =>
+                T(bone.Reference.Position, Quaternion.Normalize(Q(Vector3.UnitZ, bone.Name[^1] == 'l' ? -6 : 6) * bone.Reference.Rotation)),
+            PinChains.FootL when liftLeft => T(bone.Reference.Position + Lift * by, bone.Reference.Rotation),
+            PinChains.FootR when liftRight => T(bone.Reference.Position + Lift * by, bone.Reference.Rotation),
             _ => bone.Reference,
         }),
     ];
 
-    // In the calf's space, which the knee tilts 20 degrees: 15 cm up in the character's.
-    private static readonly Vector3 Lift = Vector3.Transform(new Vector3(0, .15f, 0), Quaternion.Inverse(Q(Vector3.UnitX, 20)));
+    // Degrees that put the body's weight outside its feet.
+    private const float Far = 50;
+
+    // In the calf's space, which the knee tilts 20 degrees: up in the character's.
+    private static readonly Vector3 Lift = Vector3.Transform(Vector3.UnitY, Quaternion.Inverse(Q(Vector3.UnitX, 20)));
 
     private static MotionClip Clip(SkeletonDescription rig, int samples, float frames, Func<int, float, BoneTransform[]> pose, bool hipsOnHara = false)
     {
@@ -283,6 +342,22 @@ internal static class BalanceLayerFixture
         var away = centre - soles;
         return new Vector2(away.X, away.Z).Length();
     }
+
+    /// <summary>How far to the side the centre of mass is from the middle of the feet at <paramref name="sample"/>.</summary>
+    private static float Off(MotionClip clip, int sample)
+    {
+        var model = Models(clip, sample);
+        var index = MotionEvaluator.Index(clip.Skeleton);
+        return MathF.Abs(MotionBalances.Centre(clip.Skeleton, model, index)!.Value.X -
+            (model[index[PinChains.FootL]].Position.X + model[index[PinChains.FootR]].Position.X) / 2);
+    }
+
+    /// <summary>How far to the side of the feet's middle a sole reaches: an ankle and 4 cm.</summary>
+    private static float SoleEdge(MotionClip clip) =>
+        MathF.Abs(Model(clip, 0, PinChains.FootL).Position.X - Model(clip, 0, PinChains.FootR).Position.X) / 2 + .04f;
+
+    private static bool Same(MotionClip a, MotionClip b) =>
+        Enumerable.Range(0, a.Samples).All(i => Enumerable.Range(0, a.Bones).All(bone => a.Get(i, bone) == b.Get(i, bone)));
 
     /// <summary>How far a bone moved in model space at <paramref name="sample"/>.</summary>
     private static float Drift(MotionClip a, MotionClip b, int sample, string bone) => Vector3.Distance(Model(a, sample, bone).Position, Model(b, sample, bone).Position);

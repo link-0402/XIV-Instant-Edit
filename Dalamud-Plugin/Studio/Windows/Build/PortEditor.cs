@@ -70,11 +70,8 @@ internal sealed class PortEditor
         var files = FileDrop.ModelFiles(paths);
         if (model.UseVariants && !model.UseDummy)
         {
-            var added = files.Where(f => !model.VariantPaths.Contains(f, StringComparer.OrdinalIgnoreCase)).ToList();
-            model.VariantPaths.AddRange(added);
-            model.IsVanillaDummy = false;
-            _session.MarkDirty();
-            _session.Notify($"{item.Subject.DisplayName} / {model.RaceGender.DisplayName}: added {added.Count} variant file(s) ({model.VariantPaths.Count} total).", Severity.Info);
+            int added = _session.AddVariants(model, files);
+            _session.Notify($"{item.Subject.DisplayName} / {model.RaceGender.DisplayName}: added {added} variant file(s) ({model.VariantPaths.Count} total).", Severity.Info);
             FitNewModel(item, files);
             return;
         }
@@ -88,10 +85,11 @@ internal sealed class PortEditor
         {
             // A dropped set replaces the list outright, so the old per-variant material
             // choices no longer belong to any file.
-            model.VariantPaths = files;
+            model.VariantPaths = new();
             model.ClearVariantLinks();
             model.UseVariants  = true;
             model.UseDummy     = false;
+            _session.AddVariants(model, files);
         }
         model.IsVanillaDummy = false;
         _session.MarkDirty();
@@ -120,14 +118,60 @@ internal sealed class PortEditor
                 : "Drop one .avfx file."),
         paths => UseEffectFile(item.Key, paths.Files[0]));
 
-    /// <summary>Picks the .mdl a race builds from.</summary>
+    /// <summary>Picks the .mdl a race builds from, or files to add to its variants.</summary>
     public void BrowseModel(PortItem item, RaceModelEntry model)
     {
+        if (model.UseVariants && !model.UseDummy)
+        {
+            LocalWidgets.Dialogs.OpenFileDialog("Variant models", "Model files{.mdl}", (ok, picked) =>
+            {
+                if (!ok || picked.Count == 0) return;
+                _session.AddVariants(model, picked);
+                FitNewModel(item, picked);
+            }, 64, string.Empty, false);
+            return;
+        }
+
         LocalWidgets.Dialogs.OpenFileDialog("Model file", "Model files{.mdl}", (ok, path) =>
         {
             if (!ok) return;
             _session.SetModelFile(model, path);
             FitNewModel(item, new[] { path });
+        });
+    }
+
+    /// <summary>The drop rule for a material: one .mtrl file replaces it.</summary>
+    public FileDropRule MaterialDropRule(PortItem item, MaterialSetup material) => new(FileDrop.RejectForMaterial, paths =>
+    {
+        if (_session.SetMaterialFile(material, paths.Files[0]))
+            _session.Notify($"{item.Subject.DisplayName} / {material.Name} ← {paths.Describe()}", Severity.Info);
+    });
+
+    /// <summary>The drop rule for an item's "Material" add node and the empty canvas: each .mtrl file becomes a material of its own.</summary>
+    public FileDropRule AddMaterialDropRule(PortItem item) => new(FileDrop.RejectForNewMaterials, paths => AddMaterialFiles(item, paths.Files));
+
+    /// <summary>Picks .mtrl files that each become a material of the item.</summary>
+    private void BrowseNewMaterials(PortItem item)
+        => LocalWidgets.Dialogs.OpenFileDialog("Material files", "Material files{.mtrl}", (ok, picked) =>
+        {
+            if (ok && picked.Count > 0 && ReferenceEquals(_session.FindItem(item.Key), item))
+                AddMaterialFiles(item, picked);
+        }, 64, string.Empty, false);
+
+    private void AddMaterialFiles(PortItem item, IReadOnlyList<string> files)
+    {
+        int added = _session.AddMaterialFiles(item, files);
+        if (added == files.Count)
+            _session.Notify($"{item.Subject.DisplayName}: added {(added == 1 ? Path.GetFileName(files[0]) : $"{added} materials")}.", Severity.Info);
+    }
+
+    /// <summary>Picks the .mtrl a material is replaced by.</summary>
+    public void BrowseMaterial(PortItem item, MaterialSetup material)
+    {
+        LocalWidgets.Dialogs.OpenFileDialog("Material file", "Material files{.mtrl}", (ok, path) =>
+        {
+            if (ok && item.Materials.Contains(material))
+                _session.SetMaterialFile(material, path);
         });
     }
 
@@ -179,8 +223,7 @@ internal sealed class PortEditor
             LocalWidgets.Dialogs.OpenFileDialog("Variant images", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, picked) =>
             {
                 if (!ok || picked.Count == 0) return;
-                TextureSources.AddVariantImages(tex, picked);
-                _session.MarkDirty();
+                _session.AddVariants(tex, picked);
             }, 64, string.Empty, false);
             return;
         }
@@ -267,6 +310,18 @@ internal sealed class PortEditor
             Lu.Tooltip($"Copied from {_session.CopiedFrom?.DisplayName}.");
             ImGui.Separator();
         }
+
+        if (ImGui.Selectable("From a .mtrl file"))
+            BrowseNewMaterials(item);
+        if (item.Subject.Kind is SubjectKind.Body or SubjectKind.Face)
+        {
+            ImGui.Separator();
+            ImGui.TextColored(Theme.Muted, "Skin");
+            foreach (var skin in SkinMaterials.Choices(item.Subject))
+                if (ImGui.Selectable($"{SkinMaterials.Label(skin, item.Subject)}##skin{skin}"))
+                    _session.AddSkin(item, skin);
+        }
+        ImGui.Separator();
 
         int suggested = SuggestedPreset(item.Subject);
         ImGui.TextColored(Theme.Muted, "From a preset");
@@ -512,7 +567,7 @@ internal sealed class PortEditor
     public void AskPreset(PortItem item, int index, int preset)
     {
         if (index < 0 || index >= item.Materials.Count) return;
-        if (item.Materials[index].Textures.Count == 0) _session.ApplyPreset(item.Materials[index], MaterialPresets.All[preset]);
+        if (item.Materials[index].Textures.Count == 0) _session.ApplyPreset(item, item.Materials[index], MaterialPresets.All[preset]);
         else Ask(ref _askPreset, (item.Key, item.Materials[index], preset), ConfirmPresetId);
     }
 
@@ -635,7 +690,7 @@ internal sealed class PortEditor
         }, "Apply", () =>
         {
             if (_askPreset is { } x && MaterialOf(x.Item, x.Material) is { } found)
-                _session.ApplyPreset(found.Item.Materials[found.Index], MaterialPresets.All[x.Preset]);
+                _session.ApplyPreset(found.Item, found.Item.Materials[found.Index], MaterialPresets.All[x.Preset]);
         });
     }
 

@@ -171,6 +171,9 @@ public static class RaceInfo
         _ => code,
     };
 
+    /// <summary>The race whose body skin <paramref name="race"/> wears (see <see cref="SkinRace"/>).</summary>
+    public static RaceGender SkinOwner(RaceGender race) => FromCode(SkinRace(Code(race))) ?? race;
+
     /// <summary>The model race of the Race, Gender and Tribe customize bytes; Hyur clans have codes of their own.</summary>
     public static ushort? FromCustomize(byte race, byte gender, byte tribe)
     {

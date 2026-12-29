@@ -1,6 +1,9 @@
 // The posing solvers and their types, from the APE submodule (Ape/docs/posing.md). Named one by one: APE has types of its own
 // called BoneTransform and CapsuleBody. A type of the plugin's by one of these names would win over its alias without a word.
 // The animation suite compiles this file too, so it holds nothing but the aliases.
+global using ArmBones = Ape.Posing.ArmBones;
+global using ElbowDragState = Ape.Posing.ElbowDragState;
+global using ElbowSolver = Ape.Posing.ElbowSolver;
 global using FingerPose = Ape.Posing.FingerPose;
 global using HandChain = Ape.Posing.HandChain;
 global using HandFinger = Ape.Posing.HandFinger;

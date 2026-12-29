@@ -65,7 +65,6 @@ internal sealed partial class AnimationEditService
     {
         if (Busy) return null;
         var id = Guid.NewGuid();
-        instantStartups.TryAdd(id, 0);
         var started = Launch(async token =>
         {
             RequireRecovery();
@@ -128,6 +127,7 @@ internal sealed partial class AnimationEditService
             var journal = own
                 ? await commits.PrepareAsync(request, manifest, bytes, token)
                 : await commits.PrepareAsync(request, manifest, ImmutableDictionary<string, byte[]>.Empty, token, (loopPath, bytes, null, null, null));
+            journal.WindUp = true;
             AddRecovery(journal);
             await commits.CommitAsync(journal, manifest, async () =>
             {
@@ -152,10 +152,8 @@ internal sealed partial class AnimationEditService
             journal.Message = $"Wind-up saved to {loop.ModName ?? loop.ModDirectory}.";
             journals.Save(journal); Status = journal.Message;
         }, id, capture.Startup);
-        if (started != null) return id;
-        // Another job began in between: this one never runs.
-        instantStartups.TryRemove(id, out _);
-        return null;
+        // Null when another job began in between: this one never runs.
+        return started != null ? id : null;
     }
 
     /// <summary>

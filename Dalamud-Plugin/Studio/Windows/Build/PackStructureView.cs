@@ -447,6 +447,7 @@ internal sealed class PackStructureView
         Lu.Tooltip("Click to view this group's options.");
         if (option.Key.Length > 0)
             Lu.LabeledValue("Made for", option.Key, "Variant files with this name go into this option.");
+        DrawVariantFiles(group, option);
 
         ImGui.Spacing();
         ImGui.Spacing();
@@ -458,6 +459,27 @@ internal sealed class PackStructureView
         if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove option"))
             AskRemove(group, option);
         ImGui.PopStyleColor();
+    }
+
+    /// <summary>The file each slot of variants filling the group has for an option, to pick or replace.</summary>
+    private void DrawVariantFiles(PackGroup group, PackOption option)
+    {
+        var place = PackPlace.Of(group.Id, option.Id);
+        foreach (var (target, label) in _session.VariantSlotsOf(group))
+        {
+            if (_session.SlotOf(target) is not { } slot)
+                continue;
+            var file = _session.VariantFileIn(slot, place);
+            ImGui.PushID(target.ToString());
+            Lu.Label("Variant file", label);
+            if (Lu.IconButton("choose", FontAwesomeIcon.FolderOpen, file == null ? "Choose a file" : "Replace this file"))
+                _nodes.ChooseFileIn(target, place);
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(file == null ? Theme.Faint : Theme.Muted, file == null ? "None" : Path.GetFileName(file));
+            Lu.Tooltip(file == null ? label : $"{label}\n\n{file}");
+            ImGui.PopID();
+        }
     }
 
     /// <summary>One combination of a combining group: which it is follows the group's options, so only what goes into it is edited here.</summary>
@@ -915,7 +937,7 @@ internal sealed class PackStructureView
                 ImGui.TextColored(Theme.Muted, "Its items return to Default files.");
             NoteLost(_removeGroup?.Options);
             if (_removeGroup != null && _session.VariantSlotsOf(_removeGroup).Count > 0)
-                ImGui.TextColored(Theme.Muted, "Variant slots that filled it get their own group again.");
+                ImGui.TextColored(Theme.Muted, "Its variant textures and models are taken out of the setup.");
         }, "Remove", () =>
         {
             if (_removeGroup != null)

@@ -688,6 +688,7 @@ internal static partial class TimelineWindowViews
         var ikTip = !ikEnabled ? why ?? "This layer doesn't turn bones."
             : why == null ? primary == PinChains.Hips ? "The gizmo moves the hips, the ball turns them. Ticked bones stay put."
                 : HeadDrag(layer, primary, skeleton) ? primary == PinChains.Head ? "The gizmo moves the head. Ticked bones stay put." : "The back leans to follow. Ticked bones stay put."
+                : skeleton != null && primary != null && ArmBones.AtForearm(skeleton, primary) != null ? "The gizmo swings the elbow. The hand stays put."
                 : "The gizmo drags the bone; the limb above bends to follow."
             : moves ? why : "Joints stay in a natural range; the limb follows the turn.";
         return new(withIk, ikEnabled, withIk && why == null, ikTip);

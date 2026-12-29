@@ -72,6 +72,8 @@ internal static class LiveCompileScenarios
         Scenarios.Run(TextureChangeRecipe);
         Scenarios.Run(UseUnderneathRemoves);
         Scenarios.Run(MadeFilesNeedNoSource);
+        Scenarios.Run(ProvidedMaterialWritesOnlyTextures);
+        Scenarios.Run(BodyModSkinPaths);
     }
 
     /// <summary> The mod editor's check leaves out what the update makes on its own, and still checks what it makes from a file. </summary>
@@ -1034,6 +1036,33 @@ internal static class LiveCompileScenarios
         var fresh = Compile(Request([], [Mat(Slot(TextureType.Normal, "n.png"))]));
         Require(fresh.Files.ContainsKey(WriteConflict.KeyFor(OptionRef.Default, composed)),
             $"live compile: a new texture is written where a build writes it ({string.Join(", ", fresh.Files.Keys)})");
+    }
+
+    /// <summary> A material another mod provides gets no .mtrl; its textures are written at the paths typed for them. </summary>
+    private static void ProvidedMaterialWritesOnlyTextures()
+    {
+        const string typed = "chara/human/c0101/obj/body/b0001/texture/made_up_body_n.tex";
+        var normal = Slot(TextureType.Normal, "n.png");
+        normal.GamePath = typed;
+        var mat = Mat(normal);
+        mat.Provided = true;
+        var compile = Compile(Request([], [mat]));
+        Require(compile.Files.Values.All(r => r.Authored == null) && compile.Files.ContainsKey(WriteConflict.KeyFor(OptionRef.Default, typed)),
+            $"live compile: a provided material writes only its textures ({string.Join(", ", compile.Files.Keys)})");
+    }
+
+    /// <summary> A Bibo+ or Gen3 skin's textures default to the paths that body mod's materials read; a typed path wins. </summary>
+    private static void BodyModSkinPaths()
+    {
+        var body = new FeatureSubject(SubjectKind.Body, new RaceGender(PlayerRace.Midlander, PlayerGender.Female), 1);
+        var diffuse = Slot(TextureType.Diffuse, "d.png");
+        MaterialSetup Skin(string name) => new() { Name = name, ShaderType = ShaderType.Skin };
+        var bibo = MaterialCopy.WrittenPath(body, Skin("mt_c0201b0001_bibo"), diffuse);
+        var gen3 = MaterialCopy.WrittenPath(body, Skin("mt_c0201b0001_b"), Slot(TextureType.Mask, "m.png"));
+        Require(bibo == "chara/bibo_mid_base.tex" && gen3 == "chara/human/c0201/obj/body/b0001/texture/tfgen3midf_mask.tex",
+            $"skin paths: a body mod's skin is written where its material reads it ({bibo}, {gen3})");
+        diffuse.GamePath = "chara/made_up.tex";
+        Require(MaterialCopy.WrittenPath(body, Skin("mt_c0201b0001_bibo"), diffuse) == "chara/made_up.tex", "skin paths: a typed path wins");
     }
 
     private static void MaterialPointsAtTextures()

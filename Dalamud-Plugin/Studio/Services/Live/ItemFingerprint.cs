@@ -75,8 +75,13 @@ internal static class ItemFingerprint
             meta[nameof(ItemMeta.VanillaModelsOff)] = new JArray(off.Select(t => t.ToString()).Order(StringComparer.Ordinal));
         if (meta[nameof(ItemMeta.EstByRace)] is JObject est)
             meta[nameof(ItemMeta.EstByRace)] = new JObject(est.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
+        if (meta[nameof(ItemMeta.CoveredEqp)] is JObject covered)
+            meta[nameof(ItemMeta.CoveredEqp)] = new JObject(covered.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
         if (meta[nameof(ItemMeta.InPlaces)] is JArray places)
         {
+            foreach (var rows in places.Children<JObject>())
+                if (rows[nameof(PlaceMeta.CoveredEqp)] is JObject placeCovered)
+                    rows[nameof(PlaceMeta.CoveredEqp)] = new JObject(placeCovered.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
             foreach (var rows in places.Children<JObject>())
                 if (rows[nameof(PlaceMeta.EstByRace)] is JObject placeEst)
                     rows[nameof(PlaceMeta.EstByRace)] = new JObject(placeEst.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));

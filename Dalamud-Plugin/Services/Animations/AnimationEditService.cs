@@ -38,8 +38,6 @@ internal sealed partial class AnimationEditService : IDisposable
     private readonly Task keptLayers;
     // What the saves of the latest Save every actor batch read and wrote (see BatchSources): one batch runs at a time.
     private (Guid Id, BatchSources Sources)? latestBatch;
-    // The instant startup jobs of this session, by id: their journals read as timeline saves, so the save history is told.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> instantStartups = new();
     // The save history's writes from journal saves, off the saving thread.
     private readonly History.HistoryWriteQueue historyWrites = new();
     public AnimationObserver Observer { get; }
@@ -113,7 +111,7 @@ internal sealed partial class AnimationEditService : IDisposable
                 if (journal.State is not ("Completed" or "Undone" or "FilesUndone"))
                     return;
                 Action<History.HistoryLog>? change;
-                try { change = History.AnimationHistory.Change(journal, recovery, instantStartups.ContainsKey(journal.Id), DateTimeOffset.UtcNow); }
+                try { change = History.AnimationHistory.Change(journal, recovery, journal.WindUp, DateTimeOffset.UtcNow); }
                 catch (Exception error)
                 {
                     Warn(error);

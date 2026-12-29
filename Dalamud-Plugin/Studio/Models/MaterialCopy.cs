@@ -25,6 +25,8 @@ internal static class MaterialCopy
         copy.Name = UniqueName(taken.ToList(), RetargetName(source.Name, from, to));
         copy.IsOptionCopy = false;
         copy.CopiedFrom = null;
+        // A copy under another name or on another item is a material nobody provides, so it is written.
+        copy.Provided &= from.Key == to.Key && copy.Name == source.Name;
         // The paths an open mod has the original at say which folder its item's models look in: a copy on
         // that item is written beside them under its new name, one on another item in that item's own folder.
         if (from.Key != to.Key)
@@ -47,11 +49,14 @@ internal static class MaterialCopy
         return copy;
     }
 
-    /// <summary>The game path a slot's own texture is written at: the one an open mod has it at, else the one composed from its material's name.</summary>
-    private static string WrittenPath(PortSubject subject, MaterialSetup material, TextureSlot slot)
-        => string.IsNullOrWhiteSpace(slot.GamePath)
-            ? subject.TextureGamePath(MaterialNaming.ComposeTextureName(material.Name, slot.Postfix))
-            : PathNormalizer.GamePath(slot.GamePath);
+    /// <summary>The game path a slot's own texture is written at: the slot's own (typed, or the one an open mod has it at), else <see cref="DefaultPath"/>.</summary>
+    internal static string WrittenPath(PortSubject subject, MaterialSetup material, TextureSlot slot)
+        => string.IsNullOrWhiteSpace(slot.GamePath) ? DefaultPath(subject, material, slot) : PathNormalizer.GamePath(slot.GamePath);
+
+    /// <summary>A body mod's own path for its skin material, else the one composed from the material's name.</summary>
+    internal static string DefaultPath(PortSubject subject, MaterialSetup material, TextureSlot slot)
+        => SkinMaterials.TexturePath(subject, material, slot.Type)
+           ?? subject.TextureGamePath(MaterialNaming.ComposeTextureName(material.Name, slot.Postfix));
 
     /// <summary>
     /// A copy of <paramref name="source"/> under the same name, going into <paramref name="place"/>:

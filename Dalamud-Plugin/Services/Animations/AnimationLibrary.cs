@@ -19,10 +19,10 @@ internal sealed record AnimationLibraryItem(AnimationLibraryGroup Group, ushort 
     bool Face = false, bool Loop = false, ushort StartOf = 0);
 
 /// <summary>
-/// Everything the loader offers, from the Emote and ActionTimeline sheets: emotes with their sitting
+/// Everything the loader offers from the game sheets: emotes with their sitting
 /// and upper-body versions and the one the game plays without a target (/dote alone), the dances and cheers, the standing idles and the ground, chair and bed poses numbered as
 /// /changepose cycles them (each with the start that plays before it), every movement track, the expressions, and every other timeline by its
-/// key (a few by name, such as Teleport and Return). The poses come from the hidden emotes /changepose plays, so a new pose appears by itself.
+/// name or key. The poses come from the hidden emotes /changepose plays, so a new pose appears by itself.
 /// </summary>
 internal static class AnimationLibrary
 {
@@ -103,7 +103,7 @@ internal static class AnimationLibrary
             row.TextCommand.IsValid ? row.TextCommand.Value.Command.ExtractText() : string.Empty,
             row.EmoteCategory.IsValid ? row.EmoteCategory.Value.Name.ExtractText() : string.Empty,
             [.. row.ActionTimeline.Select(t => t.RowId is > 0 and <= ushort.MaxValue ? (ushort)t.RowId : (ushort)0)])).ToArray();
-        return Build(timelines, emotes, Empty(data, timelines, emotes));
+        return Build(timelines, emotes, Empty(data, timelines, emotes), OtherAnimationNames.Read(data, emotes));
     }
 
     /// <summary>
@@ -139,7 +139,7 @@ internal static class AnimationLibrary
     /// play nothing and are left out.
     /// </summary>
     public static ImmutableArray<AnimationLibraryItem> Build(IEnumerable<TimelineRow> timelineRows, IEnumerable<EmoteRow> emoteRows,
-        IReadOnlySet<ushort>? empty = null)
+        IReadOnlySet<ushort>? empty = null, OtherAnimationNames? otherNames = null)
     {
         var timelines = new Dictionary<ushort, TimelineRow>();
         foreach (var row in timelineRows)
@@ -231,13 +231,14 @@ internal static class AnimationLibrary
         foreach (var (id, name) in AnimationCatalog.Movement.OrderBy(pair => pair.Key))
             Add(AnimationLibraryGroup.Movement, id, name, timelines.TryGetValue(id, out var row) ? row.Key : string.Empty);
 
-        // Every other timeline: the known ones by name first (Teleport, Return), then the rest by key.
-        foreach (var row in timelines.Values.OrderBy(row => !KnownNames.ContainsKey(row.Key)).ThenBy(row => row.Key, StringComparer.Ordinal)
-                     .ThenBy(row => row.Id))
-            if (!listed.Contains(row.Id) && empty?.Contains(row.Id) != true)
-                items.Add(new AnimationLibraryItem(AnimationLibraryGroup.Other, row.Id, TimelineName(row.Key),
-                    $"#{row.Id.ToString(CultureInfo.InvariantCulture)} · {row.Key}", row.Key,
-                    AnimationCatalog.IsExpressionKey(row.LoadType, row.Key), row.Loops));
+        // Keep the explicit names (Teleport, Return), then list named actions together and the rest by key.
+        var others = timelines.Values.Where(row => !listed.Contains(row.Id) && empty?.Contains(row.Id) != true)
+            .Select(row => (Row: row, Name: KnownNames.GetValueOrDefault(row.Key) ?? otherNames?.Find(row.Id)));
+        foreach (var (row, name) in others.OrderBy(item => item.Name == null).ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
+                     .ThenBy(item => item.Row.Key, StringComparer.Ordinal).ThenBy(item => item.Row.Id))
+            items.Add(new AnimationLibraryItem(AnimationLibraryGroup.Other, row.Id, name ?? KeyName(row.Key),
+                $"#{row.Id.ToString(CultureInfo.InvariantCulture)} · {row.Key}", row.Key,
+                AnimationCatalog.IsExpressionKey(row.LoadType, row.Key), row.Loops));
         return [.. items.OrderBy(item => item.Group)];
     }
 

@@ -92,6 +92,9 @@ internal static class NodeRules
             NodeOrigin.Here      => scene.Draft ? "Sets this file"
                                   : scene.Kind == NodeSceneKind.Group && card.Places.Count > 1
                                       ? "Replaces this file in " + Joined(card.Places.Select(place => place.Short))
+                                  // One node of the whole mod's view stands for the file wherever it is used.
+                                  : scene.Kind == NodeSceneKind.Files && card.UsedBy is { Count: > 1 } usedBy
+                                      ? $"Replaces this file in all {usedBy.Count} options"
                                       : "Replaces this file",
             NodeOrigin.Elsewhere => card.From is { } from ? "Replaces this file in " + from.Label : "Replaces this file",
             NodeOrigin.Beneath   => "Sets this file in this option",

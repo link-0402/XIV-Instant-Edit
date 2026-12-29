@@ -110,6 +110,10 @@ internal static class FreeSetScenarios
         occupied.Idle.Wait();
         Require(!occupied.Unknown && occupied.IsChanged("Cotton Shirt"), "it is asked again after a while");
 
+        int revision = occupied.Revision;
+        occupied.Need(null);
+        Require(!occupied.Ready && occupied.Revision != revision && !occupied.IsChanged("Cotton Shirt"),
+            "losing the collection invalidates cached item filters");
         var other = (Guid.NewGuid(), "Other");
         occupied.Need(other);
         Require(!occupied.Ready || occupied.CollectionName == "Other", "another collection's items aren't shown while it is read");

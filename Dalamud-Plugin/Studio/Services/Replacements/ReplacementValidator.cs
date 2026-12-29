@@ -175,7 +175,12 @@ internal static class ReplacementValidator
     private static void ValidateAuthored(Models.Project.ResourceReplacement replacement, MaterialSetup material, string path,
         Target target, string who, ImageFileCache images, List<PortIssue> issues)
     {
-        if (!replacement.CloneGameMaterial && !replacement.CloneModMaterial
+        if (material.SourcePath.Length > 0)
+        {
+            if (!File.Exists(material.SourcePath))
+                issues.Add(new(Severity.Error, target, $"{who}: {Path.GetFileName(material.SourcePath)} no longer exists."));
+        }
+        else if (!replacement.CloneGameMaterial && !replacement.CloneModMaterial
             && MaterialPresetLibrary.FindPresetPath(material.ShaderType, material.Textures.Select(t => t.Type).ToHashSet()) == null)
             issues.Add(new(Severity.Error, target,
                 $"{who}: no bundled {ShaderInfo.DisplayName(material.ShaderType)} preset matches these texture slots."));

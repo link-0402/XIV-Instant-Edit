@@ -271,6 +271,21 @@ internal static class AnimationPreviewRules
         : bodyPlayed && !bodyDrawn ? RedrawStep.Release : RedrawStep.None;
 
     /// <summary>
+    /// Updates a stop waits before it plays the actor's own base again (<see cref="OwedBase"/>). A stop is often followed by a play one or
+    /// two updates later (Live turned on over the playing clip, a click in the animation list).
+    /// </summary>
+    public const int BaseWait = 5;
+
+    /// <summary>
+    /// What a stop's owed base play does this update. Played inside the stop, the base's control can come a frame after the control of the
+    /// next clip's play: the game then blends to the base, and the clip is off the character for about 0.6 s, or for good while GPose's motion
+    /// is paused (measured 2026-12-26). So the base waits <paramref name="waited"/> updates, which a new body play ends. It is dropped once
+    /// the actor is gone or something else gave it another base (<paramref name="ours"/>), and plays at once when a redraw takes the body.
+    /// </summary>
+    public static OwedBaseStep OwedBase(int waited, bool ours, bool bodyDrawn) =>
+        !ours ? OwedBaseStep.Drop : waited >= BaseWait || !bodyDrawn ? OwedBaseStep.Play : OwedBaseStep.Wait;
+
+    /// <summary>
     /// The EmoteMode an ActionTimeline key sits or lies in: 1 on the ground, 2 in a chair, 3 in bed, else 0. These are
     /// the ground, chair and bed poses, their starts, and the emotes' versions there (emote/j_clap, emote/s_doze).
     /// </summary>
@@ -283,6 +298,14 @@ internal static class AnimationPreviewRules
     private static readonly Regex GroundKey = new(@"^(emote/(jmn|j_.+)|event_base/event_base_ground_start)$", RegexOptions.CultureInvariant);
     private static readonly Regex ChairKey = new(@"^(emote/(sit|s_.+)|event_base/event_base_chair_start)$", RegexOptions.CultureInvariant);
     private static readonly Regex BedKey = new(@"^emote/(l_.+|bed_.+)$", RegexOptions.CultureInvariant);
+}
+
+/// <summary>What a stop's owed base play does this update (<see cref="AnimationPreviewRules.OwedBase"/>).</summary>
+internal enum OwedBaseStep
+{
+    Wait,
+    Play,
+    Drop,
 }
 
 /// <summary>A playback's step on a frame of its actor's redraw (<see cref="AnimationPreviewRules.Redraw"/>).</summary>

@@ -1516,7 +1516,7 @@ internal sealed partial class ModSession : ISetUpSession, IItemShelf
         var models = AddedItemModels.Paths(subject, subject.MultiRace ? _host.GameData.GetNativeRaces(subject) : Array.Empty<RaceGender>());
         if (models.Count == 0 && subject is GearSubject)
             models = new[] { PlayerGender.Male, PlayerGender.Female }.Select(g => PathNormalizer.GamePath(subject.ModelGamePath(RaceInfo.BaseFor(g)))).ToList();
-        if (models.Count == 0 && subject is not AnimationSubject)
+        if (models.Count == 0 && subject is not AnimationSubject && !subject.MaterialsOnly)
         {
             Notify($"The game has no model for {subject.DisplayName}.", Severity.Warning);
             return null;
@@ -1532,8 +1532,12 @@ internal sealed partial class ModSession : ISetUpSession, IItemShelf
         Project.Sidecar.AddedItems.Add(item);
         Project.MarkSidecarDirty();
         Revision++;
+        if (subject is FeatureSubject { StartSkin: { } skin })
+            StartSkins[subject.Key] = skin;
         Notify(subject is AnimationSubject
             ? $"Added {subject.DisplayName} to the mod. Add its animation files to its setup."
+            : subject.MaterialsOnly
+            ? $"Added {subject.DisplayName} to the mod. Drop your textures onto its material."
             : $"Added {subject.DisplayName} to the mod. Drop your files onto its models, materials and textures.", Severity.Info);
         FocusItem(item);
         return item;
@@ -1554,6 +1558,12 @@ internal sealed partial class ModSession : ISetUpSession, IItemShelf
         Revision++;
         return true;
     }
+
+    /// <summary>
+    /// The skin material each face or body just added starts with, by item: the window puts it on the item once the
+    /// item is read from the mod.
+    /// </summary>
+    public Dictionary<uint, SkinKind> StartSkins { get; } = new();
 
     /// <summary>The option the item browser adds items into.</summary>
     public OptionRef AddInto { get; set; }
@@ -2307,6 +2317,9 @@ internal sealed partial class ModSession : ISetUpSession, IItemShelf
 
     /// <summary>Copies a local file into the mod once, for the file several options have at the game path (see <see cref="ModEditor.ReplaceFile(string, IReadOnlyList{OptionRef}, string)"/>).</summary>
     public void ReplaceFile(string gamePath, IReadOnlyList<OptionRef> options, string source) => _editor.ReplaceFile(gamePath, options, source);
+
+    /// <summary>Copies a local file over one of the mod's files, for every entry using it (see <see cref="ModEditor.ReplaceFileEverywhere"/>).</summary>
+    public void ReplaceFileEverywhere(string relPath, string source) => _editor.ReplaceFileEverywhere(relPath, source);
 
     /// <summary>Why the mod's options, groups and entries stay as they are just now (see <see cref="ModEditor.EntriesBlock"/>); null when they can change.</summary>
     public string? EntriesBlock => _editor.EntriesBlock;

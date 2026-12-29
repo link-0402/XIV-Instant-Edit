@@ -129,11 +129,11 @@ internal static class HistoryPlanner
             var touches = path.ToList();
             // A batch undo that stopped part-way leaves the files it reached as they were before the batch; the undo skips those saves.
             var takenBack = touches[0].Step.Entry.Source == HistorySource.AnimationBatch && Same(Current(path.Key), touches[0].Effect.Before);
-            if (!takenBack && !Same(Current(path.Key), touches[0].Effect.After))
+            if (!takenBack && !Leaves(touches[0].Step, touches[0].Effect, Current(path.Key)))
                 Change(touches[0].Step, touches[0].File, path.Key);
             // Neighbouring writes that don't meet: something wrote between them, and undoing the older one overwrites it.
             for (var i = 0; i + 1 < touches.Count; i++)
-                if (!Same(touches[i + 1].Effect.After, touches[i].Effect.Before))
+                if (!Leaves(touches[i + 1].Step, touches[i + 1].Effect, touches[i].Effect.Before))
                     Change(touches[i + 1].Step, touches[i].File, path.Key);
         }
 
@@ -164,7 +164,16 @@ internal static class HistoryPlanner
     /// <summary>One entry of the undo: the files it checks (a texture row's with the backup and before-hash of the save it goes back to before).</summary>
     private sealed record Step(HistoryEntry Entry, IReadOnlyList<HistoryFile> Files, DateTimeOffset Since, int? Save);
 
-    private readonly record struct Effect(string Path, string Before, string After);
+    /// <summary>What a write did to a path; <paramref name="MovedAway"/> for where a moved file was.</summary>
+    private readonly record struct Effect(string Path, string Before, string After, bool MovedAway = false);
+
+    /// <summary>
+    /// Whether a step's write leaves <paramref name="hash"/> at its path. An animation save to a fresh file keeps the old one, as it was,
+    /// while the mod maps it elsewhere (another race's or emote's path), and its undo takes the old file there or gone.
+    /// </summary>
+    private static bool Leaves(Step step, Effect effect, string hash)
+        => Same(hash, effect.After) ||
+           effect.MovedAway && step.Entry.Source is (HistorySource.Animation or HistorySource.AnimationBatch) && Same(hash, effect.Before);
 
     private static Step TextureStep(HistoryEntry entry, int save)
     {
@@ -191,7 +200,7 @@ internal static class HistoryPlanner
         var before = file.PreviousRelativePath is { } previous ? Full(Path.Combine(file.ModRoot, file.ModDirectory, previous)) : after;
         return Same(before, after)
             ? [new Effect(after, file.BeforeHash, file.AfterHash)]
-            : [new Effect(before, file.BeforeHash, string.Empty), new Effect(after, string.Empty, file.AfterHash)];
+            : [new Effect(before, file.BeforeHash, string.Empty, MovedAway: true), new Effect(after, string.Empty, file.AfterHash)];
     }
 
     /// <summary>The full paths a file's save touched: where it is, and where it was for a move.</summary>

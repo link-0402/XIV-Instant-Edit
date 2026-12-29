@@ -66,6 +66,12 @@ public class StudioProject
     /// </summary>
     public List<AddedItem> AddedItems { get; set; } = new();
 
+    /// <summary>
+    /// Builder materials provided elsewhere (<see cref="MaterialSetup.Provided"/>): no file of the mod stands for one,
+    /// so this is all a mod window can read it back from.
+    /// </summary>
+    public List<ProvidedMaterial> ProvidedMaterials { get; set; } = new();
+
     public ProjectUiState Ui { get; set; } = new();
 
     // ── Read from older sidecars only ────────────────────────────────────────
@@ -115,7 +121,7 @@ public class StudioProject
     /// <summary>Whether there is nothing left worth keeping: no replacement, and nothing written by one.</summary>
     [JsonIgnore]
     public bool IsEmpty => Replacements.Count == 0 && Ledger.Files.Count == 0 && AddedItems.Count == 0 && AdoptedCopies.Count == 0
-                           && Manipulations.Count == 0 && OwnedGroups.Count == 0 && Ledger.Manipulations.Count == 0 && Ledger.Groups.Count == 0;
+                           && ProvidedMaterials.Count == 0 && Manipulations.Count == 0 && OwnedGroups.Count == 0 && Ledger.Manipulations.Count == 0 && Ledger.Groups.Count == 0;
 
     /// <summary>
     /// Lets go of port set-ups an older sidecar holds: their local source paths are forgotten, and
@@ -759,6 +765,7 @@ internal static class SourceLinks
             replacement.Dyeable = Mapped(dyeable, $"{key}|dye", map);
         if (replacement.Authored is not { } material)
             return;
+        material.SourcePath = map($"{key}|mtrl", material.SourcePath);
         for (int i = 0; i < material.Textures.Count; i++)
             VisitSlot(material.Textures[i], $"{key}|{i}|{material.Textures[i].Type}", map);
     }

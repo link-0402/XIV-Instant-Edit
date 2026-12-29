@@ -27,6 +27,16 @@ public class ItemMeta
     /// </summary>
     public bool EqpIsDefault { get; set; }
 
+    /// <summary>
+    /// EQP entries of the item's set for other slots it covers (a top without Show legs takes the legs' flags from its own
+    /// set, see <see cref="EqpInfo.Covered"/>): each is written beside the item's own. A slot not listed keeps the game's.
+    /// </summary>
+    public Dictionary<EquipSlot, ulong> CoveredEqp { get; set; } = new();
+
+    /// <summary>Takes a place's own EQP entries as the item's.</summary>
+    internal void TakeEqp(PlaceMeta rows)
+        => (EqpEntry, EqpIsDefault, CoveredEqp) = (rows.EqpEntry, rows.EqpIsDefault, new(rows.CoveredEqp));
+
     /// <summary>The EQP entry the user chose (null for the game's own): written whether or not the item has work.</summary>
     public void SetEqp(ulong? entry)
     {
@@ -48,9 +58,10 @@ public class ItemMeta
     {
         bool Has(string race) => models.Any(m => m.RaceGender.RaceCode == race);
         return EqpEntry != null && !EqpIsDefault
+               || CoveredEqp.Count > 0
                || VanillaModelsOff.Any(race => !Has(race))
                || EstByRace.Any(row => row.Value != 0 && Has(row.Key))
-               || InPlaces.Exists(p => p.OwnEqp && !p.EqpIsDefault || p.EstByRace.Keys.Any(Has));
+               || InPlaces.Exists(p => p.OwnEqp && (!p.EqpIsDefault || p.CoveredEqp.Count > 0) || p.EstByRace.Keys.Any(Has));
     }
 
     /// <summary>
@@ -97,7 +108,7 @@ public class ItemMeta
     /// <summary>The rows <paramref name="place"/> sets itself, or null when it has none.</summary>
     public PlaceMeta? In(string? place) => InPlaces.Find(p => string.Equals(p.Place, place ?? string.Empty, StringComparison.OrdinalIgnoreCase));
 
-    public bool IsEmpty => EqpEntry == null && EstByRace.Count == 0 && string.IsNullOrEmpty(Option) && VanillaModelsOff.Count == 0 && Effect == null
+    public bool IsEmpty => EqpEntry == null && CoveredEqp.Count == 0 && EstByRace.Count == 0 && string.IsNullOrEmpty(Option) && VanillaModelsOff.Count == 0 && Effect == null
                            && Parts == null && InPlaces.Count == 0;
 
     public ItemMeta Clone() => new()
@@ -106,6 +117,7 @@ public class ItemMeta
         Parts            = Parts?.Clone(),
         EqpEntry         = EqpEntry,
         EqpIsDefault     = EqpIsDefault,
+        CoveredEqp       = new(CoveredEqp),
         EstByRace        = EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),
         Option           = Option,
         VanillaModelsOff = new HashSet<string>(VanillaModelsOff),
@@ -140,6 +152,13 @@ public class PlaceMeta
     /// </summary>
     public bool OwnEqp { get; set; }
 
+    /// <summary>As <see cref="ItemMeta.CoveredEqp"/>; only with <see cref="OwnEqp"/>. A slot not listed takes the item's.</summary>
+    public Dictionary<EquipSlot, ulong> CoveredEqp { get; set; } = new();
+
+    /// <summary>Takes a copy of the item's EQP entries as this place's own.</summary>
+    internal void TakeEqp(ItemMeta item)
+        => (EqpEntry, EqpIsDefault, OwnEqp, CoveredEqp) = (item.EqpEntry, item.EqpIsDefault, true, new(item.CoveredEqp));
+
     /// <summary>Skeleton ids for hair by race code, as <see cref="ItemMeta.EstByRace"/>.</summary>
     public Dictionary<string, ushort> EstByRace { get; set; } = new();
 
@@ -152,6 +171,7 @@ public class PlaceMeta
         EqpEntry     = EqpEntry,
         EqpIsDefault = EqpIsDefault,
         OwnEqp       = OwnEqp,
+        CoveredEqp   = new(CoveredEqp),
         EstByRace    = EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),
     };
 }

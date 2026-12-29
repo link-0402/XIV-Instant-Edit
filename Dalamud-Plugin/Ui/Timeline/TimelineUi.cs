@@ -31,10 +31,10 @@ internal static class TimelineUi
 
     public static FontAwesomeIcon LayerIcon(MotionLayerKind kind) => LayerIcons[Math.Min((int)kind, LayerIcons.Length - 1)];
 
-    /// <summary>A balance layer's Allowed Drift presets, least first.</summary>
+    /// <summary>A balance layer's Allowed Lift presets, least first.</summary>
     public static readonly PinSensitivity[] Drifts = [PinSensitivity.Strict, PinSensitivity.Normal, PinSensitivity.Loose];
 
-    /// <summary>An Allowed Drift preset's name: Small holds the least, Large the most.</summary>
+    /// <summary>An Allowed Lift preset's name: Small counts the fewest feet as down, Large the most.</summary>
     public static string Drift(PinSensitivity drift) => drift switch
     {
         PinSensitivity.Strict => "Small",

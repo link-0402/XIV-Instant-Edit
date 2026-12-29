@@ -62,6 +62,17 @@ internal sealed class RecentEditsPage(TimelineSession session, Func<IEnumerable<
             f.EveryMapping && string.Equals(f.Target, open.Resource.ResolvedPath, StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>
+    /// The wind-up Undo last save takes back for the open timeline, made for its loop or written over its startup: the newest save of the clip
+    /// that stands in <paramref name="journals"/>, when that is a wind-up and newer than the window's own last save
+    /// (<paramref name="lastSaveUtc"/>, null without one). Null otherwise.
+    /// </summary>
+    internal static AnimationEditJournal? WindUpToUndo(IEnumerable<AnimationEditJournal> journals, AnimationTimelineSource open, DateTime? lastSaveUtc) =>
+        journals.Where(journal => journal is { State: "Completed", LayersOnly: false } &&
+                (EditsFile(journal, open) || journal.WindUp && journal.Request.Capture.CollectionId == open.Capture.CollectionId &&
+                    string.Equals(journal.Request.Capture.Clip.GamePath, open.Resource.GamePath, StringComparison.Ordinal)))
+            .MaxBy(journal => journal.CreatedUtc) is { WindUp: true } windUp && (lastSaveUtc is not { } last || windUp.CreatedUtc > last) ? windUp : null;
+
+    /// <summary>
     /// Why <paramref name="journal"/> can't be undone now, or null: <paramref name="open"/> are the workspaces showing a clip it wrote (each
     /// session with its actor's preset), whose unsaved changes the undo's read would lose, and whose save running it would race.
     /// <paramref name="own"/> is this page's session.

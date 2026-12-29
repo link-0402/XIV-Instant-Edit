@@ -8,6 +8,7 @@ using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Live;
 using InstantEdit.Studio.Services.Project;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace InstantEdit.Studio.Models;
@@ -216,7 +217,7 @@ internal sealed class ModStore : IPackStore
                 if (!Same(rows.Place, home))
                     continue;
                 if (rows.OwnEqp)
-                    (item.Meta.EqpEntry, item.Meta.EqpIsDefault) = (rows.EqpEntry, rows.EqpIsDefault);
+                    item.Meta.TakeEqp(rows);
                 foreach (var (race, id) in rows.EstByRace)
                     item.Meta.EstByRace[race] = id;
                 item.Meta.InPlaces.Remove(rows);
@@ -500,7 +501,7 @@ internal sealed class ModStore : IPackStore
         _readMetaRevision = meta.Revision;
         try
         {
-            Read = ModItemReader.Read(graph, meta, project.Sidecar.AddedItems, _catalog);
+            Read = ModItemReader.Read(graph, meta, project.Sidecar.AddedItems, _catalog, project.Sidecar.ProvidedMaterials);
         }
         catch (Exception ex)
         {
@@ -599,13 +600,14 @@ internal sealed class ModStore : IPackStore
 
         var merged = new List<PortItem>();
         var read = new HashSet<uint>();
-        foreach (var item in Read.Items)
+        foreach (var asRead in Read.Items)
         {
-            if (_removed.ContainsKey(item.Key))
+            if (_removed.ContainsKey(asRead.Key))
                 continue;
-            read.Add(item.Key);
+            read.Add(asRead.Key);
+            var item = mine.TryGetValue(asRead.Key, out var kept) ? WithUnwritten(asRead, kept) : asRead;
             var readPrint = Fingerprint(item, readRefs);
-            if (mine.TryGetValue(item.Key, out var kept))
+            if (kept != null)
             {
                 var keptPrint = Fingerprint(kept, mineRefs);
                 if (keptPrint == readPrint || Hold.Keeps(item.Key, keptPrint, readPrint))
@@ -630,6 +632,22 @@ internal sealed class ModStore : IPackStore
             if (!read.Contains(item.Key) && Hold.Keeps(item.Key, Fingerprint(item, mineRefs), string.Empty))
                 merged.Add(item);
         return merged;
+    }
+
+    /// <summary>
+    /// An item as read, with the materials the window has of it that no file of the mod stands for yet: one without a texture
+    /// isn't written, so the read never has it, and it stays until it has one or is removed.
+    /// </summary>
+    private static PortItem WithUnwritten(PortItem read, PortItem kept)
+    {
+        var unwritten = kept.Materials.Where(m => m.ModPaths.Count == 0 && m.FromMod.Length == 0 && m.FromGame.Length == 0 && m.SourcePath.Length == 0
+                                                  && !m.Textures.Exists(PortValidator.Filled)
+                                                  && !read.Materials.Exists(r => string.Equals(r.Name, m.Name, StringComparison.OrdinalIgnoreCase))).ToList();
+        if (unwritten.Count == 0)
+            return read;
+        var item = Copy(read);
+        item.Materials.AddRange(unwritten.Select(m => m.Clone()));
+        return item;
     }
 
     /// <summary>
@@ -701,6 +719,7 @@ internal sealed class ModStore : IPackStore
             if (!Hold.Moved(item.Key, print) || requests(item) is not { } request)
                 continue;
 
+            RememberProvided(project, item, inputs.OptionOf);
             var edited = LiveCompiler.Compile(request, inputs);
             var latest = Baseline(item.Key) ?? new LiveCompile();
             if (!_touched.TryGetValue(item.Key, out var touched))
@@ -757,6 +776,19 @@ internal sealed class ModStore : IPackStore
         if (changes.Count > 0)
             Steps.Edited(new SetUpStep(DateTimeOffset.UtcNow, changes.Count == 1
                 ? $"Set-up of {items.First(i => i.Key == changes[0].Key).Subject.DisplayName}" : $"Set-up of {changes.Count} items", changes));
+    }
+
+    /// <summary>The sidecar's records of the item's materials provided elsewhere, as it has them now.</summary>
+    private static void RememberProvided(ModProject project, PortItem item, Func<string?, OptionRef?> optionOf)
+    {
+        var now = item.Materials.Where(m => m.Provided).Select(m => ProvidedMaterial.Of(item, m, optionOf(m.Option ?? item.Meta.Option) ?? OptionRef.Default)).ToList();
+        var records = project.Sidecar.ProvidedMaterials;
+        var had = records.Where(p => p.Item == item.Key).ToList();
+        if (JsonConvert.SerializeObject(had) == JsonConvert.SerializeObject(now))
+            return;
+        records.RemoveAll(p => p.Item == item.Key);
+        records.AddRange(now);
+        project.MarkSidecarDirty();
     }
 
     /// <summary>
@@ -820,6 +852,8 @@ internal sealed class ModStore : IPackStore
         var name = items.Count == 1 ? items[0].Subject.DisplayName : $"{items.Count} items";
         if (!session.RemoveItemFiles(name, files.Distinct().ToList(), manipulations.Distinct().ToList(), groups, added))
             return false;
+        if (project.Sidecar.ProvidedMaterials.RemoveAll(p => keys.Contains(p.Item)) > 0)
+            project.MarkSidecarDirty();
         foreach (var key in keys)
         {
             _touched.Remove(key);
@@ -985,6 +1019,8 @@ internal sealed class ModStore : IPackStore
     /// <summary>The bundled preset a material is made from, read once per preset; null when it has none.</summary>
     private MtrlInfo? PresetTemplate(MaterialSetup mat)
     {
+        if (mat.SourcePath.Length > 0)
+            return MaterialFile.Read(mat.SourcePath, out _);
         if (MaterialPresetLibrary.FindPresetPath(mat) is not { } preset)
             return null;
         if (!_presetTemplates.TryGetValue(preset, out var template))

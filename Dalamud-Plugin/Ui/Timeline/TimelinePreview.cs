@@ -88,6 +88,9 @@ internal sealed class TimelinePreview : IPlayGroupMember, IPlaybackHands
 
     /// <summary>The warning while GPose's Face Camera turns the head.</summary>
     internal const string FaceCameraTurnsHead = "⚠ Face Camera is overriding head turns.";
+
+    /// <summary>The warning while GPose's own motion pause holds the playing clip still.</summary>
+    internal const string MotionPaused = "⚠ Motion is paused in GPose.";
     // The build's worker (StartPreview's callback) reads this copy, never the state: it is written with the state's field.
     private volatile int workerGeneration;
 
@@ -582,6 +585,10 @@ internal sealed class TimelinePreview : IPlayGroupMember, IPlaybackHands
         var underName = session.Playback.Active || state.Job ? content.Underlay?.Name : null;
         if (UnderlayRules.Note(underName, session.Source is { Standalone: true } || current.Document.Face != null, shown, state.Job) is { } under)
             notes.Add(new StatusNote("underlay", StatusKind.Notice, under));
+
+        // GPose's own pause holds whatever plays on its first frame.
+        if (session.Playback.MotionPaused())
+            notes.Add(new StatusNote("motion-paused", StatusKind.Warning, MotionPaused, "Resume motion", session.Playback.ResumeMotion));
 
         // GPose's Face Camera turns the head after the animation, over the layers' head and neck turns.
         if (session.Playback.FaceCameraTurnsHead())

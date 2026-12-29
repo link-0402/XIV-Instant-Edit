@@ -569,8 +569,7 @@ internal static class SetupSceneBuilder
 
     /// <summary>The game path a slot's own texture is written at: the one the mod has it at, else the one composed from its material's name.</summary>
     public static string WrittenPath(PortItem item, MaterialSetup material, TextureSlot slot)
-        => PathNormalizer.GamePath(!string.IsNullOrWhiteSpace(slot.GamePath) ? slot.GamePath
-            : item.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(material.Name, slot.Postfix)));
+        => PathNormalizer.GamePath(MaterialCopy.WrittenPath(item.Subject, material, slot));
 
     /// <summary>Whether Build writes a file for a slot: not one that reads another's, and not the diffuse a dyeable material is made from.</summary>
     public static bool Writes(MaterialSetup material, TextureSlot slot) => !slot.IsShared && !ReferenceEquals(slot, DyeableSetup.DiffuseOf(material));
@@ -880,8 +879,8 @@ internal static class SetupSceneBuilder
                 var files = slot.VariantPaths.Count > 0 ? slot.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList() : _session.VariantFiles(slot).ToList();
                 if (files.Count > 0)
                 {
-                    var keys = PortSession.VariantKeys(files, slot.VariantNames);
-                    return (string.Join(", ", files.Select(file => keys[file])), $"Variants · {files.Count} file(s)", NodeOrigin.Here);
+                    var names = _session.VariantOptionNames(slot, files);
+                    return (string.Join(", ", files.Select(file => names[file])), $"Variants · {files.Count} file(s)", NodeOrigin.Here);
                 }
                 return string.IsNullOrWhiteSpace(slot.SourcePath)
                     ? ("No variant files", "Drop images here", NodeOrigin.Empty)
@@ -905,7 +904,7 @@ internal static class SetupSceneBuilder
         {
             var part = new Part
             {
-                Id = $"mat{index}", Kind = NodeKind.Material, Title = material.Name, Sub = ShaderInfo.DisplayName(material.ShaderType),
+                Id = $"mat{index}", Kind = NodeKind.Material, Title = material.Name, Sub = material.Provided ? "Provided elsewhere" : ShaderInfo.DisplayName(material.ShaderType),
                 Tag = new Target(TargetKind.Material, _item.Key, index), Place = _split ? _session.PlaceOf(_item, material) : null,
             };
             for (int t = 0; t < material.Textures.Count; t++)
@@ -992,7 +991,7 @@ internal static class SetupSceneBuilder
             if (model.UseVariants)
                 return model.VariantPaths.Count == 0
                     ? ("Variants · no files set", NodeOrigin.Empty)
-                    : ($"Variants · {model.VariantPaths.Count} file(s): {string.Join(", ", PortSession.VariantNames(model.VariantPaths, model.VariantNames))}", NodeOrigin.Here);
+                    : ($"Variants · {model.VariantPaths.Count} file(s): {string.Join(", ", _session.VariantNames(model, model.VariantPaths))}", NodeOrigin.Here);
             if (string.IsNullOrWhiteSpace(model.SourcePath))
                 return ("No model file set — drop a .mdl here", NodeOrigin.Empty);
             return ($"Model · {Path.GetFileName(model.SourcePath)}", NodeOrigin.Here);

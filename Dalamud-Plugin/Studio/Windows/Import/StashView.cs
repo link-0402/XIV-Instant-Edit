@@ -19,7 +19,7 @@ namespace InstantEdit.Studio.Windows.Import;
 /// The import window's file stash: every extraction under the output folder, every folder Blender
 /// saved models into, and every folder of loose files the user opened, on the left; the picked one's
 /// files on the right, by kind and, for textures, by purpose. Every row drags onto a
-/// texture or model tile of the build window or a mod window; a material's textures can also be
+/// matching node of the build window or a mod window; a material's textures can also be
 /// put into the build window's selected material in one go. Folders can be merged to read as one
 /// (a model in one, its textures in another), here and when a model's materials are set up.
 /// </summary>
@@ -189,11 +189,13 @@ internal sealed class StashView
         });
     }
 
-    /// <summary>The tab to land on: the current one if this folder has anything for it, else textures or models.</summary>
+    /// <summary>Keep a populated tab, then prefer textures, then the first tab with rows.</summary>
     private void PickTab()
     {
-        if (_manifest != null && _manifest.Entries.All(e => e.Kind != _tab) && !(_tab == StashKind.Material && Listed(_manifest).Any()))
-            _tab = _manifest.Entries.Any(e => e.Kind == StashKind.Texture) ? StashKind.Texture : StashKind.Model;
+        if (_manifest is not { } manifest || manifest.TabCount(_tab) > 0)
+            return;
+        _tab = manifest.TabCount(StashKind.Texture) > 0 ? StashKind.Texture
+            : Tabs.FirstOrDefault(tab => manifest.TabCount(tab.Kind) > 0).Kind;
     }
 
     public void Draw(string outputDir)
@@ -500,7 +502,7 @@ internal sealed class StashView
         {
             if (_tab == StashKind.Material) DrawMaterials(_folder, _manifest);
             else if (_tab == StashKind.Texture) DrawTextures(_folder, _manifest);
-            else DrawRows(_folder, Visible(_manifest).Where(e => e.Kind == _tab).ToList());
+            else DrawRows(_folder, _manifest.FilesForTab(_tab, _search).ToList());
         }
         ImGui.EndChild();
     }
@@ -593,7 +595,7 @@ internal sealed class StashView
         for (int i = 0; i < Tabs.Length; i++)
         {
             var (kind, label, icon) = Tabs[i];
-            int count = kind == StashKind.Material ? Listed(manifest).Count() : manifest.Entries.Count(e => e.Kind == kind);
+            int count = manifest.TabCount(kind);
             bool active = _tab == kind;
             if (i > 0) ImGui.SameLine();
             ImGui.PushStyleColor(ImGuiCol.Button, active ? Theme.Accent with { W = 0.45f } : Theme.Band);
@@ -605,18 +607,9 @@ internal sealed class StashView
         ImGui.PopStyleVar();
     }
 
-    private IEnumerable<StashEntry> Visible(StashManifest manifest)
-    {
-        var q = _search.Trim();
-        return q.Length == 0
-            ? manifest.Entries
-            : manifest.Entries.Where(e => e.Path.Contains(q, StringComparison.OrdinalIgnoreCase)
-                                       || e.Groups.Any(g => g.Contains(q, StringComparison.OrdinalIgnoreCase)));
-    }
-
     private void DrawTextures(string folder, StashManifest manifest)
     {
-        var textures = Visible(manifest).Where(e => e.Kind == StashKind.Texture).ToList();
+        var textures = manifest.FilesForTab(StashKind.Texture, _search).ToList();
         if (textures.Count == 0)
         {
             Lu.Hint(_search.Length > 0 ? "No matching textures" : "No textures");
@@ -838,19 +831,25 @@ internal sealed class StashView
         ImGui.PopID();
     }
 
-    /// <summary>The materials with textures to show: one that is only a colour has none (see <see cref="StashMaterial.Color"/>).</summary>
-    private static IEnumerable<StashMaterial> Listed(StashManifest manifest) => manifest.Materials.Where(m => m.Textures.Count > 0);
-
     private void DrawMaterials(string folder, StashManifest manifest)
     {
-        var q = _search.Trim();
-        var materials = Listed(manifest).Where(m => q.Length == 0 || m.Name.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (materials.Count == 0)
+        var files = manifest.FilesForTab(StashKind.Material, _search).ToList();
+        var materials = manifest.TextureSets(_search).ToList();
+        if (files.Count == 0 && materials.Count == 0)
         {
-            Lu.HintWrapped(!Listed(manifest).Any()
+            Lu.HintWrapped(manifest.TabCount(StashKind.Material) == 0
                 ? "No materials found. The textures are on the Textures tab."
                 : "No matching materials");
             return;
+        }
+
+        if (files.Count > 0)
+        {
+            if (materials.Count > 0) Lu.Hint("Material files");
+            DrawRows(folder, files);
+            if (materials.Count == 0) return;
+            ImGui.Spacing();
+            Lu.Hint("Texture sets");
         }
 
         var target = _host.Pack.CurrentMaterial;

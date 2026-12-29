@@ -16,6 +16,7 @@ using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Nodes;
 using InstantEdit.Studio.Windows.UI;
+using LocalWidgets = InstantEdit.Ui.LocalWidgets;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
@@ -28,7 +29,8 @@ internal sealed record FilesItem(uint Key, IReadOnlyList<(OptionRef Option, stri
 /// <summary>
 /// The Files half of the Set-up view: every file in the mod's folder as nodes, whatever is picked on
 /// the left. That pick only marks its files. A node says which options use its file and leads to each
-/// of them; the one change made here is removing a file no option uses, through Check's own fix.
+/// of them; the changes made here are replacing a model or material, wherever it is used, and removing
+/// a file no option uses, through Check's own fix.
 /// </summary>
 internal sealed partial class ResourceTreeView
 {
@@ -276,7 +278,26 @@ internal sealed partial class ResourceTreeView
         GoTo(place, entry);
     }
 
-    /// <summary>What a node of the whole mod shows: its badges, thumbnail and issue mark. It takes no drop and starts no drag.</summary>
+    /// <summary>
+    /// Puts a local file in place of a model or material of the whole mod's view: everywhere it is used, as the node stands
+    /// for the file. One entry's file goes the way an option's view replaces it, which also knows its set-up.
+    /// </summary>
+    private void ReplaceInFiles(ResourceNode node, IReadOnlyList<ResourceNode> entries, string source)
+    {
+        if (entries.Count > 1 && ResourceKinds.Accepts(node.GamePath, source))
+            _session.ReplaceFileEverywhere(node.RelPath, source);
+        else
+            _actions.Replace(node, source);
+    }
+
+    private void BrowseInFiles(ResourceNode node, IReadOnlyList<ResourceNode> entries)
+        => LocalWidgets.Dialogs.OpenFileDialog($"Replace {node.FileName}", ResourceKinds.DialogFilter(node.GamePath), (ok, paths) =>
+        {
+            if (ok && paths.Count > 0)
+                ReplaceInFiles(node, entries, paths[0]);
+        }, 1);
+
+    /// <summary>What a node of the whole mod shows: its badges, thumbnail and issue mark. A model or material takes a file; none starts a drag.</summary>
     private NodeSpec? FilesSpec(NodeCard card, FilesScene files, ModProject project)
     {
         if (card.Tag is UnusedFile stray)
@@ -298,7 +319,8 @@ internal sealed partial class ResourceTreeView
         // One file can be several entries (an option each): a problem with any of them shows on its node.
         Severity? worst = null;
         var texts = new List<string>();
-        foreach (var entry in files.EntriesOf(card.Id))
+        var entries = files.EntriesOf(card.Id);
+        foreach (var entry in entries)
         {
             var (severity, text) = MarkOf(entry);
             if (severity != null && (worst == null || severity.Value > worst.Value))
@@ -315,6 +337,8 @@ internal sealed partial class ResourceTreeView
             DrawThumb = NodeThumb(node),
             Issue     = worst,
             IssueText = texts.Count > 0 ? string.Join("\n", texts) : null,
+            Drop      = NodeActions.ReplacesInFiles(node)
+                ? new FileDropRule(p => FileDrop.RejectForResource(p, node.GamePath), p => ReplaceInFiles(node, entries, p.Files[0])) : null,
             Tooltip   = $"{node.RelPath}\n{node.GamePath}\n{Details(node)}",
         };
     }
@@ -364,6 +388,12 @@ internal sealed partial class ResourceTreeView
                 case NodeAction.GoTo:
                     if (ImGui.MenuItem(label))
                         LeaveFor(focus, item.Place!, EntryIn(entries, item.Place!)!);
+                    break;
+                case NodeAction.ReplaceWithOwnFile when card.Tag is ResourceNode replaced:
+                    if (ImGui.MenuItem(label))
+                        BrowseInFiles(replaced, entries);
+                    if (NodeRules.FileDropHint(card, scene) is { } hint)
+                        Lu.Tooltip(hint);
                     break;
                 case NodeAction.RemoveFromMod when card.Tag is UnusedFile unused:
                     var block = UnusedRemoveBlock();
@@ -428,6 +458,14 @@ internal sealed partial class ResourceTreeView
             Lu.Label(string.Empty);
             if (ImGui.SmallButton("Show in Explorer"))
                 ShowInExplorer(disk);
+        }
+        if (NodeActions.ReplacesInFiles(node))
+        {
+            Lu.Label(string.Empty);
+            if (ImGui.SmallButton("Replace with your own file"))
+                BrowseInFiles(node!, entries);
+            if (NodeRules.FileDropHint(card, files.Scene) is { } hint)
+                Lu.Tooltip(hint);
         }
         if (node?.Texture is { } texture)
             Lu.LabeledValue("Format", $"{texture.FormatName} · {texture.Size} · {texture.MipCount} mip(s)");

@@ -212,14 +212,39 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
         {
             var ids = new List<ushort>();
             for (ushort id = 1; id <= MaxFeatureId; id++)
-                if (Exists(FeatureNaming.ModelGamePath(kind, rg.RaceCode, id)))
+                if (HasFeature(new FeatureSubject(kind, rg, id)))
                     ids.Add(id);
             if (ids.Count > 0)
                 result[rg] = ids;
         }
+        // Every race is listed for bodies, with the ones of the race whose skin it wears.
+        if (kind == SubjectKind.Body)
+            foreach (var rg in RaceInfo.AllRaces)
+                if (result.TryGetValue(RaceInfo.SkinOwner(rg), out var worn))
+                    result.TryAdd(rg, worn);
         _log.Information("[Studio] {0} scan: {1} id(s) across {2} race(s)", kind, result.Values.Sum(l => l.Count), result.Count);
         return result;
     }
+
+    /// <summary>Whether the game has a feature: its model, or for one of materials only its skin material.</summary>
+    private bool HasFeature(FeatureSubject feature)
+        => feature.MaterialsOnly ? SkinOf(feature).Count > 0 : Exists(feature.ModelGamePath(feature.Race));
+
+    /// <summary>The game's skin materials of a face or a body (an Au Ra face has two); none for anything else.</summary>
+    internal IReadOnlyList<(string GamePath, MtrlInfo Material)> SkinOf(PortSubject subject)
+    {
+        var found = new List<(string GamePath, MtrlInfo Material)>();
+        if (subject is not FeatureSubject feature)
+            return found;
+        foreach (var ending in FeatureNaming.MaterialEndings(feature.Kind).Where(e => e is "a" or "fac_a" or "fac_b"))
+            if (TryReadMaterial(GameMaterialPath(feature, ending)) is { } material
+                && ShaderInfo.FromShaderPack(material.Material.ShaderPackageName) == ShaderType.Skin)
+                found.Add(material);
+        return found;
+    }
+
+    private static string GameMaterialPath(FeatureSubject feature, string ending)
+        => feature.MaterialGamePath($"mt_c{feature.Race.RaceCode}{feature.IdDisplay}_{ending}", feature.Race);
 
     /// <summary>The race a weapon's single model row is kept under; weapons ignore it when building paths.</summary>
     internal static RaceGender WeaponRace => RaceInfo.BaseFor(PlayerGender.Male);
@@ -246,7 +271,7 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
                 return cached;
         }
 
-        var result = RaceInfo.AllRaces.Where(rg => Exists(feature.ModelGamePath(rg))).ToHashSet();
+        var result = RaceInfo.AllRaces.Where(rg => HasFeature(new FeatureSubject(feature.Kind, rg, feature.Id))).ToHashSet();
         lock (_featureNativeRaces)
             _featureNativeRaces[key] = result;
         return result;
@@ -255,7 +280,7 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
     /// <summary>
     /// The material names the vanilla model of <paramref name="subject"/> for <paramref name="race"/>
     /// references, as written in the model (e.g. "/mt_c0101h0005_hir_a.mtrl"). Empty when there
-    /// is no vanilla model. Cached per model path.
+    /// is no vanilla model; for a feature without one, the materials the game has for it. Cached per model path.
     /// </summary>
     internal IReadOnlyList<string> GetVanillaMaterialNames(PortSubject subject, RaceGender race)
     {
@@ -266,7 +291,10 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
                 return cached;
         }
 
-        IReadOnlyList<string> names = Exists(path)
+        IReadOnlyList<string> names = subject is FeatureSubject { MaterialsOnly: true } feature
+            ? FeatureNaming.MaterialEndings(feature.Kind).Select(ending => GameMaterialPath(feature, ending)).Where(Exists)
+                .Select(found => found[found.LastIndexOf('/')..]).ToList()
+            : Exists(path)
             ? GetVanillaModel(path, out _)?.MaterialNames.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? new List<string>()
             : new List<string>();
         lock (_vanillaMaterialNames)
@@ -288,7 +316,7 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
     }
 
     /// <summary>
-    /// A vanilla material to clone for <paramref name="materialName"/>: the vanilla material of
+    /// A vanilla material to clone for <paramref name="materialName"/> (or at it, when it is a game path): the vanilla material of
     /// that exact name if there is one, else the first material the vanilla model uses, else
     /// (gear) any material in the item's folder.
     /// </summary>
@@ -311,7 +339,8 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
 
     private (string GamePath, MtrlInfo Material)? FindVanillaMaterialUncached(PortSubject subject, string materialName, RaceGender? race)
     {
-        var exact = TryReadMaterial(subject.MaterialGamePath(subject.MaterialNameFor(materialName, race), race));
+        var exact = TryReadMaterial(materialName.StartsWith("chara/", StringComparison.Ordinal) ? materialName
+            : subject.MaterialGamePath(subject.MaterialNameFor(materialName, race), race));
         if (exact != null)
             return exact;
 
@@ -350,6 +379,8 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
             {
                 var info = mtrl.Value.Material;
                 setup.ShaderType = ShaderInfo.FromShaderPack(info.ShaderPackageName) ?? setup.ShaderType;
+                if (setup.ShaderType == ShaderType.Skin && subject is FeatureSubject { MultiRace: false })
+                    setup.Template = mtrl.Value.GamePath;
                 foreach (var type in MaterialPatcher.TextureTypes(info))
                     setup.Textures.Add(new TextureSlot { Type = type, Postfix = MaterialNaming.DefaultPostfix(type), Compression = TextureCompression.Auto });
             }
@@ -449,6 +480,8 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
 
         if (subject is not FeatureSubject feature)
             return modelRace;   // weapons: one race-shared set
+        if (feature.Kind == SubjectKind.Body)
+            return feature.Race;   // a body is the race's whose skin it is
         var key = (feature.Kind, feature.Id, modelRace.RaceCode);
         lock (_materialRaces)
         {
@@ -475,7 +508,7 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
             var probe = new FeatureSubject(feature.Kind, modelRace, id);
             foreach (var name in GetVanillaMaterialNames(probe, modelRace))
             {
-                if (!FeatureNaming.TryReadRaceCode(name, out var code))
+                if (!FeatureNaming.TryReadRaceCode(feature.Kind, name, out var code))
                     continue;
                 foreach (var rg in RaceInfo.AllRaces)
                 {
@@ -972,6 +1005,8 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.I
         ReadCreatures();
         return _creaturesByModel!.GetValueOrDefault((kind == GameModelKind.Demihuman, id, body, kind == GameModelKind.Demihuman ? part : null))?[0];
     }
+
+    bool Project.IItemCatalog.Has(FeatureSubject feature) => GetNativeRaces(feature).Contains(feature.Race);
 
     PortSubject? Project.IItemCatalog.Subject(uint key) => PortSubject.FromKey(key, this);
 

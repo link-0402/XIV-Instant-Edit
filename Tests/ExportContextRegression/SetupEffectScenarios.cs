@@ -823,6 +823,8 @@ internal static class SetupEffectScenarios
 
         public AnimationTarget? AnimationFor(string timelineKey) => null;
 
+        public bool Has(FeatureSubject feature) => true;
+
         public PortSubject? Subject(uint key) => key == Top.Key ? Top : key == Ring.Key ? Ring : null;
     }
 }

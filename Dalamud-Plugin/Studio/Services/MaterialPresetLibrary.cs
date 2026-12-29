@@ -16,9 +16,12 @@ public static class MaterialPresetLibrary
 {
     private const string Root = "Resources/MaterialPresets";
 
-    /// <summary>The bundled preset <paramref name="mat"/> is built from: its own template (the Metal preset's) while it is still on character.shpk.</summary>
+    /// <summary>
+    /// The bundled preset <paramref name="mat"/> is built from: its own template (the Metal preset's) while it is still on
+    /// character.shpk. None for one replaced by a file (<see cref="MaterialFile"/>) or made from the game's skin.
+    /// </summary>
     public static string? FindPresetPath(MaterialSetup mat)
-        => FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet(), mat.Template);
+        => mat.SourcePath.Length > 0 || mat.GameTemplate != null ? null : FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet(), mat.Template);
 
     /// <summary>
     /// Returns a path relative to the plugin's own directory, or null if no bundled

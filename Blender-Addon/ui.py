@@ -816,7 +816,7 @@ def _draw_scope_summary(layout, props, ref, size_names: list[str] | None = None,
         physics.prop(props, "build_hair_physics", icon="PHYSICS")
 
 
-# Luci_xiv's pages: (label, icon, URL).
+# Luci's pages: (label, icon, URL).
 LINKS = (
     ("XIV Mod Archive", "PACKAGE", "https://www.xivmodarchive.com/user/124593"),
     ("GitHub", "SCRIPT", "https://github.com/link-0402/XIV-Instant-Edit"),
@@ -826,7 +826,7 @@ LINKS = (
 
 
 class XIVIE_MT_links(Menu):
-    """XIV Instant Edit on GitHub and Discord, and Luci_xiv's mods and Ko-fi"""
+    """XIV Instant Edit on GitHub and Discord, and Luci's mods and Ko-fi"""
 
     bl_idname = "XIVIE_MT_links"
     bl_label = "Links"
@@ -850,7 +850,7 @@ class XIVIE_PT_session(Panel):
         status = row.row(align=True)
         status.alert = not running
         status.popover("XIVIE_PT_connection_popover", text="", icon="LINKED" if running else "UNLINKED")
-        # The links sit at the right end of the header, unembossed, as in Luci_xiv's other add-ons.
+        # The links sit at the right end of the header, unembossed, as in Luci's other add-ons.
         links = row.row(align=True)
         links.emboss = "NONE"
         links.menu("XIVIE_MT_links", text="", icon="URL")

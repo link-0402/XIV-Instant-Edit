@@ -27,6 +27,7 @@ internal static class EditAgainFixture
         Undos(check);
         Journals(check);
         BatchUndos(check);
+        WindUpUndos(check);
         try { Props(check); }
         catch (Exception ex) { check(false, $"edit again props: {ex.GetType().Name}: {ex.Message}"); }
     }
@@ -230,6 +231,34 @@ internal static class EditAgainFixture
             "its own save of another clip carries nothing onto the clip it shows");
         check(RecentEditsPage.BatchUndoFor(newestFirst, Showing(Capture("away", 7, Clip(), collection: Guid.NewGuid(), index: 201)), yourSave.Id) == null,
             "nothing for a clip no save of the batch wrote");
+    }
+
+    /// <summary>Undo last save takes back a wind-up made since the window's own save, for the loop it was made for and the startup it wrote.</summary>
+    private static void WindUpUndos(Action<bool, string> check)
+    {
+        const string startupPath = "chara/human/c0801/animation/a0001/bt_common/emote/dance_start.pap";
+        var doc = new TimelineDocument(30, 30, null, [], 1);
+        var capture = Capture("you", 7, Clip(), Clip("start", path: startupPath));
+        AnimationTimelineSource Showing(AnimationClip clip, AnimationCapture? of = null) =>
+            new(of ?? capture, clip.GamePath == startupPath, clip, new AnimationResource(clip.GamePath, "dance.pap", "file"), [1], 0, [], doc, null);
+        var older = Journal(capture, startup: true);
+        var windUp = Journal(capture, startup: true);
+        var save = Journal(capture);
+        var start = DateTime.UtcNow;
+        older.WindUp = windUp.WindUp = true;
+        (older.CreatedUtc, windUp.CreatedUtc, save.CreatedUtc) = (start, start.AddMinutes(2), start.AddMinutes(1));
+        AnimationEditJournal? Found(AnimationTimelineSource open, DateTime? last) =>
+            RecentEditsPage.WindUpToUndo([older, windUp, save], open, last);
+        check(Found(Showing(capture.Clip), null) == windUp && Found(Showing(capture.Startup!), null) == windUp,
+            "Undo last save finds the newest wind-up from its loop and from its startup");
+        check(Found(Showing(capture.Clip), save.CreatedUtc) == windUp && Found(Showing(capture.Clip), windUp.CreatedUtc.AddMinutes(1)) == null,
+            "a wind-up goes before an older save of the window, never before a newer one");
+        check(Found(Showing(Clip(path: "chara/human/c0801/animation/a0001/bt_common/emote/sit.pap")), null) == null &&
+              Found(Showing(capture.Clip, Capture("away", 7, Clip(), collection: Guid.NewGuid())), null) == null,
+            "a wind-up of another clip or collection isn't this clip's");
+        windUp.State = "Undone";
+        check(Found(Showing(capture.Clip), null) == null && Found(Showing(capture.Startup!), null) == older,
+            "an undone wind-up leaves the save before it as the last: another save of the loop, the older wind-up for the startup");
     }
 
     internal static AnimationClip Clip(string name = "loop", int binding = 0, string path = Pap) =>

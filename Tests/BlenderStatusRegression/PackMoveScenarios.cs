@@ -23,6 +23,263 @@ internal static class PackMoveScenarios
         VariantNamesAreSaved();
         RemovedHandMadeOptionStaysOut();
         EachFileIsInTheOptionItGoesInto();
+        PickedFileGetsItsRemovedOptionBack();
+        ReplacedFileKeepsItsOption();
+        HandMadeOptionTakesAFile();
+        VariantsKeepTheSlotsImage();
+        FilesNamedAlikeGoByTheirFolders();
+        SlotsOfTheSameLooksShareAGroup();
+        RemovedGroupTakesWhatFilledIt();
+        RemovedTextureTakesItsEmptyGroup();
+    }
+
+    private static TextureSlot TwoColours() => new()
+    {
+        Type = TextureType.Diffuse, UseVariants = true, VariantPaths = [Look("Colours", "red.png"), Look("Colours", "blue.png")],
+    };
+
+    /// <summary>A group taken out takes the textures and model files that filled it: one left would only make a new group.</summary>
+    private static void RemovedGroupTakesWhatFilledIt()
+    {
+        var colours = TwoColours();
+        var (textures, group) = WithSlot(colours);
+        textures.RemoveGroup(group);
+        textures.SyncVariantGroups();
+        Require(textures.Groups.Count == 0 && !textures.Items[0].Materials[0].Textures.Contains(colours),
+            $"pack options: a removed group takes its textures and stays gone ({Describe(textures)})");
+
+        var (models, _, model, made) = WithModels();
+        models.RemoveGroup(made);
+        models.SyncVariantGroups();
+        Require(models.Groups.Count == 0 && !model.UseVariants && model.VariantPaths.Count == 0,
+            $"pack options: so do a model's files ({Describe(models)})");
+    }
+
+    /// <summary>A group goes with the last texture or material that filled it, unless something else is in it.</summary>
+    private static void RemovedTextureTakesItsEmptyGroup()
+    {
+        var (session, _) = WithSlot(TwoColours());
+        session.RemoveTexture(session.Items[0], 0, 0);
+        Require(session.Groups.Count == 0, $"pack options: a group left empty by a removed texture goes ({Describe(session)})");
+
+        var (materials, _) = WithSlot(TwoColours());
+        materials.RemoveMaterial(materials.Items[0], 0);
+        Require(materials.Groups.Count == 0, $"pack options: or by a removed material ({Describe(materials)})");
+
+        var (kept, group) = WithSlot(TwoColours());
+        var other = new PortItem(new FeatureSubject(SubjectKind.Hair, new RaceGender(PlayerRace.Midlander, PlayerGender.Male), 208));
+        other.Meta.Option = PackPlace.Of(group.Id, group.Options[0].Id);
+        kept.Items.Add(other);
+        kept.RemoveTexture(kept.Items[0], 0, 0);
+        Require(kept.Groups.Contains(group), $"pack options: a group with something else in it stays ({Describe(kept)})");
+    }
+
+    private static string Look(string folder, string file) => Path.Combine(Root, "Looks", folder, file);
+
+    /// <summary>A slot switched to variants starts with the image it had; the files it listed before keep their options.</summary>
+    private static void VariantsKeepTheSlotsImage()
+    {
+        var normal = new TextureSlot { Type = TextureType.Normal, SourcePath = Look("Suit", "br_norm.tex") };
+        InstantEdit.Studio.Services.TextureSources.StartVariants(normal);
+        InstantEdit.Studio.Services.TextureSources.StartVariants(normal);
+        Require(normal.VariantPaths.SequenceEqual([Look("Suit", "br_norm.tex")]), "variants: a slot's image is its first variant, once");
+
+        normal.UseVariants = true;
+        var (session, group) = WithSlot(normal);
+        Named(group, "br_norm").Name = "Mine";
+        normal.SourcePath = Look("Worn", "br_norm.tex");
+        InstantEdit.Studio.Services.TextureSources.StartVariants(normal);
+        session.SyncVariantGroups();
+        Require(normal.VariantPaths[0] == Look("Worn", "br_norm.tex") && Placed(session, group, normal).SequenceEqual(["Worn: Worn", "Suit: Mine"]),
+            $"variants: another image goes first, and the one listed keeps its option ({string.Join(", ", Placed(session, group, normal))})");
+
+        var empty = new TextureSlot { Type = TextureType.Normal };
+        InstantEdit.Studio.Services.TextureSources.StartVariants(empty);
+        Require(empty.VariantPaths.Count == 0, "variants: a slot without an image starts with none");
+    }
+
+    /// <summary>A fitted material's normals and index maps from the same folders make one group, a look an option; a mask from fewer has its own.</summary>
+    private static void SlotsOfTheSameLooksShareAGroup()
+    {
+        TextureSlot Slot(TextureType type, string file, params string[] looks)
+            => new() { Type = type, UseVariants = true, VariantPaths = looks.Select(l => Look(l, file)).ToList() };
+        var (normal, mask, index) = (Slot(TextureType.Normal, "br_norm.tex", "Original", "Light Wear", "Medium Wear"),
+            Slot(TextureType.Mask, "br_mask.tex", "Original", "Light Wear"), Slot(TextureType.Index, "br_id.tex", "Original", "Light Wear", "Medium Wear"));
+        var (session, _) = WithSlot(new TextureSlot { Type = TextureType.Diffuse, UseVariants = true, VariantPaths = [Look("Colours", "red.png")] });
+        var material = session.Items[0].Materials[0];
+        material.Textures.AddRange([normal, mask, index]);
+        session.ShareLooks(material);
+        session.SyncVariantGroups();
+        var group = session.VariantGroupOf(normal);
+        Require(group != null && session.VariantGroupOf(index) == group && session.VariantGroupOf(mask) is { } own && own != group
+                && group.Options.Select(o => o.Name).SequenceEqual(["Original", "Light Wear", "Medium Wear"])
+                && Placed(session, group, index).SequenceEqual(["Original: Original", "Light Wear: Light Wear", "Medium Wear: Medium Wear"]),
+            $"variants: normals and index maps of the same looks are picked together ({Describe(session)})");
+    }
+
+    /// <summary>
+    /// Images of one name are called after their folders, the first too, whose option was made while it was alone; a name the user
+    /// gave stays, and a mask from the same folders fills the same options.
+    /// </summary>
+    private static void FilesNamedAlikeGoByTheirFolders()
+    {
+        var normal = new TextureSlot { Type = TextureType.Normal, UseVariants = true, VariantPaths = [Look("Light Wear", "br_norm.tex")] };
+        var (session, group) = WithSlot(normal);
+        var first = group.Options.Single();
+        Require(first.Name == "br_norm", $"variants: one file alone goes by its name ({Describe(session)})");
+        session.AddVariants(normal, [Look("Medium Wear", "br_norm.tex"), Look("Original", "br_norm.tex")]);
+        Require(group.Options[0] == first && Placed(session, group, normal).SequenceEqual(["Light Wear: Light Wear", "Medium Wear: Medium Wear", "Original: Original"]),
+            $"variants: with more of its name each goes by its folder ({Describe(session)})");
+
+        var mask = new TextureSlot
+        {
+            Type = TextureType.Mask, UseVariants = true, VariantGroup = group.Id,
+            VariantPaths = [Look("Light Wear", "br_mask.tex"), Look("Medium Wear", "br_mask.tex"), Look("Original", "br_mask.tex")],
+        };
+        session.Items[0].Materials[0].Textures.Add(mask);
+        session.SyncVariantGroups();
+        Require(group.Options.Count == 3 && Placed(session, group, mask).SequenceEqual(["Light Wear: Light Wear", "Medium Wear: Medium Wear", "Original: Original"]),
+            $"variants: masks from the same folders go into the same options ({Describe(session)})");
+
+        var named = new TextureSlot { Type = TextureType.Normal, UseVariants = true, VariantPaths = [Look("Light Wear", "br_norm.tex")] };
+        var (kept, options) = WithSlot(named);
+        kept.Rename(options.Options.Single(), "Mine");
+        kept.AddVariants(named, [Look("Medium Wear", "br_norm.tex")]);
+        Require(options.Options.Select(o => o.Name).SequenceEqual(["Mine", "Medium Wear"]), $"variants: a name the user gave stays ({Describe(kept)})");
+
+        // A draft from before: the first option is named after the file, and the names are kept.
+        var old = new TextureSlot
+        {
+            Type = TextureType.Normal, UseVariants = true, VariantPaths = [Look("Light Wear", "br_norm.tex"), Look("Medium Wear", "br_norm.tex")],
+            VariantNames = [new() { File = Look("Light Wear", "br_norm.tex"), Key = "br_norm" }, new() { File = Look("Medium Wear", "br_norm.tex"), Key = "Medium Wear" }],
+        };
+        var (draft, before) = WithSlot(old, s =>
+        {
+            var made = s.AddGroup("Normals", multi: false);
+            made.Options.AddRange([new PackOption { Name = "br_norm", Key = "br_norm" }, new PackOption { Name = "Medium Wear", Key = "Medium Wear" }]);
+            old.VariantGroup = made.Id;
+        });
+        Require(before.Options.Count == 2 && Placed(draft, before, old).SequenceEqual(["Light Wear: Light Wear", "Medium Wear: Medium Wear"])
+                && draft.VariantOptionNames(old, old.VariantPaths).Values.SequenceEqual(["Light Wear", "Medium Wear"]),
+            $"variants: a draft with the first named after its file is put right ({Describe(draft)})");
+
+        var folders = PortSession.VariantFolders([Look(@"Dark Red\Main", "top.png"), Look(@"Light\Main", "top.png"), Look("Light", "other.png")]);
+        Require(folders.Count == 2 && folders[Look(@"Dark Red\Main", "top.png")] == "Dark Red Main" && folders[Look(@"Light\Main", "top.png")] == "Light Main",
+            $"variants: folders of one name are told apart by those above them ({string.Join(", ", folders.Values)})");
+    }
+
+    private static string Cape(string export, string file) => Path.Combine(Root, export, "Cape", file);
+
+    /// <summary>A race model with three variants from one export folder, in their group.</summary>
+    private static (PortSession Session, PortItem Item, RaceModelEntry Model, PackGroup Group) WithModels()
+    {
+        var session = Session();
+        var model = new RaceModelEntry
+        {
+            Race = PlayerRace.Midlander, Gender = PlayerGender.Female, UseVariants = true,
+            VariantPaths = [Cape("First", "lowered.mdl"), Cape("First", "only.mdl"), Cape("First", "raised.mdl")],
+        };
+        var item = new PortItem(new FeatureSubject(SubjectKind.Hair, model.RaceGender, 209));
+        item.Models.Add(model);
+        session.Items.Add(item);
+        session.SyncVariantGroups();
+        return (session, item, model, session.FindGroup(model.VariantGroup!.Value)!);
+    }
+
+    private static string? OptionOf(PortSession session, PackGroup group, object slot, string file)
+        => session.VariantKeysOf(slot).TryGetValue(file, out var key) ? PortSession.OptionFor(group, key)?.Name : null;
+
+    /// <summary>A file whose option was removed stays out by itself, and gets the option back when it is picked again, still listed or not.</summary>
+    private static void PickedFileGetsItsRemovedOptionBack()
+    {
+        var (session, _, model, group) = WithModels();
+        var second = Cape("Second", "lowered.mdl");
+        session.AddVariants(model, [second]);
+        var name = OptionOf(session, group, model, second);
+        Require(group.Options.Count == 4 && name != null && name != "lowered", $"variants: an added model gets an option of its own ({Describe(session)})");
+
+        session.RemoveOption(group, Named(group, name!));
+        session.SyncVariantGroups();
+        Require(group.Options.Count == 3 && session.IsLeftOut(model, second) && !session.IsLeftOut(model, model.VariantPaths[0]),
+            $"variants: its option removed, the file is left out and says so ({Describe(session)})");
+        Require(session.AddVariants(model, [second]) == 0 && OptionOf(session, group, model, second) == name && !session.IsLeftOut(model, second),
+            $"variants: picked again while listed, it has its option again ({Describe(session)})");
+
+        session.RemoveOption(group, Named(group, name!));
+        model.RemoveVariant(3);
+        session.SyncVariantGroups();
+        session.AddVariants(model, [second]);
+        Require(group.Options.Count == 4 && OptionOf(session, group, model, second) == name, $"variants: taken off the list and added again too ({Describe(session)})");
+
+        session.RemoveOption(group, Named(group, name!));
+        session.SyncVariantGroups();
+        session.BringBack(model, second);
+        Require(OptionOf(session, group, model, second) == name, "variants: Restore on its row does the same");
+
+        var normal = new TextureSlot { Type = TextureType.Normal, UseVariants = true, VariantPaths = [Path.Combine(Root, "gold.tex"), Path.Combine(Root, "rose.tex")] };
+        var (textures, colours) = WithSlot(normal);
+        textures.RemoveOption(colours, Named(colours, "gold"));
+        textures.AddVariants(normal, [Path.Combine(Root, "gold.tex")]);
+        Require(OptionOf(textures, colours, normal, Path.Combine(Root, "gold.tex")) == "gold", $"variants: so does an image ({Describe(textures)})");
+    }
+
+    /// <summary>
+    /// A replaced file's option stays, with its name and the mesh materials; the old file is a new one when it is added later. A file
+    /// another option has is refused, a left out one is free.
+    /// </summary>
+    private static void ReplacedFileKeepsItsOption()
+    {
+        var (session, _, model, group) = WithModels();
+        var ids = group.Options.Select(o => o.Id).ToList();
+        string old = Cape("First", "lowered.mdl"), next = Cape("Second", "cape_down.mdl");
+        model.SetLink(0, 0, ModelMaterialLinks.Keep);
+        Named(group, "lowered").Name = "Down";
+        Require(session.ReplaceVariant(model, old, next) && model.VariantPaths[0] == next && model.VariantPaths.Count == 3
+                && group.Options.Select(o => o.Id).SequenceEqual(ids) && OptionOf(session, group, model, next) == "Down",
+            $"variants: the new file goes into the replaced one's option ({Describe(session)})");
+        Require(ModelMaterialLinks.Stored(model.LinksOf(0), 0) == ModelMaterialLinks.Keep, "variants: with its mesh materials");
+
+        session.AddVariants(model, [old]);
+        var own = OptionOf(session, group, model, old);
+        Require(group.Options.Count == 4 && own != null && own != "Down" && OptionOf(session, group, model, next) == "Down",
+            $"variants: the old file added again gets an option of its own ({own}; {Describe(session)})");
+        model.RemoveVariant(0);
+        session.SyncVariantGroups();
+        Require(OptionOf(session, group, model, old) == own, $"variants: and keeps it when the other goes ({Describe(session)})");
+
+        var (beside, _, listed, options) = WithModels();
+        Require(beside.ReplaceVariant(listed, old, Cape("Second", "only.mdl")) && OptionOf(beside, options, listed, Cape("Second", "only.mdl")) == "lowered"
+                && OptionOf(beside, options, listed, Cape("First", "only.mdl")) == "only" && options.Options.Count == 3,
+            $"variants: a new file called like another variant leaves that one its option ({Describe(beside)})");
+
+        Require(!session.ReplaceVariant(model, Cape("First", "only.mdl"), Cape("First", "raised.mdl")) && model.VariantPaths.Contains(Cape("First", "only.mdl")),
+            "variants: a file another option has is refused");
+        session.RemoveOption(group, Named(group, "raised"));
+        session.SyncVariantGroups();
+        Require(session.ReplaceVariant(model, Cape("First", "only.mdl"), Cape("First", "raised.mdl"))
+                && model.VariantPaths.Count(p => p == Cape("First", "raised.mdl")) == 1 && OptionOf(session, group, model, Cape("First", "raised.mdl")) == "only",
+            $"variants: one that was left out can replace another ({Describe(session)})");
+    }
+
+    /// <summary>An option made by hand in a group of variants takes a file as its variant, keeps it when renamed, and takes another; an option elsewhere is refused.</summary>
+    private static void HandMadeOptionTakesAFile()
+    {
+        var (session, item, model, group) = WithModels();
+        var option = session.AddOption(group, "Refined")!;
+        var place = PackPlace.Of(group.Id, option.Id);
+        string first = Cape("Second", "lowered.mdl"), other = Cape("Third", "lowered.mdl");
+        Require(session.ChangeModelIn(item, 0, place, first) && item.Models.Count == 1 && session.VariantFileIn(model, place) == first && group.Options.Count == 4,
+            $"variants: a hand-made option takes a model ({Describe(session)})");
+        session.Rename(option, "Finer");
+        session.SyncVariantGroups();
+        Require(session.VariantFileIn(model, place) == first && group.Options.Count == 4, $"variants: renamed, it keeps it ({Describe(session)})");
+        Require(session.ChangeModelIn(item, 0, place, other) && session.VariantFileIn(model, place) == other && model.VariantPaths.Count == 4 && group.Options.Count == 4,
+            $"variants: and takes another in its place ({Describe(session)})");
+
+        var elsewhere = session.AddGroup("Else", multi: false);
+        var away = session.AddOption(elsewhere, "Away")!;
+        Require(!session.ChangeModelIn(item, 0, PackPlace.Of(elsewhere.Id, away.Id), first) && model.VariantPaths.Count == 4,
+            "variants: an option of another group takes none");
     }
 
     /// <summary>A session with one material whose only texture is <paramref name="slot"/>, its variants in their group.</summary>
@@ -54,20 +311,20 @@ internal static class PackMoveScenarios
         var (session, group) = WithSlot(normal);
         normal.VariantPaths.RemoveAt(0);
         session.SyncVariantGroups();
-        Require(group.Options.Count == 3 && Placed(session, group, normal).SequenceEqual(["01 Gold: variants 01 Gold", "02 Rose: variants 02 Rose"]),
+        Require(group.Options.Count == 3 && Placed(session, group, normal).SequenceEqual(["01 Gold: 01 Gold", "02 Rose: 02 Rose"]),
             $"pack options: the other images keep their options when the first goes ({string.Join(", ", Placed(session, group, normal))}; {Describe(session)})");
-        Require(session.ContentsOf(PlaceOf(group, "bikini_norm")).All(c => c.Kind != PlacedKind.Variant),
+        Require(session.ContentsOf(PlaceOf(group, "Painter Export")).All(c => c.Kind != PlacedKind.Variant),
             "pack options: the first image's option is left empty");
 
         normal.VariantPaths.Add(Path.Combine(Root, "variants", "03 Blue", "bikini_norm.tex"));
         session.SyncVariantGroups();
         var blue = Placed(session, group, normal)[^1];
-        Require(group.Options.Count == 4 && blue.StartsWith("03 Blue: ") && !blue.EndsWith("bikini_norm"),
+        Require(group.Options.Count == 4 && blue == "03 Blue: 03 Blue",
             $"pack options: an image added after that gets an option of its own ({blue}; {Describe(session)})");
 
         normal.VariantPaths.Add(first);
         session.SyncVariantGroups();
-        Require(group.Options.Count == 4 && Placed(session, group, normal)[^1].EndsWith(": bikini_norm"),
+        Require(group.Options.Count == 4 && Placed(session, group, normal)[^1].EndsWith(": Painter Export"),
             $"pack options: the first image goes back into its option ({string.Join(", ", Placed(session, group, normal))})");
 
         var hair = new RaceModelEntry { Race = PlayerRace.Midlander, Gender = PlayerGender.Male, UseVariants = true, VariantPaths = Variants(TextureType.Normal, "hair.mdl").VariantPaths };
@@ -79,7 +336,7 @@ internal static class PackMoveScenarios
         session.SyncVariantGroups();
         var models = session.FindGroup(hair.VariantGroup!.Value)!;
         Require(models.Options.Count == 3 && hair.VariantPaths.Select(f => PortSession.OptionFor(models, session.VariantKeysOf(hair)[f])?.Name)
-                .SequenceEqual(["variants 01 Gold", "variants 02 Rose"]),
+                .SequenceEqual(["01 Gold", "02 Rose"]),
             $"pack options: so do a model's files ({Describe(session)})");
     }
 
@@ -91,7 +348,7 @@ internal static class PackMoveScenarios
             "pack options: a slot without kept names is saved as before");
         var old = JsonConvert.DeserializeObject<TextureSlot>(JsonConvert.SerializeObject(normal))!;
         var (session, group) = WithSlot(old);
-        Require(Placed(session, group, old).SequenceEqual(["Painter Export: bikini_norm", "01 Gold: variants 01 Gold", "02 Rose: variants 02 Rose"]),
+        Require(Placed(session, group, old).SequenceEqual(["Painter Export: Painter Export", "01 Gold: 01 Gold", "02 Rose: 02 Rose"]),
             $"pack options: a slot saved without names gives its files the options it did ({string.Join(", ", Placed(session, group, old))})");
 
         foreach (var kept in new[] { old.Clone(), JsonConvert.DeserializeObject<TextureSlot>(JsonConvert.SerializeObject(old))! })
@@ -165,7 +422,7 @@ internal static class PackMoveScenarios
         session.Items.Add(item);
         session.SyncVariantGroups();
         var group = session.FindGroup(normal.VariantGroup!.Value)!;
-        Named(group, "variants 01 Gold").Name = "red";
+        Named(group, "01 Gold").Name = "red";
 
         normal.VariantPaths.Add(Path.Combine(Root, "Downloads", "red.tex"));
         session.SyncVariantGroups();
@@ -211,12 +468,14 @@ internal static class PackMoveScenarios
             $"pack move: each slot of variants gets a group of three options ({Describe(session)})");
         var normals = session.FindGroup(normal.VariantGroup!.Value)!;
         var masks = session.FindGroup(mask.VariantGroup!.Value)!;
-        var gold = new PackEntry(masks.Id, Named(masks, "variants 01 Gold").Id, "variants 01 Gold");
+        Named(normals, "Painter Export").Name = "Base";
+        Named(masks, "Painter Export").Name = "Odd mask";
+        var gold = new PackEntry(masks.Id, Named(masks, "01 Gold").Id, "01 Gold");
         var maskGroup = new PackEntry(masks.Id, null, masks.Name);
 
-        Require(session.WhyNotMove(maskGroup, new PackDrop(PlaceOf(normals, "variants 01 Gold"), null)) != null,
+        Require(session.WhyNotMove(maskGroup, new PackDrop(PlaceOf(normals, "01 Gold"), null)) != null,
             "pack move: a group dropped on an option is refused");
-        Require(session.WhyNotMove(gold, new PackDrop(PlaceOf(normals, "variants 01 Gold"), null)) is { } crossGroup && crossGroup.Contains(masks.Name),
+        Require(session.WhyNotMove(gold, new PackDrop(PlaceOf(normals, "01 Gold"), null)) is { } crossGroup && crossGroup.Contains(masks.Name),
             "pack move: one option of variants can't leave the group its slot fills");
         Require(session.WhyNotMove(gold, new PackDrop(PackPlace.Default, null)) != null,
             "pack move: an option of variants can't go into the default files");
@@ -227,25 +486,25 @@ internal static class PackMoveScenarios
         session.Move(maskGroup, new PackDrop(null, normals.Id));
         Require(session.Groups.Count == 1 && session.Groups[0] == normals && mask.VariantGroup == normals.Id,
             $"pack move: the mask group goes and its slot fills the normal group ({Describe(session)})");
-        Require(normals.Options.Select(o => o.Name).Order().SequenceEqual(["bikini_mask", "bikini_norm", "variants 01 Gold", "variants 02 Rose"]),
+        Require(normals.Options.Select(o => o.Name).Order().SequenceEqual(["01 Gold", "02 Rose", "Base", "Odd mask"]),
             $"pack move: same-named options join, the odd one comes along ({Describe(session)})");
-        var goldFiles = session.ContentsOf(PlaceOf(normals, "variants 01 Gold")).Where(c => c.Kind == PlacedKind.Variant).Select(c => c.Detail).Order().ToList();
+        var goldFiles = session.ContentsOf(PlaceOf(normals, "01 Gold")).Where(c => c.Kind == PlacedKind.Variant).Select(c => c.Detail).Order().ToList();
         Require(goldFiles.SequenceEqual(["bikini_mask.tex", "bikini_norm.tex"]),
             $"pack move: the Gold option sets both the normal and the mask ({string.Join(", ", goldFiles)})");
 
         // Gold onto Rose would put two normals (and two masks) into one option.
-        Require(session.WhyNotMove(new PackEntry(normals.Id, Named(normals, "variants 01 Gold").Id, "Gold"), new PackDrop(PlaceOf(normals, "variants 02 Rose"), null)) != null,
+        Require(session.WhyNotMove(new PackEntry(normals.Id, Named(normals, "01 Gold").Id, "Gold"), new PackDrop(PlaceOf(normals, "02 Rose"), null)) != null,
             "pack move: two files of one slot never end up in one option");
 
-        var odd = new PackEntry(normals.Id, Named(normals, "bikini_mask").Id, "bikini_mask");
-        Require(session.WhyNotMove(odd, new PackDrop(PlaceOf(normals, "bikini_norm"), null)) == null, "pack move: the odd mask can join the base normal's option");
-        session.Move(odd, new PackDrop(PlaceOf(normals, "bikini_norm"), null));
+        var odd = new PackEntry(normals.Id, Named(normals, "Odd mask").Id, "Odd mask");
+        Require(session.WhyNotMove(odd, new PackDrop(PlaceOf(normals, "Base"), null)) == null, "pack move: the odd mask can join the base normal's option");
+        session.Move(odd, new PackDrop(PlaceOf(normals, "Base"), null));
         session.SyncVariantGroups();
-        var baseFiles = session.ContentsOf(PlaceOf(normals, "bikini_norm")).Where(c => c.Kind == PlacedKind.Variant).Select(c => c.Detail).Order().ToList();
+        var baseFiles = session.ContentsOf(PlaceOf(normals, "Base")).Where(c => c.Kind == PlacedKind.Variant).Select(c => c.Detail).Order().ToList();
         Require(normals.Options.Count == 3 && baseFiles.SequenceEqual(["bikini_mask.tex", "bikini_norm.tex"]),
             $"pack move: the base option sets both and the mask's option is not made again ({Describe(session)}; {string.Join(", ", baseFiles)})");
 
-        session.RemoveOption(normals, Named(normals, "bikini_norm"));
+        session.RemoveOption(normals, Named(normals, "Base"));
         session.SyncVariantGroups();
         Require(normals.IsLeftOut("bikini_norm") && normals.IsLeftOut("bikini_mask") && normals.Options.Count == 2,
             $"pack move: taking the merged option out leaves both its files out ({string.Join(", ", normals.LeftOut)})");

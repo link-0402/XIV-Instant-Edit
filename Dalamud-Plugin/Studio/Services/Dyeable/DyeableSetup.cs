@@ -26,14 +26,14 @@ internal static class DyeableSetup
     /// <summary>
     /// How a slot's source choices show Dyeable. <paramref name="builds"/> is false where the writers make nothing dyeable
     /// (a material made in Edit mode); a diffuse of colour variants offers it too (made from one of them), and a slot that is
-    /// dyeable keeps it. A material read from a mod or the game keeps its own material file.
+    /// dyeable keeps it. A material read from a mod or the game, or replaced by a file, keeps its own material file.
     /// </summary>
     public static DyeableOffer OfferOf(MaterialSetup? mat, TextureSlot tex, bool builds)
         => builds && (tex is { Type: TextureType.Diffuse, UseDyeable: true } || OffersDiffuse(mat, tex)) ? DyeableOffer.Offered : DyeableOffer.Hidden;
 
     private static bool OffersDiffuse(MaterialSetup? mat, TextureSlot tex)
         => tex.Type == TextureType.Diffuse
-           && mat is { ShaderType: ShaderType.Character }
+           && mat is { ShaderType: ShaderType.Character, SourcePath: "", Provided: false }
            && string.IsNullOrEmpty(mat.FromMod) && string.IsNullOrEmpty(mat.FromGame);
 
     /// <summary>Whether the build makes this Index slot from the material's dyeable diffuse.</summary>
@@ -134,7 +134,7 @@ internal static class DyeableSetup
 
     /// <summary>Where the build writes a slot of the item's material, as <see cref="MaterialCopy.For"/> points a copy at it.</summary>
     private static string TexturePath(PortItem item, MaterialSetup mat, TextureSlot tex)
-        => item.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix));
+        => MaterialCopy.WrittenPath(item.Subject, mat, tex);
 
     private static DyeableBuildSource? SourceFor(PortSubject subject, IReadOnlyList<RaceModelEntry> models, IReadOnlyList<MaterialSetup> materials,
         int materialIndex, Func<RaceGender, RaceGender> materialRace)

@@ -462,8 +462,10 @@ internal static class NodeFileSceneScenarios
         var sharedMenu = NodeActions.For(shared, scene);
         Require(sharedMenu.Where(item => item.Action == NodeAction.GoTo).Select(item => item.Place!.Short).SequenceEqual(["Long", "Rolled"])
                 && sharedMenu[^1].Action == NodeAction.Fold
-                && !sharedMenu.Any(item => item.Action is NodeAction.RemoveFromMod or NodeAction.ReplaceWithOwnFile or NodeAction.MakeUnique or NodeAction.CopyFile),
-            "a file in two options goes to either, and nothing in the menu changes the mod");
+                && !sharedMenu.Any(item => item.Action is NodeAction.RemoveFromMod or NodeAction.MakeUnique or NodeAction.CopyFile),
+            "a file in two options goes to either");
+        Require(scene.Cards.All(card => NodeActions.For(card, scene).Any(item => item.Action == NodeAction.ReplaceWithOwnFile) == card.Kind is NodeKind.Model or NodeKind.Material),
+            "the whole mod's view replaces models and materials, and nothing else");
     }
 
     /// <summary>Files in the folder that meta.json does not name: the ones the check calls unused, and no others.</summary>

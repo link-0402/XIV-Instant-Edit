@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace InstantEdit.Studio.Models;
 
 /// <summary>
-/// Game paths of character features (hair, faces, tails, ears), which live under the
+/// Game paths of character features (hair, faces, tails, ears, bodies), which live under the
 /// race they belong to rather than in a shared equipment folder:
 /// <c>chara/human/c{race}/obj/{folder}/{prefix}{id:D4}/…</c>.
 ///
@@ -23,14 +23,30 @@ public static class FeatureNaming
         [SubjectKind.Face] = new("face", 'f', "fac", "fac", "Face"),
         [SubjectKind.Tail] = new("tail", 't', "til", null,  "Tail"),
         [SubjectKind.Ear]  = new("zear", 'z', "zer", null,  "Ears"),
+        [SubjectKind.Body] = new("body", 'b', "top", null,  "Body"),
     };
 
     /// <summary>Matches a human feature material name and captures its race code, kind prefix and id.</summary>
-    private static readonly Regex MaterialNamePattern = new(@"^mt_c(\d{4})([hftz])(\d{4})", RegexOptions.Compiled);
+    private static readonly Regex MaterialNamePattern = new(@"^mt_c(\d{4})([hftzb])(\d{4})", RegexOptions.Compiled);
 
     public static string KindLabel(SubjectKind kind) => Kinds[kind].Label;
 
     public static char Prefix(SubjectKind kind) => Kinds[kind].Prefix;
+
+    /// <summary>
+    /// Whether a feature has no model of its own to replace: a body (gear brings its models), and the faces 101 to 199 of Au Ra
+    /// and Hrothgar, the second clan's, which have materials of their own on the first clan's models.
+    /// </summary>
+    public static bool MaterialsOnly(SubjectKind kind, string raceCode, ushort id)
+        => kind == SubjectKind.Body || kind == SubjectKind.Face && id / 100 == 1 && raceCode is "1301" or "1401" or "1501" or "1601";
+
+    /// <summary>What follows race and id in the names the game's materials of a face or a body may have; empty for the other kinds.</summary>
+    internal static IReadOnlyList<string> MaterialEndings(SubjectKind kind) => kind switch
+    {
+        SubjectKind.Body => ["a"],
+        SubjectKind.Face => ["fac_a", "fac_b", "iri_a", "etc_a", "etc_b", "etc_c"],
+        _                => [],
+    };
 
     /// <summary>e.g. "chara/human/c0101/obj/hair/h0005".</summary>
     public static string Folder(SubjectKind kind, string raceCode, ushort id)
@@ -85,11 +101,13 @@ public static class FeatureNaming
     /// The race code a feature material name carries, e.g. "0201" in "/mt_c0201h0127_hir_a.mtrl".
     /// A vanilla model's names say which race the game shares that feature's materials under.
     /// </summary>
-    public static bool TryReadRaceCode(string materialName, out string raceCode)
+    public static bool TryReadRaceCode(SubjectKind kind, string materialName, out string raceCode)
     {
+        // A tail or hair model may name the wearer's body skin too, which says nothing of where its own materials are.
         var match = MaterialNamePattern.Match(MaterialNaming.SanitizeFileName(materialName.TrimStart('/')));
-        raceCode = match.Success ? match.Groups[1].Value : string.Empty;
-        return match.Success;
+        bool named = match.Success && (match.Groups[2].Value != "b" || kind == SubjectKind.Body);
+        raceCode = named ? match.Groups[1].Value : string.Empty;
+        return named;
     }
 
     /// <summary>

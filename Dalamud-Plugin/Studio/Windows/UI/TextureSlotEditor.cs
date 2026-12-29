@@ -73,9 +73,13 @@ internal sealed class TextureSlotEditor
          : tex is { UseDyeable: true, Type: TextureType.Diffuse } ? SourceMode.Dyeable : tex.UseAlphaOverlay ? SourceMode.Alpha
          : tex.UseDiffuseNormal || tex.UseHairDiffuseMask ? SourceMode.Diffuse : tex.UseMadeMask ? SourceMode.Maps : SourceMode.File;
 
-    /// <summary>Puts the slot on <paramref name="mode"/>; Dyeable on a slot of <paramref name="mat"/> also gives the material an Index slot.</summary>
+    /// <summary>
+    /// Puts the slot on <paramref name="mode"/>; Dyeable on a slot of <paramref name="mat"/> also gives the material an Index slot,
+    /// and Variants starts with the image the slot shows.
+    /// </summary>
     private static void SetMode(TextureSlot tex, SourceMode mode, MaterialSetup? mat = null)
     {
+        var before = ModeOf(tex);
         // From diffuse puts a diffuse in SourcePath: the slot's own file waits aside until it is left.
         bool fromDiffuse = tex.UseDiffuseNormal || tex.UseHairDiffuseMask;
         if (mode == SourceMode.Diffuse && !fromDiffuse)
@@ -84,6 +88,8 @@ internal sealed class TextureSlotEditor
             (tex.SourcePath, tex.NormalSourcePath) = (tex.NormalSourcePath, string.Empty);
         if (mode == SourceMode.Dyeable)
             DyeableSetup.PickVariantSource(tex);
+        else if (mode == SourceMode.Variants && before is not (SourceMode.Variants or SourceMode.Dummy or SourceMode.Maps))
+            TextureSources.StartVariants(tex);
 
         tex.UseVariants        = mode == SourceMode.Variants;
         tex.UseWhiteDummy      = mode == SourceMode.Dummy;
@@ -164,12 +170,25 @@ internal sealed class TextureSlotEditor
         }
 
         SetMode(tex, SourceMode.Variants);
-        int added = TextureSources.AddVariantImages(tex, paths.Folders.Concat(paths.Files));
-        _session.MarkDirty();
+        int added = AddVariants(tex, paths.Folders.Concat(paths.Files).ToList());
         _session.Notify($"{TextureTypeInfo.DisplayName(tex.Type)}: added {added} variant image(s) ({tex.VariantPaths.Count} total).", Severity.Info);
     });
 
-    /// <summary>The variant files, one row each with a remove button, then a button that adds more (and takes drops).</summary>
+    /// <summary>Adds images to a slot's variants; in a modpack or an open mod's items each gets its option, removed before or not.</summary>
+    private int AddVariants(TextureSlot tex, List<string> paths)
+    {
+        if (_session is PortSession pack)
+            return pack.AddVariants(tex, paths);
+        int added = TextureSources.AddVariantImages(tex, paths);
+        _session.MarkDirty();
+        return added;
+    }
+
+    /// <summary>The variant files as listed, each with its option's name where that isn't the file's own.</summary>
+    private List<string> VariantNames(TextureSlot tex)
+        => _session is PortSession pack ? pack.VariantNames(tex, tex.VariantPaths) : PortSession.VariantNames(tex.VariantPaths, tex.VariantNames);
+
+    /// <summary>The variant files, one row each with a remove and a replace button, then a button that adds more (and takes drops).</summary>
     private bool DrawVariantList(TextureSlot tex)
     {
         bool edited = false;
@@ -187,7 +206,7 @@ internal sealed class TextureSlotEditor
         }
 
         int remove = -1;
-        var names = PortSession.VariantNames(tex.VariantPaths, tex.VariantNames);
+        var names = VariantNames(tex);
         for (int i = 0; i < tex.VariantPaths.Count; i++)
         {
             var path = tex.VariantPaths[i];
@@ -195,8 +214,22 @@ internal sealed class TextureSlotEditor
             if (Lu.IconButton("Remove", FontAwesomeIcon.Trash, "Remove this file", danger: true))
                 remove = i;
             ImGui.SameLine();
+            bool leftOut = false;
+            if (_session is PortSession pack)
+            {
+                if (Lu.IconButton("Replace", FontAwesomeIcon.FolderOpen, "Replace this file"))
+                    LocalWidgets.PickFile(ImageFilter, picked => pack.ReplaceVariant(tex, path, picked), path);
+                ImGui.SameLine();
+                leftOut = pack.IsLeftOut(tex, path);
+                if (leftOut)
+                {
+                    if (Lu.IconButton("Restore", FontAwesomeIcon.Undo, "Left out of the mod. Click to add its option again."))
+                        pack.BringBack(tex, path);
+                    ImGui.SameLine();
+                }
+            }
             ImGui.AlignTextToFramePadding();
-            ImGui.TextColored(System.IO.File.Exists(path) ? Theme.Muted : Theme.Bad, names[i]);
+            ImGui.TextColored(!System.IO.File.Exists(path) ? Theme.Bad : leftOut ? Theme.Faint : Theme.Muted, names[i]);
             Lu.Tooltip(path);
             ImGui.PopID();
         }
@@ -207,11 +240,7 @@ internal sealed class TextureSlotEditor
         }
 
         var startFrom = tex.VariantPaths.Count > 0 ? tex.VariantPaths[^1] : tex.SourcePath;
-        LocalWidgets.PickMultipleFiles("AddTextureVariants", "Add files", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", picked =>
-        {
-            TextureSources.AddVariantImages(tex, picked);
-            _session.MarkDirty();
-        }, startFrom);
+        LocalWidgets.PickMultipleFiles("AddTextureVariants", "Add files", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", picked => AddVariants(tex, picked), startFrom);
         Lu.Tooltip("You can also drop images or a folder here.");
         if (FileDrop.Target(drop.Reject, out var dropped))
             drop.OnDrop(dropped);
@@ -283,8 +312,7 @@ internal sealed class TextureSlotEditor
                 LocalWidgets.Dialogs.OpenFileDialog("Variant images", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, picked) =>
                 {
                     if (!ok || picked.Count == 0) return;
-                    TextureSources.AddVariantImages(tex, picked);
-                    _session.MarkDirty();
+                    AddVariants(tex, picked);
                 }, 64, string.Empty, false);
             }
             Lu.Tooltip("Each image becomes an option in one option group. Click to add images, "
@@ -569,7 +597,7 @@ internal sealed class TextureSlotEditor
         {
             Lu.Label("Made from");
             ImGui.SetNextItemWidth(Theme.S(220));
-            if (Lu.Combo("##dyeable-made-from", ref at, PortSession.VariantNames(tex.VariantPaths, tex.VariantNames).ToArray()) && at >= 0 && at < tex.VariantPaths.Count)
+            if (Lu.Combo("##dyeable-made-from", ref at, VariantNames(tex).ToArray()) && at >= 0 && at < tex.VariantPaths.Count)
             {
                 tex.SourcePath = tex.VariantPaths[at];
                 edited = true;

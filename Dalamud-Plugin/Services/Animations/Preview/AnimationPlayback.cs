@@ -61,7 +61,17 @@ internal sealed unsafe class AnimationPlayback : IDisposable
     // Control addresses found during one call; never kept across frames.
     private readonly List<nint> _matches = [];
     private Session? _session;
+    private OwedBasePlay? _owedBase;
     private bool _disposed;
+
+    /// <summary>
+    /// The actor's own base a stop has yet to play (<see cref="AnimationPreviewRules.OwedBase"/>): its mode and base override are back already.
+    /// The address is an identity key only.
+    /// </summary>
+    private sealed record OwedBasePlay(ushort ObjectIndex, ulong GameObjectId, nint Address, ushort BaseOverride)
+    {
+        public int Waited { get; set; }
+    }
 
     /// <summary>
     /// The actor a playback runs on and what it looked like before. The address is an identity
@@ -347,6 +357,49 @@ internal sealed unsafe class AnimationPlayback : IDisposable
                FFXIVClientStructs.FFXIV.Client.Game.Control.CharacterLookAtTargetParam.TargetInfoType.None;
     }
 
+    // The byte in the character's RepresentationContainer (ClientStructs' private Unk24) whose bit 1 GPose's motion pause sets.
+    private const int MotionPauseOffset = 0x24;
+    private const byte MotionPauseBit = 1 << 1;
+
+    /// <summary>
+    /// Whether GPose's own motion pause holds the clip playing on the actor still: the pause is on, the playback isn't paused itself and no
+    /// control of the clip runs (Resume starts them under the pause too). False while nothing plays.
+    /// </summary>
+    public bool MotionPaused()
+    {
+        RequireFrameworkThread();
+        if (_session is not { Paused: false, Speed: > 0 } session || !_clientState.IsGPosing)
+            return false;
+        var chara = SessionActor(session);
+        if (chara == null || !PausedInGPose(chara))
+            return false;
+        if (session.Fingerprint is { } fingerprint)
+            foreach (var address in Matching(chara, fingerprint))
+                if (((hkaDefaultAnimationControl*)address)->PlaybackSpeed != 0)
+                    return false;
+        return true;
+    }
+
+    /// <summary> Ends GPose's motion pause on the playback's actor alone, as GPose's own button does for its target. </summary>
+    public void ResumeMotion()
+    {
+        RequireFrameworkThread();
+        var events = EventFramework.Instance();
+        var targets = FFXIVClientStructs.FFXIV.Client.Game.Control.TargetSystem.Instance();
+        if (_session is not { } session || !_clientState.IsGPosing || events == null || targets == null)
+            return;
+        var chara = SessionActor(session);
+        if (chara == null || !PausedInGPose(chara))
+            return;
+        // The game's toggle acts on the GPose target: it is this actor for the call only.
+        var before = targets->GPoseTarget;
+        targets->GPoseTarget = &chara->GameObject;
+        try { events->EventSceneModule.EventGPoseController.ToggleMotionFreeze(false); }
+        finally { targets->GPoseTarget = before; }
+    }
+
+    private static bool PausedInGPose(Character* chara) => (((byte*)&chara->RepresentationContainer)[MotionPauseOffset] & MotionPauseBit) != 0;
+
     // The names ActorBoneNames read last, with the Havok skeleton and bone array they came from: identities only, never followed.
     private (nint Skeleton, nint Bones, string? Having, string[] Names)? _boneNames;
 
@@ -502,6 +555,9 @@ internal sealed unsafe class AnimationPlayback : IDisposable
         if (_session is { } running && (running.ObjectIndex != actor!.ObjectIndex || running.Address != actor.Address ||
                                         running.GameObjectId != actor.GameObjectId))
             StopSession(restore: true);
+        // A face plays over the actor's own base: one a stop still owes plays first.
+        if (face)
+            PlayOwedBase();
         var chara = (Character*)actor!.Address;
         var session = _session ??= Capture(actor, chara);
         // The play starts the clip's sounds again: held ones would play twice.
@@ -566,6 +622,9 @@ internal sealed unsafe class AnimationPlayback : IDisposable
             session.Overlay = ((uint)slot, timelineId);
             return;
         }
+        // The clip took the base's slot: a base a stop still owes this actor would only end it.
+        if (_owedBase?.Address == (nint)chara)
+            _owedBase = null;
         // A sitting or lying clip stays where the actor sat the same way, and goes without heels or the game's seat
         // offset (a chair's moves the body onto the seat) when it stood or sat another way.
         var seated = AnimationPreviewRules.SeatedMode(TimelineKey(timelineId));
@@ -866,6 +925,12 @@ internal sealed unsafe class AnimationPlayback : IDisposable
         {
             _log.Warning(e, "Could not read the preview's props.");
             _propWatch = null;
+        }
+        try { WaitOwedBase(); }
+        catch (Exception e)
+        {
+            _log.Warning(e, "Could not play the character's own animation after the preview.");
+            _owedBase = null;
         }
         var session = _session;
         if (session == null)
@@ -1181,8 +1246,49 @@ internal sealed unsafe class AnimationPlayback : IDisposable
         chara->GameObject.SetDrawOffset(offsetBase.X, offsetBase.Y, offsetBase.Z);
     }
 
-    /// <summary> Ends the session; with <paramref name="restore"/> and still in GPose, puts the actor back as Brio does. </summary>
-    private void StopSession(bool restore)
+    /// <summary> The base a stop owes, an update on: it waits on, plays, or is dropped (<see cref="AnimationPreviewRules.OwedBase"/>). </summary>
+    private void WaitOwedBase()
+    {
+        if (_owedBase is not { } owed)
+            return;
+        owed.Waited++;
+        var chara = OwedActor(owed);
+        switch (AnimationPreviewRules.OwedBase(owed.Waited, ours: chara != null, bodyDrawn: chara != null && BodyDrawn(chara)))
+        {
+            case OwedBaseStep.Drop:
+                _owedBase = null;
+                break;
+            case OwedBaseStep.Play:
+                PlayOwedBase();
+                break;
+        }
+    }
+
+    /// <summary> Plays the base a stop owes now, when its actor still has it. </summary>
+    private void PlayOwedBase()
+    {
+        if (_owedBase is not { } owed)
+            return;
+        _owedBase = null;
+        var chara = OwedActor(owed);
+        if (chara != null)
+            chara->Timeline.TimelineSequencer.PlayTimeline(owed.BaseOverride != 0 ? owed.BaseOverride : IdleTimeline);
+    }
+
+    /// <summary> The actor of an owed base play while it is the same object, in GPose, with the base override the stop gave back; else null. </summary>
+    private Character* OwedActor(OwedBasePlay owed)
+    {
+        if (!_clientState.IsGPosing || _objects[owed.ObjectIndex] is not ICharacter actor || actor.Address != owed.Address || actor.GameObjectId != owed.GameObjectId)
+            return null;
+        var chara = (Character*)actor.Address;
+        return chara->Timeline.BaseOverride == owed.BaseOverride ? chara : null;
+    }
+
+    /// <summary>
+    /// Ends the session; with <paramref name="restore"/> and still in GPose, puts the actor back as Brio does. Its own base plays a few
+    /// updates later (<see cref="AnimationPreviewRules.OwedBase"/>), unless <paramref name="last"/> says no update comes any more.
+    /// </summary>
+    private void StopSession(bool restore, bool last = false)
     {
         var session = _session;
         if (session == null)
@@ -1209,7 +1315,11 @@ internal sealed unsafe class AnimationPlayback : IDisposable
                 chara->Timeline.BaseOverride = session.BaseOverride;
                 chara->Mode = session.Mode;
                 chara->ModeParam = session.ModeParam;
-                chara->Timeline.TimelineSequencer.PlayTimeline(session.BaseOverride != 0 ? session.BaseOverride : IdleTimeline);
+                // One still owed from before, mostly another actor's, plays first.
+                PlayOwedBase();
+                _owedBase = new OwedBasePlay(session.ObjectIndex, session.GameObjectId, session.Address, session.BaseOverride);
+                if (last || !BodyDrawn(chara))
+                    PlayOwedBase();
             }
             if (session.FacePlayed)
                 chara->Timeline.TimelineSequencer.PlayTimeline(NeutralFaceTimeline);
@@ -1418,18 +1528,24 @@ internal sealed unsafe class AnimationPlayback : IDisposable
             return;
         _disposed = true;
         _framework.Update -= OnUpdate;
-        if (_session == null)
+        if (_session == null && _owedBase == null)
             return;
         try
         {
             if (_framework.IsInFrameworkUpdateThread)
-                StopSession(restore: true);
+                Unload();
             else
-                _framework.RunOnFrameworkThread(() => StopSession(restore: true)).Wait(DisposeWait);
+                _framework.RunOnFrameworkThread(Unload).Wait(DisposeWait);
         }
         catch (Exception e)
         {
             _log.Warning(e, "Could not restore the character while unloading.");
+        }
+
+        void Unload()
+        {
+            StopSession(restore: true, last: true);
+            PlayOwedBase();
         }
     }
 }

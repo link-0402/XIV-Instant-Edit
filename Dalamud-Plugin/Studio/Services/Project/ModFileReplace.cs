@@ -127,6 +127,36 @@ internal static class ModFileReplace
         return new ReplaceTarget(ModPaste.Free(ModWriter.ReplacementRel(meta, gamePath, OptionRef.Default), taken), Adds: true);
     }
 
+    /// <summary>
+    /// The mod's file <paramref name="relPath"/> itself, for every entry that uses it (<paramref name="entries"/>, a node of the
+    /// Files view): written over where it is. Null, with <paramref name="odd"/> naming the option to open instead, when an entry has
+    /// a set-up there or goes back to the file once its set-up goes; null without one when no entry uses the file.
+    /// </summary>
+    public static ReplaceTarget? FileTarget(PenumbraModMeta meta, WriteLedger ledger, Func<string, OptionRef, ResourceReplacement?> record,
+        string relPath, out IReadOnlyList<(OptionRef Option, string GamePath)> entries, out OptionRef? odd)
+    {
+        odd = null;
+        entries = meta.AllFiles().Where(f => !f.IsAbsolute && PathNormalizer.SameRel(f.RelPath, relPath)).Select(f => (f.Option, f.GamePath)).ToList();
+        if (entries.Count == 0 || !PathNormalizer.IsSafeRel(relPath))
+            return null;
+
+        foreach (var (option, gamePath) in entries)
+        {
+            var key = WriteConflict.KeyFor(option, gamePath);
+            if (record(gamePath, option) != null || ledger.Files.Any(f => WriteConflict.KeyFor(OptionRef.Parse(f.Option), f.GamePath) == key))
+            {
+                odd = option;
+                return null;
+            }
+        }
+        if (ledger.Files.FirstOrDefault(f => !string.IsNullOrEmpty(f.OriginalRelPath) && PathNormalizer.SameRel(f.OriginalRelPath, relPath)) is { } backTo)
+        {
+            odd = OptionRef.Parse(backTo.Option);
+            return null;
+        }
+        return new ReplaceTarget(relPath, Adds: false);
+    }
+
     /// <summary>What the save history calls a file copied into the mod.</summary>
     public static string BackupLabel(string gamePath) => $"Replaced {Path.GetFileName(gamePath)}";
 

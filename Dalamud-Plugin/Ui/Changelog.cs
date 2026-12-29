@@ -18,10 +18,34 @@ internal sealed record ChangelogRelease(
 
 internal static class ChangelogCatalog
 {
-    public const string CurrentVersion = "3.1.0";
+    public const string CurrentVersion = "3.1.1";
 
     public static IReadOnlyList<ChangelogRelease> Releases { get; } =
     [
+        Release("3.1.1",
+            Highlight("Mod Browser: replace a face's or a body's textures: add its skin from the game, Bibo+ and Gen3 included."),
+            Entry("A material can be marked Provided, so only its textures are written, at the paths you set.", 1),
+            Entry("For body and skin mods whose materials another mod or the game already has. Bibo+ and Gen3 skins start that way.", 1),
+            Entry("Every texture's game path can be typed, Bibo+ and Gen3 skins default to the paths their materials read, and a body's race can be changed.", 1),
+            Highlight("Mod Browser: replace a material with your own .mtrl file, in the build window and in mod windows."),
+            Entry("Drop a .mtrl on the build window to add it as a new material.", 1),
+            Entry("The Files view of a mod window takes a .mdl or .mtrl too, and replaces the file everywhere it is used.", 1),
+            Entry("Mod Browser: a texture set with a folder per look becomes variants, with an option for each folder."),
+            Entry("Mod Browser: a variant can be replaced with another file, and its option keeps its name."),
+            Entry("Mod Browser: Hide modded in Add from game leaves out gear and weapons your mods already change."),
+            Entry("File Stash: loose material files are listed next to the texture sets."),
+            Entry("Timeline: with IK on a pose layer, dragging a forearm swings the elbow and the hand stays put."),
+            Entry("Timeline: Other animations are listed by action name, and you can still search by file key or ID."),
+            Entry("Timeline: Balance leaves poses alone that are already balanced, and no longer jerks the hips in dances."),
+            Entry("Timeline: a clip you restart while Live is on keeps playing instead of dropping to the idle."),
+            Entry("Timeline: a note says when motion is paused in GPose, with a button to resume it."),
+            Entry("Timeline: Undo last save also takes back a wind-up."),
+            Entry("Save history: an animation save that kept the original file can be undone."),
+            Entry("Mod Browser: adding a variant again after you removed its option brings the option back."),
+            Entry("Mod Browser: switching a texture to variants keeps the texture it had, and variants are named after their folders."),
+            Entry("Mod Browser: a dropped model finds its textures when the set has a folder per look."),
+            Entry("Mod Browser: gear that covers the legs, hands, feet or head also sets those slots' metadata."),
+            Entry("Mod Browser: removing a variant group no longer brings it back.")),
         Release("3.1.0",
             Highlight("Tours: short guided tours walk you through each window. Open them with the Tours button or /ie tour."),
             Highlight("On Screen: Edit model parts in a model's menu removes, splits or adds toggles to its parts in game."),
@@ -158,7 +182,6 @@ internal static class ChangelogCatalog
             Entry("Timeline: your character is also found in GPose at crowded spots."),
             Entry("Timeline: a hidden actor's weapons stay hidden too."),
             Entry("Timeline: a partner spawned in water no longer risks a crash."),
-            Entry("Timeline: the Slappy popup only pairs adult bodies."),
             Entry("Partners: a partner that vanished no longer leaves its Penumbra assignment behind once its preset is deleted."),
             Entry("Poses: a standing pose keeps its height on an animation that sits or lies."),
             Entry("Pose browser: pictures keep loading while you scroll, and deleting a pose moves its picture to the Recycle Bin too."),
@@ -214,7 +237,6 @@ internal static class ChangelogCatalog
             Entry("Make face asymmetric: Automatically writes straight into your mods, with a save history row."),
             Entry("Save history: undo also removes the files a save added to a mod."),
             Entry("Animations: a moving face saved from Edit face plays whole on its emote, such as /smile."),
-            Entry("Animations: the Timeline's Slappy button pairs you and your partners in Slappy & Grabby."),
             Entry("Physics: Fit to my body keeps its butt balls clear of where your skirt hangs, so skirts no longer crumple."),
             Entry("Physics: re-saves into your own mod show up in the save history."),
             Entry("Hair skeletons: a bun chain keeps buns and topknots upright while they wobble."),
@@ -387,7 +409,7 @@ internal static class ChangelogCatalog
             Entry("Every export now checks that the meshes are triangulated and that each vertex has a bone weight, and names the meshes to fix. The Check Triangulation, Create Backfaces and YAS Groups export options are gone.", 1),
             Entry("When another Blender holds the connection port, Blender now connects by itself once the port is free.", 1),
             Entry("File Import / Export is called Simple Export / Import again and has Import and Export tabs.", 1),
-            Entry("The globe icon in the Instant Edit panel's header links to Luci_xiv's mods on XIV Mod Archive, the GitHub page, Bluesky and Ko-fi.", 1),
+            Entry("The globe icon in the Instant Edit panel's header links to Luci's mods on XIV Mod Archive, the GitHub page, Bluesky and Ko-fi.", 1),
             Entry("Fixed the vertex data fixes: Copy UV1 to UV2 did nothing on meshes with one UV map, clearing vertex colour 1 also reset its alpha, and clearing hair flow set a fixed direction instead of none.", 1),
             Entry("Fixed hair flow changing when a vanilla model was imported and exported again, vertex alpha changing on export for colours imported from FBX, and exports sometimes keeping vertex groups that aren't bones.", 1),
             Entry("Exporting no longer deselects the exported meshes.", 1),

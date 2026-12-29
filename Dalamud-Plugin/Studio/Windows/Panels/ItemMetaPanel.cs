@@ -30,6 +30,9 @@ internal sealed class ItemMetaPanel
     // The rows edited: the item's own, or one option's own for it (PlaceMeta) in that option's view.
     private Func<ulong?> _eqpEntry = () => null;
     private Action<ulong?> _setEqp = _ => { };
+    // The covered slots' entries beside it, and the item's own under an option's.
+    private Dictionary<EquipSlot, ulong> _covered = new();
+    private Dictionary<EquipSlot, ulong>? _underCovered;
     private Dictionary<string, ushort> _est = new();
     private Dictionary<string, ushort>? _underEst;
     private bool _eqpUnder;
@@ -80,6 +83,8 @@ internal sealed class ItemMetaPanel
             _eqpUnder = !shown.OwnEqp;
             _eqpEntry = shown.OwnEqp ? () => shown.EqpEntry : () => item.Meta.EqpEntry;
             _setEqp   = entry => { shown.EqpEntry = entry; shown.EqpIsDefault = false; };
+            _covered  = shown.OwnEqp ? shown.CoveredEqp : item.Meta.CoveredEqp;
+            _underCovered = item.Meta.CoveredEqp;
             _est      = shown.EstByRace;
             _underEst = item.Meta.EstByRace;
         }
@@ -88,6 +93,8 @@ internal sealed class ItemMetaPanel
             _eqpUnder = false;
             _eqpEntry = () => item.Meta.EqpEntry;
             _setEqp   = item.Meta.SetEqp;
+            _covered  = item.Meta.CoveredEqp;
+            _underCovered = null;
             _est      = item.Meta.EstByRace;
             _underEst = null;
         }
@@ -247,35 +254,55 @@ internal sealed class ItemMetaPanel
             ImGui.TextColored(Theme.Warn, "The game has no entry for this set ID, so every flag starts off.");
         }
 
-        var flags = EqpInfo.Flags(slot);
-        int columns = ImGui.GetContentRegionAvail().X > Theme.S(560) ? 3 : 2;
-        if (ImGui.BeginTable("##EqpFlags", columns, ImGuiTableFlags.SizingStretchSame))
+        ulong EntryOf(EquipSlot other)
+            => _covered.TryGetValue(other, out var set) || _underCovered != null && _underCovered.TryGetValue(other, out set) ? set : vanilla;
+        List<EquipSlot> Covered() => EqpInfo.Covered(slot, _eqpEntry() ?? vanilla, EntryOf, other => _session.OfSameSet(item, other) != null);
+        void SetCovered(EquipSlot other, ulong next)
         {
-            foreach (var flag in flags)
+            // Over an item's own entry an option's is written also when it is the game's.
+            if (next == vanilla && _underCovered?.ContainsKey(other) != true) _covered.Remove(other);
+            else                                                             _covered[other] = next;
+        }
+        // A flag that shows a slot again takes out the entry this piece had for it.
+        void Change(Action set)
+        {
+            var before = Covered();
+            set();
+            foreach (var shown in before.Except(Covered()))
+                _covered.Remove(shown);
+            _session.MarkDirty();
+        }
+
+        DrawFlags(slot, vanilla, current, next => Change(() => _setEqp(next == vanilla ? null : next)));
+
+        // The slots this piece stands in for, and any it has an entry for.
+        foreach (var other in Covered().Union(_covered.Keys.Order()).ToList())
+        {
+            ImGui.Spacing();
+            var name = SlotInfo.DisplayLabelMap[other];
+            if (_session.OfSameSet(item, other) is { } owner)
             {
-                ImGui.TableNextColumn();
-                bool on = (current & flag.Bit) != 0;
-                bool changed = (vanilla & flag.Bit) != (current & flag.Bit);
-                if (changed) ImGui.PushStyleColor(ImGuiCol.Text, Theme.Accent);
-                if (Lu.Checkbox($"{flag.Label}##eqp{flag.Bit}", ref on))
-                {
-                    ulong next = on ? current | flag.Bit : current & ~flag.Bit;
-                    _setEqp(next == vanilla ? null : next);
-                    _session.MarkDirty();
-                }
-                if (changed) ImGui.PopStyleColor();
-                Lu.Tooltip(changed ? $"{flag.Help}\n\nChanged from the game's default." : flag.Help);
+                Heading(name, "covered by this piece", $"set on {owner.Subject.DisplayName}");
+                continue;
             }
-            ImGui.EndTable();
+            ulong entry = EntryOf(other);
+            var changed = EqpInfo.Differences(other, vanilla, entry);
+            Heading(name, "covered by this piece", changed.Count == 0 ? "as the game has it" : $"{changed.Count} change(s)");
+            Lu.Tooltip("This piece hides that slot, so it takes over its flags.");
+            DrawFlags(other, vanilla, entry, next => Change(() => SetCovered(other, next)));
+            changes.AddRange(changed.Select(c => $"{name}: {c}"));
         }
 
         ImGui.Spacing();
-        using (Lu.Disabled(_eqpEntry() == null))
+        bool any = _eqpEntry() != null || _covered.Count > 0;
+        using (Lu.Disabled(!any))
         {
             if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Reset to vanilla",
-                    _eqpEntry() == null ? "Already matches the game's defaults — nothing is written." : $"Resets: {string.Join(", ", changes)}"))
+                    !any ? "Already matches the game's defaults — nothing is written." : $"Resets: {string.Join(", ", changes)}"))
             {
                 _setEqp(null);
+                foreach (var other in _covered.Keys.ToList())
+                    SetCovered(other, vanilla);
                 _session.MarkDirty();
             }
         }
@@ -285,6 +312,26 @@ internal sealed class ItemMetaPanel
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Muted, string.Join(", ", changes));
         }
+    }
+
+    /// <summary>One slot's flags as checkboxes, the ones changed from the game's in the accent colour.</summary>
+    private static void DrawFlags(EquipSlot slot, ulong vanilla, ulong current, Action<ulong> set)
+    {
+        int columns = ImGui.GetContentRegionAvail().X > Theme.S(560) ? 3 : 2;
+        if (!ImGui.BeginTable($"##EqpFlags{slot}", columns, ImGuiTableFlags.SizingStretchSame))
+            return;
+        foreach (var flag in EqpInfo.Flags(slot))
+        {
+            ImGui.TableNextColumn();
+            bool on = (current & flag.Bit) != 0;
+            bool changed = (vanilla & flag.Bit) != (current & flag.Bit);
+            if (changed) ImGui.PushStyleColor(ImGuiCol.Text, Theme.Accent);
+            if (Lu.Checkbox($"{flag.Label}##eqp{flag.Bit}", ref on))
+                set(on ? current | flag.Bit : current & ~flag.Bit);
+            if (changed) ImGui.PopStyleColor();
+            Lu.Tooltip(changed ? $"{flag.Help}\n\nChanged from the game's default." : flag.Help);
+        }
+        ImGui.EndTable();
     }
 
     // ─────────────────────────────────────────────────────────────────────────

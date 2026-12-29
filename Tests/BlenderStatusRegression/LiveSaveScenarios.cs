@@ -46,10 +46,13 @@ internal static class LiveSaveScenarios
             await UpdatesWaitForFilesOnTheirWayIn(root);
             await LiveEditWrites(root);
             await CustomTableKept(root);
+            await MaterialReplacedByAFile(root);
+            await MaterialFileInABuild(root);
             await RoundTripMeta(root);
             await LiveEqpEdit(root);
             await FixedPartWrites(root);
             await HeldItemSavedOnceFixed(root);
+            await EmptyMaterialStays(root);
             await KeptEditFollowsItsOption(root);
             await EditModeVariants(root, oneFirst: false);
             await EditModeVariants(root, oneFirst: true);
@@ -215,6 +218,129 @@ internal static class LiveSaveScenarios
         Require((rewritten.MaterialFlags1 & InstantEdit.Services.Materials.Presets.PresetChecks.Translucent) != 0, "and has the edit");
         Require(!PathNormalizer.SameRel(rewrittenRel, materialRel) && File.ReadAllBytes(materialDisk).AsSpan().SequenceEqual(custom),
             $"the rewritten material is a new file; the mod's own is left as it was ({rewrittenRel})");
+    }
+
+    /// <summary>
+    /// A material of the mod replaced by a .mtrl file in the mod window: the save writes the file as it is at the material's path,
+    /// the mod keeps its textures, and the item then reads the new material as the mod's own. A file that is no material changes nothing.
+    /// </summary>
+    private static async Task MaterialReplacedByAFile(string root)
+    {
+        const string name = "Replaced Material";
+        var mod = await Build(root, name);
+        var (project, _, pack, Save) = SavingWindow(mod, name);
+        MaterialSetup A() => MaterialNamed(pack.Items.Single(i => i.Subject is GearSubject), "_a")!;
+        var path = A().FromMod;
+        byte[] Written()
+        {
+            Require(PenumbraModMeta.Load(mod).TryGetFile(OptionRef.Default, path, out var rel), $"{name}: the material is in the mod");
+            return File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, rel));
+        }
+        var before = PenumbraModMeta.Load(mod).AllFiles().Select(f => WriteConflict.KeyFor(f.Option, f.GamePath)).ToHashSet(StringComparer.Ordinal);
+        var original = Written();
+
+        var junk = Path.Combine(root, name + " junk.mtrl");
+        File.WriteAllBytes(junk, new byte[40]);
+        Require(!pack.SetMaterialFile(A(), junk) && !pack.SetMaterialFile(A(), junk + ".gone.mtrl") && A().SourcePath.Length == 0,
+            $"{name}: a file that is no material, or is not there, is refused");
+
+        var file = Path.Combine(root, name + " new.mtrl");
+        var bytes = WithTable(original, 9).Bytes;
+        File.WriteAllBytes(file, bytes);
+        int slots = A().Textures.Count;
+        Require(pack.SetMaterialFile(A(), file) && A().SourcePath == file && A().Textures.Count == slots, $"{name}: the material takes the file and keeps its slots");
+        await Save("the material replaced");
+        Require(Written().AsSpan().SequenceEqual(bytes) && !bytes.AsSpan().SequenceEqual(original), $"{name}: the mod has the file as it is");
+        Require(PenumbraModMeta.Load(mod).AllFiles().Select(f => WriteConflict.KeyFor(f.Option, f.GamePath)).ToHashSet(StringComparer.Ordinal).SetEquals(before),
+            $"{name}: the mod's other files stay");
+        Require(A().SourcePath.Length == 0 && A().FromMod == path && project.Sidecar.Replacements.Count == 0, $"{name}: the material is the mod's own then");
+
+        File.Delete(file);
+        A().Translucent = true;
+        await Save("the new material edited");
+        Require(MtrlReader.Read(Written()).DataSet.AsSpan().SequenceEqual(MtrlReader.Read(bytes).DataSet), $"{name}: a later edit starts from it, without the file");
+
+        // Files dropped on "Material" or beside the nodes: each becomes a material of its own, and the save writes it as it is.
+        var item = pack.Items.Single(i => i.Subject is GearSubject);
+        var names = item.Materials.Select(m => m.Name).ToList();
+        Require(pack.AddMaterialFiles(item, [junk], HyurM) == 0 && item.Materials.Count == names.Count, $"{name}: a file that is no material adds none");
+        File.WriteAllBytes(file, bytes);
+        Require(pack.AddMaterialFiles(item, [junk, file], HyurM) == 1 && item.Materials.Count == names.Count + 1 && item.Materials[^1].SourcePath == file
+                && !names.Contains(item.Materials[^1].Name, StringComparer.OrdinalIgnoreCase) && pack.Selection == new Target(TargetKind.Material, item.Key, names.Count),
+            $"{name}: a material file becomes a new material, under a free name, and is picked");
+        await Save("a material added");
+        Require(PenumbraModMeta.Load(mod).AllFiles().Any(f => f.GamePath.EndsWith(".mtrl", StringComparison.Ordinal) && !before.Contains(WriteConflict.KeyFor(f.Option, f.GamePath))
+                && File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, f.RelPath)).AsSpan().SequenceEqual(bytes)),
+            $"{name}: the added material is written as the file is");
+    }
+
+    /// <summary>
+    /// Materials made in the build window from a .mtrl file: one with a texture of its own keeps the file's settings and other
+    /// textures and points at its own; one without any is the file as it is; one whose file is gone fails. The file plan says the same.
+    /// </summary>
+    private static async Task MaterialFileInABuild(string root)
+    {
+        const string name = "Material File";
+        var source = await Build(root, name + " Source");
+        var from = MaterialNamed(Read(source).Items.Single(i => i.Subject is GearSubject), "_a")!.FromMod;
+        Require(PenumbraModMeta.Load(source).TryGetFile(OptionRef.Default, from, out var rel), $"{name}: the source has a material");
+        var (bytes, table) = WithTable(File.ReadAllBytes(PathNormalizer.ToDiskPath(source, rel)), 5);
+        var file = Path.Combine(root, name + ".mtrl");
+        File.WriteAllBytes(file, bytes);
+        var info = MaterialFile.Read(file, out _)!;
+        string PathOf(MtrlInfo material, TextureType type)
+            => material.TextureOffsets[Enumerable.Range(0, material.TextureOffsets.Length).Single(i => MaterialPatcher.TypeOf(material, i) == type)].Path;
+
+        var normal = Path.Combine(root, name + " normal.tex");
+        File.WriteAllBytes(normal, TextureEditScenarios.Tex(Bc7, 64, 64, 1, 100));
+        MaterialSetup Made(string suffix)
+        {
+            var material = MaterialSetup.FromPreset(MaterialPresets.All.First(p => p.Name == "Gear"), $"mt_c0101e6000_top_{suffix}");
+            MaterialSetup.NewGearDefaults(material);
+            return material;
+        }
+        var wired = Made("a");
+        Slot(wired, TextureType.Normal)!.SourcePath = normal;
+        MaterialFile.Take(wired, file, info);
+        var plain = Made("b");
+        MaterialFile.Take(plain, file, info);
+        plain.Textures.RemoveAll(t => t.Type == TextureType.Diffuse);   // a slot taken out leaves the file's texture and its mode
+        var gone = Made("c");
+        MaterialFile.Take(gone, file, info);
+        gone.SourcePath = file + ".gone.mtrl";
+        Require(Slot(wired, TextureType.Normal) is { IsShared: false } && Slot(wired, TextureType.Diffuse)?.SharedGamePath == PathOf(info, TextureType.Diffuse) && !wired.Translucent,
+            $"{name}: the material keeps its own normal and takes the file's diffuse and flags");
+
+        var modRoot = Path.Combine(root, "Mods");
+        var item = new ItemBuildRequest
+        {
+            Subject             = new GearSubject(TopItem),
+            Models              = [],
+            Materials           = [wired, plain, gone],
+            ModelMaterialSlots  = [new() { MaterialIndex = 0 }, new() { MaterialIndex = 1 }, new() { MaterialIndex = 2 }],
+            NativeRaces         = new HashSet<RaceGender> { HyurM },
+            MaterialRaces       = [HyurM],
+            MaterialRaceByModel = new Dictionary<string, RaceGender>(),
+        };
+        var plan = BuildFilePlan.Plan([item], [], MaterialPresetLibrary.FindPresetPath).Where(f => f.Part.Kind == TargetKind.Material).ToList();
+        Require(plan.Count == 3 && plan[0] is { Skip: null } planned && planned.Source == Path.GetFileName(file) && plan[1].Skip == null && plan[2].Skip != null,
+            $"{name}: the file plan names the file and skips the one that is gone ({string.Join(", ", plan.Select(f => $"{f.Source}: {f.Skip}"))})");
+
+        var report = await new BuildJob(new BuildRequest
+        {
+            ModRoot = modRoot, ModName = name, DisplayName = name, PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            Meta = new ModMetaInfo(), Items = [item], Groups = [],
+        }).Task;
+        Require(report.FatalError == null && report.Failed == 1, $"{name}: only the material whose file is gone fails ({report.FatalError}, {report.Failed})");
+        var meta = PenumbraModMeta.Load(Path.Combine(modRoot, name));
+        byte[]? Built(string suffix)
+            => meta.AllFiles().Where(f => f.GamePath.EndsWith($"_top_{suffix}.mtrl", StringComparison.Ordinal))
+                .Select(f => File.ReadAllBytes(PathNormalizer.ToDiskPath(Path.Combine(modRoot, name), f.RelPath))).SingleOrDefault();
+        var made = MtrlReader.Read(Built("a")!);
+        Require(made.DataSet.AsSpan().SequenceEqual(table) && made.MaterialFlags1 == info.MaterialFlags1, $"{name}: the built material has the file's colour table and flags");
+        Require(PathOf(made, TextureType.Diffuse) == PathOf(info, TextureType.Diffuse) && meta.AllFiles().Any(f => PathNormalizer.SameGamePath(f.GamePath, PathOf(made, TextureType.Normal))),
+            $"{name}: it points at the file's diffuse and at the normal the build wrote");
+        Require(Built("b")!.AsSpan().SequenceEqual(bytes) && Built("c") == null, $"{name}: one without textures of its own is the file as it is");
     }
 
     // ── Make dyeable ─────────────────────────────────────────────────────────
@@ -441,6 +567,8 @@ internal static class LiveSaveScenarios
         var hair = read.Items.SingleOrDefault(i => i.Subject is FeatureSubject { Kind: SubjectKind.Hair });
         Require(top != null && hair != null, $"the top and the hair read back ({string.Join(", ", read.Items.Select(i => i.Subject.DisplayName))})");
         Require(top!.Meta.EqpEntry == TopEqp && top.Meta.VanillaModelsOff.Count == 0, $"the top's Eqp flags read back ({top.Meta.EqpEntry:X})");
+        Require(top.Meta.CoveredEqp.Count == 2 && top.Meta.CoveredEqp.GetValueOrDefault(EquipSlot.Legs) == 0x30000 && top.Meta.CoveredEqp.GetValueOrDefault(EquipSlot.Feet) == 5,
+            $"and those of the legs and feet it covers ({string.Join(", ", top.Meta.CoveredEqp)})");
         Require(hair!.Meta.EstByRace.GetValueOrDefault(HyurM.RaceCode) == 12, $"the hair's skeleton entry reads back ({string.Join(", ", hair.Meta.EstByRace)})");
         Require(read.PartToggles.ContainsKey(top.Key) && read.Groups.All(g => g.Name != "Top Parts") && read.KeptGroups.All(g => g.Name != "Top Parts"),
             "the part toggle group is the top's, not a group of the user's");
@@ -552,6 +680,7 @@ internal static class LiveSaveScenarios
                     VanillaEqdp         = new Dictionary<string, ushort> { [HyurM.RaceCode] = 0x3FF },
                     ImcOverrides        = TopVariants(),
                     EqpOverride         = new ModEqpOverride { Slot = EquipSlot.Body, SetId = 6000, Entry = TopEqp },
+                    CoveredEqp          = [new() { Slot = EquipSlot.Legs, SetId = 6000, Entry = 0x30000 }, new() { Slot = EquipSlot.Feet, SetId = 6000, Entry = 5 }],
                 },
                 new()
                 {
@@ -599,6 +728,7 @@ internal static class LiveSaveScenarios
             VanillaEqdp         = new Dictionary<string, ushort> { [HyurM.RaceCode] = 0x3FF },
             ImcOverrides        = item.Subject is GearSubject ? TopVariants() : null,
             EqpOverride         = item.Subject is GearSubject && item.Meta.EqpEntry is { } eqp ? new ModEqpOverride { Slot = EquipSlot.Body, SetId = 6000, Entry = eqp } : null,
+            CoveredEqp          = item.Meta.CoveredEqp.Select(c => new ModEqpOverride { Slot = c.Key, SetId = 6000, Entry = c.Value }).ToList(),
             EstOverrides        = item.Subject is FeatureSubject feature
                 ? item.Meta.EstByRace.Select(e => new ModEstOverride { RaceGender = RaceInfo.FromCode(ushort.Parse(e.Key, System.Globalization.CultureInfo.InvariantCulture))!.Value, SetId = feature.Id, SkeletonId = e.Value }).ToList()
                 : null,
@@ -720,6 +850,45 @@ internal static class LiveSaveScenarios
     }
 
     /// <summary>
+    /// Through the mod window's store: a material without a texture is written nowhere, yet stays on its item over later reads,
+    /// until it has a texture and is saved, or is removed.
+    /// </summary>
+    private static async Task EmptyMaterialStays(string root)
+    {
+        const string name = "mt_c0101e6000_top_z";
+        var mod = await Build(root, "Empty Material");
+        var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        var project = ModProject.Load(mod);
+        var session = new ModSession(editor);
+        SetBacking(editor, nameof(ModEditor.Project), project);
+        SetBacking(editor, nameof(ModEditor.Session), session);
+        SetBacking(editor, nameof(ModEditor.Sync), new ModSync(editor, session));
+        session.Attach(project);
+        int revision = 0;
+        var store = new ModStore(editor, new Catalog()) { Requests = RequestFor, Issues = () => [] };
+        List<PortItem> ReadAgain(IReadOnlyList<PortItem> shown)
+        {
+            session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, ++revision), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+            Require(store.Refresh(), "empty material: the store reads the mod");
+            return store.Merge(shown);
+        }
+        static PortItem Top(List<PortItem> items) => items.Single(i => i.Subject is GearSubject);
+
+        var items = ReadAgain([]);
+        int read = Top(items).Materials.Count;
+        Top(items).Materials.Add(new MaterialSetup { Name = name, Textures = [new TextureSlot { Type = TextureType.Normal, Postfix = "n" }] });
+        store.Save(items, store.ModName, store.ModDescription);
+        Require(!project.Sidecar.Replacements.Any(r => r.GamePath.Contains(name)), $"empty material: nothing is written for it ({string.Join(", ", project.Sidecar.Replacements.Select(r => $"{r.GamePath} [{r.Option}] src={r.SourcePath} authored={r.Authored?.Name}"))})");
+        items = ReadAgain(ReadAgain(items));
+        Require(Top(items).Materials.Count == read + 1 && Top(items).Materials[^1].Name == name, "empty material: it stays on the item over later reads");
+
+        Top(items).Materials.RemoveAt(read);
+        store.Save(items, store.ModName, store.ModDescription);
+        items = ReadAgain(items);
+        Require(Top(items).Materials.Count == read, "empty material: removed, it doesn't come back");
+    }
+
+    /// <summary>
     /// Through the mod window's session and store, on a mod without ids (its options are addressed by position):
     /// what the store keeps of an edit in two options follows them when they trade places, and again when a
     /// group before them goes. The item saved again as the mod has it takes the edit out of both options, and
@@ -824,7 +993,7 @@ internal static class LiveSaveScenarios
         var name = oneFirst ? "Variants One First" : "Variants At Once";
         var mod = await Build(root, name);
         var sources = Path.Combine(root, name + " Images");
-        var images = new[] { "01 Gold", "02 Rose", "03 Pearl", "04 Jade" }.Select((folder, i) =>
+        var images = new[] { "01 Gold", "02 Rose", "03 Pearl", "04 Jade", "05 Onyx" }.Select((folder, i) =>
         {
             Directory.CreateDirectory(Path.Combine(sources, folder));
             var path = Path.Combine(sources, folder, "top_norm.tex");
@@ -919,6 +1088,21 @@ internal static class LiveSaveScenarios
         var read = Normal();
         Require(read.UseVariants && read.VariantPaths.Count == count && read.VariantGroup == packGroups.FirstOrDefault()?.Id,
             $"{name}: the slot reads back as its images of variants in that group ({read.UseVariants}, {read.VariantPaths.Count})");
+
+        // One image replaced by another file: its option stays, and has the new file.
+        var names = groups[0].Options.Select(o => o.Name).ToList();
+        byte[] Written(int option) => PenumbraModMeta.Load(mod) is var now && now.TryGetFile(now.FindGroupView(groups[0].Id)!.Options[option].Ref, normalPath, out var rel)
+            ? File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, rel)) : [];
+        var before = Enumerable.Range(0, count).Select(Written).ToList();
+        var replaced = read.VariantPaths[1];
+        var at = packGroups[0].Options.IndexOf(PortSession.OptionFor(packGroups[0], pack.VariantKeysOf(read)[replaced])!);
+        Require(pack.ReplaceVariant(read, replaced, images[4]), $"{name}: an image of the written group is replaced");
+        await Settle();
+        groups = PenumbraModMeta.Load(mod).Groups.Where(g => g.Name.EndsWith("Normal", StringComparison.Ordinal)).ToList();
+        Require(groups.Count == 1 && groups[0].Options.Select(o => o.Name).SequenceEqual(names),
+            $"{name}: the group keeps its options ({string.Join("; ", groups.Select(g => string.Join(", ", g.Options.Select(o => o.Name))))})");
+        Require(Enumerable.Range(0, count).All(i => Written(i).Length > 0 && Written(i).SequenceEqual(before[i]) == (i != at)),
+            $"{name}: only the replaced image's option has another file");
     }
 
     /// <summary>
@@ -3339,6 +3523,8 @@ internal static class LiveSaveScenarios
         public CreatureModel? Creature(GameModelKind kind, ushort id, ushort body, EquipSlot? part) => null;
 
         public AnimationTarget? AnimationFor(string timelineKey) => DanceTarget.Timelines.Any(t => t.Key == timelineKey) ? DanceTarget : null;
+
+        public bool Has(FeatureSubject feature) => true;
 
         public PortSubject? Subject(uint key) => key == TopItem.RowId ? new GearSubject(TopItem) : key == CoatItem.RowId ? new GearSubject(CoatItem)
             : key == DanceTarget.Key ? new AnimationSubject(DanceTarget) : null;

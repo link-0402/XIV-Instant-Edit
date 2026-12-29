@@ -293,6 +293,14 @@ internal static class AnimationPreviewFixture
             "a released timeline waits for the body and plays again once it is back");
         check(AnimationPreviewRules.Redraw(bodyPlayed: true, released: false, bodyDrawn: true) == RedrawStep.None,
             "a drawn body playing on needs nothing");
+        check(AnimationPreviewRules.OwedBase(waited: 1, ours: true, bodyDrawn: true) == OwedBaseStep.Wait &&
+              AnimationPreviewRules.OwedBase(waited: 2, ours: true, bodyDrawn: true) == OwedBaseStep.Wait,
+            "a stop's own base waits while a play one or two updates after the stop can still come");
+        check(AnimationPreviewRules.OwedBase(AnimationPreviewRules.BaseWait, ours: true, bodyDrawn: true) == OwedBaseStep.Play &&
+              AnimationPreviewRules.OwedBase(waited: 1, ours: true, bodyDrawn: false) == OwedBaseStep.Play,
+            "with no play after the stop the base plays, at once when a redraw takes the body");
+        check(AnimationPreviewRules.OwedBase(AnimationPreviewRules.BaseWait, ours: false, bodyDrawn: true) == OwedBaseStep.Drop,
+            "an actor that is gone, or got another base meanwhile, is left alone");
         check(AnimationPreviewRules.BodyPlayProblem(skeletonRead: true, tooBig: false) == null &&
               AnimationPreviewRules.BodyPlayProblem(skeletonRead: true, tooBig: true) == AnimationEditService.SkeletonTooSmall,
             "a body clip that moves bones past the skeleton is refused, one that fits plays");

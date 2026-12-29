@@ -1,10 +1,10 @@
 schema_version = "1.0.0"
 
 id = "xiv_instant_edit"
-version = "3.1.0"
+version = "3.1.1"
 name = "XIV Instant Edit"
 tagline = "Instant FFXIV model editing and focused model export"
-maintainer = "Luci_xiv"
+maintainer = "Luci"
 type = "add-on"
 website = "https://github.com/link-0402/XIV-Instant-Edit"
 

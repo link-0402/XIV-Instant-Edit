@@ -71,6 +71,8 @@ internal sealed class BrowsePanel : IStagePanel
         {
             Lu.LabeledValue("Race", feature.Race.DisplayName);
             Lu.LabeledValue("ID", feature.IdDisplay);
+            if (feature is { Kind: SubjectKind.Body, StartSkin: { } start })
+                Lu.LabeledValue("Material", SkinMaterials.Label(start, feature));
         }
         else if (subject is WeaponSubject weapon)
         {
@@ -115,6 +117,11 @@ internal sealed class BrowsePanel : IStagePanel
         else if (Lu.IconTextButton(FontAwesomeIcon.Plus, "Add to modpack", $"Adds to {_session.Label(_session.AddInto)}."))
         {
             _session.AddItem(subject);
+        }
+        else if (subject is FeatureSubject { Kind: SubjectKind.Face } face
+                 && Lu.IconTextButton(FontAwesomeIcon.Palette, "Add with skin material", "For replacing its textures."))
+        {
+            _session.AddItem(SkinMaterials.StartWith(face, SkinKind.Vanilla));
         }
     }
 }

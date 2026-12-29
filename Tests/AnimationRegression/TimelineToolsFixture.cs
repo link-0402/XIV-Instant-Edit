@@ -183,6 +183,32 @@ internal static class TimelineToolsFixture
         check(other.Any(i => i.Timeline == 783) && other.Any(i => i.Timeline == 919 && i.Name == "Idle celeb") &&
               other.All(i => i.Timeline is not (3 or 703 or 605 or 5 or 3123 or 642 or 3770)),
             "every other timeline is listed once by a name from its key, rows without a key are not");
+        var labels = new OtherAnimationNames();
+        labels.Add(310, "NPC attack");
+        labels.Add(310, "Fast Blade", player: true);
+        labels.Add(310, "Fast Blade", player: true);
+        labels.Add(310, "Another attack");
+        labels.Add(311, "Fire", "cast");
+        labels.Add(312, "Fire", "hit");
+        labels.Add(313, "Ice");
+        labels.Add(313, "Stone");
+        labels.Add(313, "Ice");
+        labels.Add(314, "One", player: true);
+        labels.Add(314, "Two", player: true);
+        labels.Add(315, "  ");
+        labels.Add(65536 + 315, "Overflow");
+        labels.Add(164, "Override");
+        labels.Add(703, "Override");
+        var named = AnimationLibrary.Build([.. timelines, new(310, "ws/bt_swd_sld/wsh001", 1), new(313, "battle/shared", 1)],
+            emotes, otherNames: labels);
+        var blade = named.Single(i => i.Timeline == 310);
+        check(blade.Group == AnimationLibraryGroup.Other && AnimationLibrary.Matches(blade, "FAST blade #310 ws/bt_swd_sld/wsh001") &&
+              AnimationLibrary.Matches(blade, "Wsh001"), "the unique player action, original key and ID all find the same Other row");
+        check(labels.Find(311) != labels.Find(312) && labels.Find(311) != null && labels.Find(312) != null &&
+              labels.Find(314) == null && labels.Find(315) == null && named.Single(i => i.Timeline == 313).Name == AnimationLibrary.KeyName("battle/shared"),
+            "cast and hit are distinct, ambiguous actions stay unnamed, blank names and out-of-range IDs are ignored");
+        check(named.Where(i => i.Timeline is 164 or 703).SequenceEqual(items.Where(i => i.Timeline is 164 or 703)),
+            "explicit names and ordinary emotes take precedence over action names");
         var withEmpty = AnimationLibrary.Build([.. timelines, new(3188, "emote/dance01_loop", 2), new(3187, "emote/dance01_start", 2)],
             [.. emotes, Emote(102, "Bomb Dance", "/bombdance", "General", 3188, 3187)], new HashSet<ushort> { 3187, 3123, 584 });
         check(withEmpty.Any(i => i.Name == "Bomb Dance") && withEmpty.All(i => i.Timeline is not (3187 or 3123 or 584)) &&

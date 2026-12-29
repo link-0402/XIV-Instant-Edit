@@ -493,8 +493,6 @@ public sealed class Plugin : IDalamudPlugin
                 new GlamourerIpc(pi, log), new CustomizePlusProfiles(pi, log), warn: message => log.Warning("{Message}", message));
             // Each spawned preset gets a Timeline workspace of its own, shown while it is the GPose target; the dock lists them.
             _timelineWindow.AttachPartnerService(_partners, _window.ShowingPartner);
-            // The action bar's Slappy popup pairs you and the partners for Slappy & Grabby's GPose DPS.
-            _timelineWindow.AttachSlappy(new SlappyIpc(pi, log));
             // Recording a partner takes its preset's profile off for the recording and puts it back after.
             _recorder.Partners = _partners;
             // A partner workspace's preview left by a crash goes now, whether or not that workspace is opened again.

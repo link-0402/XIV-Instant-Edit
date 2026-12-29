@@ -207,7 +207,10 @@ internal sealed class ModelInspector
         }
         else if (subject is FeatureSubject feature)
         {
-            Lu.LabeledValue("Race", feature.Race.DisplayName);
+            if (feature.Kind == SubjectKind.Body && !_session.ForMod)
+                DrawBodyRace(item, feature);
+            else
+                Lu.LabeledValue("Race", feature.Race.DisplayName);
             Lu.LabeledValue("ID", feature.IdDisplay);
         }
         else if (subject is WeaponSubject weapon)
@@ -724,7 +727,7 @@ internal sealed class ModelInspector
             PackPlaceUi.VariantGroupRow(_session, "##modelvariantgroup", _session.VariantGroupOf(model), g => _session.SetVariantGroup(model, g));
 
         int remove = -1;
-        var names = PortSession.VariantNames(model.VariantPaths, model.VariantNames);
+        var names = _session.VariantNames(model, model.VariantPaths);
         for (int i = 0; i < model.VariantPaths.Count; i++)
         {
             var path = model.VariantPaths[i];
@@ -732,7 +735,21 @@ internal sealed class ModelInspector
             if (Lu.IconButton("Remove", FontAwesomeIcon.Trash, "Remove this file", danger: true))
                 remove = i;
             ImGui.SameLine();
-            ImGui.PushStyleColor(ImGuiCol.Text, File.Exists(path) ? Theme.Muted : Theme.Bad);
+            if (Lu.IconButton("Replace", FontAwesomeIcon.FolderOpen, "Replace this file"))
+                LocalWidgets.PickFile("Model files{.mdl}", picked =>
+                {
+                    if (_session.ReplaceVariant(model, path, picked))
+                        _tree.FitNewModel(item, new[] { picked });
+                }, path);
+            ImGui.SameLine();
+            bool leftOut = _session.IsLeftOut(model, path);
+            if (leftOut)
+            {
+                if (Lu.IconButton("Restore", FontAwesomeIcon.Undo, "Left out of the mod. Click to add its option again."))
+                    _session.BringBack(model, path);
+                ImGui.SameLine();
+            }
+            ImGui.PushStyleColor(ImGuiCol.Text, !File.Exists(path) ? Theme.Bad : leftOut ? Theme.Faint : Theme.Muted);
             bool open = ImGui.TreeNodeEx($"{names[i]}##variant", ImGuiTreeNodeFlags.SpanAvailWidth);
             ImGui.PopStyleColor();
             Lu.Tooltip($"{path}\n\nOpen to choose which materials this variant's mesh parts use.");
@@ -754,9 +771,7 @@ internal sealed class ModelInspector
         var startFrom = model.VariantPaths.Count > 0 ? model.VariantPaths[^1] : model.SourcePath;
         LocalWidgets.PickMultipleFiles("AddModelVariants", "Add files", "Model files{.mdl}", picked =>
         {
-            model.VariantPaths.AddRange(picked.Where(p => !model.VariantPaths.Contains(p, StringComparer.OrdinalIgnoreCase)));
-            model.IsVanillaDummy = false;
-            _session.MarkDirty();
+            _session.AddVariants(model, picked);
             _tree.FitNewModel(item, picked);
         }, startFrom);
         Lu.Tooltip("You can also drop .mdl files or a folder onto this button.");
@@ -783,16 +798,55 @@ internal sealed class ModelInspector
             _session.MarkDirty();
         }
 
+        // A material read from the mod has a file of its own there, which stays.
+        if (mat.FromMod.Length == 0 || mat.Provided)
+        {
+            Lu.Label("Provided", "Another mod or the game has this material, so only its textures are written.");
+            bool provided = mat.Provided;
+            if (Lu.Checkbox("##MatProvided", ref provided))
+            {
+                mat.Provided = provided;
+                if (provided)
+                {
+                    MaterialFile.Clear(mat);
+                    foreach (var slot in mat.Textures)
+                        DyeableSetup.Disable(slot);
+                }
+                _session.MarkDirty();
+            }
+        }
+
+        if (!mat.Provided)
+        {
+            Lu.Label("File", "A .mtrl file that replaces this material.");
+            string file = mat.SourcePath;
+            if (LocalWidgets.PathPicker("MaterialSrc", ref file, "path to a .mtrl file", PathKind.File, "Material files{.mtrl}",
+                    picked => _session.SetMaterialFile(mat, picked), drop: _tree.MaterialDropRule(item, mat)))
+            {
+                // A typed path counts once it names a file.
+                if (file.Length == 0)
+                {
+                    MaterialFile.Clear(mat);
+                    _session.MarkDirty();
+                }
+                else if (MaterialFile.IsMaterial(file) && System.IO.File.Exists(file))
+                {
+                    _session.SetMaterialFile(mat, file);
+                }
+            }
+        }
+
         int shaderIdx = (int)mat.ShaderType;
         if (Lu.LabeledCombo("Shader", "##MatShader", ref shaderIdx, ShaderInfo.Labels,
                 $"Shader pack: {ShaderInfo.ShaderPackName(mat.ShaderType)}"))
         {
             mat.ShaderType = (ShaderType)shaderIdx;
+            mat.SourcePath = string.Empty;   // its file has its own shader
             DyeableSetup.FollowShader(mat);
             _session.MarkDirty();
         }
 
-        if (GameNormal.ReadsBlueAsOpacity(mat.ShaderType) || mat.Translucent)
+        if (!mat.Provided && (GameNormal.ReadsBlueAsOpacity(mat.ShaderType) || mat.Translucent))
         {
             Lu.Label("Translucent", "Blends see-through parts by opacity instead of cutting them off at 50%.");
             bool translucent = mat.Translucent;
@@ -803,7 +857,7 @@ internal sealed class ModelInspector
             }
         }
 
-        if (GameNormal.ReadsBlueAsOpacity(mat.ShaderType) || mat.ShowBackfaces)
+        if (!mat.Provided && (GameNormal.ReadsBlueAsOpacity(mat.ShaderType) || mat.ShowBackfaces))
         {
             Lu.Label("Backfaces", "Draws faces seen from behind.");
             bool backfaces = mat.ShowBackfaces;
@@ -814,35 +868,11 @@ internal sealed class ModelInspector
             }
         }
 
-        // Where the .mtrl will come from, so a shader with no template is obvious now, not at build time.
-        Lu.Label("Template");
-        var resolved = _host.MaterialTemplates.Resolve(item, mat);
-        if (resolved == null)
-        {
-            ImGui.TextColored(Theme.Bad, "no bundled preset and no vanilla material to clone");
-        }
-        else
-        {
-            ImGui.PushStyleColor(ImGuiCol.Text, resolved.IsPreset ? Theme.Muted : Theme.Warn);
-            ImGui.TextWrapped(resolved.Source);
-            ImGui.PopStyleColor();
-
-            // What building does to the template, so a shader key change or a dropped texture is visible now.
-            // A dyeable diffuse is never written, so it adds no diffuse and no Compatibility switch.
-            var dyeable = DyeableSetup.DiffuseOf(mat);
-            var plan = MaterialPatcher.Plan(resolved.Template, mat.Textures.Where(t => t != dyeable).Select(t => t.Type), resolved.IsPreset);
-            var changes = plan.Describe();
-            if (changes.Length > 0)
-            {
-                Lu.Label("On build", "How the template is updated for this material's textures on build.");
-                ImGui.PushStyleColor(ImGuiCol.Text, plan.NotWired.Any() ? Theme.Warn : Theme.Muted);
-                ImGui.TextWrapped(changes);
-                ImGui.PopStyleColor();
-            }
-        }
+        if (!mat.Provided)
+            DrawMaterialTemplate(item, mat);
 
         PackPlaceUi.Row(_session, "##materialplace", mat.Option, $"With the item ({_session.Label(_session.PlaceOf(item))})", p => _session.SetPlace(mat, p),
-            "Where its .mtrl files and textures go in the mod.", p => _session.WhyNotPlace(mat, p));
+            mat.Provided ? "Where its textures go in the mod." : "Where its .mtrl files and textures go in the mod.", p => _session.WhyNotPlace(mat, p));
 
         Lu.Label("Mesh slot", "Material slots follow the tree order. Reorder with the buttons below.");
         ImGui.TextUnformatted($"{index + 1}");
@@ -853,7 +883,8 @@ internal sealed class ModelInspector
         {
             var raceName = subject.MaterialNameFor(mat.Name, races[0]);
             var writtenAs = mat.ModPaths.TryGetValue(races[0]?.RaceCode ?? string.Empty, out var own) ? own : subject.MaterialGamePath(raceName, races[0]);
-            Lu.LabeledValue("Written as", writtenAs, "The .mtrl this material produces.");
+            if (!mat.Provided)
+                Lu.LabeledValue("Written as", writtenAs, "The .mtrl this material produces.");
             Lu.LabeledValue("In the model", $"/{MaterialNaming.SanitizeFileName(raceName)}.mtrl",
                 "The material path to set on this mesh part in Blender / TexTools.");
         }
@@ -861,8 +892,8 @@ internal sealed class ModelInspector
         {
             // Hair ported to several races, or gear with models of both genders: one copy each,
             // and every model references the one its own race resolves to.
-            ImGui.TextColored(Theme.Muted, item.Subject is GearSubject
-                ? "Written once per gender; each model uses its own:"
+            ImGui.TextColored(Theme.Muted, mat.Provided ? "Each model uses its own name:"
+                : item.Subject is GearSubject ? "Written once per gender; each model uses its own:"
                 : "Written once per race; each race's model uses its own name:");
             if (ImGui.BeginTable("##PerRace", 2, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
             {
@@ -916,6 +947,79 @@ internal sealed class ModelInspector
         ImGui.PopStyleColor();
     }
 
+    private TextureSlot? _pathSlot;
+    private string _pathText = string.Empty;
+
+    /// <summary>
+    /// The slot's game path, taken when the field is left or Enter is pressed: a half-typed one would be written, or take the
+    /// texture the mod has out of it.
+    /// </summary>
+    private void DrawTexturePath(PortItem item, MaterialSetup mat, TextureSlot tex)
+    {
+        Lu.Label("Game path", "Where this texture is written. Leave blank for the default.");
+        var path = _pathSlot == tex ? _pathText : tex.GamePath;
+        ImGui.SetNextItemWidth(-1);
+        ImGui.InputTextWithHint("##TexGamePath", MaterialCopy.DefaultPath(item.Subject, mat, tex), ref path, 512);
+        bool done = ImGui.IsItemDeactivatedAfterEdit();
+        if (ImGui.IsItemActive())
+        {
+            (_pathSlot, _pathText) = (tex, path);
+            return;
+        }
+        if (_pathSlot != tex)
+            return;
+        _pathSlot = null;
+        if (!done)
+            return;
+        path = path.Trim();
+        if (path.Length > 0 && !PortValidator.IsTexturePath(Services.Project.PathNormalizer.GamePath(path)))
+        {
+            _session.Notify("The game path must end in .tex, like chara/folder/name.tex.", Severity.Warning);
+            return;
+        }
+        tex.GamePath = path;
+        _session.MarkDirty();
+    }
+
+    /// <summary>The races with a skin of their own for this body; picking one moves the set-up to it.</summary>
+    private void DrawBodyRace(PortItem item, FeatureSubject body)
+    {
+        var races = _host.GameData.GetNativeRaces(body).Where(rg => RaceInfo.SkinOwner(rg) == rg)
+            .OrderBy(rg => rg.RaceCode, StringComparer.Ordinal).ToList();
+        int picked = races.IndexOf(body.Race);
+        if (Lu.LabeledCombo("Race", "##BodyRace", ref picked, races.Select(rg => rg.DisplayName).ToArray(), "Whose skin these textures are for.")
+            && picked >= 0 && picked < races.Count)
+            _session.ChangeBodyRace(item, races[picked]);
+    }
+
+    /// <summary>Where the .mtrl will come from, so a shader with no template is obvious now, not at build time.</summary>
+    private void DrawMaterialTemplate(PortItem item, MaterialSetup mat)
+    {
+        Lu.Label("Template");
+        var resolved = _host.MaterialTemplates.Resolve(item, mat);
+        if (resolved == null)
+        {
+            ImGui.TextColored(Theme.Bad, mat.SourcePath.Length > 0 ? "the file is missing or can't be read" : "no bundled preset and no vanilla material to clone");
+            return;
+        }
+
+        ImGui.PushStyleColor(ImGuiCol.Text, resolved.IsPreset || mat.SourcePath.Length > 0 ? Theme.Muted : Theme.Warn);
+        ImGui.TextWrapped(resolved.Source);
+        ImGui.PopStyleColor();
+
+        // What building does to the template, so a shader key change or a dropped texture is visible now.
+        // A dyeable diffuse is never written, so it adds no diffuse and no Compatibility switch.
+        var dyeable = DyeableSetup.DiffuseOf(mat);
+        var plan = MaterialTemplates.Plan(resolved, mat, mat.Textures.Where(t => t != dyeable));
+        var changes = MaterialFile.CopiedAsIs(mat) ? string.Empty : plan.Describe();
+        if (changes.Length == 0)
+            return;
+        Lu.Label("On build", "How the template is updated for this material's textures on build.");
+        ImGui.PushStyleColor(ImGuiCol.Text, plan.NotWired.Any() ? Theme.Warn : Theme.Muted);
+        ImGui.TextWrapped(changes);
+        ImGui.PopStyleColor();
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Texture
     // ─────────────────────────────────────────────────────────────────────────
@@ -927,10 +1031,17 @@ internal sealed class ModelInspector
         Lu.SectionHeader($"{TextureTypeInfo.DisplayName(tex.Type)} · {mat.Name}");
 
         // Dyeable reads the item's models under the material races the build writes.
-        if (_textures.DrawFull(mat, tex, _host.Configuration.ShowThumbnails, item.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix)),
+        if (_textures.DrawFull(mat, tex, _host.Configuration.ShowThumbnails, gamePath: null,
                 dyeable: () => DyeableSetup.SourceFor(item, materialIndex, race => _host.GameData.MaterialRaceFor(item.Subject, race)),
                 findMasks: _session.FindPartMasks, holdsSlot: _session.HoldsSlot))
             _session.MarkDirty();
+
+        // A shared slot reads another material's file, and a dyeable diffuse is never written.
+        if (!tex.IsShared && !ReferenceEquals(tex, DyeableSetup.DiffuseOf(mat)))
+        {
+            ImGui.Spacing();
+            DrawTexturePath(item, mat, tex);
+        }
 
         // A shared slot writes no file of its own, so it goes nowhere.
         if (!tex.IsShared && tex.UseVariants && !tex.UseWhiteDummy)

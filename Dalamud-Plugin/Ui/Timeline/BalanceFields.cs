@@ -7,7 +7,7 @@ namespace InstantEdit.Ui.Timeline;
 
 /// <summary>
 /// The layer panel's rows for a balance layer, drawn in its facts table: the axes it corrects, how long the hips' move is
-/// averaged over, how far they may move and how readily a foot counts as down; below them where each foot is down. A slider's
+/// averaged over, how far they may move and how high a foot still counts as down; below them where each foot is down. A slider's
 /// changes until it is left are one undo step; a tick or a pick is one. It always moves the hips, so it has no part ticks.
 /// </summary>
 internal static class BalanceFields
@@ -36,7 +36,7 @@ internal static class BalanceFields
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Maximum distance the hips can move. Ctrl+click to type.");
 
-        TimelineUi.Fact("Allowed drift");
+        TimelineUi.Fact("Allowed lift");
         ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(140), ImGui.GetContentRegionAvail().X));
         using (var combo = ImRaii.Combo("##balance-sensitivity", TimelineUi.Drift(balance.Sensitivity)))
         {
@@ -50,7 +50,7 @@ internal static class BalanceFields
                 current.Commit(MotionEdits.Replace(current.Document, layer with { Balance = balance with { Sensitivity = picked } }));
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("How far a foot can drift and still count as down.");
+            ImGui.SetTooltip("How high a foot can lift and still count as down.");
     }
 
     /// <summary>

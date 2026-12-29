@@ -18,6 +18,7 @@ internal static class HipDragFixture
         Keys(check, reject);
         Turning(check, reject);
         Views(check);
+        ElbowKeys(check);
     }
 
     /// <summary>A hip turn: the hips turn about their joint with the back they carry, the held bones stay put, and the keys it becomes.</summary>
@@ -459,6 +460,79 @@ internal static class HipDragFixture
         check(TimelineWindowViews.DragGizmo(pose, "n_throw", spine) != null && TimelineWindowViews.DragGizmo(pose, "n_throw", spine, MotionEvaluator.Index(spine)) != null,
             "a bone right under the body has nothing to bend to drag it");
         check(new DragHolds().Bones(spine, false, [PinChains.Hips]).IsEmpty, "without the feet and hands on the skeleton there are no boxes");
+    }
+
+    /// <summary>A drag on a forearm: the elbow swings, the hand keeps its place and turn, and the layer's keys carry it at any weight.</summary>
+    private static void ElbowKeys(Action<bool, string> check)
+    {
+        var body = Body();
+        var before = Rest();
+        before[UpperArmL] = before[UpperArmL] with { Rotation = Q(Vector3.UnitZ, -40) };
+        before[ForearmL] = before[ForearmL] with { Rotation = Q(Vector3.UnitY, -60) };
+        var start = MotionEvaluator.ModelSpace(body, before);
+        var arm = ArmBones.AtForearm(body, "j_ude_b_l")!;
+        TimelineDocument Doc(MotionLayer layer) => new TimelineDocument(100, 100, null, [], 1) with { Motion = [layer] };
+        MotionLayer Keyed(TimelineDocument doc) => MotionEdits.Find(doc, "m1")!;
+        // The way round the line from the shoulder to the hand, 4 cm along it.
+        var elbow = start[ForearmL].Position;
+        var round = Vector3.Normalize(Vector3.Cross(start[HandL].Position - start[UpperArmL].Position, elbow - start[UpperArmL].Position));
+        var swung = 0;
+        foreach (var kind in new[] { MotionLayerKind.Pose, MotionLayerKind.Offset })
+            foreach (var amount in new[] { 1f, .5f })
+                foreach (var way in new[] { 1, -1 })
+                {
+                    var name = $"{(kind == MotionLayerKind.Pose ? "a pose" : "an offset")} layer at {(amount < 1 ? "half" : "full")} weight, {(way > 0 ? "one way" : "the other")}";
+                    var doc = Doc(BoneLayer(kind, amount));
+                    var state = new ElbowDragState();
+                    MotionTransform[] model = start;
+                    void Drag(float by)
+                    {
+                        var layer = Keyed(doc);
+                        doc = PoseEdits.DragElbow(doc, layer, 0, body, before, MotionEvaluator.ApplyAt(body, before, [layer], 0), before, arm, elbow + round * by * way,
+                            MotionEvaluator.Weight(layer, 0), 0, state);
+                        model = MotionEvaluator.ModelSpace(body, MotionEvaluator.ApplyAt(body, before, [Keyed(doc)], 0));
+                    }
+                    for (var step = 1; step <= 20; step++)
+                        Drag(step * .002f);
+                    var moved = Vector3.Distance(model[ForearmL].Position, elbow);
+                    swung += moved > .02f ? 1 : 0;
+                    check(Vector3.Distance(model[HandL].Position, start[HandL].Position) < .001f &&
+                          Degrees(model[HandL].Rotation, start[HandL].Rotation) < .1f, $"a forearm's drag in {name} swings the elbow {moved * 100:0.0} cm and the hand stays");
+                    var bones = Keyed(doc).Keys.SingleOrDefault()?.Bones.Keys.Order(StringComparer.Ordinal).ToArray() ?? [];
+                    check(bones.All(bone => bone is "j_ude_a_l" or "j_te_l"), $"it keys the upper arm and the hand in {name}, not the forearm ({string.Join(", ", bones)})");
+                    Drag(0);
+                    check(Vector3.Distance(model[ForearmL].Position, elbow) < 1e-4f && Degrees(model[HandL].Rotation, start[HandL].Rotation) < .05f,
+                        $"back at its start a drag in {name} leaves the arm as it was");
+                }
+        check(swung >= 4, $"the elbow swings over 2 cm in at least one way in every layer ({swung} of 8)");
+
+        // A key at .2 turns a bone 35.8 degrees at most: an upper arm the layer has turned 30 already has little left for the swing.
+        foreach (var way in new[] { 1, -1 })
+        {
+            var turned = Q(Vector3.UnitX, way * 30 / .2f);
+            var doc = Doc(BoneLayer(MotionLayerKind.Offset, .2f, [Key(0, ("j_ude_a_l", T(Vector3.Zero, turned)))]));
+            var from = MotionEvaluator.ApplyAt(body, before, [Keyed(doc)], 0);
+            var fromModel = MotionEvaluator.ModelSpace(body, from);
+            var at = fromModel[ForearmL].Position;
+            var over = Vector3.Normalize(Vector3.Cross(fromModel[HandL].Position - fromModel[UpperArmL].Position, at - fromModel[UpperArmL].Position));
+            foreach (var to in new[] { 1, -1 })
+            {
+                var (keyed, state) = (doc, new ElbowDragState());
+                for (var step = 1; step <= 40; step++)
+                    keyed = PoseEdits.DragElbow(keyed, Keyed(keyed), 0, body, before, MotionEvaluator.ApplyAt(body, before, [Keyed(keyed)], 0), from, arm,
+                        at + over * step * .003f * to, .2f, 0, state);
+                var now = MotionEvaluator.ModelSpace(body, MotionEvaluator.ApplyAt(body, before, [Keyed(keyed)], 0));
+                check(Vector3.Distance(now[HandL].Position, fromModel[HandL].Position) < .002f && Degrees(now[HandL].Rotation, fromModel[HandL].Rotation) < .2f,
+                    $"in a layer at .2 whose key has the upper arm turned already, the hand stays ({state.Swing:0} degrees asked, the elbow {Vector3.Distance(now[ForearmL].Position, at) * 100:0.0} cm on)");
+            }
+        }
+        var pose = BoneLayer(MotionLayerKind.Pose, 1);
+        var unchanged = Doc(pose);
+        check(ReferenceEquals(PoseEdits.DragElbow(unchanged, pose, 0, body, before, before, before, arm, elbow, 1, 0, new()), unchanged) &&
+              ReferenceEquals(PoseEdits.DragElbow(unchanged, pose, 0, body, before, before, before, arm, elbow + round * .04f, .01f, 0, new()), unchanged),
+            "a drag that doesn't move the elbow, or in a layer that barely applies, keys nothing");
+        check(TimelineWindowViews.Gizmo(pose, "j_ude_b_l", body, true) is { Drags: true, Ik: true } && !TimelineWindowViews.Gizmo(pose, "j_ude_b_l", body, false).Drags,
+            "a forearm drags with IK only");
     }
 
     // PinLayerFixture's small body with a mirrored right clavicle and arm: both legs from the hips, the spine

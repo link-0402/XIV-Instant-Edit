@@ -72,6 +72,7 @@ internal static class ModBuildScenarios
         DeepColladaIsLeftOut(root);
         ColladaMaterialsStayInTheirFolder(root);
         ColladaRipsShareAFolder(root);
+        ALookPerFolderFindsItsTextures(root);
         ColladaPiecesAreToldApartByUvs(root);
         ColladaUvPointsAreRead(root);
     }
@@ -1156,6 +1157,49 @@ internal static class ModBuildScenarios
             $"each model finds the diffuse in its own folder ({Path.GetFileName(DiffuseOf(shirt))}, {Path.GetFileName(DiffuseOf(pants))})");
     }
 
+    /// <summary>
+    /// One texture set in several looks, a folder each, all named alike beside the model's folder: the name says nothing the other
+    /// sets don't, and the material still takes a set, the plain look before the others. One beside the model comes before that.
+    /// </summary>
+    private static void ALookPerFolderFindsItsTextures(string root)
+    {
+        var folder = Path.GetFullPath(Path.Combine(root, "look-folders"));
+        if (Directory.Exists(folder))
+            Directory.Delete(folder, true);
+        void Set(string look)
+        {
+            Directory.CreateDirectory(Path.Combine(folder, look));
+            foreach (var file in new[] { "top_norm.tex", "top_mask.tex", "top_id.tex" })
+                File.WriteAllBytes(Path.Combine(folder, look, file), new byte[] { file == "top_mask.tex" ? (byte)1 : (byte)look[0] });
+        }
+        foreach (var look in new[] { "Light", "Original", "Worn" })
+            Set(look);
+        Directory.CreateDirectory(Path.Combine(folder, "Suit"));
+        var model = Path.Combine(folder, "Suit", "model.mdl");
+        File.WriteAllBytes(model, ModCheckFixtures.Mdl(["/top.mtrl", "/belt.mtrl"]));
+
+        string Found(string material)
+        {
+            var textures = ModelTextureLookup.Open(model, Array.Empty<string>(), new[] { folder }).TexturesFor(material);
+            return string.Join(", ", textures.OrderBy(t => t.Key).Select(t => $"{t.Key}={Path.GetRelativePath(folder, t.Value).Replace('\\', '/')}"));
+        }
+        Require(Found("/top.mtrl") == "Normal=Original/top_norm.tex, Mask=Original/top_mask.tex", $"a set in several looks gives the plain one ({Found("/top.mtrl")})");
+        Require(Found("/belt.mtrl") == "", $"a material of another name takes none of them ({Found("/belt.mtrl")})");
+
+        // Each look fits as well as the plain one: the slots take them all, the plain one first.
+        string Fitted()
+        {
+            var lookup = ModelTextureLookup.Open(model, Array.Empty<string>(), new[] { folder });
+            var material = MaterialFit.Fit(new[] { "/top.mtrl" }, lookup.Find, FitGear(), RaceInfo.BaseFor(PlayerGender.Female), otherPreset: null).Materials.Single();
+            return string.Join("; ", material.Textures.OrderBy(t => t.Type).Select(t => $"{t.Type}="
+                + string.Join(", ", (t.UseVariants ? t.VariantPaths : [t.SourcePath]).Select(p => p.Length == 0 ? "" : Path.GetFileName(Path.GetDirectoryName(p))))));
+        }
+        Require(Fitted() == "Normal=Original, Light, Worn; Mask=Original; Index=Original, Light, Worn",
+            $"slots with a file in each look take them as variants, one whose files are all the same takes the plain one ({Fitted()})");
+        Set("Suit");
+        Require(Fitted() == "Normal=Suit; Mask=Suit; Index=Suit", $"a set beside the model fits better than the others, so it is alone ({Fitted()})");
+        Require(Found("/top.mtrl") == "Normal=Suit/top_norm.tex, Mask=Suit/top_mask.tex", $"the look beside the model comes first ({Found("/top.mtrl")})");
+    }
     /// <summary>
     /// Two rips' .dae files side by side in one folder, both naming their first material Material0-material, the
     /// one read first a rip of another piece. A model built from the second finds its own diffuses: with every

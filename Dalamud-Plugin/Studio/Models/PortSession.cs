@@ -320,6 +320,48 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             Notify($"Moved {subject.DisplayName} from {Label(from)} to {Label(place)}.", Severity.Info);
     }
 
+    /// <summary>
+    /// Moves a body's set-up to another race: its materials take that race's names, and their default texture paths follow.
+    /// Typed paths stay. Refused when the modpack already has that race's body.
+    /// </summary>
+    public void ChangeBodyRace(PortItem item, RaceGender race)
+    {
+        if (ForMod || item.Subject is not FeatureSubject { Kind: SubjectKind.Body } from || from.Race == race)
+            return;
+        var to = new FeatureSubject(from.Kind, race, from.Id);
+        if (FindItem(to.Key) != null)
+        {
+            Notify($"{to.DisplayName} is already in the modpack.", Severity.Warning);
+            return;
+        }
+        if (Draft.HasSavedSetup(to.Key))
+        {
+            Notify($"{to.DisplayName} has a set-up saved from before. Add it from the game list instead.", Severity.Warning);
+            return;
+        }
+
+        var game = _host.GameData.SkinOf(to);
+        var moved = new PortItem(to) { Models = item.Models, Meta = item.Meta };
+        foreach (var material in item.Materials)
+        {
+            var copy = material.Clone();
+            copy.Name = MaterialNaming.WithRaceCode(copy.Name, race.RaceCode);
+            if (copy.GameTemplate != null && game.Count > 0)
+                copy.Template = game[0].GamePath;
+            moved.Materials.Add(copy);
+        }
+
+        Items[Items.IndexOf(item)] = moved;
+        Draft.Move(from.Key, to.Key);
+        // Mesh parts of other items that use this body's materials, and a copied material, follow it.
+        foreach (var link in Items.SelectMany(i => i.Models).SelectMany(m => m.SharedLinks).Where(l => l.Item == from.Key))
+            link.Item = to.Key;
+        if (_copiedItem == from.Key)
+            (_copiedItem, CopiedFrom) = (to.Key, to);
+        MarkDirty();
+        Focus(new Target(TargetKind.Item, to.Key));
+    }
+
     /// <summary>Adds a subject that isn't in the modpack; <paramref name="kept"/> is what to say about materials its saved set-up no longer maps.</summary>
     private PortItem AddNew(PortSubject subject, out string? kept)
     {
@@ -327,6 +369,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var item = LoadItem(subject, out var unused);
         if (fresh)
             ShowEverything(item);
+        if (subject is FeatureSubject { StartSkin: { } skin } && item.Materials.Count == 0)
+            item.Materials.AddRange(NewSkin(item, skin));
         Items.Add(item);
         Draft.Add(subject.Key);
         MarkDirty();
@@ -456,6 +500,12 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             return;
         }
 
+        if (item.Subject.MaterialsOnly)
+        {
+            item.Models.Clear();
+            return;
+        }
+
         if (item.Subject.BaseRace is not { } race)
             return;   // gear belongs to no race: every model is added by hand
 
@@ -531,8 +581,9 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// (<paramref name="vanillaEqp"/> not null) its own EQP entry (<see cref="PlaceMeta.OwnEqp"/>), also where it is the item's:
     /// another place's could win over it otherwise. A place that writes nothing is left out.
     /// </summary>
+    /// <param name="setElsewhere">Whether another item sets the set's entry for a slot: this one's for it isn't written then.</param>
     internal static List<PlaceMetaBuild> MetaInPlaces(PortItem source, IEnumerable<PlaceMeta> places, IReadOnlyCollection<RaceGender> races,
-        Func<RaceGender, string, ushort?> skeleton, ulong? vanillaEqp)
+        Func<RaceGender, string, ushort?> skeleton, ulong? vanillaEqp, Func<EquipSlot, bool>? setElsewhere = null)
     {
         var result = new List<PlaceMetaBuild>();
         foreach (var rows in places)
@@ -540,8 +591,12 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             // A place's own entry always goes in, the game's own when it sets none: the item's is written underneath. A place
             // with no entry of its own writes none, so the item's applies there.
             ModEqpOverride? eqp = null;
+            IReadOnlyList<ModEqpOverride> covered = [];
             if (rows.OwnEqp && source.Subject is GearSubject gear && vanillaEqp is { } vanilla)
+            {
+                covered = CoveredRows(gear, rows.CoveredEqp, setElsewhere);
                 eqp = new ModEqpOverride { Slot = gear.Item.Slot, SetId = gear.Item.ModelId, Entry = rows.EqpToBuild(vanilla, source.ReplacesFiles) ?? vanilla };
+            }
 
             var est = new List<ModEstOverride>();
             if (source.Subject is FeatureSubject { Kind: SubjectKind.Hair } hair)
@@ -551,10 +606,20 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
                         est.Add(new ModEstOverride { RaceGender = race, SetId = hair.Id, SkeletonId = id });
 
             if (eqp != null || est.Count > 0)
-                result.Add(new PlaceMetaBuild(rows.Place, eqp, est));
+                result.Add(new PlaceMetaBuild(rows.Place, eqp, est) { CoveredEqp = covered });
         }
         return result;
     }
+
+    /// <summary>The EQP entries a piece writes for the slots it covers (see <see cref="ItemMeta.CoveredEqp"/>).</summary>
+    private static List<ModEqpOverride> CoveredRows(GearSubject gear, Dictionary<EquipSlot, ulong> covered, Func<EquipSlot, bool>? setElsewhere)
+        => covered.Where(c => setElsewhere?.Invoke(c.Key) != true).OrderBy(c => c.Key)
+                  .Select(c => new ModEqpOverride { Slot = c.Key, SetId = gear.Item.ModelId, Entry = c.Value }).ToList();
+
+    /// <summary>The pack's own item for <paramref name="slot"/> of a gear item's set, which sets that slot's EQP flags itself; null for none.</summary>
+    public PortItem? OfSameSet(PortItem item, EquipSlot slot)
+        => item.Subject is not GearSubject gear ? null
+         : Items.Find(i => i != item && i.Subject is GearSubject other && other.Item.ModelId == gear.Item.ModelId && other.Item.Slot == slot);
 
     /// <summary>
     /// Which vanilla model a generated dummy takes its skeleton from. Normally the port's own id,
@@ -784,6 +849,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             ApplyFitDefaults(material);
         item.Materials.Clear();
         item.Materials.AddRange(fit.Materials);
+        foreach (var material in fit.Materials)
+            ShareLooks(material);
         ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Reset);
         if (MaterialFitJobs.TakesSelection(request, Selection))
         {
@@ -794,7 +861,27 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
                 SelectIn(Selection!.Value, pickedIn);
         }
         MarkDirty();
+        SyncVariantGroups();
         Notify(MaterialFitJobs.Message(fit, request.ModelPath, dyeable), Severity.Info);
+    }
+
+    /// <summary>
+    /// Puts the slots of a fitted material whose variants come from the same folders, one from each, into one group: a look's
+    /// normal, mask and index are picked together.
+    /// </summary>
+    internal void ShareLooks(MaterialSetup material)
+    {
+        var bySource = material.Textures.Where(t => t.UseVariants && t.VariantGroup == null && t.VariantPaths.Count > 1)
+            .Select(t => (Slot: t, Folders: t.VariantPaths.Select(p => Path.GetDirectoryName(p) ?? string.Empty).Order(StringComparer.OrdinalIgnoreCase).ToList()))
+            .Where(t => t.Folders.Distinct(StringComparer.OrdinalIgnoreCase).Count() == t.Folders.Count)
+            .GroupBy(t => string.Join("|", t.Folders), StringComparer.OrdinalIgnoreCase);
+        foreach (var slots in bySource.Where(g => g.Count() > 1).ToList())
+        {
+            var group = new PackGroup { Name = material.Name };
+            Groups.Add(group);
+            foreach (var (slot, _) in slots)
+                slot.VariantGroup = group.Id;
+        }
     }
 
     private void ApplyFitDefaults(MaterialSetup material)
@@ -921,6 +1008,19 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         MarkDirty();
     }
 
+    /// <summary>Replaces a material by a .mtrl file (see <see cref="MaterialFile"/>). False when the file can't be read (said in the status): nothing changed.</summary>
+    public bool SetMaterialFile(MaterialSetup mat, string path)
+    {
+        if (MaterialFile.Read(path, out var error) is not { } info)
+        {
+            Notify($"{Path.GetFileName(path)}: {error}.", Severity.Warning);
+            return false;
+        }
+        MaterialFile.Take(mat, path, info);
+        MarkDirty();
+        return true;
+    }
+
     /// <summary>Removes a race's model. The race the port was opened for, and a subject's one model, stay; an option's own copy can always go.</summary>
     public void RemoveModel(PortItem item, int index)
     {
@@ -930,6 +1030,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         item.Models.RemoveAt(index);
         PromoteLoneCopies(item);
         Selection = new Target(TargetKind.Item, item.Key);
+        if (model.UseVariants)
+            DropEmptied([model.VariantGroup]);
         MarkDirty();
     }
 
@@ -1024,9 +1126,73 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             : new MaterialSetup { Name = name, ShaderType = emptyShader };
         ApplyTextureDefaults(material);
         MaterialSetup.NewGearDefaults(material);
+        UseGameSkin(item, material);
         item.Materials.Add(material);
         Focus(new Target(TargetKind.Material, item.Key, item.Materials.Count - 1));
         MarkDirty();
+    }
+
+    /// <summary>A face's or a body's skin starts from the game's: the bundled one has the skin type of most bodies only.</summary>
+    private void UseGameSkin(PortItem item, MaterialSetup material)
+    {
+        if (material.ShaderType == ShaderType.Skin && _host.GameData.SkinOf(item.Subject) is { Count: > 0 } game)
+            material.Template = game[0].GamePath;
+    }
+
+    /// <summary>
+    /// Adds the skin material of a face or a body, made from the game's, with its texture slots empty (see <see cref="SkinMaterials"/>),
+    /// and picks it. One the item has already is only picked.
+    /// </summary>
+    public void AddSkin(PortItem item, SkinKind skin)
+    {
+        var made = NewSkin(item, skin);
+        if (made.Count == 0)
+        {
+            Notify($"The game has no skin material for {item.Subject.DisplayName}.", Severity.Warning);
+            return;
+        }
+        int Has(MaterialSetup material) => item.Materials.FindIndex(m => string.Equals(m.Name, material.Name, StringComparison.OrdinalIgnoreCase));
+        foreach (var material in made.Where(m => Has(m) < 0).ToList())
+        {
+            item.Materials.Add(material);
+            MarkDirty();
+        }
+        Focus(new Target(TargetKind.Material, item.Key, Has(made[0])));
+    }
+
+    private List<MaterialSetup> NewSkin(PortItem item, SkinKind skin)
+    {
+        var made = SkinMaterials.For(item.Subject, skin, _host.GameData.SkinOf(item.Subject));
+        foreach (var material in made)
+        {
+            ApplyTextureDefaults(material);
+        }
+        return made;
+    }
+
+    /// <summary>
+    /// Adds a material made from each .mtrl of <paramref name="files"/>, under the next default names, the last one picked. A file
+    /// that can't be read adds nothing (said in the status). Returns how many were added.
+    /// </summary>
+    public int AddMaterialFiles(PortItem item, IReadOnlyList<string> files) => AddMaterialFiles(item, files, NamingRace(item));
+
+    /// <param name="race">The race the new names follow (<see cref="NamingRace"/>).</param>
+    internal int AddMaterialFiles(PortItem item, IReadOnlyList<string> files, RaceGender? race)
+    {
+        int added = 0;
+        foreach (var file in files)
+        {
+            var material = new MaterialSetup { Name = NewMaterialName(item, race), ShaderType = ShaderType.Character };
+            if (!SetMaterialFile(material, file))
+                continue;
+            item.Materials.Add(material);
+            added++;
+        }
+        if (added == 0)
+            return 0;
+        Focus(new Target(TargetKind.Material, item.Key, item.Materials.Count - 1));
+        MarkDirty();
+        return added;
     }
 
     /// <summary>The first default name no material of the item has, also not under another race's code: a build writes both for each race.</summary>
@@ -1040,18 +1206,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// Re-applies a preset to a material: its shader, and its texture slots in preset order. Slots of a
     /// role the preset also has are kept as they are (files and settings); the rest are dropped.
     /// </summary>
-    public void ApplyPreset(MaterialSetup mat, MaterialPreset preset)
+    public void ApplyPreset(PortItem item, MaterialSetup mat, MaterialPreset preset)
     {
         ApplyPresetTo(mat, preset, _host.Configuration.HairBaseMask, _host.Configuration.HairBaseNormal);
+        UseGameSkin(item, mat);
         MarkDirty();
     }
 
-    /// <summary><see cref="ApplyPreset(MaterialSetup, MaterialPreset)"/> without a session, with the hair bases picked in Settings given.</summary>
+    /// <summary><see cref="ApplyPreset(PortItem, MaterialSetup, MaterialPreset)"/> without a session, with the hair bases picked in Settings given.</summary>
     internal static void ApplyPresetTo(MaterialSetup mat, MaterialPreset preset, string hairBaseMask = "", string hairBaseNormal = "")
     {
+        var fromFile = MaterialFile.SlotsOf(mat);
+        mat.SourcePath = string.Empty;
         mat.ShaderType = preset.Shader;
         mat.Template   = preset.Template;
-        var old   = mat.Textures.ToList();
+        var old   = mat.Textures.Except(fromFile).ToList();
         var added = new List<TextureSlot>();
         mat.Textures.Clear();
         foreach (var type in preset.Textures)
@@ -1208,6 +1377,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         Selection = item.Materials.Count > 0
             ? new Target(TargetKind.Material, item.Key, Math.Min(index, item.Materials.Count - 1))
             : new Target(TargetKind.Item, item.Key);
+        DropEmptied(removed.Textures.Where(t => t.UseVariants).Select(t => t.VariantGroup));
         MarkDirty();
     }
 
@@ -1282,9 +1452,12 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         if (materialIndex < 0 || materialIndex >= item.Materials.Count) return;
         var mat = item.Materials[materialIndex];
         if (index < 0 || index >= mat.Textures.Count) return;
-        DyeableSetup.ReleaseIndex(mat, mat.Textures[index]);
+        var removed = mat.Textures[index];
+        DyeableSetup.ReleaseIndex(mat, removed);
         mat.Textures.RemoveAt(index);
         Selection = new Target(TargetKind.Material, item.Key, materialIndex);
+        if (removed.UseVariants)
+            DropEmptied([removed.VariantGroup]);
         MarkDirty();
     }
 
@@ -1433,7 +1606,6 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         FollowPastedTextures();
         var models    = source.Models.Select(x => x.Clone()).ToList();
         var materials = source.Materials.Select(x => x.Clone()).ToList();
-
         // Where each file goes, worked out here: the build only reads the place each one says.
         for (int i = 0; i < models.Count; i++)
             models[i].Option = PlaceOf(source, source.Models[i]);
@@ -1478,7 +1650,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var templates = new Dictionary<string, (string GamePath, MtrlInfo Material)?>(StringComparer.OrdinalIgnoreCase);
         foreach (var mat in materials)
         {
-            if (MaterialPresetLibrary.FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet()) != null)
+            if (mat.SourcePath.Length > 0 || MaterialPresetLibrary.FindPresetPath(mat) != null)
                 continue;
 
             // A shared copy clones what its original clones: the vanilla material of the original's item.
@@ -1487,7 +1659,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             {
                 var tkey = BuildRequest.TemplateKey(mat.Name, race);
                 if (!templates.ContainsKey(tkey))
-                    templates[tkey] = gameData.FindVanillaMaterial(lookIn, lookFor, race);
+                    templates[tkey] = gameData.FindVanillaMaterial(lookIn, mat.GameTemplate ?? lookFor, race);
             }
         }
 
@@ -1525,6 +1697,9 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             && source.Meta.EqpToBuild(gameData.VanillaEqp(eqpGear.Item.ModelId), source.ReplacesFiles) is { } entry)
             eqp = new ModEqpOverride { Slot = eqpGear.Item.Slot, SetId = eqpGear.Item.ModelId, Entry = entry };
 
+        bool SetElsewhere(EquipSlot slot) => OfSameSet(source, slot) != null;
+        var coveredEqp = subject is GearSubject coveringGear ? CoveredRows(coveringGear, source.Meta.CoveredEqp, SetElsewhere) : [];
+
         // Every race of a hair port carries its skeleton entry, whether or not it differs from
         // the game's: the mod then says outright which skeleton its hair loads on that race,
         // rather than depending on an entry the game may not have.
@@ -1547,7 +1722,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         // An option (or the default files) with metadata of its own for this item writes its rows there, over the item's.
         var metaInPlaces = MetaInPlaces(source, MetaPlacesOf(source), models.Select(m => m.RaceGender).Distinct().ToList(),
             (race, place) => EffectiveHairSkeleton(source, race, place == PlaceOf(source) ? null : place, PlaceOf(source), gameData.VanillaHairSkeleton, gameData.HasHairSkeleton),
-            subject is GearSubject placedGear && source.Meta.InPlaces.Count > 0 ? gameData.VanillaEqp(placedGear.Item.ModelId) : null);
+            subject is GearSubject placedGear && source.Meta.InPlaces.Count > 0 ? gameData.VanillaEqp(placedGear.Item.ModelId) : null, SetElsewhere);
 
         // The part tags of the item's model files, for its part toggle group, as a build reads them.
         var partAttributes = new HashSet<string>(StringComparer.Ordinal);
@@ -1612,6 +1787,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             ImcOverrides       = imc,
             Effect             = effect,
             EqpOverride        = eqp,
+            CoveredEqp         = coveredEqp,
             EstOverrides       = est,
             MetaInPlaces       = metaInPlaces,
             PartAttributes     = partAttributes,

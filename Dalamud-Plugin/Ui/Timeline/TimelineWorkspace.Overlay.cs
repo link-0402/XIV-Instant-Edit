@@ -46,6 +46,8 @@ internal sealed partial class TimelineWorkspace
     private MotionTransform[]? dragFrom;
     // The limb a Drag bends and its rest, found once per drag.
     private (PinChain Chain, LimbRest LimbRest)? dragLimb;
+    // How far a Drag on a forearm has swung the elbow.
+    private ElbowDragState dragElbow = new();
     // How far a Drag on a hand or a foot turns the elbow or knee about the line to the aim, in degrees: the Bones window's Bend field.
     private float dragBend;
     // What a Drag on the hips or the head holds where it is: the Bones window's Hold boxes, and their anchors found once per drag.
@@ -390,7 +392,8 @@ internal sealed partial class TimelineWorkspace
     /// and a move drags instead: it bends the limb above the primary bone to follow
     /// (<see cref="PoseEdits.Reach"/>), or on the hips moves them and bends the body to hold the anchors
     /// (<see cref="PoseEdits.DragHips"/>), and on the head leans the back to it and moves the hips by the rest
-    /// (<see cref="PoseEdits.DragHead"/>). While the mouse is over its rings or handles it takes the
+    /// (<see cref="PoseEdits.DragHead"/>), and on a forearm swings the elbow with the hand staying put
+    /// (<see cref="PoseEdits.DragElbow"/>). While the mouse is over its rings or handles it takes the
     /// click, and the dots under it don't (<see cref="gizmoOver"/>); a click elsewhere goes to a dot.
     /// </summary>
     private void DrawGizmo(TimelineEditor current, AnimationTimelineSource loaded, SkeletonDescription skeleton, MotionLayer? layer, int frame,
@@ -463,6 +466,7 @@ internal sealed partial class TimelineWorkspace
             dragAim = null;
             dragFrom = null;
             dragLimb = null;
+            dragElbow = new();
             dragAnchors = null;
             dragBack = null;
             dragHipsMove = Vector3.Zero;
@@ -548,6 +552,9 @@ internal sealed partial class TimelineWorkspace
                         current.Change(current.WithMotionKeys(PoseEdits.Move(changed, layer.Key, frame, moving, step, frames.Space, offset,
                             name => under != null && index.TryGetValue(name, out var b) ? under[b].Position : null)));
                     }
+                    else if (ArmBones.AtForearm(skeleton, bone) is { } arm)
+                        current.Change(current.WithMotionKeys(PoseEdits.DragElbow(current.Document, layer, frame, skeleton, frames.Before, frames.Through, dragFrom, arm,
+                            from + move, weight, BonePosing.LoopFrames(loaded, current.Document), dragElbow)));
                     else
                     {
                         dragLimb ??= PoseEdits.Limb(skeleton, bone);

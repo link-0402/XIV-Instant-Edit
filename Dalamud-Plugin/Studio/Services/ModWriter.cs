@@ -1029,6 +1029,13 @@ internal sealed class ModWriter
         {
             (template, from, templateError, elsewhere) = CloneTemplate(meta, replacement, option, gamePath);
         }
+        else if (mat.SourcePath.Length > 0)
+        {
+            from = Path.GetFileName(mat.SourcePath);
+            template = MaterialFile.Read(mat.SourcePath, out var fileError);
+            if (template == null)
+                templateError = $"{from}: {fileError}";
+        }
         else
         {
             var presetPath = MaterialPresetLibrary.FindPresetPath(mat);
@@ -1116,7 +1123,7 @@ internal sealed class ModWriter
             return;
         }
 
-        if (!MaterialPatcher.TryBuildPatchedMaterial(template, textures, isPreset, out var mtrlData, out var patchPlan, out var patchError))
+        if (!MaterialPatcher.TryBuildPatchedMaterial(template, textures, isPreset, out var mtrlData, out var patchPlan, out var patchError, mat.SourcePath.Length > 0))
         {
             Fail(Plan(gamePath, option, rel, NoIntent, label, target), patchError ?? "could not be written");
             return;

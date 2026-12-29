@@ -63,6 +63,8 @@ internal sealed class ModBrowseView
         {
             Lu.LabeledValue("Race", feature.Race.DisplayName);
             Lu.LabeledValue("ID", feature.IdDisplay);
+            if (feature is { Kind: SubjectKind.Body, StartSkin: { } start })
+                Lu.LabeledValue("Material", SkinMaterials.Label(start, feature));
         }
         if (subject is not AnimationSubject)
         {
@@ -102,6 +104,9 @@ internal sealed class ModBrowseView
             Lu.Tooltip($"Lists this item's game files in {meta.OptionLabel(_session.AddInto)}, ready for your files.");
             if (addClicked)
                 _session.AddItem(subject, _session.AddInto);
+            else if (subject is FeatureSubject { Kind: SubjectKind.Face } face
+                     && Lu.IconTextButton(FontAwesomeIcon.Palette, "Add with skin material", "For replacing its textures."))
+                _session.AddItem(SkinMaterials.StartWith(face, SkinKind.Vanilla), _session.AddInto);
         }
     }
 }

@@ -364,7 +364,14 @@ internal static partial class TmbFileFixture
         var emotes = game.GetExcelSheet<Lumina.Excel.Sheets.Emote>()!.Select(row => new AnimationLibrary.EmoteRow(row.RowId, row.Name.ExtractText(),
             row.TextCommand.IsValid ? row.TextCommand.Value.Command.ExtractText() : string.Empty, string.Empty,
             [.. row.ActionTimeline.Select(t => t.RowId is > 0 and <= ushort.MaxValue ? (ushort)t.RowId : (ushort)0)])).ToArray();
-        var expressions = ExpressionFaces.Standalone(AnimationLibrary.Build(timelines, emotes));
+        var names = OtherAnimationNames.Build(game.GetExcelSheet<Lumina.Excel.Sheets.Action>()!, game.GetExcelSheet<Lumina.Excel.Sheets.CraftAction>()!,
+            game.GetExcelSheet<Lumina.Excel.Sheets.EventAction>()!, game.GetExcelSheet<Lumina.Excel.Sheets.Perform>()!, emotes);
+        var library = AnimationLibrary.Build(timelines, emotes, otherNames: names);
+        var named = library.Where(i => i.Group == AnimationLibraryGroup.Other && i.Name != AnimationLibrary.TimelineName(i.Key)).ToArray();
+        Console.WriteLine($"[INFO] Other: {named.Length} timelines named from game sheets");
+        check(named.Any(i => i.Timeline == 310 && AnimationLibrary.Matches(i, "Fast Blade wsh001")) && names.Find(130) == null &&
+              named.All(i => AnimationLibrary.Matches(i, i.Key)), "game action names preserve key search and skip shared casts");
+        var expressions = ExpressionFaces.Standalone(library);
         var choices = ExpressionUse.Choices(expressions, path => game.GetFile(path)?.Data);
         var left = expressions.Where(e => choices.All(c => c.Key != e.Key)).Select(e => $"{e.Name} ({e.Key})").ToArray();
         Console.WriteLine($"[INFO] use for: {choices.Length} of {expressions.Length} game expressions play one face; left out: {(left.Length == 0 ? "none" : string.Join(", ", left))}");

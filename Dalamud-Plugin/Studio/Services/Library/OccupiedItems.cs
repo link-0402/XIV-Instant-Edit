@@ -92,7 +92,7 @@ internal sealed class OccupiedItems
             return;
         if (collection is not { } asked)
         {
-            _snapshot = null;
+            ClearSnapshot();
             _readFor = null;
             return;
         }
@@ -108,8 +108,16 @@ internal sealed class OccupiedItems
             return;
 
         if (!sameCollection)
-            _snapshot = null;   // another collection's items aren't shown while this one is read
+            ClearSnapshot();
         _running = Task.Run(() => Read(asked, generation));
+    }
+
+    private void ClearSnapshot()
+    {
+        if (_snapshot == null)
+            return;
+        _snapshot = null;
+        Interlocked.Increment(ref _revision);
     }
 
     private void Read((Guid Id, string Name) collection, long generation)

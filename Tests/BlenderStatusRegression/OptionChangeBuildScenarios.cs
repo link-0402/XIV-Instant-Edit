@@ -302,13 +302,18 @@ internal static class OptionChangeBuildScenarios
         item.Materials.Add(material);
         session.Items.Add(item);
         item.Meta.SetEqp(0xAAAA);
+        item.Meta.CoveredEqp[EquipSlot.Legs] = 0xCCCC;
         int diffuse = material.Textures.FindIndex(t => t.Type == TextureType.Diffuse);
 
         session.ChangeModelIn(item, 0, two, Mdl(root, "session_top_long.mdl", "/A.mtrl"));
         session.ChangeTextureIn(item, 0, diffuse, two, Png(root, "session_blue.png", 30));
         session.ChangeMetaIn(item, two);
         if (item.Meta.In(two) is { } rows)
+        {
+            Require(rows.CoveredEqp.GetValueOrDefault(EquipSlot.Legs) == 0xCCCC, "session build: option 2 starts from the item's flags for the legs it covers");
             rows.EqpEntry = 0xBBBB;
+            rows.CoveredEqp[EquipSlot.Legs] = 0xDDDD;
+        }
 
         var request = session.ItemRequest(item, NoGame(vanillaEqp: 0x1111));
         Require(request != null && request.MetaInPlaces is [{ Eqp.Entry: 0xBBBB } placed] && placed.Place == two,
@@ -321,9 +326,15 @@ internal static class OptionChangeBuildScenarios
             $"session build: option 2 writes its own model, the default files theirs ({string.Join(", ", FilesIn(OptionOf(meta, "2")))})");
         Require(FileIn(Defaults(meta), texture) is { } ownTexture && FileIn(OptionOf(meta, "2"), texture) is { } blue && !Bytes(mod, ownTexture).SequenceEqual(Bytes(mod, blue)),
             $"session build: option 2 writes its own diffuse at the slot's game path ({texture})");
-        var eqp = (OptionOf(meta, "2")?["Manipulations"] as JsonArray ?? new JsonArray()).Where(m => (string?)m?["Type"] == "Eqp")
-            .Select(m => (ulong?)m?["Manipulation"]?["Entry"]).ToList();
-        Require(eqp is [0xBBBB], $"session build: option 2 carries its own EQP entry ({string.Join(", ", eqp)})");
+        string Eqp(JsonNode? place) => string.Join(" ", (place?["Manipulations"] as JsonArray ?? new JsonArray()).Where(m => (string?)m?["Type"] == "Eqp")
+            .Select(m => $"{m?["Manipulation"]?["Slot"]}={(ulong?)m?["Manipulation"]?["Entry"]:X}"));
+        Require(Eqp(Defaults(meta)) == "Body=AAAA Legs=CCCC" && Eqp(OptionOf(meta, "2")) == "Body=BBBB Legs=DDDD",
+            $"session build: option 2 carries its own EQP entries, for the top and the legs it covers ({Eqp(Defaults(meta))}; {Eqp(OptionOf(meta, "2"))})");
+
+        session.Items.Add(new PortItem(new GearSubject(new GameDataService.GameItem { RowId = 77, Name = "Legs", ModelId = subject.Item.ModelId, Slot = EquipSlot.Legs })));
+        var besideLegs = session.ItemRequest(item, NoGame(vanillaEqp: 0x1111));
+        Require(besideLegs is { CoveredEqp.Count: 0, EqpOverride: not null } && besideLegs.MetaInPlaces.All(p => p.CoveredEqp.Count == 0),
+            "session build: with a legs item of the set in the pack, that item sets the legs' flags");
     }
 
     /// <summary>A model changed in option 2 is written there from its own file, beside the default files' model.</summary>

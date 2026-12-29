@@ -39,7 +39,7 @@ internal sealed partial class PortSession
         if (!Exists(place))
             return OptionGone;
         if (model.UseVariants && !model.UseDummy)
-            return NoVariants;
+            return WhyNoVariantIn(model.VariantGroup, place);
         if (model.UseDummy)
             return NoDummy;
         // The race's own model is there already: it is changed itself, not copied.
@@ -72,7 +72,7 @@ internal sealed partial class PortSession
                 ? $"Change it on {writer.Name}."
                 : "Change it on the material that writes it.";
         if (texture.UseVariants && !texture.UseWhiteDummy)
-            return NoVariants;
+            return WhyNoVariantIn(texture.VariantGroup, place);
         if (texture.UseWhiteDummy)
             return NoHolder;
         if (DyeableSetup.DiffuseOf(material) == texture)
@@ -104,6 +104,7 @@ internal sealed partial class PortSession
     /// <summary>
     /// Gives <paramref name="place"/> its own copy of model <paramref name="index"/>, built from <paramref name="file"/>: the entry
     /// with its race and mesh links, without variants or a dummy. A copy of that race already there is replaced.
+    /// Of a model with variants, an option of their group takes the file as its variant.
     /// False when refused (the reason in the status): nothing changed.
     /// </summary>
     public bool ChangeModelIn(PortItem item, int index, string place, string file)
@@ -111,6 +112,8 @@ internal sealed partial class PortSession
         if (index < 0 || index >= item.Models.Count || Refused(WhyNoChangeIn(item, item.Models[index], place)))
             return false;
         var model = item.Models[index];
+        if (model.UseVariants && !model.UseDummy)
+            return SetVariantIn(model, place, file);
         var copy = model.Clone();
         copy.Option         = place;
         copy.IsOptionCopy   = true;
@@ -149,6 +152,27 @@ internal sealed partial class PortSession
     }
 
     /// <summary>
+    /// Has <paramref name="place"/> write the .mtrl <paramref name="file"/> for material <paramref name="index"/>: its own copy, made when it has
+    /// none (that material when it is the copy). False when refused or the file can't be read (the reason in the status): nothing changed.
+    /// </summary>
+    public bool ChangeMaterialIn(PortItem item, int index, string place, string file)
+    {
+        if (index < 0 || index >= item.Materials.Count)
+            return false;
+        if (PlaceOf(item, item.Materials[index]) == place)
+            return SetMaterialFile(item.Materials[index], file);
+        // Read first: a file that can't be used leaves no copy behind.
+        if (MaterialFile.Read(file, out _) != null)
+        {
+            if (Refused(WhyNoChangeIn(item, item.Materials[index], place)))
+                return false;
+            ChangeMaterialIn(item, index, place);
+            index = item.Materials.Count - 1;
+        }
+        return SetMaterialFile(item.Materials[index], file);
+    }
+
+    /// <summary>
     /// <paramref name="place"/>'s own copy of <paramref name="source"/> (see <see cref="MaterialCopy.IntoPlace"/>): a slot written in
     /// the default files or in <paramref name="place"/> is read, one written in another option is written again. A slot the copy writes itself takes the file
     /// <paramref name="place"/> had for that slot of <paramref name="original"/> (the material in the item), and that change goes:
@@ -184,17 +208,23 @@ internal sealed partial class PortSession
         return material.Textures.Where(t => t.Type == type).Skip(nth).FirstOrDefault();
     }
 
-    /// <summary>Has <paramref name="place"/> write <paramref name="file"/> for a texture slot, replacing what it wrote there before.</summary>
-    public void ChangeTextureIn(PortItem item, int material, int texture, string place, string file)
+    /// <summary>
+    /// Has <paramref name="place"/> write <paramref name="file"/> for a texture slot, replacing what it wrote there before; of a slot with
+    /// variants, an option of their group takes it as its variant. False when refused (the reason in the status): nothing changed.
+    /// </summary>
+    public bool ChangeTextureIn(PortItem item, int material, int texture, string place, string file)
     {
         if (material < 0 || material >= item.Materials.Count || texture < 0 || texture >= item.Materials[material].Textures.Count)
-            return;
+            return false;
         var slot = item.Materials[material].Textures[texture];
         if (Refused(WhyNoChangeIn(item, item.Materials[material], slot, place)))
-            return;
+            return false;
+        if (slot.UseVariants && !slot.UseWhiteDummy)
+            return SetVariantIn(slot, place, file);
         slot.Changes.RemoveAll(c => c.Place == place);
         slot.Changes.Add(new TextureChange { Place = place, SourcePath = file });
         MarkDirty();
+        return true;
     }
 
     // ── Emotes ───────────────────────────────────────────────────────────────
@@ -292,14 +322,9 @@ internal sealed partial class PortSession
     {
         if (Refused(WhyNoChangeIn(item, place)))
             return;
-        item.Meta.InPlaces.Add(new PlaceMeta
-        {
-            Place        = place,
-            EqpEntry     = item.Meta.EqpEntry,
-            EqpIsDefault = item.Meta.EqpIsDefault,
-            OwnEqp       = true,
-            EstByRace    = item.Meta.EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),
-        });
+        var rows = new PlaceMeta { Place = place, EstByRace = item.Meta.EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value) };
+        rows.TakeEqp(item.Meta);
+        item.Meta.InPlaces.Add(rows);
         FocusIn(new Target(TargetKind.Meta, item.Key), place);
         MarkDirty();
     }
@@ -312,7 +337,7 @@ internal sealed partial class PortSession
     {
         if (!Exists(place) || item.Meta.In(place) is not { OwnEqp: false } rows)
             return false;
-        (rows.EqpEntry, rows.EqpIsDefault, rows.OwnEqp) = (item.Meta.EqpEntry, item.Meta.EqpIsDefault, true);
+        rows.TakeEqp(item.Meta);
         MarkDirty();
         return true;
     }
@@ -326,6 +351,7 @@ internal sealed partial class PortSession
         if (item.Meta.In(place) is not { OwnEqp: true } rows)
             return false;
         (rows.EqpEntry, rows.EqpIsDefault, rows.OwnEqp) = (null, false, false);
+        rows.CoveredEqp.Clear();
         if (rows.EstByRace.Count == 0)
             item.Meta.InPlaces.Remove(rows);
         MarkDirty();

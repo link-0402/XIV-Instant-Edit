@@ -49,7 +49,8 @@ internal static class MaterialFit
     /// <see cref="ModelTextureLookup.Find"/>), and every slot left empty gets its role's
     /// placeholder: a flat normal, a cloth mask, a white index. A Unity material without a diffuse that is one plain
     /// colour gets "Gear with Diffuse" with that colour, and metal colour rows when it is metal. A material with several diffuses on disk
-    /// (colour variants) gets them all in its diffuse slot as variants, the one found first first. The set's maps the
+    /// (colour variants) gets them all in its diffuse slot as variants, the one found first first, and so do its normal, mask and
+    /// index slots when several files fit them equally (see <see cref="FoundTextures.Looks"/>). The set's maps the
     /// game has no slot for come from the stash's picks, then the set's files in its diffuse's folder, then the maps its
     /// stash material uses elsewhere (see <see cref="SetMaps.Find"/>). A hair never
     /// takes the stash's normal: with a diffuse, its normal is made from it (see <see cref="DiffuseNormal"/>), with
@@ -117,6 +118,21 @@ internal static class MaterialFit
                     normal.SourcePath       = hairDiffuse;
                 }
             }
+            // With a diffuse the material may be made dyeable, which makes its index.
+            if (!found.ContainsKey(TexturePurpose.Diffuse) && all.Index is { } ownIndex && File.Exists(ownIndex)
+                && material.Textures.FirstOrDefault(t => t.Type == TextureType.Index && string.IsNullOrWhiteSpace(t.SourcePath)) is { } index)
+            {
+                index.SourcePath    = ownIndex;
+                index.UseWhiteDummy = false;
+            }
+            foreach (var (type, files) in all.Looks)
+                if (material.Textures.FirstOrDefault(t => t.Type == type) is
+                        { UseVariants: false, UseWhiteDummy: false, UseMadeMask: false, UseAlphaOverlay: false, UseDiffuseNormal: false, UseHairDiffuseMask: false } look
+                    && string.Equals(look.SourcePath, files[0], StringComparison.OrdinalIgnoreCase))
+                {
+                    look.UseVariants  = true;
+                    look.VariantPaths = files.Where(File.Exists).ToList();
+                }
             foreach (var slot in material.Textures.Where(t => string.IsNullOrWhiteSpace(t.SourcePath) && !t.UseMadeMask))
             {
                 slot.UseWhiteDummy = true;

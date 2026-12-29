@@ -33,6 +33,15 @@ internal sealed record FoundTextures(IReadOnlyDictionary<TexturePurpose, string>
     /// </summary>
     public IReadOnlyList<string> PartMasks { get; init; } = Array.Empty<string>();
 
+    /// <summary>The set's own index map in the game's format ("top_id.tex"), as a full path.</summary>
+    public string? Index { get; init; }
+
+    /// <summary>
+    /// The files a normal, mask or index slot could take equally well, as full paths, the one picked first: a set in several looks
+    /// has the same file in a folder for each ("Original/top_norm", "Worn/top_norm"). Only slots with more than one that differ.
+    /// </summary>
+    public IReadOnlyDictionary<TextureType, IReadOnlyList<string>> Looks { get; init; } = new Dictionary<TextureType, IReadOnlyList<string>>();
+
     /// <summary>The file the material itself is cut out by, as a full path, whatever its name (see <see cref="StashMaterial.Opacity"/>).</summary>
     public string? Opacity { get; init; }
 
@@ -192,7 +201,7 @@ internal sealed class ModelTextureLookup
     /// a Sims extraction's part material (see <see cref="SimsPartNamed"/>),
     /// one named the same and more ("Thigh" → "Thigh Highs"), the
     /// texture set the name's telling words point at (see <see cref="TextureItemNames"/>), the diffuse file of the very
-    /// name, the .dae material the meshes came from (see <see cref="FromAnyDae"/>), the texture set
+    /// name, the set of the very name (see <see cref="BySetName"/>), the .dae material the meshes came from (see <see cref="FromAnyDae"/>), the texture set
     /// whose UV islands the model's meshes of the material lie on (see <see cref="ByUvs"/>). A stash material
     /// counts only while a texture of it fills a slot (a matcap alone fills none) or it is one plain colour (after a longer or a file's name with a diffuse, unless it is metal), and what it leaves out
     /// comes from the texture set its textures are in. Empty when none does, and for meshes from a .dae whose texture isn't on disk.
@@ -234,6 +243,8 @@ internal sealed class ModelTextureLookup
             return byWords;
         if (ByFileName(names) is { } byFileName)
             return byFileName;
+        if (BySetName(names) is { } bySetName)
+            return bySetName;
         if (FromAnyDae(name, out var own))
             return own == null ? FoundTextures.None : WithItsSet(own);
         return ByUvs(name);
@@ -253,8 +264,44 @@ internal sealed class ModelTextureLookup
     {
         foreach (var candidate in names)
             if (DiffuseFileNamed(candidate) is { } file)
-                return WithItsSet(new StashMaterial { Name = candidate, Textures = { [TexturePurpose.Diffuse] = file.Path }, From = file.From });
+                return WithItsSet(new StashMaterial { Name = candidate, Textures = { [TexturePurpose.Diffuse] = file.Path }, From = file.From }, looks: true);
         return null;
+    }
+
+    /// <summary>
+    /// The textures of the set with the very name, for a stash whose every set has it: one look per folder ("Original/top_norm",
+    /// "Worn/top_norm"), so the name's words tell none apart. Of several, one beside the model, then the plain look, then the first folder.
+    /// </summary>
+    private FoundTextures? BySetName(string[] names)
+    {
+        var (list, _) = Items();
+        foreach (var candidate in names)
+        {
+            var item = list.Items.Where(i => string.Equals(i.Name, candidate, StringComparison.OrdinalIgnoreCase))
+                .Select(i => (Item: i, First: i.Textures.Where(t => !i.ByLayout.Contains(t)).Select(t => t.Path).Order(StringComparer.OrdinalIgnoreCase).FirstOrDefault()))
+                .Where(i => i.First != null)
+                .OrderBy(i => InAHome(i.First!) ? 0 : 1)
+                .ThenBy(i => PlainLooks.Contains(StashManifest.FolderOf(i.First!).Split('/')[^1]) ? 0 : 1)
+                .ThenBy(i => i.First, StringComparer.OrdinalIgnoreCase)
+                .Select(i => i.Item)
+                .FirstOrDefault();
+            if (item != null && OfItem(item) is { Textures.Count: > 0 } found)
+                return found;
+        }
+        return null;
+    }
+
+    /// <summary>What a folder with a set's plain look is called, beside its other looks.</summary>
+    private static readonly HashSet<string> PlainLooks = new(StringComparer.OrdinalIgnoreCase) { "original", "default", "base", "clean" };
+
+    /// <summary>An item's textures, one per purpose, its own before those that joined it by layout.</summary>
+    private FoundTextures OfItem(TextureItem item)
+    {
+        var textures = new Dictionary<TexturePurpose, string>();
+        foreach (var texture in item.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
+                                             .OrderBy(t => item.ByLayout.Contains(t) ? 1 : 0))
+            textures.TryAdd(texture.Purpose, texture.Path);
+        return Found(textures, item, looks: true);
     }
 
     /// <summary>
@@ -262,7 +309,80 @@ internal sealed class ModelTextureLookup
     /// and of <paramref name="item"/>'s own. None when the one among them isn't a file on disk (a folder of swatches is
     /// variants already).
     /// </summary>
-    private FoundTextures Found(IReadOnlyDictionary<TexturePurpose, string> textures, TextureItem? item, IEnumerable<string>? variants = null)
+    /// <param name="looks">Whether the set was told by a name alone, so the other folders' sets of that name fit as well (see <see cref="WithLooks"/>).</param>
+    private FoundTextures Found(IReadOnlyDictionary<TexturePurpose, string> textures, TextureItem? item, IEnumerable<string>? variants = null, bool looks = false)
+    {
+        var found = WithDiffuses(textures, item, variants);
+        return looks && item != null ? WithLooks(found, item) : found;
+    }
+
+    /// <summary>
+    /// <paramref name="found"/> with the set's index map, and the files named like each slot's pick in sets of the same name in
+    /// other folders (see <see cref="FoundTextures.Looks"/>). A pick beside the model fits better than one elsewhere, so only
+    /// others there join it. Copies alike to the byte are no looks.
+    /// </summary>
+    private FoundTextures WithLooks(FoundTextures found, TextureItem item)
+    {
+        static bool IsIndex(StashEntry texture)
+            => TextureSources.IsTex(texture.Path) && TexturePurposes.Words(Path.GetFileNameWithoutExtension(texture.Path)) is { Count: > 0 } words
+               && words[^1] is "id" or "index";
+        string? OnDisk(StashEntry texture)
+            => Full(Path.Combine(Folder!, texture.Path.Replace('/', Path.DirectorySeparatorChar))) is { } file && File.Exists(file) ? file : null;
+        bool Home(string file) => _homes.Any(home => Inside(home, file) != null);
+        static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+        var index = item.Textures.Where(t => !item.ByLayout.Contains(t) && IsIndex(t)).Select(OnDisk).FirstOrDefault(f => f != null);
+        var (list, _) = Items();
+        var files = list.Items.Where(i => i == item || Same(i.Name, item.Name))
+            .SelectMany(i => i.Textures.Where(t => !i.ByLayout.Contains(t))).Select(OnDisk).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToList();
+        var looks = new Dictionary<TextureType, IReadOnlyList<string>>();
+        foreach (var (type, pick) in new[]
+                 {
+                     (TextureType.Normal, found.Textures.GetValueOrDefault(TexturePurpose.Normal)),
+                     (TextureType.Mask, found.Textures.GetValueOrDefault(TexturePurpose.Mask)),
+                     (TextureType.Index, index),
+                 })
+        {
+            if (pick == null || !File.Exists(pick))
+                continue;
+            var fits = files.Where(f => Same(Path.GetFileNameWithoutExtension(f), Path.GetFileNameWithoutExtension(pick)) && Home(f) == Home(pick))
+                .GroupBy(f => Path.GetDirectoryName(f), StringComparer.OrdinalIgnoreCase)
+                .Where(folder => !Same(folder.Key, Path.GetDirectoryName(pick)))
+                .Select(folder => folder.OrderBy(f => Same(Path.GetExtension(f), Path.GetExtension(pick)) ? 0 : 1).First())
+                .Prepend(pick).ToList();
+            if (fits.Skip(1).Any(f => !SameContents(pick, f)))
+                looks[type] = fits;
+        }
+        return found with { Index = index, Looks = looks };
+    }
+
+    /// <summary>Whether two files hold the same bytes; not when one can't be read.</summary>
+    private bool SameContents(string a, string b)
+    {
+        try
+        {
+            using var first = File.OpenRead(a);
+            using var second = File.OpenRead(b);
+            if (first.Length != second.Length)
+                return false;
+            var (x, y) = (new byte[1 << 16], new byte[1 << 16]);
+            while (true)
+            {
+                _cancel.ThrowIfCancellationRequested();
+                int read = first.ReadAtLeast(x, x.Length, throwOnEndOfStream: false);
+                if (read != second.ReadAtLeast(y, y.Length, throwOnEndOfStream: false) || !x.AsSpan(0, read).SequenceEqual(y.AsSpan(0, read)))
+                    return false;
+                if (read < x.Length)
+                    return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private FoundTextures WithDiffuses(IReadOnlyDictionary<TexturePurpose, string> textures, TextureItem? item, IEnumerable<string>? variants)
     {
         var full = Absolute(textures);
         var diffuses = new List<string>();
@@ -361,12 +481,7 @@ internal sealed class ModelTextureLookup
         if (ranked[0].Share < UvMatch || ranked[0].Share - second < UvMargin)
             return FoundTextures.None;
 
-        var item = ranked[0].Item;
-        var textures = new Dictionary<TexturePurpose, string>();
-        foreach (var texture in item.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
-                                             .OrderBy(t => item.ByLayout.Contains(t) ? 1 : 0))
-            textures.TryAdd(texture.Purpose, texture.Path);
-        return Found(textures, item);
+        return OfItem(ranked[0].Item);
     }
 
     /// <summary>
@@ -441,7 +556,7 @@ internal sealed class ModelTextureLookup
     /// material uses come along as <see cref="FoundTextures.Used"/> (see <see cref="UsedBy"/>). A material of one plain colour
     /// takes nothing from a set: its own small textures (a chain's normal) lie like any other item's.
     /// </summary>
-    private FoundTextures WithItsSet(StashMaterial material, IEnumerable<StashMaterial>? variants = null)
+    private FoundTextures WithItsSet(StashMaterial material, IEnumerable<StashMaterial>? variants = null, bool looks = false)
     {
         var textures = new Dictionary<TexturePurpose, string>(material.Textures);
         var paths = material.Textures.Values.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -455,7 +570,7 @@ internal sealed class ModelTextureLookup
             foreach (var texture in item.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
                                                  .OrderBy(t => item.ByLayout.Contains(t) ? 1 : 0))
                 textures.TryAdd(texture.Purpose, texture.Path);
-        var found = Found(textures, item, variants?.Where(m => m != material).Select(m => m.Textures.GetValueOrDefault(TexturePurpose.Diffuse)).OfType<string>());
+        var found = Found(textures, item, variants?.Where(m => m != material).Select(m => m.Textures.GetValueOrDefault(TexturePurpose.Diffuse)).OfType<string>(), looks);
         var picked = found.Textures.GetValueOrDefault(TexturePurpose.Diffuse) ?? found.Textures.GetValueOrDefault(TexturePurpose.Normal);
         var opacity = material.Opacity == null ? null : Full(Path.Combine(Folder!, material.Opacity.Replace('/', Path.DirectorySeparatorChar)));
         return found with
@@ -794,7 +909,7 @@ internal sealed class ModelTextureLookup
         foreach (var texture in best.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
                                              .OrderBy(t => Holds(t) ? 0 : 1).ThenBy(t => Holds(t) ? Words(t) : 0))
             textures.TryAdd(texture.Purpose, texture.Path);
-        return Found(textures, best);
+        return Found(textures, best, looks: true);
     }
 
     /// <summary>The folder's textures by item, sorted once on first use: reading their images takes a moment.</summary>

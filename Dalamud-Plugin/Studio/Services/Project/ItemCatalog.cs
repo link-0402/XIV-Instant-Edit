@@ -20,6 +20,9 @@ internal interface IItemCatalog
     /// <summary>The emote or timeline with the lowest key that plays that timeline.</summary>
     AnimationTarget? AnimationFor(string timelineKey);
 
+    /// <summary>Whether the game has that body or face for its race: a mod's file for another one replaces nothing.</summary>
+    bool Has(FeatureSubject feature);
+
     /// <summary>What a saved key stands for (an added item's).</summary>
     PortSubject? Subject(uint key);
 }

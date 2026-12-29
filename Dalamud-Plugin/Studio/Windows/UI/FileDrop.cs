@@ -5,6 +5,7 @@ using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.DragDrop;
+using InstantEdit.Studio.Services;
 
 namespace InstantEdit.Studio.Windows.UI;
 
@@ -86,7 +87,7 @@ internal static class FileDrop
     }
 
     /// <summary>Makes the last drawn item draggable, carrying <paramref name="paths"/>; <paramref name="hint"/> says where it can go.</summary>
-    public static void Source(DroppedPaths paths, string label, string hint = "Drop onto a texture or model node.")
+    public static void Source(DroppedPaths paths, string label, string hint = "Drop onto a texture, material or model node.")
     {
         if (!ImGui.BeginDragDropSource(ImGuiDragDropFlags.None))
             return;
@@ -314,6 +315,16 @@ internal static class FileDrop
     /// <summary>Why paths cannot be added to a mod: files, or folders for the files in them (looked into once dropped).</summary>
     public static string? RejectForAdding(DroppedPaths p)
         => p.IsEmpty ? "Drop files to add them to the mod." : null;
+
+    /// <summary>Why paths cannot replace a material: one .mtrl file.</summary>
+    public static string? RejectForMaterial(DroppedPaths p)
+        => p.Files.Count != 1 || p.Folders.Count != 0 ? "Drop one .mtrl file."
+            : MaterialFile.IsMaterial(p.Files[0]) ? null : $"{Path.GetFileName(p.Files[0])} is not a .mtrl material.";
+
+    /// <summary>Why paths cannot be added as materials: .mtrl files, one or several.</summary>
+    public static string? RejectForNewMaterials(DroppedPaths p)
+        => p.Files.Count == 0 || p.Folders.Count != 0 ? "Drop .mtrl files."
+            : p.Files.FirstOrDefault(f => !MaterialFile.IsMaterial(f)) is { } foreign ? $"{Path.GetFileName(foreign)} is not a .mtrl material." : null;
 
     /// <summary>Why paths cannot fill a race model: .mdl files, or folders holding them.</summary>
     public static string? RejectForModel(DroppedPaths p)

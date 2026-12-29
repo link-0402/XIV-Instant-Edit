@@ -376,6 +376,9 @@ internal sealed class AnimationEditJournal
     // in older journals, which are written back without it.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ModLipRecordsEdit? LipRecords { get; set; }
+    // Set for a wind-up (MakeInstantStartup), whose journal otherwise reads as a timeline save; false in journals from before this existed.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WindUp { get; set; }
     public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
     // Past "Keep for", kept only so its layers can be edited again (KeptLayers): its backups and staged copies are gone, so every undo treats
     // it as expired. Never taken back, even when "Keep for" is raised. False in older journals.

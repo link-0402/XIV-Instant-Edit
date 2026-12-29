@@ -46,6 +46,35 @@ public static class EqpInfo
         return (entry & ~hide) | enabled | show;
     }
 
+    private const ulong ShowLegs = 0x0100, ShowHands = 0x0200, ShowHead = 0x0400, ShowFeet = 0x20ul << 16;
+
+    /// <summary>
+    /// The other slots whose flags the game takes from this piece's set: a top without Show legs, Show hands or Show head
+    /// stands in for that slot, and a legs entry without Show feet for the feet, also where a top stands in for the legs.
+    /// </summary>
+    /// <param name="own">The piece's own entry.</param>
+    /// <param name="entryOf">The set's entry for another slot.</param>
+    /// <param name="elsewhere">Whether another item sets a slot's entry of the set: it says what that slot covers too.</param>
+    public static List<EquipSlot> Covered(EquipSlot slot, ulong own, Func<EquipSlot, ulong> entryOf, Func<EquipSlot, bool>? elsewhere = null)
+    {
+        var covered = new List<EquipSlot>();
+        if (slot == EquipSlot.Legs && (own & ShowFeet) == 0)
+            covered.Add(EquipSlot.Feet);
+        if (slot != EquipSlot.Body)
+            return covered;
+        if ((own & ShowLegs) == 0)
+        {
+            covered.Add(EquipSlot.Legs);
+            if (elsewhere?.Invoke(EquipSlot.Legs) != true && (entryOf(EquipSlot.Legs) & ShowFeet) == 0)
+                covered.Add(EquipSlot.Feet);
+        }
+        if ((own & ShowHands) == 0)
+            covered.Add(EquipSlot.Hands);
+        if ((own & ShowHead) == 0)
+            covered.Add(EquipSlot.Head);
+        return covered;
+    }
+
     /// <summary>
     /// The editable flags of a slot, in display order. Bits the game has no known use for are
     /// left out of the list but kept as they are when the entry is written.

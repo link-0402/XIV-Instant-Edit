@@ -127,11 +127,7 @@ internal static class TextureSources
     /// </summary>
     public static int AddVariantImages(Models.TextureSlot tex, IEnumerable<string> paths)
     {
-        if (tex.VariantPaths.Count == 0 && !string.IsNullOrWhiteSpace(tex.SourcePath) && Directory.Exists(tex.SourcePath))
-        {
-            tex.VariantPaths.AddRange(VariantImages(tex));
-            tex.SourcePath = string.Empty;   // a folder is no file for File mode either
-        }
+        ListFolder(tex);
 
         int added = 0;
         foreach (var path in paths)
@@ -159,6 +155,30 @@ internal static class TextureSources
             }
         }
         return added;
+    }
+
+    /// <summary>
+    /// Makes the image a slot had before it took variants the first of them, unless it is one already. The files listed
+    /// from before keep their names, so each stays in its option.
+    /// </summary>
+    public static void StartVariants(Models.TextureSlot tex)
+    {
+        if (string.IsNullOrWhiteSpace(tex.SourcePath) || !ImageExtensions.Contains(Path.GetExtension(tex.SourcePath).ToLowerInvariant())
+            || tex.VariantPaths.Contains(tex.SourcePath, StringComparer.OrdinalIgnoreCase))
+            return;
+        foreach (var (file, key) in Models.PortSession.VariantKeys(tex.VariantPaths, tex.VariantNames))
+            if (!tex.VariantNames.Exists(n => string.Equals(n.File, file, StringComparison.OrdinalIgnoreCase)))
+                tex.VariantNames.Add(new Models.VariantName { File = file, Key = key });
+        tex.VariantPaths.Insert(0, tex.SourcePath);
+    }
+
+    /// <summary>Gives a slot of variants still reading a folder that folder's images as its list.</summary>
+    public static void ListFolder(Models.TextureSlot tex)
+    {
+        if (tex.VariantPaths.Count > 0 || string.IsNullOrWhiteSpace(tex.SourcePath) || !Directory.Exists(tex.SourcePath))
+            return;
+        tex.VariantPaths.AddRange(VariantImages(tex));
+        tex.SourcePath = string.Empty;   // a folder is no file for File mode either
     }
 
     /// <summary>Decodes an image ImageSharp reads (TGA) into a temporary PNG, or null with why. The caller deletes the file.</summary>

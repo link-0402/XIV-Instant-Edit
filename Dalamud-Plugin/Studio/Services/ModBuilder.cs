@@ -123,6 +123,7 @@ internal sealed class ModBuilder
                 carrier.Imc.AddRange(item.ImcRows);
                 if (item.EqpOverride != null)
                     carrier.Eqp.Add(item.EqpOverride);
+                carrier.Eqp.AddRange(item.CoveredEqp);
                 if (item.EstOverrides != null)
                     carrier.Est.AddRange(item.EstOverrides);
 
@@ -133,6 +134,7 @@ internal sealed class ModBuilder
                     var own = Carrier(placed.Place);
                     if (placed.Eqp != null)
                         own.Eqp.Add(placed.Eqp);
+                    own.Eqp.AddRange(placed.CoveredEqp);
                     own.Est.AddRange(placed.Est);
                 }
             }
@@ -483,8 +485,14 @@ internal sealed class ModBuilder
                 ct.ThrowIfCancellationRequested();
                 var tex = mat.Textures[t];
                 var textureName = MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix);
-                var gamePath = subject.TextureGamePath(textureName);
+                var gamePath = MaterialCopy.WrittenPath(subject, mat, tex);
                 var source = new Target(TargetKind.Texture, subject.Key, m, t);
+                if (!tex.IsShared && !PathNormalizer.IsSafeRel(gamePath))
+                {
+                    Step(textureName);
+                    report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, "invalid game path: would write outside the mod folder", source);
+                    continue;
+                }
 
                 if (DyeableSetup.DropsSharedDiffuse(dyeable?.Source, tex))
                 {
@@ -583,6 +591,13 @@ internal sealed class ModBuilder
                 // item of the same set is written once — so the race's claim is made either way.
                 if (subject is GearSubject materialGear && race is { } materialRace)
                     Claim(mat.Option, materialRace, EqdpInfo.Material(materialGear.Item.Slot));
+
+                if (mat.Provided)
+                {
+                    report.Add(BuildOutcome.Ok, BuildCategory.Material, $"{raceName}.mtrl", matGamePath,
+                        "not written (provided elsewhere)", new Target(TargetKind.Material, subject.Key, s));
+                    continue;
+                }
 
                 // Two copies resolving to the same file (a name that pins its own race) are
                 // written once — shared across every item in the pack, not just this one.
@@ -1014,7 +1029,7 @@ internal sealed class ModBuilder
     }
 
     /// <summary>
-    /// Builds one .mtrl for a mesh slot: starts from a bundled shader preset matching the
+    /// Builds one .mtrl for a mesh slot: starts from the Material's own file, else a bundled shader preset matching the
     /// Material's ShaderType (falling back to cloning a vanilla material when no preset is
     /// bundled for that shader — see <see cref="MaterialPresetLibrary"/>), then rewires it to
     /// the textures that were successfully converted for this Material, matched by
@@ -1026,7 +1041,7 @@ internal sealed class ModBuilder
         (string GamePath, MtrlInfo Material)? vanillaTemplate, Dictionary<TextureType, string> replacements, DyeableMade? dyeable,
         string modPath, BuildReport report, Target source)
     {
-        if (replacements.Count == 0)
+        if (replacements.Count == 0 && mat.SourcePath.Length == 0)
         {
             if (mat.Textures.Count > 0)
                 report.Add(BuildOutcome.Skipped, BuildCategory.Material, label, gamePath, "no textures converted", source);
@@ -1042,7 +1057,17 @@ internal sealed class ModBuilder
         string sourceDescription;
 
         var presetPath = MaterialPresetLibrary.FindPresetPath(mat);
-        if (presetPath != null)
+        if (mat.SourcePath.Length > 0)
+        {
+            if (MaterialFile.Read(mat.SourcePath, out var fileError) is not { } own)
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.Material, label, gamePath, $"{Path.GetFileName(mat.SourcePath)}: {fileError}", source);
+                return false;
+            }
+            template = own;
+            sourceDescription = $"from {Path.GetFileName(mat.SourcePath)}";
+        }
+        else if (presetPath != null)
         {
             var fullPresetPath = Path.Combine(_req.PluginDirectory, presetPath);
             if (!File.Exists(fullPresetPath))
@@ -1073,7 +1098,7 @@ internal sealed class ModBuilder
         if (PresetChecks.ApplyBackfaces(ref template, mat.ShowBackfaces))
             sourceDescription += ", backfaces shown";
 
-        if (!MaterialPatcher.TryBuildPatchedMaterial(template, replacements, presetPath != null, out var mtrlData, out var plan, out var error))
+        if (!MaterialPatcher.TryBuildPatchedMaterial(template, replacements, presetPath != null, out var mtrlData, out var plan, out var error, mat.SourcePath.Length > 0))
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Material, label, gamePath, error, source);
             return false;
@@ -1265,13 +1290,13 @@ internal sealed class ModBuilder
         return gamePath;
     }
 
-    /// <summary>The template a material is made from, when it is a bundled preset; read once per material.</summary>
+    /// <summary>The template a material is made from, when it is a bundled preset or its own file; read once per material.</summary>
     private MtrlInfo? PresetTemplate(MaterialSetup mat)
     {
         if (!_presetTemplates.TryGetValue(mat, out var template))
         {
             var presetPath = MaterialPresetLibrary.FindPresetPath(mat);
-            var full = presetPath != null ? Path.Combine(_req.PluginDirectory, presetPath) : null;
+            var full = mat.SourcePath.Length > 0 ? mat.SourcePath : presetPath != null ? Path.Combine(_req.PluginDirectory, presetPath) : null;
             try
             {
                 template = full != null && File.Exists(full) ? MtrlReader.Read(File.ReadAllBytes(full)) : null;

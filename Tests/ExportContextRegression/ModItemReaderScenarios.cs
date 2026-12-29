@@ -38,6 +38,7 @@ internal static class ModItemReaderScenarios
         var root = Path.Combine(testRoot, "ModItemReader");
         Directory.CreateDirectory(root);
         Scenarios.Run(() => GearItem(root));
+        Scenarios.Run(() => ProvidedMaterialRead(root));
         Scenarios.Run(() => TwoSlotsOneSet(root));          // Review Focus 1
         Scenarios.Run(() => UnknownSet(root));              // Review Focus 2
         Scenarios.Run(() => RecolorItem(root));
@@ -56,6 +57,7 @@ internal static class ModItemReaderScenarios
         Scenarios.Run(() => SharedOptionFileStaysOne(root));
         Scenarios.Run(() => MaleAndFemaleStillFold(root));
         Scenarios.Run(() => EstReadPerOption(root));
+        Scenarios.Run(() => CoveredEqpIsTheTops(root));
         Scenarios.Run(() => DefaultMetaIsTheOptionItemsOwn(root));
         Scenarios.Run(() => ChangedInEveryOptionReadsAsCopies(root));
         Scenarios.Run(() => AnotherItemsSlotIsNoChange(root));
@@ -614,6 +616,28 @@ internal static class ModItemReaderScenarios
             $"mod items: male and female copies fold per place: the default files' set-up and the option's ({string.Join(", ", materials.Select(m => $"{m.Option ?? "null"}:{m.ModPaths.Count}"))})");
     }
 
+    /// <summary>
+    /// A top's set's EQP rows for the slots it covers are the top's, in the default files and in an option with an EQP row of its own;
+    /// one for a slot it shows, or in an option without its own row, stays the mod's.
+    /// </summary>
+    private static void CoveredEqpIsTheTops(string root)
+    {
+        var mod = AddTop(new TestMod(root, "covered-eqp"));
+        var looks = mod.Group("Looks", "Single", "Plain", "Long");
+        JObject Eqp(ulong entry, string slot) => Manipulation("Eqp", new JObject { ["Entry"] = entry, ["SetId"] = 6000, ["Slot"] = slot });
+        mod.Defaults["Manipulations"] = new JArray(Eqp(0x0600, "Body"), Eqp(0x10000, "Legs"), Eqp(3, "Feet"), Eqp(4, "Hands"));
+        TestMod.Option(looks, 0)["Manipulations"] = new JArray(Eqp(7, "Legs"));
+        TestMod.Option(looks, 1)["Manipulations"] = new JArray(Eqp(0x0500, "Body"), Eqp(8, "Hands"), Eqp(9, "Legs"));
+        var read = mod.Read();
+        var top = read.Items.Single(i => i.Key == 1);
+        string Said(Dictionary<EquipSlot, ulong>? rows) => string.Join(" ", (rows ?? new()).OrderBy(r => r.Key.ToString(), StringComparer.Ordinal).Select(r => $"{r.Key}={r.Value:X}"));
+        string plain = read.Ids.Place(new OptionRef("#0", "#0")), long_ = read.Ids.Place(new OptionRef("#0", "#1"));
+        Require(Said(top.Meta.CoveredEqp) == "Feet=3 Legs=10000", $"mod items: the legs and feet a top covers are its rows, not the hands it shows ({Said(top.Meta.CoveredEqp)})");
+        Require(Said(top.Meta.In(long_)?.CoveredEqp) == "Hands=8" && top.Meta.In(plain) == null,
+            $"mod items: an option's own row says what is covered there ({Said(top.Meta.In(long_)?.CoveredEqp)}, {top.Meta.InPlaces.Count} place(s))");
+        Require(read.ManipulationsByItem[top.Key].Count == 5, $"mod items: the top holds those rows and no others ({read.ManipulationsByItem[top.Key].Count})");
+    }
+
     /// <summary>Skeleton (EST) and EQP rows of an option are that option's own, beside the item's in its place.</summary>
     private static void EstReadPerOption(string root)
     {
@@ -929,6 +953,39 @@ internal static class ModItemReaderScenarios
             $"mod items: an item made of several entries keeps each listed in Other files ({string.Join(", ", read.OtherRoots)})");
     }
 
+    /// <summary>A material provided elsewhere has no file: its record brings it back, its textures from the mod's own files.</summary>
+    private static void ProvidedMaterialRead(string root)
+    {
+        var mod = new TestMod(root, "provided")
+            .File(TopModel, ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"]))
+            .File(TopNormal, ModCheckFixtures.Tex());
+        var subject = mod.Read().Items.Single().Subject;
+        var set = new MaterialSetup { Name = "mt_c0101e6000_top_a", ShaderType = ShaderType.Character, Provided = true };
+        set.Textures.Add(new TextureSlot { Type = TextureType.Normal, GamePath = TopNormal, SourcePath = @"C:\made\up\n.png" });
+        var record = ProvidedMaterial.Of(new PortItem(subject), set, OptionRef.Default);
+        Require(record.Material.Textures.Single().SourcePath.Length == 0, "mod items: a provided material's record keeps no source file");
+
+        var (_, graph, meta) = mod.Open();
+        var read = ModItemReader.Read(graph, meta, [], new FakeCatalog(), [record]);
+        var item = read.Items.Single();
+        var material = item.Materials.SingleOrDefault();
+        var slot = material?.Textures.SingleOrDefault();
+        Require(material is { Provided: true } && slot?.SourcePath.EndsWith("_top_n.tex", StringComparison.OrdinalIgnoreCase) == true,
+            $"mod items: a provided material is read back with the mod's textures ({slot?.SourcePath})");
+        Require(item.Models.Single().MaterialLinks.SequenceEqual([0]), "mod items: a mesh naming a provided material is linked to it");
+
+        // A woman's gear names its material for c0201, and the record keeps that name.
+        var woman = new TestMod(root, "provided-female")
+            .File(TopModelF, ModCheckFixtures.Mdl(["/mt_c0201e6000_top_a.mtrl"]))
+            .File(TopNormal, ModCheckFixtures.Tex());
+        set.Name = "mt_c0201e6000_top_a";
+        var (_, graphF, metaF) = woman.Open();
+        var female = ModItemReader.Read(graphF, metaF, [], new FakeCatalog(), [ProvidedMaterial.Of(new PortItem(subject) { Materials = { set } }, set, OptionRef.Default)]);
+        Require(female.Items.Single().Models.Single().MaterialLinks.SequenceEqual([0]),
+            "mod items: a woman's mesh is linked to its provided material");
+        Require(read.OtherRoots.Count == 0, $"mod items: a provided material's textures are the item's ({string.Join(", ", read.OtherRoots)})");
+    }
+
     // ── Fixtures ─────────────────────────────────────────────────────────────
 
     /// <summary>A top for Midlander, with its material and a normal.</summary>
@@ -1045,6 +1102,8 @@ internal static class ModItemReaderScenarios
             => kind == GameModelKind.Monster && id == Chick.Id && body == Chick.Body ? Chick : null;
 
         public AnimationTarget? AnimationFor(string timelineKey) => Dance.Timelines.Any(t => t.Key == timelineKey) ? Dance : null;
+
+        public bool Has(FeatureSubject feature) => feature.Kind != SubjectKind.Body || RaceInfo.SkinOwner(feature.Race) == feature.Race;
 
         public PortSubject? Subject(uint key)
         {

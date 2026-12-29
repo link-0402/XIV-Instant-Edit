@@ -87,11 +87,14 @@ internal static class ModItemReader
     private static readonly Regex TmbPath = new(@"^chara/action/(?<key>.+)\.tmb$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex GearName = new(@"c(?<race>\d{4})(?<kind>[ea])(?<id>\d{4})_(?<slot>[a-z]{3})",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex SkinMaterialPath = new(@"^chara/human/c(?<race>\d{4})/obj/(?:body/b|face/f)(?<id>\d{4})/material/(?:v\d{4}/)?mt_c\k<race>(?<kind>[bf])\k<id>_[^/]+\.mtrl$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex HairSkeletonPath = new(@"^chara/human/c(?<race>\d{4})/skeleton/hair/h(?<id>\d{4})/skl_c\k<race>h\k<id>\.sklb$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-    public static ModItems Read(ResourceGraph graph, PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog)
-        => new Reader(meta, added, catalog).Read(graph);
+    public static ModItems Read(ResourceGraph graph, PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog,
+        IReadOnlyList<ProvidedMaterial>? provided = null)
+        => new Reader(meta, added, catalog, provided ?? []).Read(graph);
 
     /// <summary>The nodes one item took, before they are made into its set-up.</summary>
     private sealed class Draft(PortSubject subject)
@@ -121,6 +124,7 @@ internal static class ModItemReader
         private readonly PenumbraModMeta _meta;
         private readonly IReadOnlyList<AddedItem> _added;
         private readonly IItemCatalog _catalog;
+        private readonly IReadOnlyList<ProvidedMaterial> _provided;
         private readonly PackIds _ids;
         private readonly Dictionary<string, uint> _addedBySet = new(StringComparer.Ordinal);
         private readonly Dictionary<uint, Draft> _drafts = new();
@@ -152,8 +156,9 @@ internal static class ModItemReader
         private readonly HashSet<OptionRef> _places = new();
         private ResourceGraph? _graph;
 
-        public Reader(PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog)
+        public Reader(PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog, IReadOnlyList<ProvidedMaterial> provided)
         {
+            _provided = provided;
             _meta = meta;
             _added = added;
             _catalog = catalog;
@@ -186,6 +191,9 @@ internal static class ModItemReader
             TakeEffects(graph);
             foreach (var item in _added)
                 if (!_drafts.ContainsKey(item.Key) && _catalog.Subject(item.Key) is { } subject)
+                    DraftFor(subject);
+            foreach (var record in _provided)
+                if (!_drafts.ContainsKey(record.Item) && _catalog.Subject(record.Item) is { } subject)
                     DraftFor(subject);
 
             var items = _order.Select(Build).ToList();
@@ -281,7 +289,8 @@ internal static class ModItemReader
                 .ToList();
             foreach (var (node, info) in materials)
             {
-                if (SubjectFor(info, models.Select(m => m.Info)) is not { } subject)
+                // No item takes a body's models, so they say nothing of its materials.
+                if (SubjectFor(info, models.Select(m => m.Info).Where(m => m.Kind != GameModelKind.Body)) is not { } subject)
                     continue;
                 var draft = DraftFor(subject);
                 draft.Materials.Add(node);
@@ -337,9 +346,15 @@ internal static class ModItemReader
             return taken.Count;
         }
 
-        /// <summary>The gear model a material is named for (mt_c0101e6000_top_a: the set's top), when it is in that set's folder.</summary>
+        /// <summary>
+        /// The gear model a material is named for (mt_c0101e6000_top_a: the set's top), when it is in that set's folder; for a
+        /// body's or a face's material (mt_c0201b0001_bibo), that body or face.
+        /// </summary>
         private static ModelPathInfo? NamedModel(string materialPath)
         {
+            if (SkinMaterialPath.Match(materialPath) is { Success: true } skin)
+                return ModelNaming.Parse(FeatureNaming.ModelGamePath(skin.Groups["kind"].Value is "b" or "B" ? SubjectKind.Body : SubjectKind.Face,
+                    skin.Groups["race"].Value, ushort.Parse(skin.Groups["id"].Value, CultureInfo.InvariantCulture)));
             if (GearName.Match(Path.GetFileName(materialPath)) is not { Success: true } name)
                 return null;
             var kind = name.Groups["kind"].Value.ToLowerInvariant();
@@ -399,7 +414,8 @@ internal static class ModItemReader
         /// <summary>The item a model is for: the one it was added as, else the game's item, weapon or feature of its set.</summary>
         private PortSubject? SubjectFor(ModelPathInfo info, IEnumerable<ModelPathInfo> rootModels)
         {
-            if (SetSlot(info.Path, info) is { } key && _addedBySet.TryGetValue(key, out var addedKey) && _catalog.Subject(addedKey) is { } added)
+            if (SetSlot(info.Path, info) is { } key && _addedBySet.TryGetValue(key, out var addedKey) && _catalog.Subject(addedKey) is { } added
+                && (info.Kind != GameModelKind.Body && info.Kind != GameModelKind.Face || rootModels.Any(m => m.Race == info.Race)))
                 return added;
             switch (info.Kind)
             {
@@ -409,6 +425,10 @@ internal static class ModItemReader
                     return _catalog.Weapon(info.PrimaryId, info.SecondaryId) is { } weapon ? new WeaponSubject(weapon) : null;
                 case GameModelKind.Monster or GameModelKind.Demihuman:
                     return _catalog.Creature(info.Kind, info.PrimaryId, info.SecondaryId, info.Slot) is { } creature ? new CreatureSubject(creature) : null;
+                // A material the mod has no model of its race for: a set's entry lists every race's, and each is that race's own.
+                case GameModelKind.Body or GameModelKind.Face when !rootModels.Any(m => m.Kind == info.Kind && m.PrimaryId == info.PrimaryId && m.Race == info.Race):
+                    return RaceInfo.FromCode(info.Race) is { } own && new FeatureSubject(FeatureKind(info.Kind), own, info.PrimaryId) is var feature
+                           && _catalog.Has(feature) ? feature : null;
                 case GameModelKind.Hair or GameModelKind.Face or GameModelKind.Tail or GameModelKind.Ear:
                     var race = rootModels.Where(m => m.Kind == info.Kind && m.PrimaryId == info.PrimaryId && RaceInfo.FromCode(m.Race) != null)
                         .Select(m => m.Race).DefaultIfEmpty().Min();
@@ -456,11 +476,23 @@ internal static class ModItemReader
             var placed = draft.Models.Where(n => !inVariant.Contains(n)).ToList();
             var itemPlace = MostCommon((placed.Count > 0 || draft.Models.Count > 0 ? placed
                 : draft.Materials.Count > 0 ? draft.Materials : draft.Textures.Count > 0 ? draft.Textures : draft.Effects).Select(PlaceOf));
+            // Only materials provided elsewhere: it is where their textures are.
+            if (draft.Models.Count + draft.Materials.Count + draft.Textures.Count + draft.Effects.Count == 0
+                && _provided.Where(p => p.Item == draft.Subject.Key).Select(p => OptionRef.Parse(p.Option)).ToList() is { Count: > 0 } recorded)
+                itemPlace = MostCommon(recorded);
+            // One just added that has no model to list (a body) goes where it was added into.
+            if (draft.Models.Count + draft.Materials.Count + draft.Textures.Count + draft.Effects.Count == 0
+                && !_provided.Any(p => p.Item == draft.Subject.Key)
+                && _added.FirstOrDefault(a => a.Key == draft.Subject.Key) is { } justAdded)
+                itemPlace = OptionRef.Parse(justAdded.Option);
             item.Meta.Option = _ids.Place(itemPlace);
 
             var materials = new Materials(this, draft.Subject is FeatureSubject feature ? feature.Race.RaceCode : MaterialNaming.BaseRaceCode(PlayerGender.Male), itemPlace);
             materials.Expect(draft.Models.SelectMany(n => n.Children).Select(c => c.Node)
                 .Where(n => n.Kind == ResourceKind.Material && HasFile(n)).Concat(draft.Materials));
+            // Before the models, so a mesh naming one is linked to it.
+            foreach (var record in _provided.Where(p => p.Item == item.Key))
+                materials.AddProvided(record);
             // One entry per variant set (a game path), not per group: a group may carry several races' models.
             var emitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var node in draft.Models)
@@ -565,6 +597,7 @@ internal static class ModItemReader
         /// entries is one the item holds (<see cref="ModItems.ManipulationsByItem"/>). EQP and EST entries in the
         /// item's place are its own, those of another place that place's (<see cref="ItemMeta.InPlaces"/>), and those of
         /// the default files the item's own of a kind its place has none of; EQDP entries are read from any option.
+        /// EQP entries of the set for a slot the item covers are its too (see <see cref="ReadCoveredEqp"/>).
         /// </summary>
         private void ReadMeta(PortItem item, Draft draft, OptionRef itemPlace)
         {
@@ -629,10 +662,12 @@ internal static class ModItemReader
                 }
             }
             // An item in an option whose option has no rows of a kind takes the default files' rows of that kind as its own.
+            bool eqpFromDefault = false;
             if (item.Meta.In(PackPlace.Default) is { } under)
             {
                 if (item.Meta.EqpEntry == null && ownEqp.Remove(PackPlace.Default))
                 {
+                    eqpFromDefault = true;
                     item.Meta.EqpEntry = under.EqpEntry;
                     (under.EqpEntry, under.OwnEqp) = (null, false);
                 }
@@ -645,11 +680,43 @@ internal static class ModItemReader
                 if (under.EstByRace.Count == 0 && !ownEqp.Contains(PackPlace.Default))
                     item.Meta.InPlaces.Remove(under);
             }
+            if (gear)
+                ReadCoveredEqp(item, model, itemPlace, eqpFromDefault, holds);
             // A place with rows but no EQP of its own keeps none: the item's applies there underneath (PlaceMeta.OwnEqp).
             if (model.Kind == GameModelKind.Hair)
                 foreach (var file in _meta.AllFiles())
                     if (HairSkeletonPath.Match(file.GamePath) is { Success: true } match)
                         item.Meta.ModHairSkeletons.Add((match.Groups["race"].Value, ushort.Parse(match.Groups["id"].Value, CultureInfo.InvariantCulture)));
+        }
+
+        /// <summary>
+        /// The EQP entries of the item's set for slots it may cover (<see cref="ItemMeta.CoveredEqp"/>), beside its own entry in the
+        /// same place: a slot the mod has no item of the set for, unless that entry shows it. Where the mod has no entry the
+        /// game's isn't known here, so the slot counts as covered.
+        /// </summary>
+        private void ReadCoveredEqp(PortItem item, ModelPathInfo model, OptionRef itemPlace, bool eqpFromDefault, List<(OptionRef Option, string Identity)> holds)
+        {
+            var rows = new List<(OptionRef Option, string Identity, EquipSlot Slot, ulong Entry)>();
+            foreach (var (option, body, parsed) in _manipulations)
+                if (parsed.Type == MetaType.Eqp && JsonNumbers.GetInt(body["SetId"], -1) == model.PrimaryId
+                    && SlotInfo.TryFromPenumbra(body.Value<string>("Slot"), out var slot) && slot != model.Slot
+                    && ulong.TryParse(body["Entry"]?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var entry))
+                    rows.Add((option, parsed.Identity, slot, entry));
+            if (rows.Count == 0)
+                return;
+            bool Elsewhere(EquipSlot slot)
+                => _drafts.Values.Any(d => d.Model is { Kind: GameModelKind.Equipment } other && other.PrimaryId == model.PrimaryId && other.Slot == slot);
+            foreach (var (option, identity, slot, entry) in rows)
+            {
+                bool own = option == itemPlace || !IsPlace(option) || option.IsDefault && eqpFromDefault;
+                var place = own ? null : item.Meta.In(_ids.Place(option));
+                if (!own && place is not { OwnEqp: true } || Elsewhere(slot))
+                    continue;
+                var covered = EqpInfo.Covered(model.Slot ?? EquipSlot.Body, (own ? item.Meta.EqpEntry : place!.EqpEntry) ?? 0,
+                    other => rows.Where(r => r.Option == option && r.Slot == other).Select(r => r.Entry).FirstOrDefault(), Elsewhere);
+                if (covered.Contains(slot) && (own ? item.Meta.CoveredEqp : place!.CoveredEqp).TryAdd(slot, entry))
+                    holds.Add((option, identity));
+            }
         }
 
         /// <summary>
@@ -815,7 +882,7 @@ internal static class ModItemReader
             // It links to the item's materials it will name (see ResourceGraphBuilder): each is a set-up, in that order.
             foreach (var material in model.Children.Select(c => c.Node).Where(n => n.Kind == ResourceKind.Material && HasFile(n)))
                 materials.Add(material);
-            return generated.Links?.ToList() ?? read;
+            return generated.Links is { } saved ? materials.SavedLinks(saved.ToList(), generated.WrittenNames) : read;
         }
 
         private static string? SetSlot(string gamePath, ModelPathInfo info)
@@ -826,6 +893,7 @@ internal static class ModItemReader
             GameModelKind.Hair => SubjectKind.Hair,
             GameModelKind.Face => SubjectKind.Face,
             GameModelKind.Tail => SubjectKind.Tail,
+            GameModelKind.Body => SubjectKind.Body,
             _                  => SubjectKind.Ear,
         };
 
@@ -859,6 +927,7 @@ internal static class ModItemReader
                 foreach (var material in materials)
                 {
                     var name = NameOf(material);
+                    _files_in.Add((name.ToLowerInvariant(), material.Option));
                     if (!_ownNode.TryGetValue(name, out var had)
                         || had.Option != itemPlace && (material.Option == itemPlace || !reader.IsPlace(had.Option) && reader.IsPlace(material.Option)))
                         _ownNode[name] = material;
@@ -871,6 +940,7 @@ internal static class ModItemReader
             /// </summary>
             public List<MaterialSetup> Finish(List<RaceModelEntry> models)
             {
+                Reorder(models);
                 int own = Setups.Count;
                 foreach (var copy in _copies)
                 {
@@ -962,10 +1032,99 @@ internal static class ModItemReader
                             .FirstOrDefault(n => n.Kind == ResourceKind.Material && string.Equals(n.FileName, fileName, StringComparison.OrdinalIgnoreCase));
                         if (material != null && HasFile(material))
                             link = IndexOf(material);
+                        else if (_providedNames.TryGetValue(MaterialNaming.WithRaceCode(Path.GetFileNameWithoutExtension(fileName), raceCode), out var provided))
+                            link = provided;
                     }
                     links.Add(link);
                 }
                 return links;
+            }
+
+            private readonly Dictionary<string, int> _providedNames = new(StringComparer.OrdinalIgnoreCase);
+            private readonly HashSet<(string Name, OptionRef Place)> _files_in = new();
+
+            /// <summary>Where each provided set-up stood in the item's list when it was saved.</summary>
+            private readonly Dictionary<MaterialSetup, int> _recordedAt = new(ReferenceEqualityComparer.Instance);
+
+            /// <summary>
+            /// A written model's saved links count the list as it was saved; while set-ups are still being read, a
+            /// provided one is elsewhere in it, so each link goes by the name the model was written with.
+            /// </summary>
+            public List<int> SavedLinks(List<int> saved, IReadOnlyList<string> names)
+            {
+                if (_recordedAt.Count == 0)
+                    return saved;
+                for (int i = 0; i < saved.Count; i++)
+                {
+                    int at = saved[i];
+                    if (at < 0 || at >= names.Count)
+                        continue;
+                    var name = MaterialNaming.WithRaceCode(names[at], raceCode);
+                    int found = Setups.FindIndex(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase)
+                                                      || string.Equals(MaterialNaming.WithRaceCode(s.Name, raceCode), name, StringComparison.OrdinalIgnoreCase));
+                    if (found >= 0)
+                        saved[i] = found;
+                }
+                return saved;
+            }
+
+            /// <summary>Puts the provided set-ups back where they stood, and the models' links with them.</summary>
+            private void Reorder(List<RaceModelEntry> models)
+            {
+                if (_recordedAt.Count == 0)
+                    return;
+                var order = Setups.Where(s => !_recordedAt.ContainsKey(s)).ToList();
+                foreach (var (setup, at) in _recordedAt.Where(p => Setups.Contains(p.Key)).OrderBy(p => p.Value))
+                    order.Insert(Math.Clamp(at, 0, order.Count), setup);
+                var moved = Setups.Select(s => order.IndexOf(s)).ToList();
+                ModelMaterialLinks.Remap(models, i => i < moved.Count ? moved[i] : i);
+                Setups.Clear();
+                Setups.AddRange(order);
+            }
+
+            /// <summary>
+            /// Adds a material the mod only has textures of: the set-up its record keeps, each slot read from the mod's file
+            /// at its path. One the mod has a .mtrl of by now is read from that instead.
+            /// </summary>
+            public void AddProvided(ProvidedMaterial record)
+            {
+                var name = MaterialNaming.WithRaceCode(record.Material.Name, raceCode);
+                var option = OptionRef.Parse(record.Option);
+                if (_files_in.Contains((name.ToLowerInvariant(), option)))
+                    return;
+                var setup = record.Material.Clone();
+                setup.Option = reader.Relative(option, itemPlace);
+                for (int t = 0; t < setup.Textures.Count; t++)
+                {
+                    var had = setup.Textures[t];
+                    if (had.IsShared || string.IsNullOrWhiteSpace(had.GamePath) || reader._graph is not { } graph)
+                        continue;
+                    var nodes = graph.FindAll(PathNormalizer.GamePath(had.GamePath))
+                        .Where(n => n.IsModContent && HasFile(n) && reader.IsPlace(n.Option)).ToList();
+                    if (nodes.Count == 0)
+                        continue;
+                    var slot = Slot(had.Type, nodes, option);
+                    slot.Postfix = had.Postfix;
+                    setup.Textures[t] = slot;
+                    reader._taken.UnionWith(nodes.Where(n => n.Option == (nodes.Find(x => x.Option == option) ?? nodes[0]).Option));
+                }
+                _placeOf[setup] = option;
+                _files[setup] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int index;
+                if (_providedNames.ContainsKey(name))
+                {
+                    setup.IsOptionCopy = true;
+                    _copies.Add(setup);
+                    index = CopyBase + _copies.Count - 1;
+                }
+                else
+                {
+                    Setups.Add(setup);
+                    index = Setups.Count - 1;
+                    _providedNames[name] = index;
+                    _recordedAt[setup] = record.Index;
+                }
+                _byKey.TryAdd(Key(name, option), index);
             }
 
             /// <summary>Adds a material no mesh links to (or finds the set-up it was folded into).</summary>
@@ -1060,6 +1219,7 @@ internal static class ModItemReader
                     setup.Translucent = made.Translucent;
                     setup.ShowBackfaces = made.ShowBackfaces;
                     setup.Template    = made.Template;
+                    setup.SourcePath  = made.SourcePath;
                 }
                 setup.ModPaths[RaceCodeIn(fileName)] = material.GamePath;
                 NoteOrigin(setup, material);
@@ -1098,8 +1258,18 @@ internal static class ModItemReader
                     .Where(c => c.Node.Kind == ResourceKind.Texture && c.Node.Replacement is not { Removes: true }
                                 && Array.IndexOf(TextureTypeInfo.Labels, c.Role) >= 0)
                     .GroupBy(c => TextureTypeInfo.FromIndex(Array.IndexOf(TextureTypeInfo.Labels, c.Role)), c => c.Node);
+                bool skin = SkinMaterialPath.IsMatch(material.GamePath);
                 foreach (var nodes in byType)
-                    yield return Slot(nodes.Key, nodes.ToList(), material.Option);
+                {
+                    var slot = Slot(nodes.Key, nodes.ToList(), material.Option);
+                    // A skin's texture the mod has no file for is the game's, which other skins use too: a file put there gets a path of its own.
+                    if (skin && !slot.UseVariants && nodes.All(n => !HasFile(n) && n.Replacement == null))
+                    {
+                        slot.GamePath      = string.Empty;
+                        slot.UseWhiteDummy = false;
+                    }
+                    yield return slot;
+                }
             }
 
             /// <summary>

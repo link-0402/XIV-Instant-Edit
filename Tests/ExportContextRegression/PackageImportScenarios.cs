@@ -61,6 +61,7 @@ internal static class PackageImportScenarios
         TypedFolderIsListedOnceSettled();
         OpenedFolderReadsUnityMetadata(root);
         OpenedFolderNamesModelMaterials(root);
+        MaterialsTabListsFilesAndTextureSets(root);
         FolderScanStopsAtItsCap(root);
         OpenedFoldersAreRememberedNotDeleted(root);
         MergedFoldersAreRemembered(root);
@@ -1036,6 +1037,31 @@ internal static class PackageImportScenarios
         Require(new FileInfo(meta).Length > 64 * 1024 && model?.MaterialNames is { Count: 1 } names && names.GetValueOrDefault("Body") == "Skin",
             $"an opened folder's model names the Unity material each of its materials maps to, found through the .mat's meta, however long its own meta runs; a GUID the folder lacks is dropped ({Show(model?.MaterialNames)})");
         Require(manifest.Entries.Where(e => e != model).All(e => e.MaterialNames == null), "a model without a meta, and every other file, names none");
+    }
+
+    private static void MaterialsTabListsFilesAndTextureSets(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "Cloak")).FullName;
+        foreach (var name in new[] { "cl.mtrl", "cl_norm.tex", "mantle_raised.mdl" })
+            File.WriteAllBytes(Path.Combine(folder, name), [1]);
+
+        var stash = StashManifest.Scan(folder);
+        const StashKind tab = StashKind.Material;
+        Require(stash.TabCount(tab) == 1 && stash.FilesForTab(tab, "").Single().Path == "cl.mtrl" && !stash.TextureSets().Any(),
+            "a loose .mtrl has a draggable file row even without any imported texture sets");
+        Require(stash.FilesForTab(tab, " CL.MTRL ").Single().Path == "cl.mtrl" && !stash.FilesForTab(tab, "mantle").Any(),
+            "the Materials search finds the file and stays on its tab");
+
+        var partner = Directory.CreateDirectory(Path.Combine(root, "Cloak-lining")).FullName;
+        File.WriteAllBytes(Path.Combine(partner, "lining.MTRL"), [1]);
+        stash.Absorb(StashManifest.Scan(partner), partner);
+        stash.Materials.Add(new StashMaterial { Name = "Fabric", Textures = { [TexturePurpose.Normal] = "cl_norm.tex" } });
+        stash.Materials.Add(new StashMaterial { Name = "Colour only" });
+        var lining = stash.FilesForTab(tab, "lining").Single();
+        Require(stash.TabCount(tab) == 3 && stash.TextureSets("fabric").Single().Name == "Fabric"
+                && !stash.TextureSets("lining").Any() && !stash.FilesForTab(tab, "fabric").Any()
+                && Path.GetFullPath(Path.Combine(folder, lining.Path)) == Path.Combine(partner, "lining.MTRL"),
+            "two material files and one usable texture set count together and search separately, keeping the merged file's own path");
     }
 
     private static void FolderScanStopsAtItsCap(string root)

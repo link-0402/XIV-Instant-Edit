@@ -151,7 +151,7 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
         AnimationLibraryGroup.Lying => "Lying in bed and /changepose versions, including start animations.",
         AnimationLibraryGroup.Movement => "Walking, running, sprinting, jumping and turning.",
         AnimationLibraryGroup.Expressions => "Faces such as /smile.",
-        AnimationLibraryGroup.Other => "All other game animations, listed by their game file name.",
+        AnimationLibraryGroup.Other => "Other animations by action name or file key. Search by either one or by timeline ID.",
         _ => "All emotes, including sitting and upper-body versions.",
     };
 
@@ -317,7 +317,7 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
             return false;
         }
         session.Animations?.StartObservation();
-        session.Animations?.Observer.Hear(item.Timeline);
+        session.Animations?.Observer.Hear(item.Timeline, item.Name);
         loaderWaiting = (item, index, DateTime.UtcNow);
         loaderMessage = null;
         return true;

@@ -6,7 +6,7 @@ using InstantEdit.Studio.Services;
 namespace InstantEdit.Studio.Models;
 
 /// <summary>What an item of the modpack replaces.</summary>
-public enum SubjectKind { Gear, Hair, Face, Tail, Ear, Weapon, Animation, Minion, Mount }
+public enum SubjectKind { Gear, Hair, Face, Tail, Ear, Weapon, Animation, Minion, Mount, Body }
 
 /// <summary>What a saved item key names, by its top bits (see <see cref="PortSubject.KeyTag"/>).</summary>
 public enum KeyTagKind { Gear, OffHand, Emote, Timeline, Feature, Unknown, Minion, Mount }
@@ -75,6 +75,9 @@ internal abstract class PortSubject
 
     /// <summary>Whether models are set up per race (false for weapons, which have one model for everyone).</summary>
     public virtual bool HasRaces => true;
+
+    /// <summary>Whether it has no model to replace, only materials and textures (see <see cref="FeatureNaming.MaterialsOnly"/>).</summary>
+    public virtual bool MaterialsOnly => false;
 
     public virtual string KindLabel => Kind == SubjectKind.Gear ? "Item" : FeatureNaming.KindLabel(Kind);
 
@@ -332,16 +335,18 @@ internal sealed class GearSubject : PortSubject
 }
 
 /// <summary>
-/// A character feature of one race: hair, face, tail or ears. Its files live in that race's
+/// A character feature of one race: hair, face, tail, ears or body. Its files live in that race's
 /// folder. Hair can additionally be ported to more races; each gets its own copy of the
 /// materials, named for that race.
 ///
 /// Key layout: <c>0x8000_0000 | kind &lt;&lt; 28 | raceCode &lt;&lt; 16 | id</c> — the top bit keeps
-/// it clear of item row ids, so gear set-ups saved before features existed are untouched.
+/// it clear of item row ids, so gear set-ups saved before features existed are untouched. The kind
+/// has three bits: 1 to 4 are the kinds of that number, 5 is <see cref="SubjectKind.Body"/>.
 /// </summary>
 internal sealed class FeatureSubject : PortSubject
 {
     private const uint FeatureBit = 0x8000_0000;
+    private const uint BodyCode   = 5;
 
     public FeatureSubject(SubjectKind kind, RaceGender race, ushort id)
     {
@@ -354,11 +359,15 @@ internal sealed class FeatureSubject : PortSubject
     public RaceGender Race { get; }
     public ushort     Id   { get; }
 
-    public override uint Key => FeatureBit | ((uint)Kind << 28) | ((uint)int.Parse(Race.RaceCode) << 16) | Id;
+    /// <summary>The skin material it starts with when it is added (see <see cref="SkinMaterials"/>), null for none. Not part of the key.</summary>
+    public SkinKind? StartSkin { get; init; }
+
+    public override uint Key => FeatureBit | ((Kind == SubjectKind.Body ? BodyCode : (uint)Kind) << 28) | ((uint)int.Parse(Race.RaceCode) << 16) | Id;
 
     public override string DisplayName => $"{FeatureNaming.KindLabel(Kind)} {Id} · {Race.DisplayName}";
     public override string IdDisplay   => $"{FeatureNaming.Prefix(Kind)}{Id:D4}";
     public override bool   MultiRace   => Kind == SubjectKind.Hair;
+    public override bool   MaterialsOnly => FeatureNaming.MaterialsOnly(Kind, Race.RaceCode, Id);
     public override RaceGender? BaseRace => Race;
     public override bool   UsesEqdp    => false;
     public override bool   UsesImc     => false;
@@ -410,10 +419,11 @@ internal sealed class FeatureSubject : PortSubject
         if ((key & FeatureBit) == 0)
             return false;
 
-        var kind = (SubjectKind)((key >> 28) & 0x7);
+        var kindCode = (key >> 28) & 0x7;
+        var kind = kindCode == BodyCode ? SubjectKind.Body : (SubjectKind)kindCode;
         var code = ((key >> 16) & 0xFFF).ToString("D4");
         var id   = (ushort)(key & 0xFFFF);
-        if (kind is SubjectKind.Gear or > SubjectKind.Ear)
+        if (kind is SubjectKind.Gear or > SubjectKind.Ear and not SubjectKind.Body)
             return true;   // a feature key we cannot read: treat as "nothing", not as an item
 
         foreach (var rg in RaceInfo.AllRaces)

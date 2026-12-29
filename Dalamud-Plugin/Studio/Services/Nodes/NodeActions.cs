@@ -112,7 +112,7 @@ internal readonly record struct NodeMenuItem(NodeAction Action, NodePlace? Place
 /// tree offered for the same file, plus Go to, Make unique, the copies and folding. What only the
 /// services know (a hand-off's block, a file still on disk) is left to the page to grey out; a pending
 /// conflict is passed in. The whole mod's view (Files) offers where a file is, the way to each place
-/// using it and, for a file no option uses, its removal. Dalamud-free.
+/// using it, replacing a model or material and, for a file no option uses, its removal. Dalamud-free.
 /// </summary>
 internal static class NodeActions
 {
@@ -129,8 +129,7 @@ internal static class NodeActions
         var node = card.Tag as ResourceNode;
         bool files = scene.Kind == NodeSceneKind.Files;
 
-        // The whole mod's view changes nothing: it says where a file is and leads to the places using it.
-        // A file no option uses has no game path.
+        // The whole mod's view says where a file is and leads to the places using it. A file no option uses has no game path.
         // A build window's file is not on disk yet: it says where it goes and leads to the item it is set up in.
         var planned = card.Tag as PlannedFile;
         var copy = new List<NodeMenuItem>();
@@ -165,6 +164,8 @@ internal static class NodeActions
                 sections.Add([new(NodeAction.GoTo, BuildFilePlan.ItemPlace(planned))]);
             else if (card.UsedBy is { } usedBy)
                 sections.Add(usedBy.Select(place => new NodeMenuItem(NodeAction.GoTo, place)).ToList());
+            if (ReplacesInFiles(node))
+                sections.Add([new(NodeAction.ReplaceWithOwnFile)]);
             // A file no option uses goes through the check's own fix for it.
             if (card.Tag is UnusedFile)
                 sections.Add([new(NodeAction.RemoveFromMod)]);
@@ -210,6 +211,10 @@ internal static class NodeActions
         }
         return menu;
     }
+
+    /// <summary>Whether a node of the whole mod's view takes a file in place of its own: a model or a material of the mod.</summary>
+    public static bool ReplacesInFiles(ResourceNode? node)
+        => node is { Origin: OriginKind.ModFile, Kind: ResourceKind.Model or ResourceKind.Material } && CanReplace(node);
 
     /// <summary>
     /// The options whose entries a node's file actions change. In a group's view one node can stand for

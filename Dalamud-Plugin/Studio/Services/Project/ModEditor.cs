@@ -633,6 +633,25 @@ internal sealed class ModEditor : IDisposable
     }
 
     /// <summary>
+    /// Copies <paramref name="source"/> over the mod's file <paramref name="relPath"/>, for every entry using it (a node of the
+    /// Files view, see <see cref="ModFileReplace.FileTarget"/>). An option that has a set-up there is named instead.
+    /// </summary>
+    public void ReplaceFileEverywhere(string relPath, string source)
+    {
+        if (Session.Project is not { } project)
+            return;
+        var target = ModFileReplace.FileTarget(project.Meta, project.Sidecar.Ledger, Session.FindReplacement, relPath, out var entries, out var odd);
+        if (target == null)
+        {
+            Session.Notify(odd is { } option ? $"Open {project.Meta.OptionLabel(option)} to replace it there." : "No option uses this file.", Severity.Warning);
+            return;
+        }
+        // The entry whose path needs a redraw stands for all of them.
+        int first = Math.Max(0, entries.ToList().FindIndex(entry => Models.Resources.ResourceKinds.NeedsRedraw(entry.GamePath)));
+        StartReplace(project.FolderPath, entries[first].GamePath, entries[first].Option, null, source, target);
+    }
+
+    /// <summary>
     /// Starts the copy of <paramref name="source"/> into the mod off the render thread, unless another change of the
     /// mod still runs (said then). <paramref name="options"/>: every option the file is for, when it is for several.
     /// </summary>

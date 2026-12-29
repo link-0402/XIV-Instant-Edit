@@ -105,6 +105,24 @@ internal sealed class StashManifest
     public List<StashEntry> Entries { get; set; } = new();
     public List<StashMaterial> Materials { get; set; } = new();
 
+    /// <summary>The Materials tab lists .mtrl files alongside the texture sets of imported materials.</summary>
+    public int TabCount(StashKind kind)
+        => Entries.Count(e => e.Kind == kind) + (kind == StashKind.Material ? TextureSets().Count() : 0);
+
+    public IEnumerable<StashEntry> FilesForTab(StashKind kind, string search)
+    {
+        var q = search.Trim();
+        return Entries.Where(e => e.Kind == kind && (q.Length == 0 || e.Path.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || e.Groups.Any(g => g.Contains(q, StringComparison.OrdinalIgnoreCase))));
+    }
+
+    /// <summary>A colour-only material has no textures to apply.</summary>
+    public IEnumerable<StashMaterial> TextureSets(string search = "")
+    {
+        var q = search.Trim();
+        return Materials.Where(m => m.Textures.Count > 0 && (q.Length == 0 || m.Name.Contains(q, StringComparison.OrdinalIgnoreCase)));
+    }
+
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,

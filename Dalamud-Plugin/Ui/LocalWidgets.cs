@@ -94,6 +94,13 @@ internal static partial class LocalWidgets
         return clicked;
     }
 
+    /// <summary>Opens the file dialog for one file, in the folder of <paramref name="startFrom"/>.</summary>
+    public static void PickFile(string filter, Action<string> onPicked, string startFrom)
+    {
+        void Done(bool ok, List<string> picked) { if (ok && picked.Count > 0) onPicked(picked[0]); }
+        Dialogs.OpenFileDialog("Select file", filter, Done, 1, StartDirectory(startFrom) ?? string.Empty, false);
+    }
+
     private static string? StartDirectory(string path)
     {
         if (string.IsNullOrWhiteSpace(path))

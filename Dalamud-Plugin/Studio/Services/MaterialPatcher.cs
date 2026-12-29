@@ -121,19 +121,21 @@ public static class MaterialPatcher
     /// What building would do with <paramref name="configured"/> texture roles on this template,
     /// without writing anything — for the validator and the inspector.
     /// </summary>
-    public static MaterialPlan Plan(MtrlInfo template, IEnumerable<TextureType> configured, bool isPreset)
+    public static MaterialPlan Plan(MtrlInfo template, IEnumerable<TextureType> configured, bool isPreset, bool isFile = false)
     {
         var paths = configured.Distinct().ToDictionary(t => t, t => $"plan/{t}.tex");
-        return Apply(template.Clone(), paths, isPreset);
+        return Apply(template.Clone(), paths, isPreset, isFile);
     }
 
+    /// <param name="isFile">The template is the user's own file (<see cref="MaterialFile"/>): its shader keys change only for a texture that isn't the file's.</param>
     public static bool TryBuildPatchedMaterial(
         MtrlInfo template,
         IReadOnlyDictionary<TextureType, string> replacements,
         bool isPreset,
         out byte[] result,
         out MaterialPlan plan,
-        out string? error)
+        out string? error,
+        bool isFile = false)
     {
         result = Array.Empty<byte>();
         plan = new MaterialPlan();
@@ -142,7 +144,7 @@ public static class MaterialPatcher
         try
         {
             var material = template.Clone();
-            plan = Apply(material, replacements, isPreset);
+            plan = Apply(material, replacements, isPreset, isFile);
             result = material.ShaderDataParsed ? Write(material) : WritePathsOnly(material);
             return true;
         }
@@ -158,8 +160,14 @@ public static class MaterialPatcher
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>Edits <paramref name="m"/> in place (it must be a copy) and reports what it did.</summary>
-    private static MaterialPlan Apply(MtrlInfo m, IReadOnlyDictionary<TextureType, string> paths, bool isPreset)
+    private static MaterialPlan Apply(MtrlInfo m, IReadOnlyDictionary<TextureType, string> paths, bool isPreset, bool isFile)
     {
+        if (isFile)
+        {
+            // What the file points at already stays as it is.
+            var own = Enumerable.Range(0, m.TextureOffsets.Length).Select(i => (Type: TypeOf(m, i), m.TextureOffsets[i].Path)).ToList();
+            paths = paths.Where(p => !own.Any(o => o.Type == p.Key && Project.PathNormalizer.SameGamePath(o.Path, p.Value))).ToDictionary(p => p.Key, p => p.Value);
+        }
         var plan = new MaterialPlan { ParametersEditable = m.ShaderDataParsed };
         var textures = m.TextureOffsets.ToList();
         var types = Enumerable.Range(0, textures.Count).Select(i => TypeOf(m, i)).ToList();
@@ -222,7 +230,7 @@ public static class MaterialPatcher
                 SetKey(m, KeyTextureMode, TextureModeCompat);
                 plan.KeyChanges.Add("Texture Mode → Compatibility");
             }
-            else if (!wired.Contains(TextureType.Diffuse) && mode == TextureModeCompat)
+            else if (!isFile && !wired.Contains(TextureType.Diffuse) && mode == TextureModeCompat)
             {
                 SetKey(m, KeyTextureMode, TextureModeDefault);
                 plan.KeyChanges.Add("Texture Mode → Default");

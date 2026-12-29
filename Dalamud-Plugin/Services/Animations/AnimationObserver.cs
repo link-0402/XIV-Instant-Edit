@@ -34,7 +34,7 @@ internal sealed class AnimationObserver : IDisposable
     private readonly SkeletonChoices choices;
     private readonly ConcurrentDictionary<string, string> operationErrors = [];
     // Timelines outside the emotes, idles and movement that the loader played: heard from then on.
-    private readonly ConcurrentDictionary<ushort, byte> heard = [];
+    private readonly ConcurrentDictionary<ushort, AnimationCatalog.Timeline> heard = [];
     private Task matching = Task.CompletedTask;
     private readonly CancellationTokenSource lifetime = new();
     private readonly RuntimeCaptureCache runtimeCache = new();
@@ -274,7 +274,7 @@ internal sealed class AnimationObserver : IDisposable
                 log.Debug($"Animation observation framework capture took {frameworkMillis:F2} ms.");
             token.ThrowIfCancellationRequested();
             if (observed is not { } runtime) { await NotPlayingAsync(expectedGeneration, "Waiting for a supported player animation."); return; }
-            var active = runtime.Timelines.Distinct().Select(id => catalog.Find(id) ?? (heard.ContainsKey(id) ? catalog.FindAny(id) : null))
+            var active = runtime.Timelines.Distinct().Select(id => catalog.Find(id) ?? heard.GetValueOrDefault(id))
                 .OfType<AnimationCatalog.Timeline>().ToArray();
             if (active.Length == 0) { await NotPlayingAsync(expectedGeneration, "No supported emote, idle or movement is playing."); return; }
             var collection = await penumbra.GetCollectionTargetAsync(runtime.ObjectIndex) ?? throw new IOException("Your character's collection is unavailable.");
@@ -699,10 +699,15 @@ internal sealed class AnimationObserver : IDisposable
             }).ToImmutableArray();
     }
     /// <summary>Hears <paramref name="timeline"/> from now on, when it is one of the game's other timelines (the loader's Other rows).</summary>
-    public void Hear(ushort timeline)
+    public void Hear(ushort timeline, string? name = null)
     {
-        if (catalog.Find(timeline) == null && catalog.FindAny(timeline) != null)
-            heard[timeline] = 0;
+        if (catalog.Find(timeline) != null || catalog.FindAny(timeline) is not { } entry)
+            return;
+        // Only the loader has read the action names. A reload keeps the name it supplied.
+        if (name != null)
+            heard[timeline] = entry with { Name = name };
+        else
+            heard.TryAdd(timeline, entry);
     }
     /// <summary>
     /// The last edit of <paramref name="clip"/> failed with <paramref name="error"/>, or null when one starts. The edit names the clip

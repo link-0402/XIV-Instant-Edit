@@ -205,6 +205,59 @@ internal static class PoseEdits
     }
 
     /// <summary>
+    /// Keys a forearm's drag as <see cref="Reach"/> keys a chain's, from <paramref name="start"/>: the elbow of <paramref name="arm"/> swings toward
+    /// <paramref name="aim"/> round the line from the shoulder to the hand, which keeps its place and its turn, as far as the shoulder and the wrist
+    /// stay natural (<see cref="ElbowSolver.Drag"/>) and the layer's keys can turn both of them at its weight. <paramref name="state"/> is the drag's
+    /// own. Returns <paramref name="doc"/> unchanged when the weight is under MinFollowWeight or no rotation changes.
+    /// </summary>
+    public static TimelineDocument DragElbow(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] start, ArmBones arm, Vector3 aim,
+        float weight, float loop, ElbowDragState state)
+    {
+        if (!(weight >= MinFollowWeight))
+            return doc;
+        var local = start.ToArray();
+        var model = MotionEvaluator.ModelSpace(skeleton, local);
+        ElbowSolver.Drag(skeleton, local, model, arm, aim, state);
+        // Past what a key can turn at this weight one bone would be cut shorter than the other, and the hand would leave its place.
+        if (!Fits(local, before))
+        {
+            var (within, past) = (0f, state.Swing);
+            for (var i = 0; i < 10; i++)
+            {
+                var swing = (within + past) / 2;
+                if (Fits(Swung(swing), before))
+                    within = swing;
+                else
+                    past = swing;
+            }
+            local = Swung(within);
+        }
+        // Every bone it may turn, not only the ones it did: a drag back at its start keys them back.
+        return KeyTurns(doc, layer, frame, skeleton, before, through, local, arm.Turned, weight, loop);
+
+        bool Fits(MotionTransform[] pose, ReadOnlySpan<MotionTransform> from)
+        {
+            foreach (var bone in arm.Turned)
+                if (AngleOf(Quaternion.Inverse(Quaternion.Normalize(from[bone].Rotation)) * Quaternion.Normalize(pose[bone].Rotation)) > MostTurn(weight))
+                    return false;
+            return true;
+        }
+
+        MotionTransform[] Swung(float swing)
+        {
+            var pose = start.ToArray();
+            ElbowSolver.Swing(skeleton, pose, MotionEvaluator.ModelSpace(skeleton, pose), arm, swing);
+            return pose;
+        }
+    }
+
+    /// <summary>The most a key turns a bone in a layer at <paramref name="weight"/>, radians: past a half turn it reads back the short way round, the opposite turn.</summary>
+    private static float MostTurn(float weight) => weight * 179 * MathF.PI / 180;
+
+    private static float AngleOf(Quaternion change) => 2 * MathF.Acos(Math.Clamp(Math.Abs(change.W), 0, 1));
+
+    /// <summary>
     /// Keys a tongue's drag (<see cref="PinChains.Tongue"/>) as <see cref="Reach"/> keys a chain's, from <paramref name="start"/>: the chain
     /// bends to <paramref name="aim"/> and its top bone slides by what the bend can't reach (<see cref="PinSolver.ReachSliding"/>). Returns the
     /// keyed document and the top bone's move from the start (model space), which <see cref="Move"/> keys, not here. The document comes back
@@ -371,8 +424,7 @@ internal static class PoseEdits
         ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] solved, IEnumerable<int> bones,
         float weight, float loop)
     {
-        // A key past a half turn reads back the short way round, the opposite turn.
-        var most = weight * 179 * MathF.PI / 180;
+        var most = MostTurn(weight);
         foreach (var b in bones)
         {
             var rotation = Quaternion.Normalize(solved[b].Rotation);
@@ -383,7 +435,7 @@ internal static class PoseEdits
             // The turn the layer makes from the pose before it, scaled so that at its weight it gives the solved one.
             var from = Quaternion.Normalize(before[b].Rotation);
             var change = Quaternion.Normalize(Quaternion.Inverse(from) * rotation);
-            var angle = 2 * MathF.Acos(Math.Clamp(Math.Abs(change.W), 0, 1));
+            var angle = AngleOf(change);
             if (angle > most)
                 change = MotionEvaluator.Pow(change, most / angle);
             var turn = MotionEvaluator.Pow(change, 1 / weight);

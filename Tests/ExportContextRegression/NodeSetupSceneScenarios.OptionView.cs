@@ -32,6 +32,8 @@ internal static partial class NodeSetupSceneScenarios
         InstantEdit.TestSupport.Scenarios.Run(() => PlaceScenesShowAnOptionsOwnChanges(root));
         InstantEdit.TestSupport.Scenarios.Run(PlaceZeroTakesTheSkeletonAway);
         InstantEdit.TestSupport.Scenarios.Run(() => DropsInAnOptionView(root));
+        InstantEdit.TestSupport.Scenarios.Run(() => VariantsTakeAnotherFile(root));
+        InstantEdit.TestSupport.Scenarios.Run(() => MaterialFilesPerOption(root));
         InstantEdit.TestSupport.Scenarios.Run(() => MenusAndChipsMakeTheirCalls(root));
         InstantEdit.TestSupport.Scenarios.Run(() => PickedInStaysInTheView(root));
         InstantEdit.TestSupport.Scenarios.Run(() => CopySlotsPairByKind(root));
@@ -393,12 +395,79 @@ internal static partial class NodeSetupSceneScenarios
             "drops: one image on the diffuse from underneath becomes Blue's own file; a model there is refused");
         Require(Drop(red, Changed(TopKey, "tex0.0", v.Red), v.Red, 0, "red_again.png") is { Kind: OptionDropKind.Texture },
             "drops: Red's own file for the diffuse takes another image");
-        Require(Drop(red, "1|mat0", v.Red, 0, "a.png").Why == OptionViewCalls.TakesNoFile, "drops: a material takes no file");
+        Require(Drop(red, "1|mat0", v.Red, 0, "new.mtrl") is { Kind: OptionDropKind.Material, File: "new.mtrl", Why: null }
+                && Drop(red, "1|mat0", v.Red, 0, "a.png").Why == OptionViewCalls.DropMaterial,
+            "drops: one .mtrl on the material from underneath becomes Red's own; an image there is refused");
 
         v.Top.Models[0].UseVariants = true;
         var why = v.Session.WhyNoChangeIn(new Target(TargetKind.Model, TopKey, 0), v.Red);
         Require(why != null && Drop(red, "1|model0", v.Red, 0, "long.mdl") is { Kind: OptionDropKind.Refused } refused && refused.Why == why,
             $"drops: a model the option can't change says why first ({why})");
+    }
+
+    /// <summary>In the view of an option variants fill, the option's variant takes another file, dropped or from its menu; an option of another group doesn't change it.</summary>
+    private static void VariantsTakeAnotherFile(string root)
+    {
+        var pack = Build(root);
+        var session = pack.Session;
+        NodeScene Of(PackGroup group, string option, out string place)
+        {
+            place = PackPlace.Of(group.Id, group.Options.Single(o => o.Name == option).Id);
+            var precedence = PlacePrecedence.ForDraft(session.Groups);
+            return SetupSceneBuilder.ForOptionView(place, session, pack.Source, precedence, precedence.DraftPicks());
+        }
+        OptionCallKind? Call(NodeScene scene, NodeCard card, SetupAction action)
+            => SetupActions.For(card, scene, session).Where(entry => entry.Action == action).Select(entry => OptionViewCalls.For(entry, card, scene, session)?.Kind).FirstOrDefault();
+
+        var tight = Of(pack.Fit, "Tight", out var tightPlace);
+        var model = tight.Cards.Single(card => card.Origin == NodeOrigin.Here && SetupSceneBuilder.VariantFileOf(card, session) != null);
+        Require(Call(tight, model, SetupAction.ChooseModelFile) == OptionCallKind.PickModelFile
+                && OptionViewCalls.Drop((Target)model.Tag!, ["tighter.mdl"], 0, session, tightPlace).Kind == OptionDropKind.Model,
+            "variants in a view: the option's model takes another file from its menu and as a drop");
+        Require(session.ChangeModelIn(pack.Top, 3, tightPlace, "tighter.mdl") && pack.Top.Models[3].VariantPaths[1] == "tighter.mdl" && pack.Fit.Options.Count == 2,
+            "variants in a view: which replaces the variant in its option");
+
+        var red = Of(pack.Colour, "Red", out var redPlace);
+        var image = red.Cards.Single(card => card.Origin == NodeOrigin.Here && SetupSceneBuilder.VariantFileOf(card, session) != null);
+        Require(Call(red, image, SetupAction.ChooseSourceImage) == OptionCallKind.PickTextureFile
+                && OptionViewCalls.Drop((Target)image.Tag!, ["ruby.png"], 0, session, redPlace).Kind == OptionDropKind.Texture,
+            "variants in a view: so does its image");
+        Require(session.ChangeTextureIn(pack.Top, 1, 0, redPlace, "ruby.png") && pack.Top.Materials[1].Textures[0].VariantPaths[1] == "ruby.png",
+            "variants in a view: in the place of the old one");
+        Require(session.WhyNoChangeIn((Target)model.Tag!, redPlace) != null, "variants in a view: an option of another group can't change them");
+    }
+
+    /// <summary>
+    /// A .mtrl file set for a material in one option (<see cref="PortSession.ChangeMaterialIn(PortItem, int, string, string)"/>) gives the option
+    /// its own copy with it and leaves the item's alone; a file that isn't there makes no copy; the copy takes another file.
+    /// A preset or an emptied box takes the file away again, with what the material had from it.
+    /// </summary>
+    private static void MaterialFilesPerOption(string root)
+    {
+        var v = BuildView(root);
+        var file = Path.Combine(AppContext.BaseDirectory, "Studio", MaterialPresetLibrary.FindPresetPath(ShaderType.CharacterLegacy, [TextureType.Diffuse])!);
+        int count = v.Top.Materials.Count;
+        Require(!v.Session.ChangeMaterialIn(v.Top, 0, v.Red, file + ".gone") && v.Top.Materials.Count == count, "material file: one that isn't there makes no copy");
+
+        Require(v.Session.ChangeMaterialIn(v.Top, 0, v.Red, file) && v.Top.Materials.Count == count + 1, "material file: Red gets its own copy");
+        var copy = v.Top.Materials[^1];
+        Require(copy.SourcePath == file && copy.ShaderType == ShaderType.CharacterLegacy && v.Session.PlaceOf(v.Top, copy) == v.Red && v.Top.Materials[0].SourcePath.Length == 0,
+            "material file: with the file and its shader; the item's material stays");
+        Require(copy.Textures.Single(t => t.Type == TextureType.Diffuse).SharedFrom == v.Top.Materials[0].Id, "material file: it still reads the original's diffuse");
+        Require(copy.Clone().SourcePath == file, "material file: a clone keeps it");
+
+        var at = new Target(TargetKind.Material, TopKey, v.Top.Materials.Count - 1);
+        Require(OptionViewCalls.Drop(at, ["other.mtrl"], 0, v.Session, v.Red).Kind == OptionDropKind.Material
+                && v.Session.ChangeMaterialIn(v.Top, at.Index, v.Red, file) && v.Top.Materials.Count == count + 1,
+            "material file: Red's own copy takes another file, without a second copy");
+
+        int fromFile = MaterialFile.SlotsOf(copy).Count;
+        Require(fromFile > 0 && copy.Textures.Count > fromFile, $"material file: the roles without a texture of their own read the file's ({fromFile})");
+        var cleared = copy.Clone();
+        MaterialFile.Clear(cleared);
+        Require(cleared.SourcePath.Length == 0 && cleared.Textures.Count(t => !t.IsShared) == fromFile, "material file: cleared, those slots are empty");
+        PortSession.ApplyPresetTo(copy, MaterialPresets.All.First(p => p.Name == "Gear with Diffuse"));
+        Require(copy.SourcePath.Length == 0 && copy.Textures.Count(t => t.IsShared) == 1, "material file: a preset takes the file and its textures away");
     }
 
     /// <summary>

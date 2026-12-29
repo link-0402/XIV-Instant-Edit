@@ -17,7 +17,7 @@ namespace InstantEdit.Studio.Windows.Panels;
 /// The "Add from game" view of both modes: browse the game's items and features and add them to the
 /// modpack (Build mode) or the open mod (Edit mode) with the + button, or by dragging a tile onto the
 /// list on the left.
-/// Gear is browsed by slot and item name; character features (hair, face, tail, ears) by
+/// Gear is browsed by slot and item name; character features (hair, face, body, tail, ears) by
 /// race and id.
 ///
 /// Lists draw only the tiles in view (a slot can hold thousands of items), and the
@@ -28,7 +28,7 @@ internal sealed class ItemBrowserPanel
     private static readonly TimeSpan SearchDelay = TimeSpan.FromMilliseconds(150);
 
     private readonly SubjectKind[] _kinds =
-        { SubjectKind.Gear, SubjectKind.Weapon, SubjectKind.Minion, SubjectKind.Mount, SubjectKind.Hair, SubjectKind.Face, SubjectKind.Tail, SubjectKind.Ear, SubjectKind.Animation };
+        { SubjectKind.Gear, SubjectKind.Weapon, SubjectKind.Minion, SubjectKind.Mount, SubjectKind.Hair, SubjectKind.Face, SubjectKind.Body, SubjectKind.Tail, SubjectKind.Ear, SubjectKind.Animation };
     private readonly string[] _kindLabels;
 
     private readonly StudioHost _host;
@@ -67,7 +67,8 @@ internal sealed class ItemBrowserPanel
     private bool _onlyFree;
     private readonly List<FreeRow> _freeRows = new();
     private int _freeSetCount;
-    private int _freeRevision = -1;
+    private bool _hideModded;
+    private int _itemRevision = -1;
 
     /// <summary>A row of the finder's list: a set's header, or one item of a slot asked for.</summary>
     private readonly record struct FreeRow(ItemSet Set, GameDataService.GameItem? Item);
@@ -76,6 +77,7 @@ internal sealed class ItemBrowserPanel
     private string _featureRace;
     private List<ushort> _featureIds = new();
     private object? _filteredFrom;
+    private SkinKind _skin;
 
     // ── Shared ───────────────────────────────────────────────────────────────
     private string _search;
@@ -121,11 +123,6 @@ internal sealed class ItemBrowserPanel
             FirstLoad();
         }
 
-        var occupied = _host.Library.Occupied;
-        occupied.Need(_host.Library.PlayerCollection());
-        if (_findFree && _kind == SubjectKind.Gear && occupied.Revision != _freeRevision)
-            RefreshFreeSets();
-
         Lu.SectionHeader("Browse the game");
         Lu.Tooltip(_session is PortSession
             ? "Click + or drag an item to the modpack list on the left."
@@ -144,6 +141,8 @@ internal sealed class ItemBrowserPanel
         if (!listReady)
             return;
 
+        if (_kind is SubjectKind.Gear or SubjectKind.Weapon)
+            DrawModFilter();
         DrawSearchRow();
         ImGui.Spacing();
 
@@ -250,6 +249,33 @@ internal sealed class ItemBrowserPanel
             ImGui.PopStyleColor(2);
         }
         ImGui.PopStyleVar();
+    }
+
+    private void DrawModFilter()
+    {
+        bool finder = _kind == SubjectKind.Gear && _findFree;
+        var occupied = _host.Library.Occupied;
+        var collection = _host.Library.PlayerCollection();
+        occupied.Need(collection);
+        bool changed = !finder && Lu.Checkbox("Hide modded", ref _hideModded);
+        if (!finder)
+        {
+            Lu.Tooltip("Hide items changed in your active collection, excluding the mod being edited.");
+            if (collection is { } current)
+            {
+                ImGui.SameLine();
+                Lu.Hint(ResourceStyle.Fit(current.Name, ImGui.GetContentRegionAvail().X));
+            }
+        }
+        int revision = occupied.Revision;
+        if (changed || (finder || _hideModded) && revision != _itemRevision)
+            ApplyFilter();
+        _itemRevision = revision;
+        if (occupied.Unknown && occupied.Ready)
+            Lu.HintWrapped("Penumbra is unavailable. Showing the last known results.");
+        else if (!occupied.Ready && !finder)
+            Lu.HintWrapped(occupied.Unknown || collection == null
+                ? "Mod status unavailable. Showing all matches." : "Checking mods");
     }
 
     private bool DrawGearFilters()
@@ -382,7 +408,7 @@ internal sealed class ItemBrowserPanel
         }
         if (ids.Count == 0)
         {
-            Lu.HintWrapped($"No {FeatureNaming.KindLabel(_kind).ToLowerInvariant()} models were found in the game files.");
+            Lu.HintWrapped($"No {FeatureNaming.KindLabel(_kind).ToLowerInvariant()} IDs were found in the game files.");
             return false;
         }
 
@@ -406,6 +432,20 @@ internal sealed class ItemBrowserPanel
         Lu.Tooltip(_kind == SubjectKind.Hair
             ? "Race to open this hairstyle for. You can add more races in the item's set-up."
             : "Race and gender this feature belongs to.");
+        if (_kind == SubjectKind.Body)
+        {
+            var owner = new FeatureSubject(_kind, RaceInfo.SkinOwner(races[raceIdx]), 1);
+            var skins = SkinMaterials.Choices(owner).ToList();
+            int picked = skins.IndexOf(SkinFor(owner));
+            ImGui.SetNextItemWidth(-1);
+            if (Lu.Combo("##BodySkin", ref picked, skins.Select(s => SkinMaterials.Label(s, owner)).ToArray()))
+            {
+                _skin = skins[picked];
+                if (Highlighted is FeatureSubject { Kind: SubjectKind.Body } body)
+                    Highlighted = SkinMaterials.StartWith(body, SkinFor(body));
+            }
+            Lu.Tooltip("Body material your textures are for");
+        }
         return true;
     }
 
@@ -449,7 +489,7 @@ internal sealed class ItemBrowserPanel
     {
         if (_filtered.Count == 0)
         {
-            Lu.Hint(_configuredOnly ? "(no items set up in this slot)" : "(no items match)");
+            Lu.Hint(_hideModded ? "No matches. Try turning off Hide modded." : _configuredOnly ? "(no items set up in this slot)" : "(no items match)");
             return;
         }
 
@@ -509,7 +549,7 @@ internal sealed class ItemBrowserPanel
     {
         if (_filteredWeapons.Count == 0)
         {
-            Lu.Hint(_configuredOnly ? "(no weapons set up here)" : "(no weapons match)");
+            Lu.Hint(_hideModded ? "No matches. Try turning off Hide modded." : _configuredOnly ? "(no weapons set up here)" : "(no weapons match)");
             return;
         }
 
@@ -545,9 +585,14 @@ internal sealed class ItemBrowserPanel
         });
     }
 
-    /// <summary>A badge naming the other minions and mounts a creature's model also changes; null for anything else.</summary>
+    /// <summary>A badge naming the other minions and mounts a creature's model also changes, or the races that wear a body's skin; null for anything else.</summary>
     internal static Badge? SharedModelBadge(GameDataService gameData, PortSubject subject)
     {
+        if (subject is FeatureSubject { Kind: SubjectKind.Body } body)
+        {
+            var wearers = RaceInfo.AllRaces.Where(rg => rg != body.Race && RaceInfo.SkinOwner(rg) == body.Race).Select(rg => rg.DisplayName).ToList();
+            return wearers.Count == 0 ? null : new Badge("shared skin", Theme.Warn, $"Also changes {string.Join(", ", wearers)}.");
+        }
         if (subject is not CreatureSubject creature)
             return null;
         var others = gameData.CreaturesSharing(creature.Model);
@@ -595,16 +640,29 @@ internal sealed class ItemBrowserPanel
         var label = FeatureNaming.KindLabel(_kind);
         int selected = -1;
         if (_scrollToSelection)
-            selected = _featureIds.FindIndex(id => new FeatureSubject(_kind, race.Value, id).Key == SelectedKey);
+            selected = _featureIds.FindIndex(id => Feature(race.Value, id).Key == SelectedKey);
 
         DrawTiles(_featureIds.Count, selected, i =>
         {
-            var subject = new FeatureSubject(_kind, race.Value, _featureIds[i]);
-            DrawTile(subject.Key, $"{label} {subject.Id}", $"{race.Value.DisplayName} · {subject.IdDisplay}", _session.HasWork(subject.Key),
+            var subject = Feature(race.Value, _featureIds[i]);
+            DrawTile(subject.Key, $"{label} {subject.Id}", $"{subject.Race.DisplayName} · {subject.IdDisplay}", _session.HasWork(subject.Key),
                 () => subject, 0,
-                $"{subject.DisplayName}\n{subject.ModelGamePath(race.Value)}");
+                $"{subject.DisplayName}\n{(subject.MaterialsOnly ? subject.MaterialFolder(subject.Race) : subject.ModelGamePath(race.Value))}",
+                extraBadge: SharedModelBadge(_host.GameData, subject),
+                withSkin: subject.Kind == SubjectKind.Face ? SkinMaterials.StartWith(subject, SkinKind.Vanilla) : null);
         });
     }
+
+    /// <summary>The feature a row stands for: a body is the one of the race whose skin is worn, with the material picked above.</summary>
+    private FeatureSubject Feature(RaceGender race, ushort id)
+        => _kind == SubjectKind.Body
+            ? Skinned(new FeatureSubject(_kind, RaceInfo.SkinOwner(race), id))
+            : new FeatureSubject(_kind, race, id);
+
+    private FeatureSubject Skinned(FeatureSubject body) => SkinMaterials.StartWith(body, SkinFor(body));
+
+    /// <summary>The body skin picked, or the game's for a body that doesn't have that one.</summary>
+    private SkinKind SkinFor(FeatureSubject body) => SkinMaterials.Choices(body).Contains(_skin) ? _skin : SkinKind.Vanilla;
 
     /// <summary>Submits only the tiles in view — a slot can hold thousands of items.</summary>
     private void DrawTiles(int count, int scrollTo, Action<int> drawTile)
@@ -626,7 +684,7 @@ internal sealed class ItemBrowserPanel
     /// changes the modpack.
     /// </summary>
     private void DrawTile(uint key, string name, string subtitle, bool configured, Func<PortSubject> subject, uint icon, string tooltip,
-        string? itemName = null, Badge? extraBadge = null)
+        string? itemName = null, Badge? extraBadge = null, PortSubject? withSkin = null)
     {
         bool inPack = _session.OnShelf(key);
         bool sel = key == _picked || key == SelectedKey;
@@ -652,6 +710,14 @@ internal sealed class ItemBrowserPanel
                 Highlighted = subject();
                 _session.AddToShelf(Highlighted);
             }, inPack ? Theme.Good : Theme.Accent);
+        var actions = new List<TileAction> { add };
+        if (withSkin != null && !inPack)
+            actions.Insert(0, new TileAction(FontAwesomeIcon.Palette, "Add with its skin material", () =>
+            {
+                _picked = key;
+                Highlighted = subject();
+                _session.AddToShelf(withSkin);
+            }, Theme.Accent));
 
         var tileAt   = ImGui.GetCursorScreenPos();
         var tileSize = new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height());
@@ -673,7 +739,7 @@ internal sealed class ItemBrowserPanel
             IconColor   = inPack ? Theme.Good : Theme.Muted,
             DrawThumb   = icon != 0 ? side => GameIcons.Draw(icon, side) : null,
             Badges      = badges,
-            Actions     = new[] { add },
+            Actions     = actions,
             Selected    = sel,
             AfterButton = () => SubjectDrop.Source(subject(), inPack, _session.ShelfName),
             Tooltip     = tooltip + (modded != null ? $"\n\n{modded}" : string.Empty)
@@ -811,6 +877,8 @@ internal sealed class ItemBrowserPanel
         if (_kind == SubjectKind.Weapon)
         {
             IEnumerable<WeaponModel> weapons = WeaponsInCategory();
+            if (_hideModded)
+                weapons = weapons.Where(w => !_host.Library.Occupied.IsChanged(w.Name, OwnMod));
             if (_configuredOnly)
                 weapons = weapons.Where(w => _session.HasWork(new WeaponSubject(w).Key));
             if (q.Length > 0)
@@ -826,7 +894,7 @@ internal sealed class ItemBrowserPanel
             var race = CurrentRace();
             IEnumerable<ushort> ids = AllIdsForRace();
             if (race != null && _configuredOnly)
-                ids = ids.Where(id => _session.HasWork(new FeatureSubject(_kind, race.Value, id).Key));
+                ids = ids.Where(id => _session.HasWork(Feature(race.Value, id).Key));
             if (q.Length > 0)
                 ids = ids.Where(id => id.ToString().Contains(q, StringComparison.Ordinal) || id.ToString("D4").Contains(q, StringComparison.Ordinal));
             _featureIds = ids.ToList();
@@ -840,6 +908,8 @@ internal sealed class ItemBrowserPanel
         }
 
         IEnumerable<GameDataService.GameItem> source = _allItems;
+        if (_hideModded)
+            source = source.Where(i => !_host.Library.Occupied.IsChanged(i.Name, OwnMod));
         if (_configuredOnly)
             source = source.Where(i => _session.HasWork(i.RowId));
 
@@ -874,7 +944,6 @@ internal sealed class ItemBrowserPanel
     private void RefreshFreeSets()
     {
         var occupied = _host.Library.Occupied;
-        _freeRevision = occupied.Revision;
         _freeRows.Clear();
         _freeSetCount = 0;
         if (!occupied.Ready)

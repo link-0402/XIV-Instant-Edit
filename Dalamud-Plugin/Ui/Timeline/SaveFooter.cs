@@ -2261,7 +2261,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
 
     /// <summary>
     /// Reverts this window's last save through its journal, then reads the timeline again. After Save every actor it undoes every save of
-    /// the batch, and each workspace whose clip one of them wrote reads it again.
+    /// the batch, and each workspace whose clip one of them wrote reads it again. A wind-up made since for this clip goes first.
     /// </summary>
     private void DrawUndoLastSave(TimelineEditor current)
     {
@@ -2280,11 +2280,17 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         if (saves is { Count: 0 })
             saves = null;
         var own = saves == null ? journal : saves.FirstOrDefault(save => save.Id == lastSaveId);
+        // A wind-up is no save of this row: its undo brings no layers back, and reads this clip again only when it wrote it.
+        var windUp = session.Source is { } open
+            ? RecentEditsPage.WindUpToUndo(service.Recovery, open, saves?.Max(save => save.CreatedUtc) ?? journal?.CreatedUtc) : null;
+        if (windUp != null)
+            (journal, saves, own) = (windUp, null, null);
+        var writesClip = own != null || windUp != null && RecentEditsPage.EditsFile(windUp, session.Source!);
         // A save into a library wrote only the library: the open clip and its edits stay as they are.
         var library = own?.Request.Destination == AnimationDestination.Library;
         // Without a save of its own in the batch, this clip's changes block only if a save of the batch wrote it (BatchUndoBlock).
         var blocked = journal == null && saves == null ? "Older saves are in Save history."
-            : current.Dirty && !library && own != null ? "Save or undo your changes first."
+            : current.Dirty && !library && writesClip ? "Save or undo your changes first."
             : service.Busy || session.ReadOnly || libraryTask != null || libraryAsk != null ? "Another edit is running. Wait for it to finish."
             : history?.OtherRunning == true ? HistoryButton.OtherRunningText
             : saves != null ? BatchUndoBlock?.Invoke(batch!.Value)
@@ -2313,6 +2319,11 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
                 saveError = null;
                 saveMessage = null;
                 ownJobs.Claim(service.Job);
+                if (windUp != null && writesClip)
+                {
+                    timelinePreview.Stop();
+                    UndoingOpenClip(windUp);
+                }
                 if (saves != null)
                     UndoBatch!(batch!.Value, own != null);
                 else

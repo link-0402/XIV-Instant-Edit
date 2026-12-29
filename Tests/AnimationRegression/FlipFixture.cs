@@ -133,7 +133,7 @@ internal static class FlipFixture
             Fine, FineTurn, null);
         yield return ("look at a hand", [Look(new("j_te_l"))], Fine, FineTurn, null);
         yield return ("repeat", [Layer(MotionLayerKind.Repeat, 1, "j_ude_a_l", "j_sebo_b") with { Start = 20, Repeat = new(5, 17) }], Fine, FineTurn, null);
-        yield return ("balance", [Layer(MotionLayerKind.Balance) with { Balance = new() }], .001f, .2f, Standing());
+        yield return ("balance", [Layer(MotionLayerKind.Balance) with { Balance = new() }], .001f, .2f, Standing(lean: 60));
         yield return ("jiggle", [Layer(MotionLayerKind.Jiggle) with { Jiggle = new() }], Fine, FineTurn, null);
         yield return ("tail", [Layer(MotionLayerKind.Tail) with { Tail = new() }], Fine, FineTurn, null);
         yield return ("impact", [Layer(MotionLayerKind.Impact) with { Impact = new(ImpactAreas.Breasts, Body: Skin()) }], Fine, .1f, Hitting());
@@ -308,12 +308,12 @@ internal static class FlipFixture
         return pose;
     }
 
-    /// <summary>Leaning to one side and swaying a little on both feet.</summary>
-    private static MotionClip Standing() => At(Body, Frames + 1, i =>
+    /// <summary>Leaning to one side and swaying a little on both feet; at a far <paramref name="lean"/> the weight is off them.</summary>
+    private static MotionClip Standing(float lean = 15) => At(Body, Frames + 1, i =>
     {
         var pose = Rest(Body);
         pose[TurnIkFixture.Hara] = pose[TurnIkFixture.Hara] with { Position = new Vector3(.015f * MathF.Sin(i * .06f), 1, .01f * MathF.Sin(i * .05f)) };
-        pose[TurnIkFixture.SpineA] = pose[TurnIkFixture.SpineA] with { Rotation = Quaternion.Normalize(pose[TurnIkFixture.SpineA].Rotation * Q(new Vector3(0, 1, 2), 15 + .1f * i)) };
+        pose[TurnIkFixture.SpineA] = pose[TurnIkFixture.SpineA] with { Rotation = Quaternion.Normalize(pose[TurnIkFixture.SpineA].Rotation * Q(new Vector3(0, 1, 2), lean + .1f * i)) };
         return pose;
     });
 

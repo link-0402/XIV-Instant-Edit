@@ -17,6 +17,7 @@ internal static class HistoryPlannerScenarios
         CheckTexture();
         CheckModels();
         CheckPaths();
+        CheckKeptOriginal();
         CheckOdd();
         CheckQueue();
     }
@@ -242,6 +243,25 @@ internal static class HistoryPlannerScenarios
         var moved = Plan([a, b, move], a, Disk(("old/ring.mtrl", "CC")));
         Require(moved.Verdict == HistoryVerdict.NeedsChain && moved.Steps.SequenceEqual([move, b, a]),
             $"history planner: a move away from the file chains by where it was ({moved.Verdict}, {moved.Steps.Count})");
+    }
+
+    /// <summary>An animation save to a fresh file keeps the old one while another game path maps it.</summary>
+    private static void CheckKeptOriginal()
+    {
+        static HistoryFile Fresh(string after, string name) => Mtrl("AA", after, name) with { PreviousRelativePath = "start.pap" };
+        var first = Entry(HistorySource.Animation, 0, Fresh("BB", "start.ie1.pap"));
+        foreach (var (left, verdict) in new[] { ("AA", HistoryVerdict.Ready), ("", HistoryVerdict.Ready), ("XX", HistoryVerdict.Refused) })
+            Require(Plan([first], first, Disk(("start.pap", left), ("start.ie1.pap", "BB"))).Verdict == verdict,
+                $"history planner: an animation save whose old file is there as it was or gone is ready, a changed one refuses ('{left}')");
+        Require(Plan([first], first, Disk(("start.pap", "AA"))).Verdict == HistoryVerdict.AlreadyUndone,
+            "history planner: the old file there and the fresh one gone reads as already undone");
+        var second = Entry(HistorySource.Animation, 10, Fresh("CC", "start.ie2.pap"));
+        foreach (var left in new[] { "AA", "" })
+            Require(Plan([first, second], first, Disk(("start.pap", left), ("start.ie1.pap", "BB"), ("start.ie2.pap", "CC"))).Verdict == HistoryVerdict.NeedsChain,
+                $"history planner: two saves from one kept file chain ('{left}')");
+        var move = Entry(HistorySource.ModBrowser, 0, Fresh("AA", "moved.pap") with { BackupName = "" });
+        Require(Plan([move], move, Disk(("start.pap", "AA"), ("moved.pap", "AA"))).Verdict == HistoryVerdict.ChangedOutside,
+            "history planner: a moved file back at its old place still reads as changed");
     }
 
     private static void CheckOdd()

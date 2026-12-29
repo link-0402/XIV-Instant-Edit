@@ -32,7 +32,8 @@ internal sealed partial class BridgeTools
               "name": { "type": "string", "description": "add_item: the item's name in the game's language (exact, else every word); several matches are listed, pass item_id then. set_details: the mod's name, which is also its folder." },
               "slot": { "type": "string", "description": "add_item by name: Head, Body, Hands, Legs, Feet, Earring, Neck, Wrists, RingRight, RingLeft, or weapon." },
               "feature": { "type": "object", "description": "add_item: a character feature.", "properties": {
-                "kind": { "type": "string", "enum": ["hair", "face", "tail", "ear"] },
+                "kind": { "type": "string", "enum": ["hair", "face", "tail", "ear", "body"] },
+                "skin": { "type": "string", "enum": ["vanilla", "bibo", "gen3"], "description": "Start a face (vanilla) or a body with this skin material." },
                 "race": { "type": "string", "description": "Race code such as 0201." },
                 "id": { "type": "integer" } } },
               "races": { "type": "array", "items": { "type": "string" }, "description": "add_item: race codes to add model rows for (gear, hair), such as [\"0201\"]." },
@@ -155,12 +156,16 @@ internal sealed partial class BridgeTools
                 "face" => SubjectKind.Face,
                 "tail" => SubjectKind.Tail,
                 "ear"  => SubjectKind.Ear,
-                _      => throw new ArgumentException("feature.kind is hair, face, tail or ear."),
+                "body" => SubjectKind.Body,
+                _      => throw new ArgumentException("feature.kind is hair, face, tail, ear or body."),
             };
             var race = BuildToolRules.ParseRace(String(feature, "race")) ?? throw new ArgumentException("feature.race is a race code such as 0201.");
             var id = Int(feature, "id") is { } number and > 0 and <= ushort.MaxValue ? (ushort)number : throw new ArgumentException("feature.id is the feature's number.");
-            var subject = new FeatureSubject(kind, race, id);
-            return data.Exists(subject.ModelGamePath(race))
+            SkinKind? skin = String(feature, "skin") is not { } named ? null
+                : Enum.TryParse<SkinKind>(named, true, out var picked) && SkinMaterials.Choices(new FeatureSubject(kind, race, id)).Contains(picked) ? picked
+                : throw new ArgumentException("feature.skin is vanilla for a face, or vanilla, bibo or gen3 for a body.");
+            var subject = new FeatureSubject(kind, kind == SubjectKind.Body ? RaceInfo.SkinOwner(race) : race, id) { StartSkin = skin };
+            return data.GetNativeRaces(subject).Contains(subject.Race)
                 ? subject
                 : throw new ArgumentException($"The game has no {kind.ToString().ToLowerInvariant()} {id} for {race.DisplayName}.");
         }

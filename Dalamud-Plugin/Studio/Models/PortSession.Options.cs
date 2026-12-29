@@ -324,7 +324,19 @@ internal sealed partial class PortSession
         MarkDirty();
     }
 
-    /// <summary>Takes a group out with its options; slots of variants that filled it are left without one (and get a new one).</summary>
+    /// <summary>Takes out the groups a removed part had filled, where that leaves nothing in any of their options.</summary>
+    private void DropEmptied(IEnumerable<Guid?> filled)
+    {
+        foreach (var id in filled.OfType<Guid>().Distinct().ToList())
+            if (FindGroup(id) is { } group && VariantSlotsOf(group).Count == 0
+                && !group.Options.Any(o => HasContents(PackPlace.Of(group.Id, o.Id))))
+                RemoveGroup(group);
+    }
+
+    /// <summary>
+    /// Takes a group out with its options, and what was set up to fill it: its variant textures go, and its variant models
+    /// are emptied. A slot left as it was would only get a new group.
+    /// </summary>
     public void RemoveGroup(PackGroup group)
     {
         Groups.Remove(group);
@@ -332,9 +344,25 @@ internal sealed partial class PortSession
         foreach (var item in Items)
         {
             foreach (var model in item.Models.Where(m => m.VariantGroup == group.Id))
+            {
                 model.VariantGroup = null;
-            foreach (var tex in item.Materials.SelectMany(m => m.Textures).Where(t => t.VariantGroup == group.Id))
-                tex.VariantGroup = null;
+                if (model is not { UseVariants: true, UseDummy: false })
+                    continue;
+                model.UseVariants = false;
+                model.SourcePath  = string.Empty;
+                model.VariantPaths.Clear();
+                model.VariantNames.Clear();
+            }
+            foreach (var material in item.Materials)
+                foreach (var tex in material.Textures.Where(t => t.VariantGroup == group.Id).ToList())
+                {
+                    tex.VariantGroup = null;
+                    if (tex is not { UseVariants: true, UseWhiteDummy: false, IsShared: false })
+                        continue;
+                    DyeableSetup.ReleaseIndex(material, tex);
+                    material.Textures.Remove(tex);
+                    ItemReindexed(item);
+                }
         }
         if (Selection is { Kind: TargetKind.Group or TargetKind.Option } s
             && (s.Root == group.Id.ToString("D") || PackPlace.TryParse(s.Option, out var g, out _) && g == group.Id))
@@ -377,7 +405,7 @@ internal sealed partial class PortSession
         foreach (var rows in item.Meta.InPlaces.Where(p => same(p.Place, home)).ToList())
         {
             if (item.Meta.EqpEntry == null && rows.OwnEqp)
-                (item.Meta.EqpEntry, item.Meta.EqpIsDefault) = (rows.EqpEntry, rows.EqpIsDefault);
+                item.Meta.TakeEqp(rows);
             foreach (var (race, id) in rows.EstByRace)
                 item.Meta.EstByRace.TryAdd(race, id);
             item.Meta.InPlaces.Remove(rows);
@@ -467,9 +495,15 @@ internal sealed partial class PortSession
                 kept.TryAdd(name.File, name.Key);
             // Named files first: a new one is told apart from them.
             var named = VariantKeys(files.OrderBy(f => kept.ContainsKey(f) ? 0 : 1).ToList());
-            foreach (var file in files)
+            var taken = files.Where(kept.ContainsKey).Select(f => kept[f]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
                 if (kept.TryGetValue(file, out var key))
                     named[file] = key;
+                // A file that replaced another has that one's name: a new file called so takes its folder's.
+                else if (taken.Contains(named[file]))
+                    taken.Add(named[file] = Services.Project.ModPaste.UniqueName(taken, Path.GetFileName(Path.GetDirectoryName(file)) is { Length: > 0 } folder ? folder : named[file]));
+            }
             return named;
         }
 
@@ -493,12 +527,52 @@ internal sealed partial class PortSession
         return keys;
     }
 
-    /// <summary>A slot's variant files as listed: each file name, with the name of its option where that isn't the file's own.</summary>
-    public static List<string> VariantNames(IReadOnlyList<string> files, IReadOnlyList<VariantName>? given = null)
+    /// <summary>
+    /// What the options of files named alike in different folders are called: each file's own folder, with as many of the
+    /// folders above it as it takes to tell them apart. Other files are not in it: they go by their file names. A file's
+    /// key (<see cref="VariantKeys"/>) stays what it was, so naming an option never moves a file out of it.
+    /// </summary>
+    public static Dictionary<string, string> VariantFolders(IReadOnlyList<string> files)
     {
-        var keys = VariantKeys(files, given);
-        return files.Select(f => keys.TryGetValue(f, out var key) && !string.Equals(key, VariantKey(f), StringComparison.OrdinalIgnoreCase)
-            ? $"{Path.GetFileName(f)} ({key})" : Path.GetFileName(f)).ToList();
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var named in files.Distinct(StringComparer.OrdinalIgnoreCase).GroupBy(VariantKey, StringComparer.OrdinalIgnoreCase))
+        {
+            var folders = named.GroupBy(f => Path.GetDirectoryName(f) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .Select(f => (Files: f.ToList(), Path: f.Key.Split('\\', '/', StringSplitOptions.RemoveEmptyEntries))).ToList();
+            if (folders.Count < 2)
+                continue;
+            foreach (var folder in folders.Where(f => f.Path.Length > 0))
+            {
+                int depth = 1;
+                while (depth < folder.Path.Length && folders.Exists(other => other.Path != folder.Path
+                           && other.Path.TakeLast(depth).SequenceEqual(folder.Path.TakeLast(depth), StringComparer.OrdinalIgnoreCase)))
+                    depth++;
+                foreach (var file in folder.Files)
+                    names[file] = string.Join(' ', folder.Path.TakeLast(depth));
+            }
+        }
+        return names;
+    }
+
+    /// <summary>A slot's variant files as listed: each file name, with the name of its option where that isn't the file's own.</summary>
+    public static List<string> VariantNames(IReadOnlyList<string> files, IReadOnlyList<VariantName>? given = null) => Listed(files, VariantKeys(files, given));
+
+    /// <summary>The same, with the names the options have now.</summary>
+    public List<string> VariantNames(object slot, IReadOnlyList<string> files) => Listed(files, VariantOptionNames(slot, files));
+
+    private static List<string> Listed(IReadOnlyList<string> files, Dictionary<string, string> names)
+        => files.Select(f => names.TryGetValue(f, out var name) && !string.Equals(name, VariantKey(f), StringComparison.OrdinalIgnoreCase)
+            ? $"{Path.GetFileName(f)} ({name})" : Path.GetFileName(f)).ToList();
+
+    /// <summary>The name of the option each of a slot's variant files goes into, or for one without an option its key.</summary>
+    public Dictionary<string, string> VariantOptionNames(object slot, IReadOnlyList<string> files)
+    {
+        var names = VariantKeys(files, slot is RaceModelEntry model ? model.VariantNames : ((TextureSlot)slot).VariantNames);
+        if (GroupOf(slot) is { } group)
+            foreach (var (file, key) in names.ToList())
+                if (OptionFor(group, key) is { } option)
+                    names[file] = option.Name;
+        return names;
     }
 
     /// <summary>
@@ -568,7 +642,8 @@ internal sealed partial class PortSession
         // when it is back; names are saved with the next edit.
         void KeepNames(List<VariantName> names, SlotVariants variants)
         {
-            foreach (var file in variants.Files.GroupBy(VariantKey, StringComparer.OrdinalIgnoreCase).Where(same => same.Skip(1).Any()).SelectMany(same => same))
+            foreach (var file in variants.Files.GroupBy(VariantKey, StringComparer.OrdinalIgnoreCase)
+                         .Where(same => same.Skip(1).Any() || !string.Equals(variants.Keys[same.First()], same.Key, StringComparison.OrdinalIgnoreCase)).SelectMany(same => same))
                 if (!Placed(file) && !names.Exists(n => string.Equals(n.File, file, StringComparison.OrdinalIgnoreCase)))
                     names.Add(new VariantName { File = file, Key = variants.Keys[file] });
         }
@@ -576,21 +651,48 @@ internal sealed partial class PortSession
         bool Fill(PackGroup group, SlotVariants variants)
         {
             bool added = false;
+            var folders = VariantFolders(variants.Files);
+            bool Taken(string name) => group.Options.Exists(o => string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase));
             foreach (var file in variants.Files.Where(f => !Placed(f)))
             {
-                // A file added later named like an option already there (its folders tell it apart) takes its folder's name;
+                // A file named like one in another folder, or like an option already there, takes its folder's name;
                 // its option keeps the file's key, which is what the saves and checks look it up by.
                 var key = variants.Keys[file];
                 if (OptionFor(group, key) != null || group.IsLeftOut(key))
                     continue;
-                var name = group.Options.Exists(o => string.Equals(o.Name, key, StringComparison.OrdinalIgnoreCase))
-                    && Path.GetFileName(Path.GetDirectoryName(file)) is { Length: > 0 } folder ? folder : key;
+                var name = folders.GetValueOrDefault(file, key);
+                // Another slot's file from a folder of that name has the option already: both go into it.
+                if (folders.ContainsKey(file) && group.Options.Find(o => string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) is { } shared
+                    && !variants.Files.Any(f => OptionFor(group, variants.Keys[f]) == shared))
+                {
+                    shared.AlsoKeys.Add(key);
+                    added = true;
+                    continue;
+                }
+                if (Taken(name))
+                    name = key;
+                if (Taken(name) && Path.GetFileName(Path.GetDirectoryName(file)) is { Length: > 0 } folder)
+                    name = folder;
                 if (group.Multi && group.Options.Count >= MaxMultiOptions)
                     break;
                 group.Options.Add(new PackOption { Name = name, Key = key });
                 added = true;
             }
+
+            // The first of them was alone when its option was named after the file: beside others named by their folders it is too.
+            foreach (var (file, folder) in folders)
+                if (!Placed(file) && string.Equals(variants.Keys[file], VariantKey(file), StringComparison.OrdinalIgnoreCase)
+                    && OptionFor(group, variants.Keys[file]) is { } option && option.Key == variants.Keys[file] && option.Name == option.Key && !Taken(folder)
+                    && folders.Keys.Any(f => !string.Equals(f, file, StringComparison.OrdinalIgnoreCase) && NamedByFolder(f, VariantKey(file))))
+                {
+                    option.Name = folder;
+                    added = true;
+                }
             return added;
+
+            bool NamedByFolder(string file, string name)
+                => string.Equals(VariantKey(file), name, StringComparison.OrdinalIgnoreCase)
+                   && Path.GetFileName(Path.GetDirectoryName(file)) is { Length: > 0 } own && variants.Keys[file].EndsWith(own, StringComparison.OrdinalIgnoreCase);
         }
     }
 

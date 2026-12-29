@@ -183,7 +183,11 @@ internal sealed class SetupNodes
         Canvas.CanWire = item != null ? (card, socket, target) => SetupWires.CanWire(item, _session, card, socket, target) : null;
         Canvas.WhyNot  = item != null ? (card, socket, target) => SetupWires.WhyNot(item, _session, card, socket, target) : null;
         Reveal(scene, item);
-        var result = Canvas.Draw("##setupnodes", scene, Selected(scene, item), card => SpecFor(card, scene, item), null, scene.Note);
+        // Beside the nodes of an item's own set-up a .mtrl is added, as on its "Material" add node.
+        var beside = item != null && scene.Cards.Any(card => card.Tag is SetupPart { Kind: SetupPartKind.AddMaterial })
+            ? new NodeSpec { Drop = _editor.AddMaterialDropRule(item) }
+            : null;
+        var result = Canvas.Draw("##setupnodes", scene, Selected(scene, item), card => SpecFor(card, scene, item), beside, scene.Note);
         afterCanvas?.Invoke();
         Handle(result, scene, item);
         DrawPopups(scene, item);
@@ -448,7 +452,7 @@ internal sealed class SetupNodes
         var chips = SetupChips.For(card, scene, _session, _source, Canvas.State);
         if (card.Tag is SetupPart extra)
         {
-            // Files are dropped on an add node, and on the effect, in the item's own set-up: a model for a race, an effect file.
+            // Files are dropped on an add node, and on the effect, in the item's own set-up: a model for a race, materials, an effect file.
             var mine = item != null && extra.Item == item.Key ? item : null;
             FileDropRule? drop = null;
             if (extra.Kind == SetupPartKind.AddRace)
@@ -457,7 +461,10 @@ internal sealed class SetupNodes
                 drop = mine != null ? _editor.AddRaceDropRule(mine, () => _openPopup = PortEditor.AddRacePopup) : null;
             }
             else if (extra.Kind == SetupPartKind.AddMaterial)
+            {
                 chips.Add(new NodeChip("Another mesh slot", NodeChipTone.Text));
+                drop = mine != null ? _editor.AddMaterialDropRule(mine) : null;
+            }
             else if (extra.Kind == SetupPartKind.AddEffect)
             {
                 // A place that takes no effect says why.
@@ -475,15 +482,17 @@ internal sealed class SetupNodes
         var subject = owner.Subject;
         // Files are dropped on a node in its item's own set-up; another item's node, and an option's, only show.
         bool own = item != null && owner == item && card.Origin is not (NodeOrigin.Elsewhere or NodeOrigin.Beneath);
-        // In an option's view a model or a slot from underneath takes a file, which the option then has as its own; so does its own file for a slot.
-        var optionDrop = scene.Viewed is { } viewed && target.Kind is TargetKind.Model or TargetKind.Texture
-                         && (card.Origin == NodeOrigin.Beneath || card.Origin == NodeOrigin.Here && target.Kind == TargetKind.Texture && _session.ChangesIn(target, viewed))
+        var variantFile = SetupSceneBuilder.VariantFileOf(card, _session);
+        // In an option's view a model, a material or a slot from underneath takes a file, which the option then has as its own; so does its
+        // own material, its own file for a slot, and its variant.
+        var optionDrop = scene.Viewed is { } viewed && target.Kind is TargetKind.Model or TargetKind.Material or TargetKind.Texture
+                         && (card.Origin == NodeOrigin.Beneath
+                             || card.Origin == NodeOrigin.Here && (variantFile != null || target.Kind == TargetKind.Material || target.Kind == TargetKind.Texture && _session.ChangesIn(target, viewed)))
             ? OptionDropRule(target, viewed)
             : null;
         var accent = card.Origin == NodeOrigin.Here ? Theme.Accent : (System.Numerics.Vector4?)null;
         var worst = card.Origin is not (NodeOrigin.Elsewhere or NodeOrigin.Beneath) ? PortValidator.WorstUnder(_session.Issues, target) : null;
         var issueText = worst != null ? PortValidator.Describe(_session.Issues.Where(issue => issue.Target.IsWithin(target))) : null;
-        var variantFile = SetupSceneBuilder.VariantFileOf(card, _session);
         // In an option the first node of an item that goes where the item goes drags the whole item to another option.
         Action? drag = item == null && card.Origin == NodeOrigin.Here && variantFile == null && scene.Tops.Contains(card.Id)
                        && PlaceOf(part) == _session.PlaceOf(owner)
@@ -511,14 +520,16 @@ internal sealed class SetupNodes
                 return new NodeSpec
                 {
                     Chips = chips, IconColor = accent, Issue = worst, IssueText = issueText, AfterButton = drag,
-                    Tooltip = Lines(gamePath, $"Shader pack: {ShaderInfo.ShaderPackName(material.ShaderType)}"),
+                    // The default files' and a group's views take one on the materials that go there too.
+                    Drop = own || scene.Viewed == null && card.Origin == NodeOrigin.Here ? _editor.MaterialDropRule(owner, material) : optionDrop,
+                    Tooltip = Lines(gamePath, material.SourcePath, $"Shader pack: {ShaderInfo.ShaderPackName(material.ShaderType)}"),
                 };
 
             case TargetKind.Texture when part is { Material: { } material, Texture: { } slot }:
             {
                 var from = slot.IsShared || slot.UseWhiteDummy ? null
                     : variantFile != null ? variantFile
-                    : slot.UseVariants && slot.VariantPaths.Count > 0 ? string.Join(", ", PortSession.VariantNames(slot.VariantPaths, slot.VariantNames))
+                    : slot.UseVariants && slot.VariantPaths.Count > 0 ? string.Join(", ", _session.VariantNames(slot, slot.VariantPaths))
                     : string.IsNullOrWhiteSpace(slot.SourcePath) ? null : slot.SourcePath;
                 return new NodeSpec
                 {
@@ -551,7 +562,8 @@ internal sealed class SetupNodes
 
     /// <summary>
     /// A drop on a node of an option's view (<see cref="OptionViewCalls.Drop"/>): one .mdl becomes the option's own copy of the
-    /// model, fitted as any new model is; one image the option's own file for the slot. What it made is picked in the view.
+    /// model, fitted as any new model is; one .mtrl its own material; one image the option's own file for the slot. What it made
+    /// is picked in the view.
     /// </summary>
     private FileDropRule OptionDropRule(Target target, string place) => new(
         paths => OptionViewCalls.Drop(target, paths.Files, paths.Folders.Count, _session, place).Why,
@@ -563,12 +575,22 @@ internal sealed class SetupNodes
             if (drop.Kind == OptionDropKind.Model)
             {
                 // An option's copy changes only its file: the item's materials and the other models' links stay as they are.
-                if (_session.ChangeModelIn(part.Item, target.Index, place, drop.File) && _session.Selection is { Kind: TargetKind.Model } copy)
+                if (!_session.ChangeModelIn(part.Item, target.Index, place, drop.File))
+                    return;   // why is in the status
+                if (_session.Selection is { Kind: TargetKind.Model } copy)
                     _session.SelectIn(copy, place);   // the copy ChangeModelIn picked
+            }
+            else if (drop.Kind == OptionDropKind.Material)
+            {
+                if (!_session.ChangeMaterialIn(part.Item, target.Index, place, drop.File))
+                    return;   // why is in the status
+                if (_session.Selection is { Kind: TargetKind.Material } copy)
+                    _session.SelectIn(copy, place);   // the copy ChangeMaterialIn picked
             }
             else
             {
-                _session.ChangeTextureIn(part.Item, target.Index, target.SubIndex, place, drop.File);
+                if (!_session.ChangeTextureIn(part.Item, target.Index, target.SubIndex, place, drop.File))
+                    return;   // why is in the status
                 _session.SelectIn(target, place);
             }
             _session.Notify($"{_session.Label(place)} ← {Path.GetFileName(drop.File)}", Severity.Info);
@@ -808,6 +830,9 @@ internal sealed class SetupNodes
             case SetupAction.ChooseModelFile when part is { Model: { } model } p:
                 _editor.BrowseModel(p.Item, model);
                 break;
+            case SetupAction.ChooseMaterialFile when part is { Material: { } material, Texture: null } p:
+                _editor.BrowseMaterial(p.Item, material);
+                break;
             case SetupAction.ResetMeshMaterials when part is { Model: { } model }:
                 SetupWires.ResetMeshLinks(model);
                 _session.MarkDirty();
@@ -875,6 +900,16 @@ internal sealed class SetupNodes
                 Canvas.SetFolded(scene, card, entry.Action == SetupAction.Fold);
                 break;
         }
+    }
+
+    /// <summary>Picks the file option <paramref name="place"/> has for the model or texture slot <paramref name="target"/> names.</summary>
+    public void ChooseFileIn(Target target, string place)
+    {
+        var part = Resolve(target);
+        if (part is { Model: { } model } m)
+            _editor.BrowseModelIn(m.Item, model, place);
+        else if (part is { Material: { } material, Texture: { } slot } t)
+            _editor.BrowseTextureIn(t.Item, material, slot, place);
     }
 
     /// <summary>Makes a call of an option's view: a menu entry or a chip of one of its nodes (<see cref="OptionViewCalls"/>).</summary>
