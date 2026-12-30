@@ -18,10 +18,12 @@ internal sealed record ChangelogRelease(
 
 internal static class ChangelogCatalog
 {
-    public const string CurrentVersion = "3.1.1";
+    public const string CurrentVersion = "3.1.2";
 
     public static IReadOnlyList<ChangelogRelease> Releases { get; } =
     [
+        Release("3.1.2",
+            Entry("Make dyeable and the Mod Browser's build window preserve diffuse shading on UV surfaces.")),
         Release("3.1.1",
             Highlight("Mod Browser: replace a face's or a body's textures: add its skin from the game, Bibo+ and Gen3 included."),
             Entry("A material can be marked Provided, so only its textures are written, at the paths you set.", 1),

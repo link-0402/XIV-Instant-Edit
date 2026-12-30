@@ -31,10 +31,6 @@ internal static class DyeableColour
         return new Vector3(LinearToSrgb(linear.X), LinearToSrgb(linear.Y), LinearToSrgb(linear.Z));
     }
 
-    /// <summary> L*a*b* of a linear colour. </summary>
-    public static Vector3 LinearToLab(Vector3 linear)
-        => SrgbToLab(new Vector3(LinearToSrgb(linear.X), LinearToSrgb(linear.Y), LinearToSrgb(linear.Z)));
-
     /// <summary> The linear colour (clipped to 0 to 1) of an L*a*b* colour. </summary>
     public static Vector3 LabToLinear(Vector3 lab)
     {
@@ -55,6 +51,14 @@ internal static class DyeableColour
     {
         var row = SrgbToRow(srgb01);
         return 0.2126f * row.X + 0.7152f * row.Y + 0.0722f * row.Z;
+    }
+
+    /// <summary> Scale an sRGB colour to a target game luminance, within gamut. Both the row colour
+    /// and the mask's blue are squared in game, so the scale in sRGB is the square root of the ratio. </summary>
+    public static Vector3 AtLuminance(Vector3 srgb01, float target)
+    {
+        var level = LinearLuminance(srgb01);
+        return level > 0 ? Vector3.Min(Vector3.One, srgb01 * MathF.Sqrt(target / level)) : Vector3.Zero;
     }
 
     /// <summary>

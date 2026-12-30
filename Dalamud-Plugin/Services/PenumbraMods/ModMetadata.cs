@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
@@ -554,6 +555,7 @@ internal static class ModMetadata
             ? files.Where(pair => SameGamePath(pair.Key, gamePath)).Select(pair => JsonString(pair.Value)).FirstOrDefault(file => !string.IsNullOrWhiteSpace(file))
             : null;
 
+    [return: NotNullIfNotNull(nameof(value))]
     private static string? NormalizedModFile(string? value) => value?.Replace('\\', '/').Trim().TrimStart('/');
 
     /// <summary>A game path as <see cref="SameGamePath"/> compares it, for a dictionary that ignores case.</summary>

@@ -8,23 +8,24 @@ namespace InstantEdit.Services.Materials;
 /// </summary>
 internal static class DiffuseGrouping
 {
+    internal const int MaxClasses = 31;
+
+    internal static double MinArea(float detail) => Math.Max(4.0 * detail * detail, 4.0);
+
     private static readonly (int Dy, int Dx)[] N4 = [(0, 1), (1, 0), (0, -1), (-1, 0)];
     private static readonly (int Dy, int Dx)[] N8 = [(0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)];
-
-    /// <summary> <see cref="MergeShading"/>'s limits: a gradual border, the delta E between a shade and the colour dimmed, and the
-    /// luminance of a group's darkest region against its brightest. </summary>
-    private const double SoftBorder = 0.5;
-    private const float ShadeDistance = 5f, DarkestShade = 0.25f;
 
     /// <summary>
     /// Material classes of the texels in use. <paramref name="lab"/> holds the L*a*b* colour of every texel, <paramref name="domain"/>
     /// the texture island (-1: unused) and <paramref name="solid"/> the texels that are not see-through. <paramref name="tolerance"/>
     /// (delta E) is the smallest colour difference that keeps two classes apart; regions smaller than about <paramref name="detail"/>
-    /// texels across join their surroundings. Returns the class per texel (-1 where unused) and the mean L*a*b* colour per class.
+    /// texels across join their surroundings. <paramref name="patches"/> holds the original connected regions before
+    /// merging shading, if there were multiple classes. Returns the class per texel (-1 where unused) and the mean L*a*b* colour per class.
     /// </summary>
     internal static (int[] Class, Vector3[] MeanLab) Classes(Vector3[] lab, bool[] solid, int[] domain, int width, int height, float tolerance,
-        float detail = 2f, int maxClasses = 31)
+        out (int[] Region, int[] Area) patches, float detail = 2f, int maxClasses = MaxClasses)
     {
+        patches = ([], []);
         var size = width * height;
         var cls = new int[size];
         Array.Fill(cls, -1);
@@ -90,18 +91,24 @@ internal static class DiffuseGrouping
                 dist[j] /= tolerance;
             cls = PottsSmooth(cls, solidIndex, cand, dist, kc, domain, f0, width, height, 1f, tolerance / 2f);
         }
-        var minArea = Math.Max(4.0 * detail * detail, 4.0);
+        var minArea = MinArea(detail);
         var radius = Math.Max((int)Math.Round(detail / 4.0), 1);
         cls = AbsorbSmall(cls, domain, width, height, minArea, radius, colours: f0);
         if (n > 1)
         {
-            cls = MergeShading(cls, domain, width, height, f0);
+            patches = TexelComponents(cls, domain, width, height);
+            cls = MergeShading(cls, domain, width, height, lab, tolerance, c, patches);
             cls = AbsorbSmall(cls, domain, width, height, minArea, radius, colours: f0);
-            // classes that became alike (e.g. shading joined) merge
+            // MergeShading fits the assembled surfaces to the original k-means palette. Merge the colours
+            // that are now alike using the same tolerance as the first pass.
+            n = c.Length;
             var (means, cnt) = ClassMeans(cls, f, n);
             var live = new List<int>();
+            // A tiny island may have no neighbour for AbsorbSmall. If its entire class is below the
+            // same detail limit, let FillPatches and the nearest-colour pass below give it an existing class.
+            var floor = cnt.Max() >= minArea ? minArea : 1;
             for (var g = 0; g < n; g++)
-                if (cnt[g] > 0)
+                if (cnt[g] >= floor)
                     live.Add(g);
             var merged = WardMerge(live.Select(g => means[g]).ToArray(), live.Select(g => cnt[g]).ToArray(), tolerance, maxClasses);
             var g2 = new int[n];
@@ -671,51 +678,45 @@ internal static class DiffuseGrouping
         return cur;
     }
 
-    /// <summary> Strongest colour step between a texel up to <paramref name="reach"/> texels behind p and one up to
-    /// <paramref name="reach"/> beyond q (4-neighbours, same domain). </summary>
-    private static float[] EdgeStrength(Vector3[] f, int[] reg, int[] dom, int w, int h, int[] p, int[] q, int horizontal, int reach = 2)
+    /// <summary> Contrast across a proposed cut in excess of the local slope. Use the original texels and
+    /// span three intervals because the cut can fall in the middle of an antialiased edge. The median of five
+    /// slopes estimates the gradient or weave even if one or two of them cross a sharp edge. </summary>
+    private static float[] EdgeStrength(Vector3[] f, int[] reg, int w, int h, int[] p, int[] q, int horizontal)
     {
-        var best = new float[p.Length];
+        var strength = new float[p.Length];
+        Span<float> slopes = stackalloc float[5];
         for (var t = 0; t < p.Length; t++)
         {
             var (dy, dx) = t < horizontal ? (0, 1) : (1, 0);
-            int py = p[t] / w, px = p[t] % w, qy = q[t] / w, qx = q[t] % w;
-            var d0 = dom[p[t]];
-            for (var j = 0; j <= reach; j++)
+            int Next(int i, int d)
             {
-                var a = Wrap(py - j * dy, h) * w + Wrap(px - j * dx, w);
-                if (reg[a] < 0 || dom[a] != d0)
-                    continue;
-                for (var kk = 0; kk <= reach; kk++)
-                {
-                    var b = Wrap(qy + kk * dy, h) * w + Wrap(qx + kk * dx, w);
-                    if (reg[b] >= 0 && dom[b] == d0)
-                        best[t] = Math.Max(best[t], Vector3.Distance(f[a], f[b]));
-                }
+                var j = Wrap(i / w + d * dy, h) * w + Wrap(i % w + d * dx, w);
+                return reg[i] == reg[j] ? j : i; // stop at a UV edge, a hole, a mask or another region
             }
+
+            int a = p[t], b = q[t], u = Next(a, -1), v = Next(b, 1);
+            slopes[0] = Vector3.Distance(f[Next(u, -1)], f[u]);
+            slopes[1] = Vector3.Distance(f[u], f[a]);
+            slopes[2] = Vector3.Distance(f[a], f[b]);
+            slopes[3] = Vector3.Distance(f[b], f[v]);
+            slopes[4] = Vector3.Distance(f[v], f[Next(v, 1)]);
+            slopes.Sort();
+            strength[t] = Math.Max(0f, Vector3.Distance(f[u], f[v]) - 3f * slopes[2]);
         }
-        return best;
+        return strength;
     }
 
-    /// <summary> Joins neighbouring regions that are one colour under more and less light (baked shading). Their shared border is
-    /// gradual: its median edge strength is under <see cref="SoftBorder"/> times the distance between their colours. And the
-    /// darker colour is the lighter one dimmed, within <see cref="ShadeDistance"/>. The softest border goes first and each join
-    /// is judged on what the groups have become, down to <see cref="DarkestShade"/> of a group's brightest region, so a chain of
-    /// fades never ends in another colour. A joined group takes the class of its largest region. </summary>
-    internal static int[] MergeShading(int[] lab, int[] dom, int w, int h, Vector3[] f)
+    /// <summary> Join neighbouring regions of each UV island across gradual transitions, softest first.
+    /// Check the combined surfaces at every join. The mask can carry the full range of light down to black. </summary>
+    private static int[] MergeShading(int[] labels, int[] dom, int w, int h, Vector3[] lab, float tolerance, Vector3[] palette,
+        (int[] Region, int[] Area) patches)
     {
-        var (reg, area) = TexelComponents(lab, dom, w, h);
+        var (reg, area) = patches;
         var (p, q, horizontal) = BorderPairs(reg, dom, w, h);
         if (p.Length == 0)
-            return lab;
+            return labels;
         var n = area.Length;
-        var linear = new Vector3[f.Length];
-        for (var i = 0; i < f.Length; i++)
-            if (reg[i] >= 0)
-                linear[i] = DyeableColour.LabToLinear(f[i]);
-        var mean = ClassMeans(reg, linear, n).Means;
-
-        var strength = EdgeStrength(f, reg, dom, w, h, p, q, horizontal);
+        var strength = EdgeStrength(lab, reg, w, h, p, q, horizontal);
         var keys = new long[p.Length];
         for (var t = 0; t < p.Length; t++)
         {
@@ -723,7 +724,8 @@ internal static class DiffuseGrouping
             keys[t] = (long)Math.Min(a, b) * n + Math.Max(a, b);
         }
         Array.Sort(keys, strength);
-        var borders = new List<(double Softness, int A, int B)>();
+        var borders = new List<(float Step, int A, int B)>();
+        var contacts = new List<(int Other, int Vote)>?[n];
         for (var s = 0; s < keys.Length;)
         {
             var e = s;
@@ -732,54 +734,74 @@ internal static class DiffuseGrouping
             var len = e - s;
             Array.Sort(strength, s, len);
             int ka = (int)(keys[s] / n), kb = (int)(keys[s] % n);
-            var gap = Vector3.Distance(DyeableColour.LinearToLab(mean[ka]), DyeableColour.LinearToLab(mean[kb]));
-            var softness = strength[s + len / 2] / Math.Max(gap, 1e-3);
-            if (len >= 3 && softness < SoftBorder)
-                borders.Add((softness, ka, kb));
+            var step = strength[s + len / 2];
+            var soft = step < tolerance;
+            (contacts[ka] ??= []).Add((kb, soft ? len : -len));
+            (contacts[kb] ??= []).Add((ka, soft ? len : -len));
+            if (len >= 3)
+                borders.Add((step, ka, kb));
             s = e;
         }
         if (borders.Count == 0)
-            return lab;
+            return labels;
         borders.Sort(); // ties by region, so the same input always joins the same way
 
         var parent = Enumerable.Range(0, n).ToArray();
-        var weight = area.Select(a => (double)a).ToArray();
-        var darkest = mean.Select(Luminance).ToArray();
-        var brightest = (float[])darkest.Clone();
-        foreach (var (_, ka, kb) in borders)
+        var (mean, weight) = ClassMeans(reg, lab, n);
+        var lit = (Vector3[])mean.Clone();
+        foreach (var (step, ka, kb) in borders)
         {
             int a = Find(parent, ka), b = Find(parent, kb);
             if (a == b)
                 continue;
-            float low = Math.Min(darkest[a], darkest[b]), high = Math.Max(brightest[a], brightest[b]);
-            var (light, dark) = Luminance(mean[a]) >= Luminance(mean[b]) ? (mean[a], mean[b]) : (mean[b], mean[a]);
-            var dimmed = light * (Luminance(dark) / Math.Max(Luminance(light), 1e-5f));
-            if (low < DarkestShade * high || Vector3.Distance(DyeableColour.LinearToLab(dimmed), DyeableColour.LinearToLab(dark)) > ShadeDistance)
-                continue;
-            var joined = (mean[a] * (float)weight[a] + mean[b] * (float)weight[b]) / (float)(weight[a] + weight[b]);
-            var total = weight[a] + weight[b];
-            Union(parent, a, b);
-            var root = Find(parent, a);
-            (mean[root], weight[root], darkest[root], brightest[root]) = (joined, total, low, high);
+            if (contacts[a]!.Count > contacts[b]!.Count)
+                (a, b) = (b, a);
+            // After earlier joins the local colours may already be within the grouping tolerance.
+            if (Dist2(mean[a], mean[b]) >= tolerance * tolerance)
+            {
+                // A shared shadow can hide a change of hue. Compare the best-lit regions of both surfaces.
+                if (step >= tolerance || !SameShade(lit[a], lit[b], tolerance))
+                    continue;
+                // Count the whole shared outline. A short antialiased edge can otherwise provide a gradual
+                // path from a letter to its background that bypasses a much longer sharp border.
+                var vote = 0;
+                foreach (var (other, length) in contacts[a]!)
+                    if (Find(parent, other) == b)
+                        vote += length;
+                if (vote < 0)
+                    continue;
+            }
+            parent[a] = b;
+            contacts[b]!.AddRange(contacts[a]!);
+            contacts[a] = null;
+            mean[b] = (mean[a] * (float)weight[a] + mean[b] * (float)weight[b]) / (float)(weight[a] + weight[b]);
+            weight[b] += weight[a];
+            if (lit[a].X > lit[b].X)
+                lit[b] = lit[a];
         }
 
-        var regLab = RegionLabels(lab, reg, n);
-        var big = new int[n];
-        Array.Fill(big, -1);
-        for (var g = 0; g < n; g++)
-        {
-            var root = Find(parent, g);
-            if (big[root] < 0 || area[g] > area[big[root]])
-                big[root] = g;
-        }
-        var outLab = (int[])lab.Clone();
-        for (var i = 0; i < outLab.Length; i++)
+        // Match whole surfaces to the fine palette. Reusing the class of the largest patch can put a
+        // shaded fabric on the same row as a dark label elsewhere on the sheet.
+        var colour = Nearest(mean, palette, 1).Index;
+        var result = (int[])labels.Clone();
+        for (var i = 0; i < result.Length; i++)
             if (reg[i] >= 0)
-                outLab[i] = regLab[big[Find(parent, reg[i])]];
-        return outLab;
+                result[i] = colour[Find(parent, reg[i])];
+        return result;
     }
 
-    private static float Luminance(Vector3 linear) => 0.2126f * linear.X + 0.7152f * linear.Y + 0.0722f * linear.Z;
+    /// <summary> Predict the darker patch using the lighter one and the same squared mask as ShadingFactor.
+    /// For distinct colours the residual must fit the slider and be smaller than the change in lightness. </summary>
+    private static bool SameShade(Vector3 a, Vector3 b, float tolerance)
+    {
+        if (Dist2(a, b) < tolerance * tolerance)
+            return true;
+        var (light, dark) = a.X >= b.X ? (a, b) : (b, a);
+        var dim = DyeableColour.LinearLuminance(DyeableColour.LabToSrgb(dark));
+        var shaded = DyeableColour.AtLuminance(DyeableColour.LabToSrgb(light), dim);
+        var error = Vector3.Distance(DyeableColour.SrgbToLab(shaded), dark);
+        return error <= tolerance && error <= light.X - dark.X;
+    }
 
     /// <summary> Mean of <paramref name="f"/> per label 0 to n-1 and the texel count per label. </summary>
     internal static (Vector3[] Means, double[] Count) ClassMeans(int[] lab, Vector3[] f, int n)

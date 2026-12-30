@@ -328,7 +328,7 @@ internal static class DyeableMaskScenarios
     /// <summary> A source as the sidecar and the live recipe stored it before masks. </summary>
     private const string OldSourceJson = """{"DiffusePath":"C:\\made\\up\\top_d.png","Grouping":0.5,"KeepShading":true,"MaterialIndex":0,"Models":[{"Path":"C:\\made\\up\\top.mdl","Links":[],"Written":["/mt_c0101e6000_top_a.mtrl"]}]}""";
 
-    private const string OldAnalysisKey = @"4|C:\made\up\top_d.png|0.5|0|C:\made\up\top.mdl;;/mt_c0101e6000_top_a.mtrl";
+    private const string OldAnalysisKey = @"5|C:\made\up\top_d.png|0.5|0|C:\made\up\top.mdl;;/mt_c0101e6000_top_a.mtrl";
 
     private static void OldJsonKeepsItsKey()
     {

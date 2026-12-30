@@ -75,14 +75,18 @@ internal static partial class DyeableParts
         Array.Fill(solid, true);
         for (var i = 0; i < size; i++)
             lab[i] = DyeableColour.SrgbToLab(Srgb(px, i));
-        var (cls, meanLab) = DiffuseGrouping.Classes(lab, solid, domLo, w, h, tolerance, Detail);
+        var (cls, meanLab) = DiffuseGrouping.Classes(lab, solid, domLo, w, h, tolerance, out var patches, Detail);
         cancel.ThrowIfCancellationRequested();
         int[] partLo;
         int ng;
         int?[] inside;
         bool merged;
         if (meanLab.Length > 0)
-            (partLo, ng, inside, merged) = ColourSplit(cls, meanLab, lab, domLo, w, h, tolerance, MaxParts - nm, cancel);
+        {
+            var classes = JoinShades(cls, meanLab, domLo, tolerance);
+            classes = KeepBrightDetails(cls, classes, patches, lab, tolerance);
+            (partLo, ng, inside, merged) = ColourSplit(cls, classes, lab, domLo, w, h, tolerance, MaxParts - nm, cancel);
+        }
         else
         {
             (partLo, ng, inside, merged) = (new int[size], 0, [], false);
@@ -226,11 +230,10 @@ internal static partial class DyeableParts
     /// The colour parts of the work texels <paramref name="domLo"/> uses: the pair of every work texel (-1: none), the number of parts,
     /// the pair each part sits inside and whether the cap merged parts. At most <paramref name="cap"/> parts, largest first.
     /// </summary>
-    private static (int[] PairLo, int Count, int?[] Inside, bool Merged) ColourSplit(int[] cls, Vector3[] meanLab, Vector3[] lab, int[] domLo,
+    private static (int[] PairLo, int Count, int?[] Inside, bool Merged) ColourSplit(int[] cls, int nc, Vector3[] lab, int[] domLo,
         int w, int h, float tolerance, int cap, CancellationToken cancel)
     {
         var size = w * h;
-        var nc = JoinShades(cls, meanLab, tolerance);
 
         // the inside rule: connected regions of each class within each island, judged by a 2-texel ring
         var (reg, area) = DiffuseGrouping.TexelComponents(cls, domLo, w, h);
@@ -372,18 +375,81 @@ internal static partial class DyeableParts
         return (pairLo, ng, inside, merged);
     }
 
-    /// <summary> Classes of one colour under different baked shading join, largest first: a class joins the first larger class it
-    /// matches. Both must cover at least <see cref="ShadeMinShare"/> of the used texels (small prints of one hue stay apart), have
-    /// a chroma of at least <see cref="ShadeMinChroma"/> (grays stay apart by lightness), a hue difference
+    private static int BrightIndex(int count) => (int)(0.95 * (count - 1));
+
+    /// <summary> A row can only darken. When a fine print on dark cloth looks like texture to the edge test,
+    /// the row's 95th percentile can leave the print invisible even at full mask. Compare each original patch's
+    /// 95th percentile against its assembled colour in L* (the slider's lightness units). Give the clipped patches
+    /// of each colour a shared bright row, reusing an existing colour when possible. </summary>
+    private static int KeepBrightDetails(int[] cls, int n, (int[] Region, int[] Area) patches, Vector3[] lab, float tolerance)
+    {
+        var (region, area) = patches;
+        if (area.Length <= 1)
+            return n;
+
+        var histogram = new int[n, 101];
+        var count = new int[n];
+        for (var i = 0; i < cls.Length; i++)
+            if (cls[i] >= 0)
+            {
+                histogram[cls[i], (int)MathF.Round(lab[i].X)]++;
+                count[cls[i]]++;
+            }
+        var limit = new float[n];
+        for (var c = 0; c < n; c++)
+        {
+            var rank = BrightIndex(count[c]);
+            var level = 0;
+            while (level < 100 && rank >= histogram[c, level])
+                rank -= histogram[c, level++];
+            limit[c] = level + tolerance;
+        }
+
+        var clipped = new int[area.Length];
+        for (var i = 0; i < cls.Length; i++)
+            if (region[i] >= 0 && lab[i].X > limit[cls[i]])
+                clipped[region[i]]++;
+        var minArea = DiffuseGrouping.MinArea(Detail);
+        var bright = new int[n];
+        var next = n;
+        for (var i = 0; i < cls.Length; i++)
+        {
+            var r = region[i];
+            if (r < 0 || area[r] < minArea || area[r] - clipped[r] > BrightIndex(area[r]))
+                continue;
+            if (bright[cls[i]] == 0)
+                bright[cls[i]] = next++;
+            cls[i] = bright[cls[i]];
+        }
+        if (next == n)
+            return n;
+        var (means, weights) = DiffuseGrouping.ClassMeans(cls, lab, next);
+        var map = DiffuseGrouping.WardMerge(means, weights, tolerance, DiffuseGrouping.MaxClasses);
+        for (var i = 0; i < cls.Length; i++)
+            if (cls[i] >= 0)
+                cls[i] = map[cls[i]];
+        return map.Max() + 1;
+    }
+
+    /// <summary> Classes of one colour on separate UV islands under different baked shading join, largest first. Within an
+    /// island the border already decided whether the two are one fabric. Both must cover at least <see cref="ShadeMinShare"/>
+    /// of the used texels (small prints of one hue stay apart), have a chroma of at least <see cref="ShadeMinChroma"/>
+    /// (grays stay apart by lightness), a hue difference
     /// (CIE delta H) of at most a quarter of <paramref name="tolerance"/> and a delta E of at most 1.5 times it. Rewrites
     /// <paramref name="cls"/> to dense labels and returns the class count. </summary>
-    internal static int JoinShades(int[] cls, Vector3[] meanLab, float tolerance)
+    private static int JoinShades(int[] cls, Vector3[] meanLab, int[] island, float tolerance)
     {
         var n = meanLab.Length;
+        if (n <= 1)
+            return n;
         var count = new int[n];
-        foreach (var c in cls)
-            if (c >= 0)
-                count[c]++;
+        var islands = Enumerable.Range(0, n).Select(_ => new HashSet<int>()).ToArray();
+        for (var i = 0; i < cls.Length; i++)
+            if (cls[i] >= 0)
+            {
+                count[cls[i]]++;
+                islands[cls[i]].Add(island[i]);
+            }
         static float Chroma(Vector3 lab) => MathF.Sqrt(lab.Y * lab.Y + lab.Z * lab.Z);
         bool Shade(Vector3 a, Vector3 b)
         {
@@ -398,11 +464,15 @@ internal static partial class DyeableParts
         var heads = new List<int>();
         foreach (var c in order)
         {
-            var head = count[c] < large ? -1 : heads.FindIndex(hd => Shade(meanLab[hd], meanLab[c]));
+            var head = count[c] < large ? -1 : heads.FindIndex(hd => Shade(meanLab[hd], meanLab[c]) && !islands[hd].Overlaps(islands[c]));
             if (head < 0)
             {
                 head = heads.Count;
                 heads.Add(c);
+            }
+            else
+            {
+                islands[heads[head]].UnionWith(islands[c]);
             }
             newOf[c] = head;
         }
@@ -563,9 +633,8 @@ internal static partial class DyeableParts
         return (total, unused, votes, regionVotes);
     }
 
-    /// <summary> Mean sRGB, sRGB at the 95th lightness percentile, mean L*a*b*, share of the used texels and flatness per pair, from the
-    /// work-size texels (only the solid ones when the pair has any). A part whose median has under <see cref="DarkBodyRatio"/> of that
-    /// luminance is flat, with its median as its bright colour. </summary>
+    /// <summary> Mean sRGB, the same colour at the 95th luminance percentile, mean L*a*b*, share of the used texels and
+    /// flatness per pair, from the work-size texels (only the solid ones when the pair has any). </summary>
     private static (Vector3[] Mean, Vector3[] Bright, Vector3[] MeanLab, float[] Share, bool[] Flat) PartColours(int[] pair, byte[] px, Vector3[] lab, bool[] solid, int n)
     {
         var count = new int[n];
@@ -589,9 +658,7 @@ internal static partial class DyeableParts
         for (var i = 0; i < pair.Length; i++)
             if (Takes(i))
                 index[fill[pair[i]]++] = i;
-        var lightness = new float[index.Length];
-        for (var t = 0; t < index.Length; t++)
-            lightness[t] = lab[index[t]].X;
+        var luminance = new float[index.Length];
 
         var mean = new Vector3[n];
         var bright = new Vector3[n];
@@ -604,21 +671,32 @@ internal static partial class DyeableParts
             share[p] = used > 0 ? (float)count[p] / used : 0f;
             if (len == 0)
                 continue;
-            Vector3 sum = Vector3.Zero, sumLab = Vector3.Zero;
+            long r = 0, g = 0, b = 0;
+            var sumLab = Vector3.Zero;
             for (var t = start[p]; t < start[p + 1]; t++)
             {
-                sum += Srgb(px, index[t]);
-                sumLab += lab[index[t]];
+                var i = index[t];
+                r += px[i * 4 + 2];
+                g += px[i * 4 + 1];
+                b += px[i * 4];
+                sumLab += lab[i];
+                luminance[t] = DyeableColour.LinearLuminance(Srgb(px, i));
             }
-            mean[p] = sum / len;
+            mean[p] = new Vector3(r, g, b) / (255f * len);
             meanLab[p] = sumLab / len;
-            Array.Sort(lightness, index, start[p], len);
-            bright[p] = Srgb(px, index[start[p] + (int)(0.95 * (len - 1))]);
-            // a dark part with a few light texels (black print with gloss or anti-aliased edges): shaded from its bright end, its body
-            // would show under a tenth of its row's colour, so no dye would show; it takes its median's colour unshaded instead
-            var median = Srgb(px, index[start[p] + (len - 1) / 2]);
-            if (DyeableColour.LinearLuminance(median) < DarkBodyRatio * DyeableColour.LinearLuminance(bright[p]))
-                (bright[p], flat[p]) = (median, true);
+            Array.Sort(luminance, index, start[p], len);
+            var high = luminance[start[p] + BrightIndex(len)];
+            var mid = start[p] + (len - 1) / 2;
+            // A solid dark print with a few glossy or antialiased edges needs full dye. A dark gradient still
+            // has detail below its median and should keep the whole range in the mask.
+            if (luminance[mid] < DarkBodyRatio * high && luminance[start[p] + (len - 1) / 20] >= 0.5f * luminance[mid])
+            {
+                (bright[p], flat[p]) = (Srgb(px, index[mid]), true);
+                continue;
+            }
+            // A stitch or highlight can be the 95th-percentile texel. Take only the light level from it,
+            // so that a single pixel can't tint the entire row.
+            bright[p] = DyeableColour.AtLuminance(mean[p], high);
         }
         return (mean, bright, meanLab, share, flat);
     }

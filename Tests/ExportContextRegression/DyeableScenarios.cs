@@ -57,7 +57,81 @@ internal static partial class DyeableScenarios
         Check(UvDomain.MeshesFor(model, "mt_c0101e0001_top_c.mtrl").Count == 0, "MeshesFor finds nothing for another material");
 
         GroupingScenarios();
+        ShadingScenarios();
         PartScenarios();
+    }
+
+    private static void ShadingScenarios()
+    {
+        const int w = 192, h = 128;
+        var panel = new int[w * h];
+        for (var y = 0; y < h; y++)
+            for (var x = 0; x < w; x++)
+            {
+                var inset = 6 + Math.Abs(y - 64) * 0.45;
+                panel[y * w + x] = y is <= 4 or >= 123 || x < inset || x >= w - inset ? -1 : 0;
+            }
+        static float Fold(int x, int y) => 0.52f + 0.44f * MathF.Cos((x + 8 * MathF.Sin(0.1f * y)) * MathF.PI / 38f);
+        var fabric = Texture((x, y) => panel[y * w + x] < 0 ? Vector3.UnitX
+            : new Vector3(0.41f, 0.65f, 0.94f) * (Fold(x, y) + 0.04f * MathF.Cos((x + y) * 1.5f)), w, h);
+        var loose = DyeableParts.Tolerance(0);
+        var normal = DyeableParts.Tolerance(DyeableParts.DefaultSlider);
+        foreach (var tolerance in new[] { loose, normal })
+        {
+            var cloth = DyeableParts.Find(fabric, panel, tolerance);
+            Check(cloth.Parts.Count == 1 && !cloth.Parts[0].Flat, "woven folds across a shaped UV panel share one shaded row pair");
+            var shade = DyeableTextures.ShadingFactor(fabric, cloth);
+            Check(shade[64 * w + 37] < 0.2f && shade[64 * w + 75] > 0.9f, "the mask carries both the deep fold and its highlight");
+        }
+        var coloured = DyeableParts.Find(Texture((x, y) => Vector3.Lerp(new Vector3(1f, 0.3f, 0.45f),
+            new Vector3(0.1f, 0.6f, 1f), x / (float)w) * Fold(x, y), w, h), panel, loose);
+        Check(coloured.PairOfTexel[64 * w + 30] != coloured.PairOfTexel[64 * w + 150], "a shared shadow cannot turn the shift from red to blue into shading");
+
+        // The dark island looks like the deepest part of the fold. It must not acquire the folded panel's row.
+        var islands = panel.Select((d, i) => d < 0 ? -1 : i % w < 94 ? 0 : i % w > 97 ? 1 : -1).ToArray();
+        var adjacent = DyeableParts.Find(Texture((x, y) => new Vector3(x < 96 ? Fold(x, y) : 0.08f), w, h), islands, loose);
+        Check(adjacent.Parts.Count == 2 && Enumerable.Range(0, islands.Length).All(i => islands[i] < 0
+            || adjacent.PairOfTexel[i] == adjacent.PairOfTexel[64 * w + (islands[i] == 0 ? 44 : 144)]), "a separate dark UV island stays independent of the shadows");
+
+        // An edge down the middle of a two-texel antialiased rim sees the same gray on both sides.
+        var print = DyeableParts.Find(Texture((x, y) => new Vector3(x is >= 50 and < 120 && y is > 25 and < 100 ? 0.83f
+            : x is >= 48 and < 122 && y is > 23 and < 102 ? 0.49f : 0.16f), w, h), panel, loose);
+        Check(print.Parts.Count == 2 && print.PairOfTexel[64 * w + 80] != print.PairOfTexel[64 * w + 30], "a softened print edge still separates the print");
+        var fade = Texture((x, y) => new Vector3(x is >= 50 and < 120 && y is > 25 and < 100 ? 0.83f
+            : x is >= 38 and < 50 && y is > 45 and < 75 ? 0.16f + 0.67f * (x - 38) / 12f : 0.16f), w, h);
+        var outlined = DyeableParts.Find(fade, panel, loose);
+        Check(outlined.Parts.Count == 2 && outlined.PairOfTexel[64 * w + 80] != outlined.PairOfTexel[64 * w + 30],
+            "a short fade along one side cannot bypass the rest of the sharp outline");
+        var stripe = Texture((x, _) => (x > 95 ? new Vector3(196, 115, 180) : new Vector3(230, 176, 222)) / 255f, w, h);
+        Check(DyeableParts.Find(stripe, panel, normal).Parts.Count == 2, "a hard two-tone cut on one island survives the cross-island shade rule");
+
+        // Fine white ink on dark cloth. The colour changes along its textured edge are as large as those across
+        // it, but a mask multiplied by the cloth's bright reference cannot reproduce the ink.
+        var ink = Texture((x, y) =>
+        {
+            var edge = Math.Min(Math.Min(x - 70, 77 - x), Math.Min(y - 46, 79 - y));
+            var grain = (13 * x + 7 * y) % 29;
+            var value = edge >= 0 ? 255 - 80 * grain / 29 : edge >= -2 ? 15 + 80 * (28 - grain) / 29 : 15;
+            return new Vector3(value / 255f);
+        }, 160, 128);
+        var printed = DyeableParts.Find(ink, null, loose);
+        var inkPair = printed.PairOfTexel[60 * 160 + 73];
+        Check(printed.Parts.Count == 2 && inkPair != printed.PairOfTexel[60 * 160 + 60] && printed.Parts[inkPair].BrightSrgb.X > 0.9f,
+            "a fine light print too bright for the cloth's mask keeps its ink");
+
+        // A stray UV texel only gets its own pair when explicitly masked.
+        var stray = new int[32 * 32];
+        stray[0] = 1;
+        var fleck = Texture((x, y) => x + y == 0 ? Vector3.One : Vector3.Zero, 32);
+        Check(DyeableParts.Find(fleck, stray, loose).Parts.Count == 1, "an isolated UV speck takes an existing row");
+        var mask = new DyeablePartMask("dot", stray.Select(id => id == 1).ToArray(), DyeablePick.Dye2);
+        Check(DyeableParts.Find(fleck, stray, loose, [mask]).Parts.Count == 2, "a small deliberate mask still gets its own pair");
+
+        // Only the light level of the 95th-percentile texel (one orange stitch) should influence the blue row.
+        var swatch = Texture((x, y) => y < 9 || x < 4 ? new Vector3(0.3f, 0.5f, 0.75f) : x == 4 ? new Vector3(1f, 0.5f, 0f) : Vector3.One, 10);
+        var all = new DyeablePartMask("fabric", Enumerable.Repeat(true, 100).ToArray(), DyeablePick.Auto);
+        var row = DyeableParts.Find(swatch, null, normal, [all]).Parts.Single().BrightSrgb;
+        Check(row.Z > row.Y && row.Y > row.X, "a highlight cannot set the hue of a whole panel");
     }
 
     private static void PartScenarios()
@@ -582,7 +656,7 @@ internal static partial class DyeableScenarios
         const int size = 128;
         var solid = Enumerable.Repeat(true, size * size).ToArray();
         var domain = new int[size * size];
-        (int[] Class, Vector3[] MeanLab) Group(Vector3[] lab, float tolerance) => DiffuseGrouping.Classes(lab, solid, domain, size, size, tolerance);
+        (int[] Class, Vector3[] MeanLab) Group(Vector3[] lab, float tolerance) => DiffuseGrouping.Classes(lab, solid, domain, size, size, tolerance, out _);
         static int Count((int[] Class, Vector3[] MeanLab) r) => r.Class.Where(c => c >= 0).Distinct().Count();
 
         var shading = Lab((x, y) => x < size / 2 ? new Vector3(1f - 0.25f * y / (size - 1)) : Vector3.Zero, size);

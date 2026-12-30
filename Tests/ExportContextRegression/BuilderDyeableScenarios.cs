@@ -34,6 +34,7 @@ internal static class BuilderDyeableScenarios
             PlaceholderMaskGrows(result);
             TableGoesIntoTheMaterial(result);
         }
+        DeepGradientGoesIntoTheMask(root);
         CutoutsReachTheNormal(root);
         OpacityNormalKeepsAPinhole(root);
         RewrittenDiffuseMissesTheCache(root);
@@ -99,6 +100,30 @@ internal static class BuilderDyeableScenarios
         Check(column.Zip(column.Skip(1)).All(p => p.First >= p.Second) && column[^1] < column[0] - 20,
             "the mask's blue on the left half follows the ramp");
         Check(Enumerable.Range(0, Size).All(y => At(48, y, 0) == 255), "the mask's blue on the flat half stays full");
+    }
+
+    private static void DeepGradientGoesIntoTheMask(string root)
+    {
+        var path = Path.Combine(root, "gradient_d.png");
+        using var image = new Image<Rgba32>(Size, Size);
+        for (var x = 0; x < Size; x++)
+        {
+            var level = (byte)MathF.Round(255 * (0.1f + 0.9f * MathF.Pow(x / (Size - 1f), 3)));
+            for (var y = 0; y < Size; y++)
+                image[x, y] = new Rgba32(level, level, level, 255);
+        }
+        image.SaveAsPng(path);
+        var result = DyeableBuild.Analyze(Source(path), out var error);
+        Require(result != null, $"a shaded diffuse is analysed ({error})");
+        if (result == null)
+            return;
+        var index = TextureDecoder.Decode(DyeableBuild.IndexTex(result), int.MaxValue);
+        var mask = TextureDecoder.Decode(DyeableBuild.MaskTex(result, null), int.MaxValue);
+        Check(result.Analysis.Parts.Count == 1 && Enumerable.Range(0, Size * Size).All(i => index.Bgra[i * 4 + 2] == 0),
+            "a smooth gradient uses one row even without a model");
+        var bright = result.Analysis.Parts[0].BrightSrgb.X;
+        Check(Enumerable.Range(0, Size - 4).All(x => Math.Abs(mask.Bgra[x * 4] * bright - image[x, 0].R) < 1f)
+              && mask.Bgra[(Size - 1) * 4] == 255, "the row and mask reconstruct the dark ramp up to the highlight clamp");
     }
 
     private static void TableGoesIntoTheMaterial(DyeableResult result)

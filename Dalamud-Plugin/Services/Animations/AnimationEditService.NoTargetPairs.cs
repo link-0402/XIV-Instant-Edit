@@ -73,7 +73,7 @@ internal sealed partial class AnimationEditService
         catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or ArgumentException or
                                       UnauthorizedAccessException)
         {
-            log.Warning(e, "Could not write {GamePath} with the saved motion, so it keeps its own.", path);
+            log.Warning(e, "Could not write {GamePath} with the saved motion, so it keeps its own.", path ?? source.Resource.GamePath);
             return (null, kept);
         }
     }

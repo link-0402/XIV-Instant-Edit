@@ -54,7 +54,7 @@ internal static class DyeableBuild
     /// Bumped when the analysis changes which texels go to which part (as 2bf25799 and aad98e7c did), so an index made
     /// before is never paired with a table made after.
     /// </summary>
-    internal const string AnalysisVersion = "4";
+    internal const string AnalysisVersion = "5";
 
     private static readonly object Gate = new();
 

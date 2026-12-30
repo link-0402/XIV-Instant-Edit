@@ -159,7 +159,7 @@ internal static class MotionCurves
                 MotionEvaluator.NearKeys(layer, turns.Frames, frames[i], wrap));
             if (moved != null)
                 moved[i] = MotionEvaluator.Near(MotionEvaluator.Sample(moves!, frames[i], wrap),
-                    MotionEvaluator.NearKeys(layer, moves.Frames, frames[i], wrap));
+                    MotionEvaluator.NearKeys(layer, moves!.Frames, frames[i], wrap));
         }
         var keys = ImmutableArray.CreateBuilder<CurveKey>();
         foreach (var key in layer.Keys)
